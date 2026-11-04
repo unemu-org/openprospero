@@ -793,11 +793,10 @@ fn sid_h_descriptor_fields_and_named_admission_errors() {
     assert_eq!(s.filters(), [0, 0, 0, 1]);
     assert_eq!(s.border(), (2, 0));
     for (word, bit, why) in [
-        (0, 1 << 9, "anisotropic"),
+        (0, 5 << 9, "MAX_ANISO_RATIO"),
         (0, 1 << 19, "truncation"),
         (0, 1 << 20, "degamma"),
         (0, 1 << 29, "FILTER_MODE"),
-        (2, 2 << 20, "anisotropic"),
         (2, 3 << 26, "MIP_FILTER"),
         (2, 3 << 24, "Z_FILTER"),
         (1, 1 << 24, "PERF_MIP"),

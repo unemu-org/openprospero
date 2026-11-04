@@ -4,6 +4,558 @@ use super::*;
 use crate::PageImages;
 use std::cell::Cell;
 
+#[test]
+fn rectlist_interp_mov_compiler_guard_preserves_flat_selectors() {
+    use crate::shader::GraphicsAbi;
+    let (_, _, states) = crate::capture_states::rectangle_capture_states(&fixture::fixture());
+    let d = &states[0];
+    for selector in 0..3 {
+        let program = Program::build(
+            &[
+                0xbefc0380,            // s_mov_b32 m0,0
+                0xc8020000 | selector, // v_interp_mov_f32 v0,selector,attr0.x
+                0x7e0202f2,
+                0x7e040280,
+                0x7e0602f2,
+                0xf800180f,
+                0x03020100,
+                0xbf810000,
+            ],
+            Kind::Shader,
+        )
+        .unwrap();
+        for flat in [false, true] {
+            let mut io = d.io;
+            io.ps_in_control = 1;
+            io.vs_out_config = 0;
+            io.ps_input_cntl[0] = if flat { 1 << 10 } else { 0 };
+            let mut abi = GraphicsAbi::new(
+                d.shader(Stage::Ps).unwrap().clone(),
+                d.launch(Stage::Ps).unwrap(),
+                io.col_format,
+                false,
+            )
+            .with_io(io)
+            .with_rectlist(true, false);
+            let result = opgpu_gcn_spirv::compile(&program, &mut abi);
+            if flat {
+                assert!(result.is_ok(), "flat selector={selector}: {result:?}");
+            } else {
+                assert!(
+                    matches!(
+                        result,
+                        Err(opgpu_gcn_spirv::CompileError::Abi {
+                            error: opgpu_gcn_spirv::AbiError::Unsupported(
+                                "RECTLIST non-flat VINTRP MOV coefficients"
+                            ),
+                            ..
+                        })
+                    ),
+                    "selector={selector}: {result:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn rectlist_complete_triples_bound_expansion_and_index_reads() {
+    let (runtime, mut pages, states) =
+        crate::capture_states::rectangle_capture_states(&fixture::fixture());
+    let mut maps = runtime.mappings;
+    let mut d = states[0].clone();
+    d.primitive_type = 17;
+    for count in 0..9 {
+        d.draw.count = count;
+        let want: Vec<_> = (0..count / 3)
+            .flat_map(|n| [n * 3, n * 3 + 1, n * 3 + 2, n * 3, n * 3 + 1, n * 3 + 2])
+            .collect();
+        assert_eq!(
+            draw_vertex_count(&d).unwrap_or_else(|_| panic!("count")),
+            (count / 3) * 6
+        );
+        assert_eq!(
+            triangle_vertices(&maps, &pages, fixture::CTX, &d).unwrap_or_else(|_| panic!("auto")),
+            want
+        );
+    }
+    // Only the three complete indices are mapped. An unused tail read crosses
+    // straight into a hole, even though the packet advertises five indices.
+    let va = 0x80000;
+    pages
+        .insert(
+            100,
+            0,
+            [10u32, 11, 12]
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect(),
+        )
+        .unwrap();
+    maps.map(
+        fixture::CTX,
+        crate::Map {
+            va,
+            size: 12,
+            attr: crate::GPU_READ,
+            backing: 100,
+            backing_offset: 0,
+        },
+    )
+    .unwrap();
+    d.draw.kind = DrawKind::Index2 {
+        index_addr: va,
+        max_size: 5,
+    };
+    d.draw.index_type = 1;
+    for count in [3, 4, 5] {
+        d.draw.count = count;
+        assert_eq!(
+            triangle_vertices(&maps, &pages, fixture::CTX, &d)
+                .unwrap_or_else(|_| panic!("indexed count={count}")),
+            [10, 11, 12, 10, 11, 12]
+        );
+    }
+    for count in [1, 2] {
+        d.draw.count = count;
+        d.draw.kind = DrawKind::Index2 {
+            index_addr: 0xdead0000,
+            max_size: 2,
+        };
+        assert!(triangle_vertices(&maps, &pages, fixture::CTX, &d)
+            .unwrap_or_else(|_| panic!("empty"))
+            .is_empty());
+    }
+    for mode in 0..8 {
+        d.raster.su_sc_mode_cntl = mode;
+        assert_eq!(raster_cull(&d), 0);
+        d.primitive_type = 4;
+        assert_eq!(raster_cull(&d), mode & 3);
+        d.primitive_type = 17;
+    }
+}
+
+#[test]
+fn z_only_depth_frame_reads_and_writes_no_stencil_plane() {
+    let (runtime, mut pages, states) =
+        crate::capture_states::rectangle_capture_states(&fixture::fixture());
+    let mut maps = runtime.mappings;
+    let mut d = states[0].clone();
+    d.depth.depth_control = 0x76;
+    d.depth.target = Some(state::DepthTarget {
+        z_info: 3 | (5 << 20),
+        stencil_info: 1 | (31 << 20),
+        depth_info: 0xc20,
+        z_read_base: 0x600,
+        z_write_base: 0x600,
+        stencil_read_base: 0xdead0001,
+        stencil_write_base: 0xbeef0001,
+        size: 7 | (7 << 11),
+        slice: 63,
+        view: 0,
+        htile_base: 0,
+    });
+    assert!(!stencil_used(&d));
+    assert_eq!(depth_format(&d), opgpu_vulkan::DepthFormat::D32);
+    let surface = resolve_depth(&d)
+        .unwrap_or_else(|_| panic!("unused stencil layout must not be resolved"))
+        .unwrap();
+    let bytes = 0.25f32.to_le_bytes().repeat(surface.bytes as usize / 4);
+    maps.map(
+        fixture::CTX,
+        crate::Map {
+            va: surface.base,
+            size: surface.bytes,
+            attr: crate::GPU_READ | crate::GPU_WRITE,
+            backing: 100,
+            backing_offset: 0,
+        },
+    )
+    .unwrap();
+    pages.insert(100, 0, bytes).unwrap();
+    let mut host = HostStats::default();
+    let mut frame = DepthFrame::load(
+        &maps,
+        &pages,
+        fixture::CTX,
+        &d,
+        surface.clone(),
+        None,
+        64,
+        64,
+        &mut host,
+        false,
+        None,
+    )
+    .unwrap_or_else(|_| panic!("load"));
+    assert!(frame.stencil.is_none());
+    assert_eq!(frame.pixels.len(), 64 * 64 * 4);
+    let mut result = frame.pixels.clone();
+    result[..4].copy_from_slice(&0.75f32.to_le_bytes());
+    frame
+        .store(&maps, &mut pages, fixture::CTX, &result, &mut host, None)
+        .unwrap_or_else(|_| panic!("store"));
+    assert_eq!(host.target_written_bytes, surface.bytes);
+    d.depth.depth_control |= 1;
+    assert!(stencil_used(&d));
+    assert_eq!(depth_format(&d), opgpu_vulkan::DepthFormat::D32S8);
+    assert!(
+        resolve_depth(&d).is_err(),
+        "active stencil must validate the same unusable plane"
+    );
+}
+
+#[test]
+fn pixel_center_translation_is_in_window_space_for_both_y_directions() {
+    let (runtime, _, states) = crate::capture_states::rectangle_capture_states(&fixture::fixture());
+    let mut regs = runtime.state(fixture::CTX).unwrap().regs.clone();
+    let mut d = states[0].clone();
+    for (yscale, origin, extent) in [(-32., 64., -64.), (32., 0., 64.)] {
+        d.viewport.yscale = yscale;
+        for (center, offset) in [(0, 0.5), (1, 0.)] {
+            regs.write(0xa2f9, [0x2c | center]).unwrap();
+            assert_eq!(
+                raster_viewport(&regs, &d).unwrap_or_else(|_| panic!("viewport")),
+                [offset, origin + offset, 64., extent]
+            );
+            // A half-pixel shift must not modify clip coordinates or scissors.
+            assert_eq!(effective_scissor(&d), effective_scissor(&states[0]));
+        }
+    }
+}
+
+#[test]
+fn depth_storage_budget_and_htile_refusals_are_independent_and_diagnostic() {
+    let (runtime, _, states) = crate::capture_states::rectangle_capture_states(&fixture::fixture());
+    let mut d = states[0].clone();
+    let regs = &runtime.state(fixture::CTX).unwrap().regs;
+    d.depth.depth_control = 0x777;
+    d.depth.target = Some(state::DepthTarget {
+        z_info: 3 | (5 << 20),
+        stencil_info: 1 | (5 << 20),
+        depth_info: 0xc20,
+        z_read_base: 0x1000,
+        z_write_base: 0x1000,
+        stencil_read_base: 0x2000,
+        stencil_write_base: 0x2000,
+        size: 1023 | (1023 << 11),
+        slice: 1024 * 1024 - 1,
+        view: 0,
+        htile_base: 0x3000,
+    });
+    let surface = resolve_depth(&d)
+        .unwrap_or_else(|_| panic!("256 MiB expanded plane should fit"))
+        .unwrap();
+    assert_eq!(surface.bytes, DEPTH_PLANE_BUDGET);
+    let t = d.depth.target.as_mut().unwrap();
+    t.size = 1023 | (1024 << 11);
+    t.slice = 1024 * 1025 - 1;
+    assert!(matches!(
+        resolve_depth(&d),
+        Err(DrawError::Skip("skipped_depth_target_resource_budget"))
+    ));
+    let signature =
+        refusal_summary::draw_signature(2, "skipped_depth_target_resource_budget", regs, &d)
+            .unwrap();
+    assert!(signature.contains("z_bytes=268697600"));
+    assert!(signature.contains("z_over_128mib=true"));
+    assert!(signature.contains("z_over_budget=true"));
+    assert!(signature.contains("htile=false"));
+    d.depth.target.as_mut().unwrap().z_info |= 1 << 29;
+    assert!(matches!(
+        htile::Layout::resolve(regs, &d),
+        Err(DrawError::Skip("skipped_htile_combined_z_stencil"))
+    ));
+    let signature =
+        refusal_summary::draw_signature(2, "skipped_depth_target_htile", regs, &d).unwrap();
+    assert!(signature.contains("htile=true htile_base=0x300000"));
+    assert!(signature.contains("z_over_budget=true"));
+    assert!(signature
+        .contains("z_metadata=Metadata { cmask_fast_clear: false, fmask: false, htile: true }"));
+}
+
+#[test]
+fn draw_clear_stencil_uses_clear_value_and_records_writes_on_both_faces() {
+    let (_, _, states) = crate::capture_states::rectangle_capture_states(&fixture::fixture());
+    let mut d = states[0].clone();
+    d.depth.depth_control = 0x007007f7;
+    d.depth.render_control = 3;
+    d.depth.stencil_clear = 0x1a5;
+    d.depth.stencil_ref_mask = 0x00ff_ff2a;
+    d.depth.stencil_ref_mask_bf = 0x00ff_ff63;
+    d.depth.target = Some(state::DepthTarget {
+        z_info: 3,
+        stencil_info: 1,
+        depth_info: 0,
+        z_read_base: 0,
+        z_write_base: 0,
+        stencil_read_base: 0,
+        stencil_write_base: 0,
+        size: 0,
+        slice: 0,
+        view: 0,
+        htile_base: 0,
+    });
+    let state = stencil_state(&d).unwrap_or_else(|_| panic!("clear stencil"));
+    assert!(state.enabled && stencil_writes(&d) && db_writes(&d));
+    for face in [state.front, state.back] {
+        assert_eq!(face.reference, 0xa5);
+        assert_eq!(face.write_mask, 255);
+        assert_eq!(face.pass_op.as_raw(), 2); // VkStencilOp::REPLACE
+        assert_eq!(face.compare_op.as_raw(), 7); // ALWAYS
+        assert_eq!(face.fail_op.as_raw(), 0);
+        assert_eq!(face.depth_fail_op.as_raw(), 0);
+    }
+    d.depth.render_control = 0;
+    assert!(!stencil_writes(&d), "ordinary KEEP must not become a clear");
+}
+
+#[test]
+fn rectangle_export_coefficients_cover_two_triangles_and_preserve_winding() {
+    let source = [[2., 3., 0.2, 1.], [6., 3., 0.4, 2.], [2., 8., 0.6, 3.]];
+    let expanded = crate::shader::RECT_CORNERS.map(|weights| {
+        std::array::from_fn::<_, 4, _>(|k| {
+            (0..3)
+                .map(|n| f32::from(weights[n]) * source[n][k])
+                .sum::<f32>()
+        })
+    });
+    assert_eq!(&expanded[..3], &source);
+    assert_eq!(expanded[3], [6., 8., 0.8, 4.]);
+    let area = |v: &[[f32; 4]]| {
+        (v[1][0] - v[0][0]) * (v[2][1] - v[0][1]) - (v[1][1] - v[0][1]) * (v[2][0] - v[0][0])
+    };
+    assert_eq!(area(&expanded[..3]), 20.);
+    assert_eq!(area(&expanded[3..]), 20.);
+    let (runtime, pages, states) =
+        crate::capture_states::rectangle_capture_states(&fixture::fixture());
+    let mut d = states[0].clone();
+    d.primitive_type = 17;
+    d.index_offset = 0x8000_0000;
+    let ids = triangle_vertices(&runtime.mappings, &pages, fixture::CTX, &d)
+        .unwrap_or_else(|_| panic!("rect indices"));
+    assert_eq!(
+        ids,
+        [
+            0x8000_0000,
+            0x8000_0001,
+            0x8000_0002,
+            0x8000_0000,
+            0x8000_0001,
+            0x8000_0002
+        ]
+    );
+    d.primitive_type = 4;
+    for kind in [
+        DrawKind::Auto,
+        DrawKind::Index2 {
+            index_addr: 0,
+            max_size: 100254,
+        },
+    ] {
+        d.draw.kind = kind;
+        d.draw.count = 100254;
+        assert_eq!(draw_vertex_count(&d).ok(), Some(100254));
+        d.draw.count = u32::MAX;
+        assert!(matches!(
+            draw_vertex_count(&d),
+            Err(DrawError::Skip("skipped_geometry_resource_budget"))
+        ));
+        // An impossible indexed request is rejected before reading address 0.
+        assert!(matches!(
+            triangle_vertices(&runtime.mappings, &pages, fixture::CTX, &d),
+            Err(DrawError::Skip("skipped_geometry_resource_budget"))
+        ));
+    }
+    for (primitive, count, expanded) in [(4, 5, 3), (6, 5, 9), (17, 8, 12)] {
+        d.primitive_type = primitive;
+        d.draw.count = count;
+        assert_eq!(draw_vertex_count(&d).ok(), Some(expanded));
+    }
+}
+
+#[test]
+fn rectangle_precompute_cached_and_direct_exports_validate_for_position_and_flat_io() {
+    use crate::shader::{GraphicsAbi, VertexMode};
+    use opgpu_gcn_spirv::rspirv::binary::Assemble;
+    let (_, _, states) = crate::capture_states::rectangle_capture_states(&fixture::fixture());
+    let d = &states[0];
+    let program = Program::build(
+        &[
+            0xe00c2000, 0x80000400, 0xbf8c0f70, 0xf80008cf, 0x07060504, 0xf800020f, 0x07060504,
+            0xbf810000,
+        ],
+        Kind::Shader,
+    )
+    .unwrap();
+    for parameters in [false, true] {
+        let mut io = d.io;
+        io.ps_in_control = u32::from(parameters);
+        io.ps_input_cntl[0] = 1 << 10;
+        for mode in [
+            VertexMode::Direct,
+            VertexMode::Precompute,
+            VertexMode::Cached,
+        ] {
+            let mut abi = GraphicsAbi::new(
+                d.shader(Stage::Vs).unwrap().clone(),
+                d.launch(Stage::Vs).unwrap(),
+                io.col_format,
+                true,
+            )
+            .with_io(io)
+            .with_rectlist(true, true)
+            .with_vertex_mode(mode);
+            let words = if mode == VertexMode::Cached {
+                abi.cached_vertex_module().unwrap()
+            } else {
+                opgpu_gcn_spirv::compile(&program, &mut abi).unwrap()
+            };
+            let module = opgpu_gcn_spirv::rspirv::dr::load_words(&words).unwrap();
+            assert_eq!(module.assemble(), words);
+            let path = std::env::temp_dir().join(format!(
+                "rect-export-{parameters}-{mode:?}-{}.spv",
+                std::process::id()
+            ));
+            std::fs::write(
+                &path,
+                words
+                    .iter()
+                    .flat_map(|w| w.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+            let out = std::process::Command::new("spirv-val")
+                .args(["--target-env", "vulkan1.1"])
+                .arg(&path)
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_file(path);
+            assert!(
+                out.status.success(),
+                "parameters={parameters} mode={mode:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+}
+
+#[test]
+fn d32_s8_cropped_roundtrip_preserves_padding_and_checks_both_writes_first() {
+    let (runtime, mut pages, states) =
+        crate::capture_states::rectangle_capture_states(&fixture::fixture());
+    let mut maps = runtime.mappings;
+    let mut d = states[0].clone();
+    d.depth.depth_control = 0x777;
+    d.depth.stencil_control = 3 << 4;
+    d.depth.stencil_ref_mask = 0x01ff_ff2a;
+    d.depth.target = Some(state::DepthTarget {
+        z_info: 3 | (5 << 20),
+        stencil_info: 1 | (5 << 20),
+        depth_info: 0xc20,
+        z_read_base: 0x600,
+        z_write_base: 0x600,
+        stencil_read_base: 0x800,
+        stencil_write_base: 0x800,
+        size: 15 | (7 << 11),
+        slice: 127,
+        view: 0,
+        htile_base: 0,
+    });
+    let depth = resolve_depth(&d)
+        .unwrap_or_else(|_| panic!("depth"))
+        .unwrap();
+    let stencil = resolve_stencil(&d).unwrap_or_else(|_| panic!("stencil"));
+    let zbytes: Vec<_> = (0..depth.bytes).map(|n| (n ^ (n >> 8)) as u8).collect();
+    let sbytes: Vec<_> = (0..stencil.bytes).map(|n| (n ^ (n >> 5)) as u8).collect();
+    for (id, base, bytes) in [
+        (100, depth.base, zbytes.clone()),
+        (101, stencil.base, sbytes.clone()),
+    ] {
+        maps.map(
+            fixture::CTX,
+            crate::Map {
+                va: base,
+                size: bytes.len() as u64,
+                attr: crate::GPU_READ | crate::GPU_WRITE,
+                backing: id,
+                backing_offset: 0,
+            },
+        )
+        .unwrap();
+        pages.insert(id, 0, bytes).unwrap();
+    }
+    let mut host = HostStats::default();
+    let mut frame = DepthFrame::load(
+        &maps,
+        &pages,
+        fixture::CTX,
+        &d,
+        depth.clone(),
+        None,
+        64,
+        32,
+        &mut host,
+        true,
+        None,
+    )
+    .unwrap_or_else(|_| panic!("load"));
+    assert!(
+        !frame.gpu_tiled,
+        "D32/S8 must not enter the D16 GPU transfer path"
+    );
+    assert_eq!(frame.pixels.len(), 64 * 32 * 5);
+    let (x, y) = (11, 17);
+    let z_at = depth.levels[0].layout.offset(x, y, 0) as usize;
+    let s_at = stencil.levels[0].layout.offset(x, y, 0) as usize;
+    let linear = (y as usize * 64 + x as usize) * 4;
+    assert_eq!(&frame.pixels[linear..linear + 4], &zbytes[z_at..z_at + 4]);
+    assert_eq!(
+        frame.pixels[64 * 32 * 4 + y as usize * 64 + x as usize],
+        sbytes[s_at]
+    );
+    let mut result = frame.pixels.clone();
+    result[linear..linear + 4].copy_from_slice(&0.75f32.to_le_bytes());
+    result[64 * 32 * 4 + y as usize * 64 + x as usize] = 93;
+    maps.attr(fixture::CTX, stencil.base, stencil.bytes, crate::GPU_READ)
+        .unwrap();
+    assert!(frame
+        .store(&maps, &mut pages, fixture::CTX, &result, &mut host, None)
+        .is_err());
+    let mut actual = vec![0; zbytes.len()];
+    maps.read(&pages, fixture::CTX, depth.base, &mut actual)
+        .unwrap();
+    assert_eq!(
+        actual, zbytes,
+        "stencil permission failure cannot partially publish depth"
+    );
+    maps.attr(
+        fixture::CTX,
+        stencil.base,
+        stencil.bytes,
+        crate::GPU_READ | crate::GPU_WRITE,
+    )
+    .unwrap();
+    frame
+        .store(&maps, &mut pages, fixture::CTX, &result, &mut host, None)
+        .unwrap_or_else(|_| panic!("store"));
+    let mut want = zbytes;
+    want[z_at..z_at + 4].copy_from_slice(&0.75f32.to_le_bytes());
+    maps.read(&pages, fixture::CTX, depth.base, &mut actual)
+        .unwrap();
+    assert_eq!(actual, want);
+    let mut actual = vec![0; sbytes.len()];
+    let mut want = sbytes;
+    want[s_at] = 93;
+    maps.read(&pages, fixture::CTX, stencil.base, &mut actual)
+        .unwrap();
+    assert_eq!(actual, want);
+    assert_eq!(host.target_written_bytes, depth.bytes + stencil.bytes);
+    d.depth.target.as_mut().unwrap().z_info |= 1 << 2;
+    assert!(resolve_depth(&d).is_err());
+    assert!(resolve_stencil(&d).is_err());
+}
+
 #[path = "../tests/support/draw_fixture.rs"]
 mod fixture;
 
@@ -44,6 +596,7 @@ fn setup(swap: u32) -> (Mappings, Counted, Resident) {
         result: None,
         ctx: fixture::CTX,
         colour: true,
+        deferred: false,
         gpu_tiled: false,
         surface,
         comp_swap: swap,
@@ -65,6 +618,54 @@ fn setup(swap: u32) -> (Mappings, Counted, Resident) {
         },
         resident,
     )
+}
+
+#[test]
+fn retained_target_reload_separates_immediate_htile_and_deferred_draws() {
+    let (_, _, mut resident) = setup(1);
+    for colour in [false, true] {
+        resident.colour = colour;
+        for deferred in [false, true] {
+            resident.deferred = deferred;
+            assert!(resident.reusable(fixture::CTX, &resident.surface, 1, colour, deferred));
+            // An immediate HTILE clear/read can share CB with the next draw
+            // after HTILE is disabled. Surface equality cannot supply that
+            // deferred batch's LOAD; publish then create a new resident.
+            assert!(!resident.reusable(fixture::CTX, &resident.surface, 1, colour, !deferred));
+            assert!(!resident.reusable(fixture::CTX, &resident.surface, 1, !colour, deferred));
+        }
+    }
+}
+
+#[test]
+fn immediate_depth_only_flush_discards_scratch_without_colour_readback() {
+    // Immediate DB draws publish depth/stencil/HTILE before marking scratch
+    // dirty. No pending draw or retained depth remains at this flush boundary.
+    // Leaving gpu=None makes this a direct regression for accidental readback:
+    // the old flush attempted to read a full image into an empty buffer here.
+    for reason in [
+        "htile_visibility",
+        "attachment_switch",
+        "renderer_dependency",
+    ] {
+        let (maps, mut backing, mut resident) = setup(1);
+        resident.colour = false;
+        resident.baseline.clear();
+        resident.baseline_pixels.clear();
+        let mut engine = DrawEngine::default();
+        engine.resident = Some(resident);
+        assert!(engine.pending.is_empty());
+        assert!(engine.depth_resident.is_none());
+        engine.flush_for(reason, &maps, &mut backing).unwrap();
+        assert!(engine.resident.is_none());
+        assert!(engine.depth_resident.is_none());
+        assert!(engine.pending.is_empty());
+        assert_eq!(engine.sync_points, 1);
+        assert_eq!(engine.target_readbacks, 0);
+        assert_eq!(backing.reads.get(), 0);
+        assert!(backing.writes.is_empty());
+        assert_eq!(backing.publishes, 0);
+    }
 }
 
 #[test]
@@ -392,6 +993,10 @@ fn held_depth_flush_without_colour_publishes_full_extent_and_clears_aliases() {
         ctx: fixture::CTX,
         read_base: surface.base,
         frame: DepthFrame {
+            htile: None,
+            stencil: None,
+            write_depth: true,
+            write_stencil: false,
             source: None,
             result: None,
             gpu_tiled: false,
@@ -617,6 +1222,10 @@ fn host_fetch_guard_includes_held_depth_without_resident_colour() {
             ctx: fixture::CTX,
             read_base: 0x800000,
             frame: DepthFrame {
+                htile: None,
+                stencil: None,
+                write_depth: true,
+                write_stencil: false,
                 source: None,
                 result: None,
                 gpu_tiled: false,

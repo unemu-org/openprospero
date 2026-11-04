@@ -122,6 +122,8 @@ impl LaunchSnapshot {
     }
 }
 pub(super) struct Prepared {
+    pub blend_constants: [f32; 4],
+    pub stencil_reference: [u32; 2],
     pub profile_key: u64,
     pub guest_key: u64,
     pub textures: Option<texture::Descriptors>,
@@ -217,8 +219,13 @@ impl Prepared {
             d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.pipeline);
             d.cmd_set_viewport(cmd, 0, &[self.viewport]);
             d.cmd_set_scissor(cmd, 0, &[self.scissor]);
-            d.cmd_set_blend_constants(cmd, &[0.0; 4]);
-            d.cmd_set_stencil_reference(cmd, vk::StencilFaceFlags::FRONT_AND_BACK, 0);
+            d.cmd_set_blend_constants(cmd, &self.blend_constants);
+            d.cmd_set_stencil_reference(
+                cmd,
+                vk::StencilFaceFlags::FRONT,
+                self.stencil_reference[0],
+            );
+            d.cmd_set_stencil_reference(cmd, vk::StencilFaceFlags::BACK, self.stencil_reference[1]);
             d.cmd_set_depth_bias(cmd, 0.0, 0.0, 0.0);
             d.cmd_push_constants(
                 cmd,
@@ -256,6 +263,7 @@ pub(super) enum Command {
     },
     DepthLoad {
         image: vk::Image,
+        format: DepthFormat,
         pixels: Vec<u8>,
         tiling: Option<TransferPlan>,
         width: u32,
@@ -946,19 +954,21 @@ impl Vk {
                 image,
                 width,
                 height,
+                format,
                 ..
             } = c
             {
-                Some((*image, *width, *height))
+                Some((*image, *width, *height, *format))
             } else {
                 None
             }
         });
+        let depth_format = depth.map(|(_, _, _, f)| f);
         let mut depth_readback = depth
-            .map(|(_, w, h)| {
+            .map(|(_, w, h, format)| {
                 Buffer::new(
                     self,
-                    w as usize * h as usize * 2,
+                    w as usize * h as usize * format.bytes(),
                     vk::BufferUsageFlags::TRANSFER_DST,
                 )
             })
@@ -1377,6 +1387,7 @@ impl Vk {
                     }
                     Command::DepthLoad {
                         image,
+                        format,
                         width,
                         height,
                         ..
@@ -1385,7 +1396,7 @@ impl Vk {
                             d,
                             cmd,
                             *image,
-                            vk::ImageAspectFlags::DEPTH,
+                            format.aspect(),
                             vk::ImageLayout::UNDEFINED,
                             vk::AccessFlags::empty(),
                             vk::AccessFlags::TRANSFER_WRITE,
@@ -1411,8 +1422,7 @@ impl Vk {
                                 );
                             }
                         }
-                        let mut regions =
-                            copy_region_aspect(*width, *height, vk::ImageAspectFlags::DEPTH);
+                        let mut regions = format.regions(*width, *height, offsets[i] as u64);
                         let source = if let Some(dispatch) = &load_dispatch[i] {
                             dispatch.record_timed(d, cmd, surface_timer.as_mut());
                             regions[0].buffer_offset = 0;
@@ -1515,7 +1525,10 @@ impl Vk {
                                 d,
                                 cmd,
                                 *depth,
-                                vk::ImageAspectFlags::DEPTH,
+                                depth_format
+                                    .map_or(vk::ImageAspectFlags::DEPTH, |f: DepthFormat| {
+                                        f.aspect()
+                                    }),
                                 vk::ImageLayout::GENERAL,
                                 vk::AccessFlags::MEMORY_WRITE,
                                 vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
@@ -1672,12 +1685,13 @@ impl Vk {
                     &copy_region(extent.0, extent.1),
                 );
             }
-            if let (Some((image, w, h)), Some(readback)) = (depth, depth_readback.as_ref()) {
+            if let (Some((image, w, h, format)), Some(readback)) = (depth, depth_readback.as_ref())
+            {
                 image_barrier_aspect(
                     d,
                     cmd,
                     image,
-                    vk::ImageAspectFlags::DEPTH,
+                    format.aspect(),
                     vk::ImageLayout::GENERAL,
                     vk::AccessFlags::MEMORY_WRITE,
                     vk::AccessFlags::TRANSFER_READ,
@@ -1687,7 +1701,7 @@ impl Vk {
                     image,
                     vk::ImageLayout::GENERAL,
                     depth_linear.as_ref().map_or(readback.buffer, |b| b.buffer),
-                    &copy_region_aspect(w, h, vk::ImageAspectFlags::DEPTH),
+                    &format.regions(w, h, 0),
                 );
             }
             for ((output, dispatch), buffer) in [
@@ -1820,9 +1834,13 @@ impl Vk {
         let mut bytes = vec![0; count * 4];
         status.read(0, &mut bytes)?;
         let imported_depth = depth_output.is_some_and(|(_, p)| p.source.is_some());
-        let depth_pixels = if let Some((_, w, h)) = depth.filter(|_| !imported_depth) {
-            let mut p =
-                vec![0; depth_output.map_or(w as usize * h as usize * 2, |(_, p)| p.tiled_bytes())];
+        let depth_pixels = if let Some((_, w, h, format)) = depth.filter(|_| !imported_depth) {
+            let mut p = vec![
+                0;
+                depth_output
+                    .map_or(w as usize * h as usize * format.bytes(), |(_, p)| p
+                        .tiled_bytes())
+            ];
             depth_readback.as_mut().unwrap().read(0, &mut p)?;
             Some(p)
         } else {
@@ -1848,6 +1866,8 @@ mod tests {
     fn draw() -> Command {
         Command::Draw {
             prepared: Prepared {
+                blend_constants: [0.; 4],
+                stencil_reference: [0; 2],
                 profile_key: 0,
                 guest_key: 0,
                 textures: None,

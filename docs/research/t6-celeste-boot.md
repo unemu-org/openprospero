@@ -1858,3 +1858,28 @@ rendering. Between 50 and 71 s (the observer's 4 MiB limit) it completes
 about 1200 submits and receives 596 EOP events, with no IB fault. The frames
 are not drawn in no-draw mode, so the title screen's content is not yet
 visible; drawing is T5 work (the 256 MiB mirror budget bead).
+
+## Result: the title screen renders (2026-11-04)
+
+**MEASURED (Legion `cdraw8`, draw mode on the AMD Phoenix iGPU through Mesa
+RADV, KVM; t5/draw-coverage 7b1f0efc runtime; private frames in
+`/Volumes/Dane/orbkit-dev/private/celeste-title/`):** Celeste presents
+non-black frames on its VideoOut port (48 frames sampled, `rgb_nonzero` about
+6.22 M of 6.22 M pixels): the Celeste title screen with the mountain, the logo,
+falling snow, the version `v.1.3.0.0` and the confirm prompt.
+
+Getting there after the no-draw frame loop (blockers 10-11) took draw coverage
+in the runtime (op-xe1.25, chapter 09 amendment), measured from Celeste's own
+refusals on the Mac and on Legion, in rounds: blend states, Z32F+S8 depth and
+stencil, depth tests without a DB target, RECTLIST, a 100254-vertex draw,
+`PIX_CENTER=0`, depth/stencil clear draws, uniform Z-only HTILE, anisotropic
+sampler filter selection, and two batching bugs (a deferred draw after an
+immediate HTILE draw reused a target without reloading it; an immediate
+depth-only draw read back a scratch colour target). The Mac (MoltenVK, TCG)
+reaches the same refusal-free state but boots much slower; Legion's software
+Vulkan (lavapipe) crashes in its JIT (op-xe1.24), so Legion draw runs pass the
+iGPU's render node into the LXC (owner-approved).
+
+Celeste is not yet playable: input to the title screen, audio output beyond
+FMOD's initialization (AJM decoding, op-gjz.2), save data and later scenes are
+untested.

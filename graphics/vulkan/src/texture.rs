@@ -28,7 +28,12 @@ pub struct TextureData {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TextureSampler {
+    /// Zero disables anisotropy; otherwise the exact GFX7 1/2/4/8/16 ratio.
+    pub max_anisotropy: u32,
+    /// Minification filter; false selects nearest.
     pub linear: bool,
+    /// Magnification filter, independent of minification.
+    pub mag_linear: bool,
     pub address: [u32; 2],
     pub border: u32,
     pub integer: bool,
@@ -95,7 +100,11 @@ impl TextureBinding {
             }
         }
         if integer != self.sampler.integer
-            || (integer && self.sampler.linear)
+            || (integer
+                && (self.sampler.linear
+                    || self.sampler.mag_linear
+                    || self.sampler.max_anisotropy != 0))
+            || !matches!(self.sampler.max_anisotropy, 0 | 1 | 2 | 4 | 8 | 16)
             || self.sampler.border > 2
             || self
                 .sampler
@@ -393,6 +402,9 @@ impl Vk {
         }
         for binding in bindings.into_iter().flatten() {
             binding.validate()?;
+            if !self.supports_anisotropy(binding.sampler.max_anisotropy) {
+                return Err("native sampler anisotropy device capability mismatch".into());
+            }
         }
         let mut cache = self.textures.lock().map_err(|_| "texture cache poisoned")?;
         let mut images = Vec::new();
@@ -408,7 +420,7 @@ impl Vk {
             } else {
                 if !self.supports_texture(
                     data.format,
-                    binding.sampler.linear,
+                    binding.sampler.linear || binding.sampler.mag_linear,
                     data.width,
                     data.height,
                 ) {
@@ -623,10 +635,12 @@ impl Vk {
                     6 => vk::SamplerAddressMode::CLAMP_TO_BORDER,
                     _ => unreachable!("admitted address mode"),
                 };
-                let filter = if config.linear {
-                    vk::Filter::LINEAR
-                } else {
-                    vk::Filter::NEAREST
+                let filter = |linear| {
+                    if linear {
+                        vk::Filter::LINEAR
+                    } else {
+                        vk::Filter::NEAREST
+                    }
                 };
                 let border = match (config.integer, config.border) {
                     (false, 0) => vk::BorderColor::FLOAT_TRANSPARENT_BLACK,
@@ -640,8 +654,10 @@ impl Vk {
                 let handle = unsafe {
                     self.device.create_sampler(
                         &vk::SamplerCreateInfo::default()
-                            .min_filter(filter)
-                            .mag_filter(filter)
+                            .anisotropy_enable(config.max_anisotropy != 0)
+                            .max_anisotropy(config.max_anisotropy.max(1) as f32)
+                            .min_filter(filter(config.linear))
+                            .mag_filter(filter(config.mag_linear))
                             .mipmap_mode(vk::SamplerMipmapMode::NEAREST)
                             .address_mode_u(mode(config.address[0]))
                             .address_mode_v(mode(config.address[1]))
@@ -788,13 +804,24 @@ mod tests {
                 pixels: vec![0; 12].into(),
             }),
             sampler: TextureSampler {
+                max_anisotropy: 0,
                 linear: true,
+                mag_linear: true,
                 address: [0, 6],
                 border: 2,
                 integer: false,
             },
         };
         b.validate().unwrap();
+        for ratio in [0, 1, 2, 4, 8, 16] {
+            b.sampler.max_anisotropy = ratio;
+            b.validate().unwrap();
+        }
+        for ratio in [3, 5, 32] {
+            b.sampler.max_anisotropy = ratio;
+            assert!(b.validate().is_err());
+        }
+        b.sampler.max_anisotropy = 0;
         Arc::make_mut(&mut b.data).pixels = vec![0; 11].into();
         assert!(b.validate().unwrap_err().contains("extent"));
         Arc::make_mut(&mut b.data).pixels = vec![0; 12].into();
@@ -806,7 +833,18 @@ mod tests {
             "integer linear sampling is not Vulkan-valid"
         );
         b.sampler.linear = false;
+        assert!(
+            b.validate().is_err(),
+            "integer magnification filtering is invalid"
+        );
+        b.sampler.mag_linear = false;
         b.validate().unwrap();
+        b.sampler.max_anisotropy = 1;
+        assert!(
+            b.validate().is_err(),
+            "integer anisotropic filtering is invalid"
+        );
+        b.sampler.max_anisotropy = 0;
         b.sampler.address[1] = 3;
         assert!(b.validate().is_err());
     }

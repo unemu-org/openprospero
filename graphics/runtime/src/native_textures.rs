@@ -114,12 +114,17 @@ impl Cache {
                             if matches!(format.number, 4 | 5) { 4 } else { 7 },
                         )
                         .ok_or("native_vulkan_format")?;
-                        let modes = opgpu_gcn::interp::texture::Sampler::decode(s.words())
+                        let modes = opgpu_gcn::interp::texture::Sampler::decode_native(s.words())
                             .expect("admitted sampler");
+                        let max_anisotropy =
+                            opgpu_gcn::interp::texture::Sampler::anisotropy(s.words())
+                                .expect("admitted sampler");
                         let sampler = TextureSampler {
+                            max_anisotropy,
                             // Point fetches and component gathers bypass hardware
                             // interpolation; GFX7 weights run in SPIR-V.
-                            linear: false,
+                            linear: max_anisotropy != 0 && modes.xy[1] == 1,
+                            mag_linear: max_anisotropy != 0 && modes.xy[0] == 1,
                             address: [
                                 modes.clamp[0],
                                 if r.descriptor().rsrc_type() == 8 {
@@ -133,7 +138,12 @@ impl Cache {
                         };
                         let t = r.descriptor();
                         let height = if t.rsrc_type() == 8 { 1 } else { t.height() };
-                        if !supported(native_format, sampler.linear, t.width(), height) {
+                        if !supported(
+                            native_format,
+                            sampler.linear || sampler.mag_linear,
+                            t.width(),
+                            height,
+                        ) {
                             return Err("native_device_format");
                         }
                         let data = if let Some(result) = snapshots.get(r.words()) {

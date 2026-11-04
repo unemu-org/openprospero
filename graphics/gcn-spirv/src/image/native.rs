@@ -1,7 +1,8 @@
 // Copyright (c) 2026 Mikołaj Mikołajczyk
 // SPDX-License-Identifier: BSD-2-Clause
 //! The deliberately bounded native-image profile (op-xe1.13). Selection is
-//! per admitted T#/S#/instruction; all other combinations keep the software unit.
+//! per admitted T#/S#/instruction. Other combinations use the software unit
+//! when implemented; anisotropy requires this native profile or a named refusal.
 use super::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -57,8 +58,25 @@ pub fn native_format(
     if r.desc.last_level() != 0 {
         return Err("native_multilevel_lod");
     }
-    let s = opgpu_gcn::interp::texture::Sampler::decode(sampler.ok_or("native_sampler")?.words())
-        .map_err(|_| "native_sampler")?;
+    let s = opgpu_gcn::interp::texture::Sampler::decode_native(
+        sampler.ok_or("native_sampler")?.words(),
+    )
+    .map_err(|_| "native_sampler")?;
+    let aniso = opgpu_gcn::interp::texture::Sampler::anisotropy(sampler.unwrap().words())?;
+    if aniso != 0
+        && (matches!(i.body, Body::Mimg { unorm: true, .. })
+            || r.desc.rsrc_type() != 9
+            || matches!(r.desc.num_format(), 4 | 5)
+            || op.bias
+            || op.lod
+            || op.zero
+            || op.offset
+            || s.bias != 0.0
+            || s.lod[0] != 0.0
+            || r.desc.min_lod() != 0)
+    {
+        return Err("native_anisotropy_instruction_or_lod");
+    }
     let dimensions = if r.desc.rsrc_type() == 8 { 1 } else { 2 };
     if s.clamp[..dimensions]
         .iter()
@@ -66,7 +84,7 @@ pub fn native_format(
     {
         return Err("native_address_mode");
     }
-    if s.xy[0] != s.xy[1] {
+    if aniso == 0 && s.xy[0] != s.xy[1] {
         return Err("native_mixed_min_mag");
     }
     if matches!(r.desc.num_format(), 2 | 3 | 6) {
@@ -92,11 +110,25 @@ pub(super) fn evaluate(
     bounded: bool,
     addr: &[Word],
     xy: [Word; 2],
+    quad: Option<Quad>,
     unorm: bool,
     go: Word,
 ) -> CResult<[Word; 4]> {
-    let modes =
-        opgpu_gcn::interp::texture::Sampler::decode(sampler.words()).expect("admitted sampler");
+    let modes = opgpu_gcn::interp::texture::Sampler::decode_native(sampler.words())
+        .expect("admitted sampler");
+    if opgpu_gcn::interp::texture::Sampler::anisotropy(sampler.words()).expect("admitted sampler")
+        != 0
+    {
+        return anisotropic(
+            c,
+            o,
+            r,
+            image,
+            xy,
+            quad.expect("anisotropy derivatives"),
+            go,
+        );
+    }
     let t = c.s.t.u32;
     let dimensions = if r.desc.rsrc_type() == 8 { 1 } else { 2 };
     let mut coords = [fc(&mut c.s, 0.0); 2];
@@ -201,6 +233,83 @@ pub(super) fn evaluate(
             0 => zero,
             1 => one,
             n => c.s.b.composite_extract(t, None, value, [n - 4])?,
+        };
+    }
+    Ok(out)
+}
+
+// READ: Vulkan Image Operands Grad carries the pre-divergence fine-quad
+// footprint to samplerAnisotropy. No implicit derivatives run inside a guest
+// descriptor/EXEC branch. ASSUMED: Vulkan's implementation-dependent tap kernel
+// is an acceptable native quality profile, not a bit-exact GFX7 filter oracle.
+// https://registry.khronos.org/vulkan/specs/latest/html/vkspec.html#textures-anisotropic-filtering
+fn anisotropic(
+    c: &mut Ctx,
+    o: usize,
+    r: &Resource,
+    image: Word,
+    xy: [Word; 2],
+    quad: Quad,
+    go: Word,
+) -> CResult<[Word; 4]> {
+    let missing = not(&mut c.s, quad.complete)?;
+    let bad = and(&mut c.s, go, missing)?;
+    c.fault_stop(Fault::ImageQuad, o, bad)?;
+    let lane = c.lane(o)?;
+    let one = c.s.u32c(1);
+    let two = c.s.u32c(2);
+    let row = c.s.and(c.s.t.u32, lane, two)?;
+    let row = c.s.nz(row)?;
+    let col = c.s.and(c.s.t.u32, lane, one)?;
+    let col = c.s.nz(col)?;
+    let mut coordinates = [0; 2];
+    let mut dx = [0; 2];
+    let mut dy = [0; 2];
+    for k in 0..2 {
+        coordinates[k] = finite(c, o, xy[k], go)?;
+        let extent = r.parameter(c, o, r.raw.len() + k)?;
+        let extent = c.s.op1(Op::ConvertUToF, c.s.t.f32, extent)?;
+        let texel = fop(&mut c.s, Op::FMul, coordinates[k], extent)?;
+        let texel = c.s.op1(Op::Bitcast, c.s.t.u32, texel)?;
+        finite(c, o, texel, go)?;
+        let mut values = [0; 4];
+        for (value, bits) in values.iter_mut().zip(quad.xy[k]) {
+            *value = finite(c, o, bits, go)?;
+        }
+        let x0 = c.s.select(c.s.t.f32, row, values[2], values[0])?;
+        let x1 = c.s.select(c.s.t.f32, row, values[3], values[1])?;
+        let y0 = c.s.select(c.s.t.f32, col, values[1], values[0])?;
+        let y1 = c.s.select(c.s.t.f32, col, values[3], values[2])?;
+        dx[k] = fop(&mut c.s, Op::FSub, x1, x0)?;
+        dy[k] = fop(&mut c.s, Op::FSub, y1, y0)?;
+    }
+    let v2 = c.s.b.type_vector(c.s.t.f32, 2);
+    let coord = c.s.b.composite_construct(v2, None, coordinates)?;
+    let dx = c.s.b.composite_construct(v2, None, dx)?;
+    let dy = c.s.b.composite_construct(v2, None, dy)?;
+    let v4 = c.s.b.type_vector(c.s.t.f32, 4);
+    let value = c.s.b.image_sample_explicit_lod(
+        v4,
+        None,
+        image,
+        coord,
+        rspirv::spirv::ImageOperands::GRAD,
+        [
+            rspirv::dr::Operand::IdRef(dx),
+            rspirv::dr::Operand::IdRef(dy),
+        ],
+    )?;
+    let zero = c.s.u32c(0);
+    let one = c.s.u32c(1f32.to_bits());
+    let mut out = [zero; 4];
+    for (k, selector) in r.desc.dst_sel().into_iter().enumerate() {
+        out[k] = match selector {
+            0 => zero,
+            1 => one,
+            n => {
+                let value = c.s.b.composite_extract(c.s.t.f32, None, value, [n - 4])?;
+                c.s.op1(Op::Bitcast, c.s.t.u32, value)?
+            }
         };
     }
     Ok(out)

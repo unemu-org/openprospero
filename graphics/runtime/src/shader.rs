@@ -11,6 +11,16 @@ use opgpu_gcn_spirv::{
     AbiError, HostAbi, Spv,
 };
 type R<T> = Result<T, AbiError>;
+// Two triangles, with consistent winding. Shared by export expansion and its
+// CPU geometry oracle. Coefficients apply to all four export components.
+pub(crate) const RECT_CORNERS: [[i8; 3]; 6] = [
+    [1, 0, 0],
+    [0, 1, 0],
+    [0, 0, 1],
+    [-1, 1, 1],
+    [0, 0, 1],
+    [0, 1, 0],
+];
 #[path = "shader_vertex.rs"]
 mod vertex_cache;
 
@@ -70,14 +80,19 @@ pub struct GraphicsAbi {
     pub col_format: u32,
     pub no_params: bool,
     vertex_mode: VertexMode,
+    rectlist: bool,
+    rect_last: bool,
     io: Option<ShaderIo>,
     corner_vertex: Word,
     fragcoord: Word,
     frontface: Word,
+    fragdepth: Word,
     dx_clip: bool,
     depth_before_shader: bool,
+    depth_clear: Option<u32>,
     params: Vec<Word>,
     corners: Vec<[Word; 3]>,
+    rect_flat: std::collections::BTreeMap<u32, Word>,
     bary: [Word; 2],
     push: Word,
     vertex: Word,
@@ -105,9 +120,12 @@ pub(crate) struct AbiKey {
     col_format: u32,
     no_params: bool,
     vertex_mode: VertexMode,
+    rectlist: bool,
+    rect_last: bool,
     io: Option<Vec<u32>>,
     dx_clip: bool,
     depth_before_shader: bool,
+    depth_clear: Option<u32>,
     images: Vec<(usize, Vec<Vec<u32>>, Vec<Vec<u32>>)>,
 }
 impl GraphicsAbi {
@@ -125,8 +143,11 @@ impl GraphicsAbi {
             },
             no_params: self.no_params,
             vertex_mode: self.vertex_mode,
+            rectlist: self.rectlist,
+            rect_last: self.rect_last,
             dx_clip: self.shader.stage == Stage::Vs && self.dx_clip,
             depth_before_shader: self.shader.stage == Stage::Ps && self.depth_before_shader,
+            depth_clear: self.depth_clear,
             io: self.io.map(|i| {
                 let mut words = vec![];
                 if self.shader.stage == Stage::Ps {
@@ -138,7 +159,7 @@ impl GraphicsAbi {
                         i.ps_input_cntl[..i.ps_inputs().min(32) as usize]
                             .iter()
                             .map(|v| {
-                                v & if self.shader.stage == Stage::Ps {
+                                v & if self.shader.stage == Stage::Ps || self.rectlist {
                                     63 | (1 << 10)
                                 } else {
                                     31
@@ -276,6 +297,7 @@ impl GraphicsAbi {
                 &io,
                 self.dx_clip,
                 self.depth_before_shader,
+                self.depth_clear,
                 &images,
             )),
         );
@@ -319,14 +341,19 @@ impl GraphicsAbi {
             col_format,
             no_params,
             vertex_mode: VertexMode::Direct,
+            rectlist: false,
+            rect_last: false,
             io: None,
             corner_vertex: 0,
             fragcoord: 0,
             frontface: 0,
+            fragdepth: 0,
             dx_clip: false,
             depth_before_shader: false,
+            depth_clear: None,
             params: vec![],
             corners: vec![],
+            rect_flat: Default::default(),
             bary: [0; 2],
             push: 0,
             vertex: 0,
@@ -350,6 +377,11 @@ impl GraphicsAbi {
         self.io = Some(io);
         self
     }
+    pub fn with_rectlist(mut self, enabled: bool, last: bool) -> Self {
+        self.rectlist = enabled;
+        self.rect_last = enabled && last;
+        self
+    }
     pub fn with_dx_clip(mut self, dx: bool) -> Self {
         self.dx_clip = dx;
         self
@@ -358,6 +390,16 @@ impl GraphicsAbi {
     /// to survive a later OpKill (Vulkan fragment-operation ordering).
     pub fn with_depth_before_shader(mut self, early: bool) -> Self {
         self.depth_before_shader = early;
+        self
+    }
+    /// Covered draw clear; caller validates an unconditional writable DB target.
+    /// Keep the value in the compilation key so cached modules cannot reuse a
+    /// different clear constant. Vertex positions and homogeneous clipping stay
+    /// untouched, including when the clear differs from interpolated depth.
+    pub fn with_depth_clear(mut self, value: Option<f32>) -> Self {
+        self.depth_clear = value
+            .filter(|_| self.shader.stage == Stage::Ps)
+            .map(f32::to_bits);
         self
     }
     pub fn with_images(
@@ -471,12 +513,32 @@ impl GraphicsAbi {
         let three = s.u32c(3);
         let corner = s.op2(Op::UMod, s.t.u32, vi, three)?;
         let first = s.sub(s.t.u32, vi, corner)?;
+        if self.rectlist && !self.rect_flat.is_empty() {
+            let six = s.u32c(6);
+            let local = s.op2(Op::UMod, s.t.u32, vi, six)?;
+            let base = s.sub(s.t.u32, vi, local)?;
+            let provoking = s.u32c(if self.rect_last { 2 } else { 0 });
+            let index = s.add(s.t.u32, base, provoking)?;
+            if self.vertex_mode == VertexMode::Cached {
+                self.load_cached_corner(s, index)?;
+            } else {
+                let id = self.vertex_id(s, index)?;
+                s.store(self.corner_vertex, id)?;
+                s.b.function_call(void, None, main, [])?;
+            }
+            for (&param, &var) in &self.rect_flat {
+                let value = s.load(self.v4, self.params[param as usize])?;
+                s.store(var, value)?;
+            }
+        }
         let mut positions = [0; 3];
         for (k, position) in positions.iter_mut().enumerate() {
             let n = s.u32c(k as u32);
             let index = s.add(s.t.u32, first, n)?;
             if self.vertex_mode == VertexMode::Cached {
                 self.load_cached_corner(s, index)?;
+            } else if self.rectlist {
+                self.rect_corner(s, main, index)?;
             } else {
                 let id = self.vertex_id(s, index)?;
                 s.store(self.corner_vertex, id)?;
@@ -507,8 +569,10 @@ impl GraphicsAbi {
             *value = s.select(s.t.f32, yes, one, zero)?;
         }
         let bary = s.b.composite_construct(v2, None, xy)?;
-        for var in self.bary {
-            s.store(var, bary)?;
+        if !self.no_params {
+            for var in self.bary {
+                s.store(var, bary)?;
+            }
         }
         s.b.ret()?;
         s.b.end_function()?;
@@ -563,7 +627,7 @@ impl HostAbi for GraphicsAbi {
             return Err(AbiError::Unsupported("graphics stage"));
         }
         if self.vertex_mode != VertexMode::Direct
-            && (self.shader.stage != Stage::Vs || self.no_params)
+            && (self.shader.stage != Stage::Vs || (self.no_params && !self.rectlist))
         {
             return Err(AbiError::Unsupported(
                 "vertex export cache requires VS parameters",
@@ -622,6 +686,7 @@ impl HostAbi for GraphicsAbi {
             self.interface.push(self.helper);
         }
         self.vertex = 0;
+        self.fragdepth = 0;
         let ty = s.b.type_struct([s.t.u32; 24]);
         s.b.decorate(ty, Decoration::Block, []);
         for i in 0..24 {
@@ -666,6 +731,15 @@ impl HostAbi for GraphicsAbi {
             }
             self.interface.push(self.vertex);
         } else {
+            if self.depth_clear.is_some() {
+                self.fragdepth = s.global(s.t.f32, StorageClass::Output);
+                s.b.decorate(
+                    self.fragdepth,
+                    Decoration::BuiltIn,
+                    [Operand::BuiltIn(BuiltIn::FragDepth)],
+                );
+                self.interface.push(self.fragdepth);
+            }
             self.fragcoord = s.global(self.v4, StorageClass::Input);
             s.b.decorate(
                 self.fragcoord,
@@ -688,6 +762,29 @@ impl HostAbi for GraphicsAbi {
         }
         self.params.clear();
         self.corners.clear();
+        self.rect_flat.clear();
+        if self.shader.stage == Stage::Vs {
+            self.corner_vertex = s.global(s.t.u32, StorageClass::Private);
+        }
+        if self.rectlist && !compute {
+            let io = self.io.unwrap();
+            for ctl in &io.ps_input_cntl[..io.ps_inputs() as usize] {
+                let param = ctl & 31;
+                if ctl & (1 << 10) != 0 && !self.rect_flat.contains_key(&param) {
+                    let used = io.ps_input_cntl[..io.ps_inputs() as usize]
+                        .iter()
+                        .map(|v| (v & 31) + 1)
+                        .max()
+                        .unwrap_or(0);
+                    let location = used * 3 + 2 + self.rect_flat.len() as u32;
+                    if location >= 16 {
+                        return Err(AbiError::Unsupported("RECTLIST varying interface limit"));
+                    }
+                    let var = self.varying(s, self.v4, location, true, false);
+                    self.rect_flat.insert(param, var);
+                }
+            }
+        }
         if !self.no_params {
             let io = self
                 .io
@@ -709,7 +806,6 @@ impl HostAbi for GraphicsAbi {
                 return Err(AbiError::Unsupported("graphics varying interface limit"));
             }
             let v2 = s.b.type_vector(s.t.f32, 2);
-            self.corner_vertex = s.global(s.t.u32, StorageClass::Private);
             for n in 0..count {
                 self.params.push(s.global(self.v4, StorageClass::Private));
                 if n >= used {
@@ -766,7 +862,7 @@ impl HostAbi for GraphicsAbi {
                 .map(|(_, i)| i)
             {
                 Some(VgprInput::VertexId) => {
-                    if !self.no_params {
+                    if !self.no_params || self.rectlist {
                         return Ok(s.load(s.t.u32, self.corner_vertex)?);
                     }
                     let i = s.load(s.t.i32, self.vertex)?;
@@ -1074,6 +1170,11 @@ impl HostAbi for GraphicsAbi {
             return Err(AbiError::Unsupported("VINTRP attribute"));
         }
         let ctl = io.ps_input_cntl[i.attr as usize];
+        if self.rectlist && ctl & (1 << 10) == 0 && matches!(i.op, InterpOp::Mov(_)) {
+            return Err(AbiError::Unsupported(
+                "RECTLIST non-flat VINTRP MOV coefficients",
+            ));
+        }
         let vars = *self
             .corners
             .get((ctl & 63) as usize)
@@ -1084,6 +1185,13 @@ impl HostAbi for GraphicsAbi {
             let v =
                 s.b.composite_extract(s.t.f32, None, v, [u32::from(i.chan)])?;
             *value = s.op1(Op::Bitcast, s.t.u32, v)?;
+        }
+        if self.rectlist && ctl & (1 << 10) != 0 {
+            let var = self.rect_flat[&(ctl & 31)];
+            let value = s.load(self.v4, var)?;
+            let value =
+                s.b.composite_extract(s.t.f32, None, value, [u32::from(i.chan)])?;
+            p[0] = s.op1(Op::Bitcast, s.t.u32, value)?;
         }
         let zero = s.u32c(0);
         // Each corner has the same flat parameter triple. FLAT_SHADE has zero
@@ -1159,7 +1267,7 @@ impl HostAbi for GraphicsAbi {
         };
         let main = if model == ExecutionModel::GLCompute {
             self.precompute_entry(s, main)?
-        } else if model == ExecutionModel::Vertex && !self.no_params {
+        } else if model == ExecutionModel::Vertex && (!self.no_params || self.rectlist) {
             self.triangle_entry(s, main)?
         } else if model == ExecutionModel::Fragment {
             // A narrowed guest EXEC that never exports must preserve the CB.
@@ -1180,6 +1288,10 @@ impl HostAbi for GraphicsAbi {
             s.b.begin_block(Some(kill))?;
             s.b.kill()?;
             s.b.begin_block(Some(done))?;
+            if let Some(bits) = self.depth_clear {
+                let clear = s.b.constant_bit32(s.t.f32, bits);
+                s.store(self.fragdepth, clear)?;
+            }
             s.b.ret()?;
             s.b.end_function()?;
             outer
@@ -1233,7 +1345,10 @@ impl HostAbi for GraphicsAbi {
         }
         if model == ExecutionModel::Fragment {
             s.b.execution_mode(main, ExecutionMode::OriginUpperLeft, []);
-            if self.depth_before_shader {
+            if self.depth_clear.is_some() {
+                s.b.execution_mode(main, ExecutionMode::DepthReplacing, []);
+            }
+            if self.depth_before_shader && self.depth_clear.is_none() {
                 s.b.execution_mode(main, ExecutionMode::EarlyFragmentTests, []);
             }
         }
@@ -1457,7 +1572,11 @@ mod tests {
             let mut changed = make(); changed.$field = $value;
             assert_ne!(key, changed.compilation_key(), stringify!($field));
         )* }; }
-        distinct! { col_format = 4, no_params = false, depth_before_shader = true }
+        distinct! { col_format = 4, no_params = false, depth_before_shader = true, depth_clear = Some(0.75f32.to_bits()) }
+        assert_ne!(
+            make().with_depth_clear(Some(0.25)).compilation_key(),
+            make().with_depth_clear(Some(0.75)).compilation_key()
+        );
         assert_eq!(key, make().with_dx_clip(true).compilation_key());
         let mut vs = make();
         vs.shader.stage = Stage::Vs;

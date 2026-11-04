@@ -72,10 +72,10 @@ impl PipelineKey {
         blend: &vk::PipelineColorBlendStateCreateInfo<'_>,
         depth: &vk::PipelineDepthStencilStateCreateInfo<'_>,
         dynamic: &vk::PipelineDynamicStateCreateInfo<'_>,
-        depth_attachment: bool,
+        depth_attachment: Option<vk::Format>,
     ) -> Self {
         // This backend's immutable render-pass/layout contract: BGRA8, optional
-        // D16, one subpass, one sample, no resolves/input/preserve attachments,
+        // depth/stencil format, one subpass, one sample, no resolves/input/preserve attachments,
         // 96 push bytes for VS|PS|CS, entry main. prepare appends the per-stage
         // combined-image-sampler layout cardinalities to this complete key. No
         // specialization/tessellation/derivatives/extensions, create flags zero.
@@ -83,11 +83,7 @@ impl PipelineKey {
         // affect render-pass compatibility. Extend this recipe if that changes.
         let mut k = vec![
             vk::Format::B8G8R8A8_UNORM.as_raw() as u64,
-            if depth_attachment {
-                vk::Format::D16_UNORM.as_raw() as u64
-            } else {
-                0
-            },
+            depth_attachment.map_or(0, |format| format.as_raw() as u64),
             0,
             1,
             96,
@@ -948,7 +944,7 @@ mod tests {
         blend: vk::PipelineColorBlendStateCreateInfo<'a>,
         depth: vk::PipelineDepthStencilStateCreateInfo<'a>,
         dynamic: vk::PipelineDynamicStateCreateInfo<'a>,
-        depth_attachment: bool,
+        depth_attachment: Option<vk::Format>,
     }
     impl Recipe<'_> {
         fn key(&self) -> PipelineKey {
@@ -1345,7 +1341,13 @@ mod tests {
             assert_ne!(key, changed.key());
         }
         let mut changed = base.clone();
-        changed.depth_attachment = true;
+        changed.depth_attachment = Some(vk::Format::D16_UNORM);
+        let d16 = changed.key();
+        changed.depth_attachment = Some(vk::Format::D32_SFLOAT);
+        assert_ne!(d16, changed.key());
+        let d32 = changed.key();
+        changed.depth_attachment = Some(vk::Format::D32_SFLOAT_S8_UINT);
+        assert_ne!(d32, changed.key());
         assert_ne!(key, changed.key());
         let bindings = [vk::VertexInputBindingDescription {
             binding: 1,

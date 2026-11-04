@@ -228,8 +228,8 @@ impl Resource {
     }
 }
 
-/// An admitted S#: point/linear spatial and mip filtering; anisotropy remains
-/// a named error. Precision assumptions are documented in port-8e-images.md.
+/// An admitted S#: exact software filtering or the bounded native anisotropy
+/// profile. Unsupported native routes must refuse; they cannot use isotropic taps.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Sampler(pub(super) SSharp, pub(super) usize);
 
@@ -240,13 +240,13 @@ impl Sampler {
     pub fn new(raw: [u32; 4]) -> Result<Self, AdmissionError> {
         use AdmissionError::Unsupported as U;
         let s = SSharp(raw);
-        opgpu_gcn::interp::texture::Sampler::decode(raw).map_err(U)?;
+        opgpu_gcn::interp::texture::Sampler::decode_native(raw).map_err(U)?;
         Ok(Self(s, 0))
     }
     /// Sampling modes that change emitted control flow; numeric LOD values are data.
     pub fn structural_key(&self) -> Vec<u32> {
-        let s =
-            opgpu_gcn::interp::texture::Sampler::decode(self.words()).expect("admitted sampler");
+        let s = opgpu_gcn::interp::texture::Sampler::decode_native(self.words())
+            .expect("admitted sampler");
         vec![
             s.clamp[0],
             s.clamp[1],
@@ -258,11 +258,16 @@ impl Sampler {
             s.border,
             u32::from(s.preclamp),
             u32::from(s.disable_lsb_ceil),
+            u32::from(
+                opgpu_gcn::interp::texture::Sampler::anisotropy(self.words())
+                    .expect("admitted sampler")
+                    != 0,
+            ),
         ]
     }
     fn parameters(&self) -> Vec<u32> {
-        let s =
-            opgpu_gcn::interp::texture::Sampler::decode(self.words()).expect("admitted sampler");
+        let s = opgpu_gcn::interp::texture::Sampler::decode_native(self.words())
+            .expect("admitted sampler");
         let mut words = self.words().to_vec();
         words.extend([s.lod[0].to_bits(), s.lod[1].to_bits(), s.bias.to_bits()]);
         words

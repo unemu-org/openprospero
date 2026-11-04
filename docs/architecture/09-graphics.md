@@ -451,6 +451,19 @@ Strategy: S10 (`op-5ry.14`).
   above either the draw is refused with a named reason. Draw-mirror translation pages are 4 KiB
   (`graphics/runtime/src/mirror.rs`); the 16 KiB page above is the recompiler's executor page table.
   Celeste maps about 3 GiB GPU-visible memory, which the old rule refused outright.
+- **Amendment 2026-11-04 (op-xe1.25): draw coverage for a commercial title.** Celeste's draws
+  needed more than the ShellUI subset, and each form was added from public GFX7 sources with named
+  refusals for the rest: general `CB_BLEND0_CONTROL` blending (forced `BLEND_OPT` modes, dual-source
+  and weighted MIN/MAX refuse); `Z_32_FLOAT` with `STENCIL_8` and front/back stencil state; absent
+  depth or stencil buffers disable their tests; `DB_RENDER_CONTROL` depth/stencil clear draws;
+  `PA_SU_VTX_CNTL` `PIX_CENTER=0`; `DI_PT_RECTLIST` expanded to two triangles (never face-culled,
+  incomplete triples draw nothing); no fixed vertex-count cap (a 64 MiB geometry budget instead);
+  anisotropic samplers for the canonical ratio/threshold profile and GFX7 filter selection; and
+  Z-only HTILE in a uniform cleared or expanded state, after which the runtime publishes expanded
+  HTILE words so guest readers see consistent planes and metadata (compressed ZMASK states refuse;
+  the substitution is ASSUMED). Refusals log their context and the decisive register/descriptor
+  words. Draw mode on Linux uses RADV on the Legion's AMD iGPU (lavapipe crashes, op-xe1.24); the
+  first Celeste title screen was rendered there on 2026-11-04.
 - **Amendment 2026-11-03 (op-q8o.25): the GPU export bound follows the memory profile.** A
   submit still pins every GPU-visible mapping of its context, but the cumulative bound is the
   address space's profile capacity (direct units plus flexible total: title 5056 MiB,

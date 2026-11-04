@@ -63,7 +63,15 @@ pub fn discover(
     p: &Program,
     dirty_aliases: &[(u64, u64)],
 ) -> Result<BTreeMap<usize, Bindings>, Error> {
-    discover_inner(maps, backing, ctx, shader, p, dirty_aliases, &mut |_| {})
+    discover_inner(
+        maps,
+        backing,
+        ctx,
+        shader,
+        p,
+        dirty_aliases,
+        &mut |_, _, _| {},
+    )
 }
 
 /// Diagnostic catalogue of actual T# values, including a descriptor whose
@@ -80,7 +88,7 @@ pub fn inspect_resources(
     Result<(), Error>,
 ) {
     let mut resources = Vec::new();
-    let result = discover_inner(maps, backing, ctx, shader, p, &[], &mut |raw| {
+    let result = discover_inner(maps, backing, ctx, shader, p, &[], &mut |_, raw, _| {
         let mut words = [0; 8];
         words[..raw.len()].copy_from_slice(raw);
         let t = opgpu_drawstate::descriptor::ImageRsrc(words);
@@ -99,7 +107,7 @@ pub(crate) fn discover_inner(
     shader: &Shader,
     p: &Program,
     dirty_aliases: &[(u64, u64)],
-    inspect: &mut impl FnMut(&[u32]),
+    inspect: &mut impl FnMut(usize, &[u32], Option<[u32; 4]>),
 ) -> Result<BTreeMap<usize, Bindings>, Error> {
     if p.insts.iter().any(|(_, i)| i.name().contains("movrel")) {
         return Err(Error::Unresolved(
@@ -143,7 +151,15 @@ pub(crate) fn discover_inner(
                 } => {
                     let raw = span(&r, srsrc, if r128 { 4 } else { 8 })
                         .ok_or(Error::Unresolved("skipped_image_resource_unresolved"))?;
-                    inspect(&raw);
+                    // Snapshot this instruction's pair before either admission
+                    // can fail. Do not reuse a previous MIMG's sampler, and do
+                    // not turn unknown SGPRs into zero-filled descriptor words.
+                    let sampler_raw = if i.name().starts_with("image_load") {
+                        None
+                    } else {
+                        span(&r, ssamp, 4).map(|w| w.try_into().unwrap())
+                    };
+                    inspect(*offset, &raw, sampler_raw);
                     let resource = Resource::new(&raw)?;
                     // The catalogue gives an exact admitted allocation, before
                     // any texel can be consumed. Drain/publish resident writes
@@ -159,9 +175,9 @@ pub(crate) fn discover_inner(
                     let samplers = if i.name().starts_with("image_load") {
                         vec![]
                     } else {
-                        let raw = span(&r, ssamp, 4)
+                        let raw = sampler_raw
                             .ok_or(Error::Unresolved("skipped_image_sampler_unresolved"))?;
-                        vec![Sampler::new(raw.try_into().unwrap())?]
+                        vec![Sampler::new(raw)?]
                     };
                     bindings.insert(
                         *offset,
@@ -473,6 +489,85 @@ pub(crate) fn validate_masks(p: &Program) -> Result<(), &'static str> {
 mod tests {
     use super::*;
     use opgpu_gcn::cfg::Kind;
+
+    #[test]
+    fn admission_observer_keeps_each_raw_resource_sampler_pair_even_on_failure() {
+        let t = [
+            0x1000,
+            10 << 20,
+            63 | 63 << 14,
+            0xfac | 8 << 20 | 9 << 28,
+            63 << 13,
+            0,
+            0,
+            0,
+        ];
+        let a = [2 | 2 << 3, 0, 0, 0];
+        let b = [2 | 2 << 3 | 1 << 9, 0, 3 << 20, 0];
+        let mut shader = Shader {
+            stage: opgpu_drawstate::state::Stage::Ps,
+            addr: 0x400,
+            rsrc1: 0x42,
+            rsrc2: 16 << 1,
+            user_data: t.into_iter().chain(a).chain(b).collect(),
+        };
+        let program = Program::build(
+            &[0xf0800f00, 2 << 21, 0xf0800f00, 3 << 21, 0xbf810000],
+            Kind::Shader,
+        )
+        .unwrap();
+        let mut snapshots = Vec::new();
+        let result = discover_inner(
+            &Mappings::default(),
+            &crate::PageImages::default(),
+            2,
+            &shader,
+            &program,
+            &[],
+            &mut |site, t, s| snapshots.push((site, t.to_vec(), s)),
+        );
+        assert!(
+            matches!(result, Err(Error::Admission(e)) if e.reason() == "sampler mixed anisotropic/isotropic filters")
+        );
+        assert_eq!(
+            snapshots,
+            [(0, t.to_vec(), Some(a)), (2, t.to_vec(), Some(b))]
+        );
+        // A bad T# must retain the S# from that same instruction too.
+        shader.user_data[1] = 35 << 20;
+        let mut snapshots = Vec::new();
+        assert!(discover_inner(
+            &Mappings::default(),
+            &crate::PageImages::default(),
+            2,
+            &shader,
+            &program,
+            &[],
+            &mut |_, t, s| snapshots.push((t.to_vec(), s))
+        )
+        .is_err());
+        assert_eq!(snapshots.len(), 1);
+        assert_eq!(snapshots[0].0[1], 35 << 20);
+        assert_eq!(snapshots[0].1, Some(a));
+        // Four-word T# observations retain their actual length. An unknown
+        // sampler is reported as unknown, never a stale/zero-filled S#.
+        shader.user_data[1] = 10 << 20;
+        let program = Program::build(&[0xf0808f00, 4 << 21, 0xbf810000], Kind::Shader).unwrap();
+        let mut snapshots = Vec::new();
+        assert!(matches!(
+            discover_inner(
+                &Mappings::default(),
+                &crate::PageImages::default(),
+                2,
+                &shader,
+                &program,
+                &[],
+                &mut |_, t, s| snapshots.push((t.to_vec(), s))
+            ),
+            Err(Error::Unresolved("skipped_image_sampler_unresolved"))
+        ));
+        assert_eq!(snapshots, [(t[..4].to_vec(), None)]);
+    }
     #[test]
     fn predicate_masks_admit_saved_exec_but_refuse_literal_lane_selection() {
         let saved = Program::build(&[0xbe8c047e, 0x87fe0c7e, 0xbf810000], Kind::Shader).unwrap();

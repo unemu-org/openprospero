@@ -6,6 +6,8 @@ mod private_capture;
 use capture_states::{rectangle_capture_snapshots, rectangle_capture_states};
 #[path = "support/bounded_mirror.rs"]
 mod bounded_mirror;
+#[path = "support/draw_coverage.rs"]
+mod draw_coverage;
 #[path = "support/draw_fixture.rs"]
 mod fixture;
 #[path = "support/host_import.rs"]
@@ -243,7 +245,6 @@ fn captured_raster_values_and_centered_single_sample_pass_production_gate() {
 fn vertex_conversion_and_colour_rounding_have_named_state_refusals() {
     use opgpu_drawstate::regs::reg;
     for (value, reason) in [
-        (0x2c, "skipped_PA_SU_VTX_CNTL_PIX_CENTER"),
         (0x29, "skipped_PA_SU_VTX_CNTL_ROUND_MODE"),
         (0x2b, "skipped_PA_SU_VTX_CNTL_ROUND_MODE"),
         (0x2f, "skipped_PA_SU_VTX_CNTL_ROUND_MODE"),
@@ -304,8 +305,7 @@ fn vertex_conversion_and_colour_rounding_have_named_state_refusals() {
 
 /// A horizontal top edge at guest window Y=10.25, well away from ties. At
 /// PIX_CENTER=1 row 10's sample at Y=10.5 is inside; at PIX_CENTER=0 GCN
-/// moves that edge to Y=10.75 and row 10 would be outside. The latter is an
-/// explicit refusal until its raster contract is implemented.
+/// moves that edge to Y=10.75 and row 10 is outside.
 fn fractional_edge_fixture() -> opgpu_runtime::dump::Dump {
     let mut dump = fixture::fixture();
     let positions: [f32; 12] = [
@@ -329,6 +329,12 @@ fn fractional_edge_fixture() -> opgpu_runtime::dump::Dump {
 }
 
 fn execute_synthetic_pixels(dump: opgpu_runtime::dump::Dump) -> Vec<u8> {
+    execute_synthetic_pixels_with_stats(dump).0
+}
+
+fn execute_synthetic_pixels_with_stats(
+    dump: opgpu_runtime::dump::Dump,
+) -> (Vec<u8>, opgpu_vulkan::PhaseStats) {
     let mut runtime = Runtime::default();
     runtime.draws = Some(Default::default());
     let mut pages = PageImages::default();
@@ -355,29 +361,44 @@ fn execute_synthetic_pixels(dump: opgpu_runtime::dump::Dump) -> Vec<u8> {
         .layout
         .detile(&tiled, 64, 64, 1, &mut pixels)
         .unwrap();
-    pixels
+    (pixels, runtime.draws.as_ref().unwrap().phase_stats())
 }
 
 #[test]
-#[ignore = "requires headless Vulkan; Y=10.25 coverage and PIX_CENTER=0 refusal"]
+#[ignore = "requires Vulkan/MoltenVK; both PIX_CENTER conventions at fractional X/Y edges"]
 fn fractional_y_edge_checks_both_pixel_centers() {
-    for pix_center in [0, 1] {
-        let mut dump = fractional_edge_fixture();
-        edit_register(&mut dump, 0xa2f9, 0x2c | pix_center);
-        if pix_center == 0 {
-            assert_refusal_preserves_pixels_and_eop(dump, "skipped_PA_SU_VTX_CNTL_PIX_CENTER");
-        } else {
+    for axis in [0, 1] {
+        for pix_center in [0, 1] {
+            let mut dump = fractional_edge_fixture();
+            if axis == 0 {
+                // Vertical left edge X=10.25, independent of Y convention.
+                for (n, [x, y]) in [[10.25f32, 0.], [64., 0.], [10.25, 64.]]
+                    .into_iter()
+                    .enumerate()
+                {
+                    for (k, value) in [(0, (x - 32.) / 32.), (1, (32. - y) / 32.)] {
+                        let at = 512 + n * 16 + k * 4;
+                        page_mut(&mut dump, 0)[at..at + 4].copy_from_slice(&value.to_le_bytes());
+                    }
+                }
+            }
+            edit_register(&mut dump, 0xa2f9, 0x2c | pix_center);
             let pixels = execute_synthetic_pixels(dump);
-            for y in 0..20 {
-                // X=4.5 stays far from the diagonal/right edge in these rows.
+            for coordinate in 0..20 {
+                let (x, y) = if axis == 0 {
+                    (coordinate, 4)
+                } else {
+                    (4, coordinate)
+                };
+                let first_covered = if pix_center == 0 { 11 } else { 10 };
                 assert_eq!(
-                    &pixels[(y * 64 + 4) * 4..(y * 64 + 5) * 4],
-                    if y < 10 {
+                    &pixels[(y * 64 + x) * 4..(y * 64 + x + 1) * 4],
+                    if coordinate < first_covered {
                         &[17; 4]
                     } else {
                         &[0, 255, 128, 255]
                     },
-                    "PIX_CENTER={pix_center} y={y}"
+                    "axis={axis} PIX_CENTER={pix_center} xy=({x},{y})"
                 );
             }
         }
@@ -702,6 +723,7 @@ fn compile_frame(dump: opgpu_runtime::dump::Dump) {
         .with_io(d.io)
         .with_dx_clip(d.viewport.clip_cntl & (1 << 19) != 0)
         .with_depth_before_shader(d.depth.shader_control & (1 << 12) != 0)
+        .with_depth_clear((d.depth.render_control & 1 != 0).then_some(d.depth.depth_clear))
         .with_images(images);
         let mut subs = std::collections::BTreeMap::new();
         for block in &program.blocks {
@@ -1962,11 +1984,11 @@ fn vertex_prepass_matches_direct_interpolation_and_fault_prefix_bits() {
 fn unsupported_rectangle_state_refuses_before_shaders_and_keeps_eop() {
     use opgpu_drawstate::regs::reg;
     for (r, value, reason) in [
-        (reg::DB_DEPTH_CONTROL, 0x700796, "skipped_depth_stencil"),
+        (reg::DB_DEPTH_CONTROL, 0x20700796, "skipped_depth_stencil"),
         (
             reg::CB_BLEND0_CONTROL,
-            0x65010505,
-            "skipped_target_format_or_blend",
+            0x6501050f,
+            "skipped_blend_dual_source",
         ),
         (reg::SPI_PS_IN_CONTROL, 3, "skipped_missing_draw_state"),
         (
@@ -3422,16 +3444,16 @@ fn texture_admission_is_value_based_rebuilt_and_named_before_gpu_work() {
             &mut pages,
             2,
             sampler_va,
-            &(2u32 | 2 << 3 | 1 << 12 | 1 << 9).to_le_bytes(),
+            &(2u32 | 2 << 3 | 1 << 12 | 5 << 9).to_le_bytes(),
         )
         .unwrap();
     assert!(
-        matches!(discover(&runtime.mappings,&pages,2,shader,&program,&[]),Err(Error::Admission(e)) if e.reason()=="sampler anisotropic filtering")
+        matches!(discover(&runtime.mappings,&pages,2,shader,&program,&[]),Err(Error::Admission(e)) if e.reason()=="sampler reserved MAX_ANISO_RATIO")
     );
     let mut dump = textured_fixture(false, 13);
-    let word = 2u32 | 2 << 3 | 1 << 12 | 1 << 9;
+    let word = 2u32 | 2 << 3 | 1 << 12 | 5 << 9;
     page_mut(&mut dump, 0)[3104..3108].copy_from_slice(&word.to_le_bytes());
-    assert_refusal_preserves_pixels_and_eop(dump, "sampler anisotropic filtering");
+    assert_refusal_preserves_pixels_and_eop(dump, "sampler reserved MAX_ANISO_RATIO");
     let mut packed = textured_fixture(false, 13);
     page_mut(&mut packed, 0)[3076..3080].copy_from_slice(&(6u32 << 20).to_le_bytes());
     assert_refusal_preserves_pixels_and_eop(
@@ -4739,7 +4761,16 @@ fn setup_index2_and_disabled_depth_comparisons_pass_cpu_admission() {
     regs.write(reg::DB_DEPTH_CONTROL, [0x74]).unwrap();
     assert!(opgpu_runtime::draw::DrawEngine::state_refusal(&regs, &packets, packet).is_some());
     regs.write(reg::DB_Z_INFO, [0]).unwrap();
-    for ctrl in [1, 2, 8, 1 << 30, 1 << 31, 1 << 19] {
+    // CIK DB_DEPTH_CONTROL explicitly disables tests/bounds when the
+    // corresponding buffer is invalid, even when the enable bits are set.
+    for ctrl in [1, 2, 8] {
+        regs.write(reg::DB_DEPTH_CONTROL, [ctrl]).unwrap();
+        assert_eq!(
+            opgpu_runtime::draw::DrawEngine::state_refusal(&regs, &packets, packet),
+            None
+        );
+    }
+    for ctrl in [1 << 30, 1 << 31, 1 << 19] {
         regs.write(reg::DB_DEPTH_CONTROL, [ctrl]).unwrap();
         assert!(
             opgpu_runtime::draw::DrawEngine::state_refusal(&regs, &packets, packet).is_some(),
@@ -7033,7 +7064,7 @@ fn setup_pipeline_cache_reuses_dynamic_state_and_separates_fixed_state() {
 }
 
 #[test]
-#[ignore = "requires Vulkan; MoltenVK ignores persistence; other drivers require OPGPU_PIPELINE_CACHE_DIR outside git"]
+#[ignore = "requires Vulkan; optional OPGPU_PIPELINE_CACHE_DIR outside git exercises persistence on supported drivers"]
 fn setup_pipeline_cache_persistence_respects_driver_policy() {
     for pass in 0..2 {
         let mut runtime = Runtime::default();
@@ -7053,14 +7084,17 @@ fn setup_pipeline_cache_persistence_respects_driver_policy() {
                 stats.persistent_bytes_loaded, 0,
                 "MoltenVK must never read the supplied cache"
             );
-        } else {
-            assert!(
-                std::env::var_os("OPGPU_PIPELINE_CACHE_DIR").is_some(),
-                "set a cache directory outside git for this driver's persistence test"
-            );
+        } else if std::env::var_os("OPGPU_PIPELINE_CACHE_DIR").is_some() {
             if pass == 1 {
                 assert!(stats.persistent_bytes_loaded >= 32, "{stats:?}");
             }
+        } else {
+            // RADV and other supporting drivers still use an in-process cache
+            // when persistence has not been requested. Do not turn an optional
+            // host setting into a test-suite prerequisite (or mutate process
+            // environment while other Vulkan tests run in parallel).
+            assert_eq!(stats.persistent_bytes_loaded, 0);
+            eprintln!("persistence not requested; set OPGPU_PIPELINE_CACHE_DIR outside git to test disk reload");
         }
         engine.save_pipeline_cache().unwrap();
     }

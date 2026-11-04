@@ -312,6 +312,13 @@ pub fn depth_plane(tables: &Tables, d: &DepthTarget) -> Result<Resolved, Refusal
 
 /// Resolve the stencil plane of a depth target.
 pub fn stencil_plane(tables: &Tables, d: &DepthTarget) -> Result<Resolved, Refusal> {
+    // READ: gfx7.json DB_Z_INFO.NUM_SAMPLES applies to both DB planes;
+    // Mesa ac_init_ds_surface emits the shared count and separate plane bases.
+    // https://github.com/chaotic-cx/mesa-mirror/blob/main/src/amd/common/ac_descriptors.c
+    let samples = f::db_z_info::NUM_SAMPLES.get(d.z_info);
+    if samples != 0 {
+        return Err(Refusal::Multisample(1 << samples));
+    }
     let element = stencil_element(d.stencil_format())?;
     let (first, count) = d.slices();
     let tile_index = f::db_stencil_info::TILE_MODE_INDEX.get(d.stencil_info) as u8;

@@ -34,6 +34,94 @@ impl GraphicsAbi {
         self.entry(&mut s, main)?;
         Ok(s.b.module().assemble())
     }
+    // READ: GFX7 DI_PT_RECTLIST=17 (gfx7.json), Mesa rectangle meta draws:
+    // three exports describe two edges rooted at v0; v3 = v1 + v2 - v0.
+    // No guest vertex ID is repurposed to mark the synthesized export.
+    // https://github.com/chaotic-cx/mesa-mirror/blob/main/src/amd/registers/gfx7.json
+    // https://github.com/chaotic-cx/mesa-mirror/blob/main/src/amd/vulkan/nir/radv_meta_nir.c
+    pub(super) fn rect_corner(&mut self, s: &mut Spv, main: Word, index: Word) -> R<()> {
+        let six = s.u32c(6);
+        let corner = s.op2(Op::UMod, s.t.u32, index, six)?;
+        let first = s.sub(s.t.u32, index, corner)?;
+        let vars: Vec<_> = std::iter::once(self.output)
+            .chain(self.params.iter().copied())
+            .collect();
+        let mut values = vec![[0; 3]; vars.len()];
+        for k in 0..3 {
+            let kword = s.u32c(k as u32);
+            let at = s.add(s.t.u32, first, kword)?;
+            let id = self.vertex_id(s, at)?;
+            s.store(self.corner_vertex, id)?;
+            let zero = s.b.constant_null(self.v4);
+            for &var in &vars {
+                s.store(var, zero)?;
+            }
+            s.b.function_call(s.t.void, None, main, [])?;
+            for (var, v) in vars.iter().zip(values.iter_mut()) {
+                v[k] = s.load(self.v4, *var)?;
+            }
+        }
+        // [0,1,2] and [3,2,1] have the same facing and tile the parallelogram
+        // exactly once. Apply the affine rule before perspective division.
+        for (var, v) in vars.iter().zip(values) {
+            let sum = s.op2(Op::FAdd, self.v4, v[1], v[2])?;
+            let fourth = s.op2(Op::FSub, self.v4, sum, v[0])?;
+            s.b.decorate(sum, Decoration::NoContraction, []);
+            s.b.decorate(fourth, Decoration::NoContraction, []);
+            let mut value = v[0];
+            for (i, coefficients) in RECT_CORNERS.into_iter().enumerate().skip(1) {
+                let candidate = match coefficients {
+                    [1, 0, 0] => v[0],
+                    [0, 1, 0] => v[1],
+                    [0, 0, 1] => v[2],
+                    [-1, 1, 1] => fourth,
+                    _ => unreachable!(),
+                };
+                let n = s.u32c(i as u32);
+                let yes = s.cmp(Op::IEqual, corner, n)?;
+                let b4 = s.b.type_vector(s.t.bool, 4);
+                let yes = s.b.composite_construct(b4, None, [yes; 4])?;
+                value = s.select(self.v4, yes, candidate, value)?;
+            }
+            if *var == self.output {
+                // The derived corner can overflow or acquire an invalid W even
+                // when all three authored exports passed the position guard.
+                let mut finite = s.boolc(true);
+                let mut components = [0; 4];
+                for (k, component) in components.iter_mut().enumerate() {
+                    *component = s.b.composite_extract(s.t.f32, None, value, [k as u32])?;
+                    let ok = self.finite(s, *component)?;
+                    finite = s.op2(Op::LogicalAnd, s.t.bool, finite, ok)?;
+                }
+                let one = s.b.constant_bit32(s.t.f32, 1f32.to_bits());
+                let reciprocal = s.op2(Op::FDiv, s.t.f32, one, components[3])?;
+                let ok = self.finite(s, reciprocal)?;
+                finite = s.op2(Op::LogicalAnd, s.t.bool, finite, ok)?;
+                for v in [components[3], reciprocal] {
+                    let bits = s.op1(Op::Bitcast, s.t.u32, v)?;
+                    let exponent = s.u32c(0x7f800000);
+                    let exponent = s.and(s.t.u32, bits, exponent)?;
+                    let ok = s.nz(exponent)?;
+                    finite = s.op2(Op::LogicalAnd, s.t.bool, finite, ok)?;
+                }
+                for v in components.iter().take(3) {
+                    let projected = s.op2(Op::FMul, s.t.f32, *v, reciprocal)?;
+                    let ok = self.finite(s, projected)?;
+                    finite = s.op2(Op::LogicalAnd, s.t.bool, finite, ok)?;
+                }
+                let bad = s.op1(Op::LogicalNot, s.t.bool, finite)?;
+                self.record(s, NONFINITE_POSITION, bad)?;
+                let b4 = s.b.type_vector(s.t.bool, 4);
+                let valid = s.b.composite_construct(b4, None, [finite; 4])?;
+                let zero = s.b.constant_bit32(s.t.f32, 0);
+                let safe =
+                    s.b.composite_construct(self.v4, None, [zero, zero, zero, one])?;
+                value = s.select(self.v4, valid, value, safe)?;
+            }
+            s.store(*var, value)?;
+        }
+        Ok(())
+    }
     fn vertex_record(&self, s: &mut Spv, index: Word) -> R<Word> {
         // Reserved words in the existing 96-byte push ABI: count at 36,
         // private vertex-output address at 56. No guest VA is stored here.
@@ -82,9 +170,13 @@ impl GraphicsAbi {
         for &param in &self.params {
             s.store(param, zero)?;
         }
-        let id = self.vertex_id(s, index)?;
-        s.store(self.corner_vertex, id)?;
-        s.b.function_call(void, None, main, [])?;
+        if self.rectlist {
+            self.rect_corner(s, main, index)?;
+        } else {
+            let id = self.vertex_id(s, index)?;
+            s.store(self.corner_vertex, id)?;
+            s.b.function_call(void, None, main, [])?;
+        }
         // Write even after a guest fault: consumers get safe initialized output;
         // the shared draw status still suppresses all attachment publication.
         let record = self.vertex_record(s, index)?;

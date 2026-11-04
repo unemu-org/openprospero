@@ -41,12 +41,79 @@ pub struct Sampler {
     pub disable_lsb_ceil: bool,
 }
 impl Sampler {
+    /// Effective anisotropy. Zero means ordinary filtering, including 1:1.
+    /// READ: CIK SQ_IMG_SAMP_WORD0/2 and Mesa SQ_TEX_XY_FILTER: 0/1 select
+    /// point/bilinear; 2/3 select their anisotropic counterparts. The ratio is
+    /// a cap on anisotropic filtering, not an enable for ordinary XY filters.
+    /// https://github.com/chaotic-cx/mesa-mirror/blob/main/src/amd/registers/gfx7.json
+    /// READ: radeonsi sici_fix_sampler_aniso disables GFX6/7 anisotropy by
+    /// clearing ONLY MAX_ANISO_RATIO, leaving XY modes, threshold and bias.
+    /// Thus ratio=0 folds 2/3 to 0/1, independently for mag and min.
+    /// https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa/+/fd6941650c7b5ce30889a96af47b5faadf616054/src/amd/llvm/ac_nir_to_llvm.c
+    /// READ: Mesa ac_build_sampler_descriptor (gfx6/7) encodes the standard
+    /// ratio enum with threshold=ratio/2, bias=ratio and PERF_MIP=ratio+6.
+    /// Active custom threshold/bias/snapping cannot be selected by Vulkan.
+    /// READ: radeonsi si_tex_filter/si_create_sampler_state independently emit
+    /// mag/min XY families and the ratio cap (2/3 versus 0/1).
+    /// https://fuchsia.googlesource.com/third_party/mesa/+/refs/tags/gitlab/mesa-22.3.6/src/gallium/drivers/radeonsi/si_state.c
+    /// https://github.com/chaotic-cx/mesa-mirror/blob/main/src/amd/common/ac_descriptors.c
+    pub fn anisotropy(w: [u32; 4]) -> Result<u32, &'static str> {
+        let xy = [w[2] >> 20 & 3, w[2] >> 22 & 3];
+        let ratio = w[0] >> 9 & 7;
+        if ratio > 4 {
+            return Err("sampler reserved MAX_ANISO_RATIO");
+        }
+        if ratio == 0 || xy.iter().all(|v| *v < 2) {
+            return Ok(0);
+        }
+        // A Vulkan sampler has one anisotropy enable. Emulating independent
+        // enables needs a GFX7 mixed-mode LOD/footprint selection contract;
+        // the public descriptor/emission sources do not establish that rule.
+        if (xy[0] >= 2) != (xy[1] >= 2) {
+            return Err("sampler mixed anisotropic/isotropic filters");
+        }
+        if w[0] >> 16 & 7 != ratio >> 1 || w[0] >> 21 & 63 != ratio {
+            return Err("sampler anisotropy custom threshold/bias");
+        }
+        let perf = w[1] >> 24 & 15;
+        if perf != 0 && perf != ratio + 6 {
+            return Err("sampler anisotropy custom PERF_MIP");
+        }
+        if w[0] & (1 << 15) != 0 {
+            return Err("sampler anisotropy unnormalized coordinates");
+        }
+        Ok(1 << ratio)
+    }
+
+    // Normalize only fields whose role is established above. PERF_MIP remains
+    // independent: a 1:1 cap does not justify dropping mip snapping controls.
+    fn filter_words(mut w: [u32; 4]) -> Result<([u32; 4], u32), &'static str> {
+        let anisotropy = Self::anisotropy(w)?;
+        w[0] &= !((7 << 9) | (7 << 16) | (63 << 21));
+        w[2] &= !((2 << 20) | (2 << 22));
+        if anisotropy != 0 {
+            w[1] &= !(15 << 24);
+        }
+        Ok((w, anisotropy))
+    }
+
+    /// Decode native sampling modes, retaining genuine anisotropy in the Vulkan
+    /// sampler. Both units share the ordinary/1:1 normalization.
+    pub fn decode_native(w: [u32; 4]) -> Result<Self, &'static str> {
+        Self::decode_common(Self::filter_words(w)?.0)
+    }
+
     /// Validate semantic modes; anisotropy, reduction and custom borders stay errors.
     pub fn decode(w: [u32; 4]) -> Result<Self, &'static str> {
-        let xy = [w[2] >> 20 & 3, w[2] >> 22 & 3];
-        if w[0] >> 9 & 7 != 0 || xy.iter().any(|v| *v >= 2) {
+        let (w, anisotropy) = Self::filter_words(w)?;
+        if anisotropy != 0 {
             return Err("sampler anisotropic filtering");
         }
+        Self::decode_common(w)
+    }
+
+    fn decode_common(w: [u32; 4]) -> Result<Self, &'static str> {
+        let xy = [w[2] >> 20 & 3, w[2] >> 22 & 3];
         let mip = w[2] >> 26 & 3;
         if mip == 3 {
             return Err("sampler reserved MIP_FILTER");
@@ -518,6 +585,98 @@ pub fn component(raw: u32, bits: u32, nfmt: u8) -> Result<u32, &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_anisotropy_ratios_and_unexpressible_knobs() {
+        for ratio in 1..=4 {
+            for filter in 2..=3 {
+                let raw = [
+                    ratio << 9 | (ratio >> 1) << 16 | ratio << 21,
+                    (ratio + 6) << 24,
+                    filter << 20 | filter << 22,
+                    0,
+                ];
+                assert_eq!(Sampler::anisotropy(raw), Ok(1 << ratio));
+                assert_eq!(Sampler::decode_native(raw).unwrap().xy, [filter & 1; 2]);
+                assert!(
+                    Sampler::decode(raw).is_err(),
+                    "software must not discard anisotropy"
+                );
+                for (word, bit, reason) in [
+                    (0, 1 << 16, "sampler anisotropy custom threshold/bias"),
+                    (0, 1 << 21, "sampler anisotropy custom threshold/bias"),
+                    (1, 1 << 24, "sampler anisotropy custom PERF_MIP"),
+                    (0, 1 << 15, "sampler anisotropy unnormalized coordinates"),
+                ] {
+                    let mut bad = raw;
+                    bad[word] ^= bit;
+                    assert_eq!(Sampler::anisotropy(bad), Err(reason));
+                }
+            }
+        }
+        assert_eq!(Sampler::anisotropy([0; 4]), Ok(0));
+        for ratio in 5..8 {
+            assert_eq!(
+                Sampler::anisotropy([ratio << 9, 0, 3 << 20 | 3 << 22, 0]),
+                Err("sampler reserved MAX_ANISO_RATIO")
+            );
+        }
+    }
+
+    #[test]
+    fn xy_filter_and_ratio_matrix_preserves_independent_min_mag_modes() {
+        for ratio in 0..=4 {
+            for mag in 0..4 {
+                for min in 0..4 {
+                    let raw = [
+                        ratio << 9 | (ratio >> 1) << 16 | ratio << 21,
+                        0,
+                        mag << 20 | min << 22,
+                        0,
+                    ];
+                    let active = ratio != 0 && mag >= 2 && min >= 2;
+                    let mixed = ratio != 0 && ((mag >= 2) != (min >= 2));
+                    if mixed {
+                        assert_eq!(
+                            Sampler::anisotropy(raw),
+                            Err("sampler mixed anisotropic/isotropic filters")
+                        );
+                        assert!(Sampler::decode_native(raw).is_err());
+                    } else {
+                        assert_eq!(
+                            Sampler::anisotropy(raw),
+                            Ok(if active { 1 << ratio } else { 0 })
+                        );
+                        assert_eq!(Sampler::decode_native(raw).unwrap().xy, [mag & 1, min & 1]);
+                        if active {
+                            assert_eq!(
+                                Sampler::decode(raw).unwrap_err(),
+                                "sampler anisotropic filtering"
+                            );
+                        } else {
+                            assert_eq!(Sampler::decode(raw).unwrap().xy, [mag & 1, min & 1]);
+                        }
+                    }
+                }
+            }
+        }
+        // The Mesa shader workaround clears ratio alone: old tuning survives.
+        let residual = [2 << 16 | 4 << 21, 0, 3 << 20 | 2 << 22, 0];
+        assert_eq!(Sampler::decode(residual).unwrap().xy, [1, 0]);
+        let mut snapping = residual;
+        snapping[1] = 10 << 24;
+        snapping[2] |= 2 << 26;
+        assert_eq!(
+            Sampler::decode(snapping).unwrap_err(),
+            "sampler PERF_MIP snapping"
+        );
+        // Ratio zero must not hide unrelated unsupported semantic controls.
+        for bit in [1 << 19, 1 << 20, 1 << 27, 1 << 29] {
+            let mut bad = residual;
+            bad[0] |= bit;
+            assert!(Sampler::decode_native(bad).is_err());
+        }
+    }
 
     #[test]
     fn fixed_log_is_within_the_eight_bit_lod_grid() {

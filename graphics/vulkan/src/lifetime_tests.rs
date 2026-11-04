@@ -232,6 +232,8 @@ fn draw_reference_alone_keeps_replaced_device_address_heap_alive() {
     let heap = buffer(&gpu, &mut bytes, 6, true);
     gpu.batch.lock().unwrap().commands.push(Command::Draw {
         prepared: Prepared {
+            blend_constants: [0.; 4],
+            stencil_reference: [0; 2],
             profile_key: 0,
             guest_key: 0,
             textures: None,

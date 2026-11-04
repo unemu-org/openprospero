@@ -16,6 +16,8 @@ mod cache;
 #[cfg(test)]
 #[path = "draw_host_tests.rs"]
 mod host_tests;
+#[path = "draw_htile.rs"]
+mod htile;
 #[path = "draw_refusals.rs"]
 mod refusal_summary;
 pub use cache::{KeyHistogramStats, TranslationStats};
@@ -162,7 +164,10 @@ struct Pending {
     key: (u32, &'static str, u32, u32, u32),
     textured: bool,
     refusals: BTreeMap<&'static str, u64>,
+    /// Any effective DB write (Z or stencil), for publication ordering.
     depth_write: bool,
+    z_write: bool,
+    stencil_write: bool,
 }
 struct ResidentDepth {
     frame: DepthFrame,
@@ -177,6 +182,7 @@ struct Resident {
     imported: Option<opgpu_vulkan::ImportedRange>,
     result: Option<opgpu_vulkan::SurfaceResult>,
     colour: bool,
+    deferred: bool,
     gpu_tiled: bool,
     ctx: u32,
     surface: opgpu_surface::resolve::Resolved,
@@ -188,6 +194,22 @@ struct Resident {
     dirty: bool,
     versions: Vec<Option<u64>>,
     revision: Option<u64>,
+}
+impl Resident {
+    fn reusable(
+        &self,
+        ctx: u32,
+        surface: &opgpu_surface::resolve::Resolved,
+        comp_swap: u32,
+        colour: bool,
+        deferred: bool,
+    ) -> bool {
+        self.ctx == ctx
+            && self.surface == *surface
+            && self.comp_swap == comp_swap
+            && self.colour == colour
+            && self.deferred == deferred
+    }
 }
 impl DrawEngine {
     fn report_mirror_budget(
@@ -332,7 +354,7 @@ impl DrawEngine {
         }) || d.draw.first_index_addr().is_some_and(|va| {
             self.needs_host_read(
                 va,
-                u64::from(d.draw.count) * u64::from(d.draw.index_bytes()),
+                u64::from(draw_input_count(d)) * u64::from(d.draw.index_bytes()),
             )
         })
     }
@@ -534,11 +556,17 @@ impl DrawEngine {
         let mut depth_gpu = None;
         let mut depth_published = false;
         let bad = if pending.is_empty() {
-            self.gpu
-                .as_ref()
-                .unwrap()
-                .read_target(&mut pixels)
-                .map_err(|e| Fault::packet(0, e))?;
+            // Immediate draws have already completed and stored their DB/HTILE
+            // results. Private colour scratch has no guest destination or
+            // readback allocation; read_target requires a full BGRA image.
+            // Deferred depth-only draws must still finish their batch below.
+            if target.colour {
+                self.gpu
+                    .as_ref()
+                    .unwrap()
+                    .read_target(&mut pixels)
+                    .map_err(|e| Fault::packet(0, e))?;
+            }
             None
         } else {
             // MAP/backing state cannot change through this executor while the
@@ -641,6 +669,11 @@ impl DrawEngine {
         let mut depth = self.depth_resident.take();
         if let Some(r) = depth.as_mut() {
             r.frame.result = depth_gpu.take();
+            // Speculative suffix draws can add write enables before failing.
+            // Publish only the planes written by the recovered valid prefix.
+            let valid = &pending[..bad.unwrap_or(pending.len())];
+            r.frame.write_depth = valid.iter().any(|p| p.z_write);
+            r.frame.write_stencil = valid.iter().any(|p| p.stencil_write);
         }
         if let Some(unused) = depth_gpu {
             self.gpu.as_ref().unwrap().discard_surface(unused);
@@ -959,7 +992,9 @@ impl DrawEngine {
                         key,
                         textured: self.last_textured,
                         refusals: self.refusals.clone(),
-                        depth_write: d.depth.depth_test() && d.depth.depth_write(),
+                        depth_write: db_writes(&d),
+                        z_write: z_test(&d) && z_write(&d),
+                        stencil_write: stencil_writes(&d),
                     });
                 }
                 self.executed += 1;
@@ -1162,12 +1197,16 @@ impl DrawEngine {
                 d.draw.kind,
                 DrawKind::IndexOffset2 { .. } | DrawKind::Index2 { .. }
             ) && d.draw.initiator == 0)
-            && d.draw.count <= 65536
             && d.draw.instances == 1
-            && matches!(d.primitive_type, 4 | 6)
+            && matches!(d.primitive_type, 4 | 6 | 17)
             && !d.draw.predicate;
         if !draw_class {
             return skip("skipped_draw_class");
+        }
+        if draw_vertex_count(d)? == 0 {
+            // Incomplete primitive groups emit no raster work. In particular,
+            // RECTLIST count=1/2 must never dispatch a zero-size export prepass.
+            return skip("skipped_empty_draw");
         }
         validate_state(regs, d)?;
         // Host-side shader/IB/index fetches must also observe resident writes.
@@ -1226,6 +1265,9 @@ impl DrawEngine {
             for (code_va, q) in
                 std::iter::once((shader.addr, p)).chain(subs.iter().map(|(&va, p)| (va, p)))
             {
+                if shader.stage == Stage::Ps {
+                    validate_rectangle_interp(d, q)?;
+                }
                 if let Err(error) = validate_program(q) {
                     if let DrawError::Skip(reason) = &error {
                         if let Some((offset, instruction)) = q
@@ -1272,7 +1314,7 @@ impl DrawEngine {
                 return skip("skipped_graphics_export_sequence");
             }
         }
-        if d.targets.is_empty() && !d.depth.depth_test() {
+        if d.targets.is_empty() && !db_active(d) {
             // Absence of attachments does not prove supported shaders or valid
             // memory accesses. Until full no-effect execution is implemented,
             // keep this an explicit refusal, including for otherwise valid code.
@@ -1282,6 +1324,14 @@ impl DrawEngine {
         mark = self.other_mark();
         let t = d.targets.first();
         let depth_surface = resolve_depth(d)?;
+        let htile_layout = htile::Layout::resolve(regs, d)?;
+        if htile_layout.is_some() {
+            // Metadata is guest-visible. Complete prior work before decoding it,
+            // and publish planes plus expanded metadata at this draw boundary.
+            // Keeping this path immediate also avoids stale clear-register or
+            // CPU/DMA metadata changes in retained depth-frame identities.
+            self.flush_for("htile_visibility", maps, backing)?;
+        }
         let surface = if let Some(t) = t {
             opgpu_surface::resolve::color_target(&Tables::liverpool(RowSize::Kib2), t)
                 .map_err(|_| DrawError::Skip("skipped_target_layout"))?
@@ -1290,12 +1340,30 @@ impl DrawEngine {
             // colour attachment is private scratch with every colour write masked.
             depth_surface.as_ref().unwrap().clone()
         };
-        if surface.metadata != Default::default() || surface.bytes > 128 * 1024 * 1024 {
+        if t.is_some()
+            && (surface.metadata != Default::default() || surface.bytes > 128 * 1024 * 1024)
+        {
             return skip("skipped_target_metadata_or_extent");
+        }
+        // A depth-only pass uses a private BGRA scratch image; it is not a
+        // guest colour target and must not inherit CB's 128 MiB plane cap.
+        if t.is_none()
+            && u64::from(surface.levels[0].pitch) * u64::from(surface.levels[0].height) * 4
+                > DEPTH_PLANE_BUDGET
+        {
+            return skip("skipped_depth_scratch_resource_budget");
         }
         if let (Some(depth), Some(resident)) = (&depth_surface, &self.resident) {
             let read_base = u64::from(d.depth.target.unwrap().z_read_base) << 8;
-            let aliases = maps.read_aliases(ctx, read_base, depth.bytes as usize)?;
+            let mut aliases = maps.read_aliases(ctx, read_base, depth.bytes as usize)?;
+            if stencil_used(d) {
+                let stencil = resolve_stencil(d)?;
+                aliases.extend(maps.read_aliases(
+                    ctx,
+                    u64::from(d.depth.target.unwrap().stencil_read_base) << 8,
+                    stencil.bytes as usize,
+                )?);
+            }
             if resident.dirty
                 && aliases.iter().any(|&(a, b)| {
                     resident.aliases[..resident.colour_alias_count]
@@ -1348,11 +1416,15 @@ impl DrawEngine {
                     shader,
                     p,
                     aliases,
-                    &mut |raw| {
+                    &mut |site, raw, sampler| {
                         let mut words = [0; 8];
                         words[..raw.len()].copy_from_slice(raw);
-                        descriptor =
-                            Some((opgpu_drawstate::descriptor::ImageRsrc(words), raw.len()));
+                        descriptor = Some((
+                            site,
+                            opgpu_drawstate::descriptor::ImageRsrc(words),
+                            raw.len(),
+                            sampler,
+                        ));
                     },
                 )
                 .map_err(|e| {
@@ -1364,8 +1436,8 @@ impl DrawEngine {
                         crate::textures::Error::Unresolved(why) => DrawError::Skip(why),
                         crate::textures::Error::Admission(e) => {
                             // The observer runs before resource/sampler admission,
-                            // so even an invalid format retains its actual T#.
-                            if let Some((descriptor, words)) = descriptor {
+                            // so even an invalid format retains its actual T#/S#.
+                            if let Some((site, descriptor, words, sampler)) = descriptor {
                                 self.refusal_summary
                                     .report(refusal_summary::image_signature(
                                         ctx,
@@ -1374,6 +1446,8 @@ impl DrawEngine {
                                         &e.to_string(),
                                         descriptor,
                                         words,
+                                        site,
+                                        sampler,
                                     ));
                             }
                             DrawError::Skip(e.reason())
@@ -1406,20 +1480,25 @@ impl DrawEngine {
             let mut abi =
                 crate::shader::GraphicsAbi::new(shader.clone(), launch, d.io.col_format, true)
                     .with_io(d.io)
+                    .with_rectlist(
+                        d.primitive_type == 17,
+                        d.raster.su_sc_mode_cntl & (1 << 19) != 0,
+                    )
                     .with_dx_clip(d.viewport.clip_cntl & (1 << 19) != 0)
                     .with_depth_before_shader(
                         fields::db_shader_control::DEPTH_BEFORE_SHADER.get(d.depth.shader_control)
                             != 0,
                     )
+                    .with_depth_clear(z_clear(d).then_some(d.depth.depth_clear))
                     .with_images(image_bindings)
                     .with_native_images(native_routes);
             // Small draws retain the direct wrapper: its extra guest executions
             // cost less than allocating and dispatching an export buffer. Bound
-            // expanded strip output to 64 MiB and core compute dispatch limits.
+            // exports and indices to the per-draw geometry budget. Its maximum
+            // count also fits Vulkan's minimum compute dispatch limits.
             let cache_vertex = shader.stage == Stage::Vs
-                && d.io.ps_inputs() != 0
-                && (d.draw.count >= 4096 || self.force_vertex_prepass)
-                && d.draw.count <= 262144;
+                && (d.io.ps_inputs() != 0 || d.primitive_type == 17)
+                && (d.draw.count >= 4096 || self.force_vertex_prepass || d.primitive_type == 17);
             if cache_vertex {
                 abi = abi.with_vertex_mode(crate::shader::VertexMode::Cached);
             }
@@ -1460,7 +1539,7 @@ impl DrawEngine {
             runtime_parameters.push(abi.runtime_words());
             shaders.push(words);
         }
-        let defer = self.batching;
+        let defer = self.batching && htile_layout.is_none();
         if self.verbose && self.reported_maps.len() < 128 {
             let log_started = std::time::Instant::now();
             for m in maps.entries(ctx)? {
@@ -1470,10 +1549,19 @@ impl DrawEngine {
             }
             self.host.log_us += log_started.elapsed().as_micros() as u64;
         }
+        // Immediate HTILE draws leave a committed image resident, but their
+        // LOAD has already executed outside the command batch. A following
+        // deferred draw must publish/reload it even if CB is unchanged: batch
+        // execution and valid-prefix recovery both require their own LOAD.
+        // Scratch and guest colour also have different publication contracts.
         if self.resident.as_ref().is_some_and(|old| {
-            old.ctx != ctx
-                || old.surface != surface
-                || old.comp_swap != t.map_or(1, |t| t.comp_swap())
+            !old.reusable(
+                ctx,
+                &surface,
+                t.map_or(1, |t| t.comp_swap()),
+                t.is_some(),
+                defer,
+            )
         }) {
             // A depth-only pass followed by the same read-only depth plane
             // has no guest completion between the draws. Retain its validated
@@ -1483,13 +1571,15 @@ impl DrawEngine {
             let hold_depth = t.is_some()
                 && !self.eager_depth_publication
                 && defer
-                && !d.depth.depth_write()
+                && !z_write(d)
                 && self
                     .resident
                     .as_ref()
                     .is_some_and(|r| !r.colour && r.ctx == ctx)
                 && self.depth_resident.as_ref().is_some_and(|old| {
                     old.dirty
+                        && old.frame.stencil.is_none()
+                        && old.frame.surface.format.data_format == 1
                         && !colour_aliases
                             .iter()
                             .any(|&(a, b)| old.aliases.iter().any(|&(lo, hi)| a < hi && lo < b))
@@ -1532,7 +1622,20 @@ impl DrawEngine {
                         || old.read_base != read_base
                         || old.frame.surface != *depth
                         || old.frame.width != level.pitch
-                        || old.frame.height != level.height;
+                        || old.frame.height != level.height
+                        || old
+                            .frame
+                            .stencil
+                            .as_ref()
+                            .map(|s| (s.surface.clone(), s.read_base))
+                            != if stencil_used(d) {
+                                Some((
+                                    resolve_stencil(d)?,
+                                    u64::from(d.depth.target.unwrap().stencil_read_base) << 8,
+                                ))
+                            } else {
+                                None
+                            };
                     let versions = if changed_layout {
                         Vec::new()
                     } else {
@@ -1550,12 +1653,23 @@ impl DrawEngine {
                         changed = current != old.frame.tiled;
                         self.host.refresh_us += refresh_started.elapsed().as_micros() as u64;
                     }
+                    if !changed {
+                        if let Some(stencil) = &old.frame.stencil {
+                            let mut current = vec![0; stencil.tiled.len()];
+                            maps.read(backing, ctx, stencil.read_base, &mut current)?;
+                            changed = current != stencil.tiled;
+                        }
+                    }
                     if changed {
                         self.flush_for("depth_switch_or_cpu_change", maps, backing)?;
                     }
                 }
-                if d.depth.depth_write() {
+                if z_write(d) {
                     maps.check_write(backing, ctx, depth.base, depth.bytes as usize)?;
+                }
+                if stencil_writes(d) {
+                    let stencil = resolve_stencil(d)?;
+                    maps.check_write(backing, ctx, stencil.base, stencil.bytes as usize)?;
                 }
                 if self.depth_resident.is_none() {
                     let frame = if let Some((old, pixels)) = &self.held_depth {
@@ -1586,6 +1700,10 @@ impl DrawEngine {
                             cropped
                         };
                         DepthFrame {
+                            htile: None,
+                            stencil: None,
+                            write_depth: false,
+                            write_stencil: false,
                             source: old.frame.result.map(opgpu_vulkan::SurfaceSource::Retained),
                             result: None,
                             gpu_tiled: old.frame.gpu_tiled,
@@ -1602,6 +1720,7 @@ impl DrawEngine {
                             ctx,
                             d,
                             depth.clone(),
+                            htile_layout,
                             level.pitch,
                             level.height,
                             &mut self.host,
@@ -1613,7 +1732,14 @@ impl DrawEngine {
                     };
                     let versions =
                         target_versions(maps, backing, ctx, read_base, depth.bytes as usize)?;
-                    let aliases = maps.read_aliases(ctx, depth.base, depth.bytes as usize)?;
+                    let mut aliases = maps.read_aliases(ctx, read_base, depth.bytes as usize)?;
+                    if let Some(stencil) = &frame.stencil {
+                        aliases.extend(maps.read_aliases(
+                            ctx,
+                            stencil.read_base,
+                            stencil.surface.bytes as usize,
+                        )?);
+                    }
                     self.depth_resident = Some(ResidentDepth {
                         frame,
                         ctx,
@@ -1708,13 +1834,28 @@ impl DrawEngine {
             self.gpu = Some(opgpu_vulkan::Vk::new().map_err(gpu_fault)?);
         }
         let gpu = self.gpu.as_ref().unwrap();
+        if native_bindings
+            .iter()
+            .flatten()
+            .any(|b| !gpu.supports_anisotropy(b.sampler.max_anisotropy))
+        {
+            return skip("skipped_sampler_anisotropy_device");
+        }
+        if db_active(d) && !gpu.supports_depth(depth_format(d)) {
+            return skip("skipped_host_depth_attachment_format");
+        }
         if self.disable_host_import {
             gpu.record_host_import_fallback("disabled", 0);
         } else if self.cpu_tiling {
             gpu.record_host_import_fallback("cpu_tiling_control", 0);
         }
         if native_bindings.iter().flatten().any(|b| {
-            !gpu.supports_texture(b.data.format, b.sampler.linear, b.data.width, b.data.height)
+            !gpu.supports_texture(
+                b.data.format,
+                b.sampler.linear || b.sampler.mag_linear,
+                b.data.width,
+                b.data.height,
+            )
         }) {
             *self
                 .native_textures
@@ -1792,6 +1933,7 @@ impl DrawEngine {
                     imported,
                     result: None,
                     colour: true,
+                    deferred: defer,
                     gpu_tiled,
                     ctx,
                     surface: surface.clone(),
@@ -1821,6 +1963,7 @@ impl DrawEngine {
                 imported: None,
                 result: None,
                 colour: false,
+                deferred: defer,
                 gpu_tiled: false,
                 ctx,
                 surface: surface.clone(),
@@ -1962,7 +2105,7 @@ impl DrawEngine {
         self.finish_other(mark, 4);
         mark = self.other_mark();
         let uploaded = std::time::Instant::now();
-        let (x, y, w, h) = d.viewport.rect();
+        let viewport = raster_viewport(regs, d)?;
         let (near, far) = d.viewport.depth_range();
         let scissor = effective_scissor(d);
         let target_ready = std::time::Instant::now();
@@ -1977,6 +2120,7 @@ impl DrawEngine {
                         ctx,
                         d,
                         surface,
+                        htile_layout,
                         width,
                         height,
                         &mut self.host,
@@ -1986,7 +2130,7 @@ impl DrawEngine {
                 })
                 .transpose()?
         };
-        let depth_pixels = if defer && d.depth.depth_test() {
+        let depth_pixels = if defer && db_active(d) {
             self.depth_resident
                 .as_ref()
                 .map(|r| r.frame.pixels.as_slice())
@@ -2001,8 +2145,8 @@ impl DrawEngine {
                 d.raster.su_sc_mode_cntl,
                 t.map(|t| (t.write_mask, t.blend)),
                 d.blend.shader_mask,
-                d.depth.depth_test(),
-                d.depth.depth_write(),
+                z_test(d),
+                z_write(d),
                 d.depth.depth_func(),
             ))
         } else {
@@ -2020,8 +2164,8 @@ impl DrawEngine {
                 d.raster.su_sc_mode_cntl,
                 t.map(|t| (t.write_mask, t.blend)),
                 d.blend.shader_mask,
-                d.depth.depth_test(),
-                d.depth.depth_write(),
+                z_test(d),
+                z_write(d),
                 d.depth.depth_func(),
             ))
         } else {
@@ -2067,21 +2211,32 @@ impl DrawEngine {
             push: &push,
             width,
             height,
-            viewport: [x, y, w, h],
+            viewport,
             depth: [near, far],
             scissor,
-            cull: (d.raster.su_sc_mode_cntl & 3),
+            cull: raster_cull(d),
             clockwise: d.raster.su_sc_mode_cntl & 4 != 0,
-            write_mask: t.map_or(0, |t| u32::from(t.write_mask) & d.blend.shader_mask & 15),
+            write_mask: if regs.get(0xa003).unwrap_or(0) & (1 << 10) != 0 {
+                0 // DB_RENDER_OVERRIDE.FORCE_COLOR_KILL
+            } else {
+                t.map_or(0, |t| u32::from(t.write_mask) & d.blend.shader_mask & 15)
+            },
             count: vertices.len() as u32,
             instances: 1,
-            blend: t.is_some_and(|t| t.blend_enabled()),
-            blend_alpha_src: t.is_some_and(|t| t.blend & (1 << 29) == 0),
+            blend: t
+                .map(|t| opgpu_vulkan::BlendState::decode(t.blend, !t.blend_enabled()))
+                .transpose()
+                .map_err(DrawError::Skip)?
+                .unwrap_or_default(),
+            blend_constants: d.blend.constant,
             depth_buffer: depth_pixels.map(|pixels| opgpu_vulkan::DepthBuffer {
                 pixels,
                 tiling: depth_transfer.as_ref(),
                 compare: d.depth.depth_func(),
-                write: d.depth.depth_write(),
+                test: z_test(d),
+                write: z_test(d) && z_write(d),
+                format: depth_format(d),
+                stencil: stencil_state(d).unwrap_or_else(|_| unreachable!("validated stencil")),
             }),
         };
         self.native_attempts += 1;
@@ -2135,7 +2290,7 @@ impl DrawEngine {
         self.textured_executed += u64::from(has_images);
         if let Some(resident) = &mut self.resident {
             resident.dirty = true;
-            if defer && d.depth.depth_test() && d.depth.depth_write() {
+            if defer && db_writes(d) {
                 if let Some(depth) = &mut self.depth_resident {
                     if !depth.dirty {
                         resident.aliases.extend_from_slice(&depth.aliases);
@@ -2215,7 +2370,7 @@ pub(crate) fn read_set(
     if let Some(va) = d.draw.first_index_addr() {
         reads.add(
             va,
-            u64::from(d.draw.count) * u64::from(d.draw.index_bytes()),
+            u64::from(draw_input_count(d)) * u64::from(d.draw.index_bytes()),
         );
     }
     if let Some(target) = d.targets.first() {
@@ -2229,22 +2384,86 @@ pub(crate) fn read_set(
             u64::from(d.depth.target.unwrap().z_read_base) << 8,
             depth.bytes,
         );
-        reads.add(depth.base, depth.bytes);
     }
     reads.normalize();
     Ok((reads, bases))
 }
 
-/// Read indices through MAPs, apply OFFSET_2's element offset and INDX_OFFSET,
-/// then expand strips preserving winding and the selected provoking vertex.
+// A private index stream plus worst-case 80-byte exports share a 64 MiB
+// per-draw geometry budget. The old 65536 admission cap was unrelated to IB
+// widths or shader arithmetic. Bound allocations before reading an indexed IB.
+const GEOMETRY_BUDGET: u64 = 64 * 1024 * 1024;
+fn draw_vertex_count(d: &DrawState) -> Result<u32, DrawError> {
+    let n = u64::from(d.draw.count);
+    let output = match d.primitive_type {
+        4 => n / 3 * 3,
+        6 => n.saturating_sub(2) * 3,
+        17 => n / 3 * 6,
+        _ => return skip("skipped_draw_class"),
+    };
+    if output * 84 + n * 4 > GEOMETRY_BUDGET || output > u64::from(u32::MAX) {
+        return skip("skipped_geometry_resource_budget");
+    }
+    Ok(output as u32)
+}
+
+// READ: CIK PA_SU_SC_MODE_CNTL.CULL_FRONT/BACK explicitly select triangle
+// face culling; DI_PT_RECTLIST is a separate primitive class. The triangles
+// synthesized by this backend must not acquire triangle-only culling.
+// https://www.amd.com/content/dam/amd/en/documents/radeon-tech-docs/programmer-references/CIK_3D_registers_v2.pdf
+fn raster_cull(d: &DrawState) -> u32 {
+    if d.primitive_type == 17 {
+        0
+    } else {
+        d.raster.su_sc_mode_cntl & 3
+    }
+}
+
+fn validate_rectangle_interp(d: &DrawState, program: &Program) -> Result<(), DrawError> {
+    if d.primitive_type == 17 {
+        for (_, instruction) in &program.insts {
+            if let Body::Vintrp { attr, .. } = instruction.body {
+                if instruction.op == 2
+                    && d.io
+                        .ps_input_cntl
+                        .get(usize::from(attr))
+                        .is_some_and(|ctl| ctl & (1 << 10) == 0)
+                {
+                    // The second triangle's coefficients have another origin.
+                    // P1/P2 interpolation compensates via barycentrics, but MOV
+                    // exposes P0/P10/P20 directly. Refuse until both triangles
+                    // expose the authored v0/v1/v2 basis, not synthesized v3.
+                    return skip("skipped_rectangle_interp_mov_nonflat");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+fn draw_input_count(d: &DrawState) -> u32 {
+    if d.primitive_type == 17 {
+        d.draw.count / 3 * 3
+    } else {
+        d.draw.count
+    }
+}
+/// Read MAP-backed indices, apply offsets, and build triangle source streams.
+/// RECTLIST repeats each source triple; the export prepass synthesizes v3.
 fn triangle_vertices(
     maps: &Mappings,
     backing: &impl Backing,
     ctx: u32,
     d: &DrawState,
 ) -> Result<Vec<u32>, DrawError> {
+    let output_count = draw_vertex_count(d)?;
+    if output_count == 0 {
+        return Ok(Vec::new());
+    }
+    // Trailing RECTLIST vertices cannot form a rectangle and must not fetch
+    // guest attributes or unused index-buffer entries during expansion.
+    let input_count = draw_input_count(d);
     let mut input = match d.draw.kind {
-        DrawKind::Auto => (0..d.draw.count).collect::<Vec<_>>(),
+        DrawKind::Auto => (0..input_count).collect::<Vec<_>>(),
         DrawKind::IndexOffset2 { .. } | DrawKind::Index2 { .. } => {
             let (offset, max_size) = match d.draw.kind {
                 DrawKind::IndexOffset2 { offset, max_size } => (offset, max_size),
@@ -2254,14 +2473,11 @@ fn triangle_vertices(
             if d.draw.index_type & !1 != 0 || d.restart_index.is_some() {
                 return skip("skipped_index_type_or_restart");
             }
-            if offset
-                .checked_add(d.draw.count)
-                .is_none_or(|n| n > max_size)
-            {
+            if offset.checked_add(input_count).is_none_or(|n| n > max_size) {
                 return skip("skipped_index_extent");
             }
             let size = d.draw.index_bytes() as usize;
-            let mut bytes = vec![0; d.draw.count as usize * size];
+            let mut bytes = vec![0; input_count as usize * size];
             maps.read(backing, ctx, d.draw.first_index_addr().unwrap(), &mut bytes)?;
             bytes
                 .chunks_exact(size)
@@ -2279,7 +2495,7 @@ fn triangle_vertices(
     for index in &mut input {
         *index = index.wrapping_add(d.index_offset);
     }
-    let mut output = Vec::new();
+    let mut output = Vec::with_capacity(output_count as usize);
     let last = d.raster.su_sc_mode_cntl & (1 << 19) != 0;
     let mut emit = |mut tri: [u32; 3], provoking: u32| {
         while tri[0] != provoking {
@@ -2287,7 +2503,12 @@ fn triangle_vertices(
         }
         output.extend(tri);
     };
-    if d.primitive_type == 6 {
+    if d.primitive_type == 17 {
+        for v in input.as_chunks::<3>().0 {
+            output.extend_from_slice(v);
+            output.extend_from_slice(v);
+        }
+    } else if d.primitive_type == 6 {
         for (n, v) in input.windows(3).enumerate() {
             let mut tri = [v[0], v[1], v[2]];
             if n % 2 != 0 {
@@ -2477,7 +2698,23 @@ fn validate_state(regs: &opgpu_pm4::ShadowRegs, d: &DrawState) -> Result<(), Dra
     }
     for missing in &d.missing {
         if let Missing::Reg(r) = missing {
-            if irrelevant.contains(r) {
+            let absent_depth = d.depth.target.is_none_or(|t| t.z_format() == 0);
+            let inactive_stencil = !stencil_used(d);
+            if irrelevant.contains(r)
+                || absent_depth && [reg::DB_DEPTH_BOUNDS_MIN, reg::DB_DEPTH_BOUNDS_MAX].contains(r)
+                || inactive_stencil
+                    && [
+                        reg::DB_STENCIL_CONTROL,
+                        reg::DB_STENCILREFMASK,
+                        reg::DB_STENCILREFMASK_BF,
+                        reg::DB_STENCIL_READ_BASE,
+                        reg::DB_STENCIL_WRITE_BASE,
+                    ]
+                    .contains(r)
+                || *r == reg::DB_STENCILREFMASK_BF
+                    && effective_depth_control(d) & fields::db_depth_control::BACKFACE_ENABLE.mask()
+                        == 0
+            {
                 continue;
             }
         }
@@ -2487,9 +2724,10 @@ fn validate_state(regs: &opgpu_pm4::ShadowRegs, d: &DrawState) -> Result<(), Dra
         return skip("skipped_unknown_draw_state");
     }
     if d.depth.depth_control != 0
-        && [reg::DB_Z_INFO, reg::DB_STENCIL_INFO]
-            .iter()
-            .any(|r| regs.get(*r).is_none())
+        && [reg::DB_Z_INFO, reg::DB_STENCIL_INFO].iter().any(|r| {
+            regs.get(*r).is_none()
+                && (*r != reg::DB_STENCIL_INFO || d.depth.stencil_test() || s_clear(d))
+        })
     {
         return skip("skipped_missing_depth_target_state");
     }
@@ -2503,18 +2741,19 @@ fn validate_state(regs: &opgpu_pm4::ShadowRegs, d: &DrawState) -> Result<(), Dra
         | fields::db_depth_control::STENCILFUNC_BF.mask();
     let depth_bits = inactive_depth
         | fields::db_depth_control::Z_ENABLE.mask()
-        | fields::db_depth_control::Z_WRITE_ENABLE.mask();
-    if !d.depth.depth_test() && d.depth.depth_write() && d.depth.target.is_some() {
+        | fields::db_depth_control::Z_WRITE_ENABLE.mask()
+        | fields::db_depth_control::STENCIL_ENABLE.mask();
+    if !z_test(d) && z_write(d) && d.depth.target.is_some() {
         return skip("skipped_depth_stencil");
     }
-    if d.depth.depth_control & !depth_bits != 0 || d.depth.render_control != 0 {
+    if effective_depth_control(d) & !depth_bits != 0 {
         return skip("skipped_depth_stencil");
     }
-    if d.depth.depth_test() && d.depth.target.is_none() {
-        return skip("skipped_depth_stencil");
-    }
+    validate_db_render(d, regs)?;
+    stencil_state(d)?;
     resolve_depth(d)?;
-    if d.targets.is_empty() && !d.depth.depth_test() {
+    htile::Layout::resolve(regs, d)?;
+    if d.targets.is_empty() && !db_active(d) {
         return Ok(());
     }
     if d.targets.len() > 1 {
@@ -2534,10 +2773,41 @@ fn validate_state(regs: &opgpu_pm4::ShadowRegs, d: &DrawState) -> Result<(), Dra
             || t.number_type() != 0
             || !matches!(t.comp_swap(), 0 | 1)
             || t.slices() != (0, 1)
-            || (t.blend_enabled() && !matches!(t.blend, 0x65010504 | 0x40000504))
             || d.blend.color_control != 0xcc0010
         {
             return skip("skipped_target_format_or_blend");
+        }
+    }
+    if let Some(t) = d.targets.first() {
+        // READ: CIK CB_COLOR0_INFO.BLEND_OPT_DONT_RD_DST[22:20] and
+        // BLEND_OPT_DISCARD_PIXEL[25:23]. AUTO (0) and FORCE_OPT_DISABLE (1)
+        // preserve Vulkan's ordinary blend equation. Modes 2..7 force extra
+        // destination-read/pixel-discard effects based on the blend inputs.
+        // Inactive blending (also BLEND_BYPASS) makes these hints irrelevant.
+        // https://www.amd.com/content/dam/amd/en/documents/radeon-tech-docs/programmer-references/CIK_3D_registers_v2.pdf
+        if t.blend_enabled()
+            && (fields::cb_color0_info::BLEND_OPT_DONT_RD_DST.get(t.info) >= 2
+                || fields::cb_color0_info::BLEND_OPT_DISCARD_PIXEL.get(t.info) >= 2)
+        {
+            return skip("skipped_CB_COLOR0_INFO_BLEND_OPT");
+        }
+        opgpu_vulkan::BlendState::decode(t.blend, !t.blend_enabled()).map_err(DrawError::Skip)?;
+    }
+    if d.primitive_type == 17 && d.io.ps_inputs() <= 5 {
+        let used = d.io.ps_input_cntl[..d.io.ps_inputs() as usize]
+            .iter()
+            .map(|v| (v & 31) + 1)
+            .max()
+            .unwrap_or(0);
+        let flat: BTreeSet<_> = d.io.ps_input_cntl[..d.io.ps_inputs() as usize]
+            .iter()
+            .filter(|v| **v & (1 << 10) != 0)
+            .map(|v| v & 31)
+            .collect();
+        // Each vec2 consumes a whole interface location. Two barycentric
+        // vec2s occupy 8 location components even though only 4 are written.
+        if used * 12 + 8 + flat.len() as u32 * 4 > 64 {
+            return skip("skipped_rectangle_varying_budget");
         }
     }
     if d.io.ps_inputs() > 5
@@ -2569,26 +2839,7 @@ fn validate_state(regs: &opgpu_pm4::ShadowRegs, d: &DrawState) -> Result<(), Dra
     if regs.get(0xa083) != Some(0xffff) {
         return skip("skipped_cliprect_rule");
     }
-    // CIK PA_SU_VTX_CNTL: PIX_CENTER=0 adds 0.5 to window X/Y;
-    // ROUND_MODE/QUANT_MODE control coverage through float-to-fixed conversion.
-    // Only the captured 0x2d contract is admitted: pixel center 0.5,
-    // round-to-even, 16.8 fixed point using all eight fractional bits.
-    // Missing state is not a default. Refuse before shader reads/device creation.
-    let vtx = regs
-        .get(0xa2f9)
-        .ok_or(DrawError::Skip("skipped_PA_SU_VTX_CNTL_missing"))?;
-    if vtx & 1 == 0 {
-        return skip("skipped_PA_SU_VTX_CNTL_PIX_CENTER");
-    }
-    if (vtx >> 1) & 3 != 2 {
-        return skip("skipped_PA_SU_VTX_CNTL_ROUND_MODE");
-    }
-    if (vtx >> 3) & 7 != 5 {
-        return skip("skipped_PA_SU_VTX_CNTL_QUANT_MODE");
-    }
-    if vtx & !0x3f != 0 {
-        return skip("skipped_PA_SU_VTX_CNTL_bits");
-    }
+    pixel_center_offset(regs)?;
     validate_raster(&d.raster)?;
     if d.raster.sc_mode_cntl_0 & 1 != 0 {
         // Vulkan's one sample is at pixel center. With MSAA enabled GFX7's
@@ -2707,8 +2958,119 @@ fn convert_component_order(pixels: &mut [u8], swap: u32) {
         }
     }
 }
+
+// READ: AMD CIK 3D Register Reference v1, PA_SU_VTX_CNTL, pp.66-67.
+// https://www.amd.com/content/dam/amd/en/documents/radeon-tech-docs/programmer-references/CIK_3D_registers_v2.pdf
+// PIX_CENTER selects the incoming vertex convention; the rasterizer's sample
+// stays at .5. Translate the viewport origin AFTER its negative-height mapping,
+// leaving the clip volume, scissor and fragment-position input unchanged.
+fn pixel_center_offset(regs: &opgpu_pm4::ShadowRegs) -> Result<f32, DrawError> {
+    let vtx = regs
+        .get(0xa2f9)
+        .ok_or(DrawError::Skip("skipped_PA_SU_VTX_CNTL_missing"))?;
+    // Vulkan exposes neither the float-to-fixed tie rule nor a selectable
+    // fractional-bit count. Keep round-to-even/16.8; accepting other encodings
+    // as aliases would change edge coverage. Shader snapping would also change
+    // clipping and interpolants, so it is not a faithful general substitute.
+    if (vtx >> 1) & 3 != 2 {
+        return skip("skipped_PA_SU_VTX_CNTL_ROUND_MODE");
+    }
+    if (vtx >> 3) & 7 != 5 {
+        return skip("skipped_PA_SU_VTX_CNTL_QUANT_MODE");
+    }
+    if vtx & !0x3f != 0 {
+        return skip("skipped_PA_SU_VTX_CNTL_bits");
+    }
+    Ok(if vtx & 1 == 0 { 0.5 } else { 0.0 })
+}
+
+fn raster_viewport(regs: &opgpu_pm4::ShadowRegs, d: &DrawState) -> Result<[f32; 4], DrawError> {
+    let (x, y, w, h) = d.viewport.rect();
+    let offset = pixel_center_offset(regs)?;
+    Ok([x + offset, y + offset, w, h])
+}
+
+fn z_clear(d: &DrawState) -> bool {
+    d.depth.render_control & 1 != 0
+}
+fn s_clear(d: &DrawState) -> bool {
+    d.depth.render_control & 2 != 0
+}
+
+// READ: CIK DB_RENDER_CONTROL, DB_DEPTH_CLEAR, DB_STENCIL_CLEAR and
+// DB_RENDER_OVERRIDE(2), pp.208,213-216,219; gfx7.json field definitions:
+// https://github.com/chaotic-cx/mesa-mirror/blob/main/src/amd/registers/gfx7.json
+// READ: Mesa radeonsi gfx6_clear (si_clear.c) sets these bits and clear values
+// around a util_blitter draw. FAST_*_DISABLE only disables acceleration before
+// detail rasterization. This is a covered-fragment operation, not an attachment
+// load-op clear: clipping, scissor and culling must still apply.
+// https://github.com/chaotic-cx/mesa-mirror/blob/main/src/gallium/drivers/radeonsi/si_clear.c
+fn validate_db_render(d: &DrawState, regs: &opgpu_pm4::ShadowRegs) -> Result<(), DrawError> {
+    if d.depth.render_control & !3 != 0 {
+        return skip("skipped_depth_render_control");
+    }
+    if !z_clear(d) && !s_clear(d) {
+        return Ok(());
+    }
+    if d.depth.target.is_some_and(|t| {
+        (z_clear(d) && t.view & (1 << 24) != 0) || (s_clear(d) && t.view & (1 << 25) != 0)
+    }) {
+        return skip("skipped_depth_clear_read_only_view");
+    }
+    // Only the unambiguous unconditional draw-clear contract is implemented.
+    // The public clear-bit descriptions do not specify priority vs failing
+    // tests, partial stencil masks or shader kills. Do not guess those forms.
+    let control = effective_depth_control(d);
+    if (z_test(d) && d.depth.depth_func() != 7)
+        || (s_test(d)
+            && ((control >> 8) & 7 != 7 || (control & 128 != 0 && (control >> 20) & 7 != 7)))
+    {
+        return skip("skipped_depth_clear_conditional_test");
+    }
+    if z_clear(d) {
+        if !z_test(d) || !z_write(d) {
+            return skip("skipped_depth_clear_without_writable_target");
+        }
+        if regs.get(reg::DB_DEPTH_CLEAR).is_none() {
+            return skip("skipped_depth_clear_missing_value");
+        }
+        if !d.depth.depth_clear.is_finite() || !(0.0..=1.0).contains(&d.depth.depth_clear) {
+            return skip("skipped_depth_clear_value_range");
+        }
+    }
+    if s_clear(d) {
+        if !s_test(d) {
+            return skip("skipped_stencil_clear_without_writable_target");
+        }
+        if regs.get(reg::DB_STENCIL_CLEAR).is_none() {
+            return skip("skipped_stencil_clear_missing_value");
+        }
+        if (d.depth.stencil_ref_mask >> 16) & 255 != 255
+            || (control & 128 != 0 && (d.depth.stencil_ref_mask_bf >> 16) & 255 != 255)
+        {
+            return skip("skipped_stencil_clear_write_mask");
+        }
+    }
+    if d.depth.shader_control & ((1 << 6) | (1 << 12)) != 0 {
+        return skip("skipped_depth_clear_shader_order");
+    }
+    let over = regs.get(0xa003).unwrap_or(0);
+    let over2 = regs.get(0xa004).unwrap_or(0);
+    // Only optimization/queue controls and FORCE_COLOR_KILL are inert here.
+    // FORCE_SHADER_Z_ORDER, viewport-clamp disabling and forced validity/dirty
+    // or compression preservation need further contracts, so remain named.
+    let allowed = 0x3f | (0x1ff << 7) | (0x1ff << 17);
+    if over & !allowed != 0
+        || [0, 2, 4, 13].iter().any(|shift| (over >> shift) & 3 == 3)
+        || over2 & !(0x7f | (1 << 8) | (1 << 10) | (1 << 23)) != 0
+    {
+        return skip("skipped_depth_clear_render_override");
+    }
+    Ok(())
+}
+
 fn resolve_depth(d: &DrawState) -> Result<Option<opgpu_surface::resolve::Resolved>, DrawError> {
-    if !d.depth.depth_test() {
+    if !db_active(d) {
         return Ok(None);
     }
     let target = d
@@ -2716,20 +3078,196 @@ fn resolve_depth(d: &DrawState) -> Result<Option<opgpu_surface::resolve::Resolve
         .target
         .as_ref()
         .ok_or(DrawError::Skip("skipped_depth_stencil"))?;
-    if target.z_format() != 1 || target.stencil_format() != 0 || target.slices() != (0, 1) {
+    if !matches!(target.z_format(), 1 | 3)
+        || (stencil_used(d) && (target.z_format(), target.stencil_format()) != (3, 1))
+        || target.slices() != (0, 1)
+    {
         return skip("skipped_depth_target_format");
     }
-    if d.depth.depth_write() && target.z_read_base != target.z_write_base {
+    if !target.size_consistent() {
+        return skip("skipped_depth_target_slice_size");
+    }
+    if z_write(d) && target.z_read_base != target.z_write_base {
         return skip("skipped_depth_separate_read_write_planes");
     }
     let surface = opgpu_surface::resolve::depth_plane(&Tables::liverpool(RowSize::Kib2), target)
         .map_err(|_| DrawError::Skip("skipped_depth_target_layout"))?;
-    if surface.metadata != Default::default() || surface.bytes > 128 * 1024 * 1024 {
-        return skip("skipped_depth_target_metadata_or_extent");
+    if !(u64::from(target.z_read_base) << 8).is_multiple_of(u64::from(surface.levels[0].base_align))
+    {
+        return skip("skipped_depth_read_base_swizzle");
+    }
+    validate_depth_storage(&surface, false)?;
+    if stencil_used(d) {
+        resolve_stencil(d)?;
     }
     Ok(Some(surface))
 }
+
+// Bounded tiled baselines plus linear upload/readback copies. This is a host
+// allocation budget, not a GFX7 dimension or format restriction.
+const DEPTH_PLANE_BUDGET: u64 = 256 * 1024 * 1024;
+fn validate_depth_storage(
+    surface: &opgpu_surface::resolve::Resolved,
+    stencil: bool,
+) -> Result<(), DrawError> {
+    // HTILE admission/decoding lives in draw_htile. Other metadata keeps its
+    // original refusal. In particular combined stencil HTILE is not raw S8.
+    let mut metadata = surface.metadata;
+    metadata.htile = false;
+    if metadata != Default::default() {
+        return skip(if stencil {
+            "skipped_stencil_target_metadata"
+        } else {
+            "skipped_depth_target_metadata"
+        });
+    }
+    if surface.bytes > DEPTH_PLANE_BUDGET {
+        return skip(if stencil {
+            "skipped_stencil_target_resource_budget"
+        } else {
+            "skipped_depth_target_resource_budget"
+        });
+    }
+    Ok(())
+}
+// READ: AMD CIK 3D Register Reference v1, DB_DEPTH_CONTROL, p.208:
+// Z_ENABLE, STENCIL_ENABLE and DEPTH_BOUNDS_ENABLE are treated as disabled
+// when their respective buffer is absent. FORMAT=0 is the invalid surface
+// (DB_Z_INFO / DB_STENCIL_INFO). Base zero is not a substitute for FORMAT=0.
+// https://docs.amd.com/v/u/en-US/CIK_3D_registers_v2
+// Public AMD-authored copy, searchable DB_DEPTH_CONTROL table:
+// https://www.scribd.com/document/622467575/CIK-3D-registers-v2
+// READ: CIK DB_DEPTH_VIEW.Z_READ_ONLY prevents Z writes without disabling
+// the depth test, regardless of DB_DEPTH_CONTROL.Z_WRITE_ENABLE.
+// https://docs.amd.com/v/u/en-US/CIK_3D_registers_v2
+fn effective_depth_control(d: &DrawState) -> u32 {
+    let mut control = d.depth.depth_control;
+    if d.depth.target.is_none_or(|t| t.z_format() == 0) {
+        control &= !(fields::db_depth_control::Z_ENABLE.mask()
+            | fields::db_depth_control::Z_WRITE_ENABLE.mask()
+            | fields::db_depth_control::DEPTH_BOUNDS_ENABLE.mask());
+    }
+    if d.depth.target.is_none_or(|t| t.stencil_format() == 0) {
+        control &= !fields::db_depth_control::STENCIL_ENABLE.mask();
+    }
+    if d.depth
+        .target
+        .is_some_and(|t| fields::db_depth_view::Z_READ_ONLY.is_set(t.view))
+    {
+        control &= !fields::db_depth_control::Z_WRITE_ENABLE.mask();
+    }
+    control
+}
+fn z_test(d: &DrawState) -> bool {
+    effective_depth_control(d) & 2 != 0
+}
+fn z_write(d: &DrawState) -> bool {
+    effective_depth_control(d) & 4 != 0
+}
+fn s_test(d: &DrawState) -> bool {
+    effective_depth_control(d) & 1 != 0
+}
+// A declared S8 format does not activate stencil accesses. Keep resolution,
+// alias tracking, retained-frame identity and Vulkan attachment format together.
+fn stencil_used(d: &DrawState) -> bool {
+    s_test(d) || s_clear(d)
+}
+fn db_active(d: &DrawState) -> bool {
+    z_test(d) || s_test(d)
+}
+fn db_writes(d: &DrawState) -> bool {
+    (z_test(d) && z_write(d)) || stencil_writes(d)
+}
+fn stencil_writes(d: &DrawState) -> bool {
+    stencil_state(d).is_ok_and(|state| {
+        state.enabled
+            && [state.front, state.back].iter().any(|face| {
+                face.write_mask != 0
+                    && [face.fail_op, face.pass_op, face.depth_fail_op]
+                        .iter()
+                        .any(|op| op.as_raw() != 0)
+            })
+    })
+}
+fn depth_format(d: &DrawState) -> opgpu_vulkan::DepthFormat {
+    use opgpu_vulkan::DepthFormat::*;
+    match d.depth.target.map(|t| t.z_format()) {
+        Some(3) if stencil_used(d) => D32S8,
+        Some(3) => D32,
+        _ => D16,
+    }
+}
+fn stencil_state(d: &DrawState) -> Result<opgpu_vulkan::StencilState, DrawError> {
+    if s_clear(d) {
+        // Unconditional, full-mask clears are validated before this translation.
+        // Replace with DB_STENCIL_CLEAR, never STENCILTESTVAL or STENCILOPVAL.
+        let reference = 0x00ff_ff00 | (d.depth.stencil_clear & 255);
+        return opgpu_vulkan::StencilState::decode(
+            effective_depth_control(d),
+            (3 << 4) | (3 << 16),
+            reference,
+            reference,
+        )
+        .map_err(DrawError::Skip);
+    }
+    // READ: CIK DB_DEPTH_VIEW.STENCIL_READ_ONLY suppresses stencil writes.
+    // Mask both faces before decoding so Vulkan tests overlapping primitives
+    // against the original stencil, and unused write operations stay inert.
+    // https://docs.amd.com/v/u/en-US/CIK_3D_registers_v2
+    let read_only = d
+        .depth
+        .target
+        .is_some_and(|t| fields::db_depth_view::STENCIL_READ_ONLY.is_set(t.view));
+    let front = if read_only {
+        d.depth.stencil_ref_mask & !fields::db_stencilrefmask::STENCILWRITEMASK.mask()
+    } else {
+        d.depth.stencil_ref_mask
+    };
+    let back = if read_only {
+        d.depth.stencil_ref_mask_bf & !fields::db_stencilrefmask_bf::STENCILWRITEMASK_BF.mask()
+    } else {
+        d.depth.stencil_ref_mask_bf
+    };
+    opgpu_vulkan::StencilState::decode(
+        effective_depth_control(d),
+        d.depth.stencil_control,
+        front,
+        back,
+    )
+    .map_err(DrawError::Skip)
+}
+fn resolve_stencil(d: &DrawState) -> Result<opgpu_surface::resolve::Resolved, DrawError> {
+    let target = d
+        .depth
+        .target
+        .as_ref()
+        .ok_or(DrawError::Skip("skipped_stencil_without_attachment"))?;
+    if target.stencil_format() != 1 {
+        return skip("skipped_stencil_without_attachment");
+    }
+    if stencil_writes(d) && target.stencil_read_base != target.stencil_write_base {
+        return skip("skipped_stencil_separate_read_write_planes");
+    }
+    let surface = opgpu_surface::resolve::stencil_plane(&Tables::liverpool(RowSize::Kib2), target)
+        .map_err(|_| DrawError::Skip("skipped_stencil_target_layout"))?;
+    if !(u64::from(target.stencil_read_base) << 8)
+        .is_multiple_of(u64::from(surface.levels[0].base_align))
+    {
+        return skip("skipped_stencil_read_base_swizzle");
+    }
+    validate_depth_storage(&surface, true)?;
+    Ok(surface)
+}
+struct StencilFrame {
+    surface: opgpu_surface::resolve::Resolved,
+    read_base: u64,
+    tiled: Vec<u8>,
+}
 struct DepthFrame {
+    htile: Option<htile::Frame>,
+    stencil: Option<StencilFrame>,
+    write_depth: bool,
+    write_stencil: bool,
     source: Option<opgpu_vulkan::SurfaceSource>,
     result: Option<opgpu_vulkan::SurfaceResult>,
     gpu_tiled: bool,
@@ -2746,12 +3284,17 @@ impl DepthFrame {
         ctx: u32,
         d: &DrawState,
         surface: opgpu_surface::resolve::Resolved,
+        htile_layout: Option<htile::Layout>,
         width: u32,
         height: u32,
         host: &mut HostStats,
         gpu_tiled: bool,
         gpu: Option<&opgpu_vulkan::Vk>,
     ) -> Result<Self, DrawError> {
+        let htile = htile_layout
+            .map(|layout| htile::Frame::load(layout, maps, backing, ctx, d, &surface))
+            .transpose()?;
+        let gpu_tiled = gpu_tiled && depth_format(d) == opgpu_vulkan::DepthFormat::D16;
         let level = &surface.levels[0];
         if width > level.pitch || height > level.height {
             return skip("skipped_depth_target_extent");
@@ -2761,7 +3304,7 @@ impl DepthFrame {
         let source = if gpu_tiled && size.is_multiple_of(4) {
             if let Some(gpu) = gpu {
                 let read = import_range(maps, backing, gpu, ctx, read_base, size, false)?;
-                let writable = !d.depth.depth_write()
+                let writable = !z_write(d)
                     || import_range(maps, backing, gpu, ctx, surface.base, size, true)?.is_some();
                 read.filter(|_| writable)
                     .map(opgpu_vulkan::SurfaceSource::Imported)
@@ -2777,13 +3320,23 @@ impl DepthFrame {
             maps.read(backing, ctx, read_base, &mut tiled)?;
             host.refresh_us += started.elapsed().as_micros() as u64;
         }
-        if d.depth.depth_write() {
+        if z_write(d) {
             maps.check_write(backing, ctx, surface.base, size)?;
         }
-        let pixels = if gpu_tiled {
+        if let Some(clear) = htile.as_ref().and_then(|h| h.clear) {
+            for word in tiled.chunks_exact_mut(4) {
+                word.copy_from_slice(&clear.to_le_bytes());
+            }
+        }
+        let mut pixels = if gpu_tiled {
             tiled.clone()
         } else {
-            let mut pixels = vec![0; width as usize * height as usize * 2];
+            let mut pixels = vec![
+                0;
+                width as usize
+                    * height as usize
+                    * (level.layout.surface().element_bytes as usize)
+            ];
             let started = std::time::Instant::now();
             level
                 .layout
@@ -2794,7 +3347,36 @@ impl DepthFrame {
             host.depth_detile_us += elapsed;
             pixels
         };
+        // READ: Mesa ac_descriptors.c, ac_init_ds_surface, GFX6-8 DB bases;
+        // depth and S8 are independent tiled planes, not interleaved pixels.
+        // https://github.com/chaotic-cx/mesa-mirror/blob/main/src/amd/common/ac_descriptors.c
+        let stencil = if stencil_used(d) {
+            let surface = resolve_stencil(d)?;
+            let read_base = u64::from(d.depth.target.unwrap().stencil_read_base) << 8;
+            let mut tiled = vec![0; surface.bytes as usize];
+            maps.read(backing, ctx, read_base, &mut tiled)?;
+            if stencil_writes(d) {
+                maps.check_write(backing, ctx, surface.base, tiled.len())?;
+            }
+            let mut linear = vec![0; width as usize * height as usize];
+            surface.levels[0]
+                .layout
+                .detile(&tiled, width, height, 1, &mut linear)
+                .map_err(|_| DrawError::Skip("skipped_stencil_target_detile"))?;
+            pixels.extend_from_slice(&linear);
+            Some(StencilFrame {
+                surface,
+                read_base,
+                tiled,
+            })
+        } else {
+            None
+        };
         Ok(Self {
+            htile,
+            stencil,
+            write_depth: z_test(d) && z_write(d),
+            write_stencil: stencil_writes(d),
             source,
             result: None,
             gpu_tiled,
@@ -2814,6 +3396,13 @@ impl DepthFrame {
         host: &mut HostStats,
         gpu: Option<&opgpu_vulkan::Vk>,
     ) -> Result<(), DrawError> {
+        if !self.write_depth && !self.write_stencil {
+            if let Some(result) = self.result.take() {
+                gpu.ok_or_else(|| gpu_fault("missing imported depth device".into()))?
+                    .discard_surface(result);
+            }
+            return Ok(());
+        }
         if let Some(result) = self.result.take() {
             let gpu = gpu.ok_or_else(|| gpu_fault("missing imported depth device".into()))?;
             let published = (|| -> Result<(), DrawError> {
@@ -2835,6 +3424,66 @@ impl DepthFrame {
             })();
             gpu.discard_surface(result);
             return published;
+        }
+        if self.stencil.is_some() || self.surface.format.data_format == 3 {
+            let depth_bytes = self.width as usize * self.height as usize * 4;
+            if pixels.len()
+                != depth_bytes
+                    + if self.stencil.is_some() {
+                        depth_bytes / 4
+                    } else {
+                        0
+                    }
+            {
+                return Err(gpu_fault("D32/S8 output extent".into()));
+            }
+            // Validate every write before publishing either plane. Read-only
+            // planes and off-viewport/padded elements keep their original bits.
+            if self.write_depth {
+                maps.check_write(backing, ctx, self.surface.base, self.tiled.len())?;
+            }
+            if let Some(stencil) = self.stencil.as_ref().filter(|_| self.write_stencil) {
+                maps.check_write(backing, ctx, stencil.surface.base, stencil.tiled.len())?;
+            }
+            if let Some(htile) = self.htile.as_ref().filter(|_| self.write_depth) {
+                maps.check_write(backing, ctx, htile.layout.base, htile.layout.bytes)?;
+            }
+            if self.write_depth
+                && (self.htile.is_some() || pixels[..depth_bytes] != self.pixels[..depth_bytes])
+            {
+                self.surface.levels[0]
+                    .layout
+                    .tile(
+                        &pixels[..depth_bytes],
+                        self.width,
+                        self.height,
+                        1,
+                        &mut self.tiled,
+                    )
+                    .map_err(|_| DrawError::Skip("skipped_depth_target_tile"))?;
+                maps.write(backing, ctx, self.surface.base, &self.tiled)?;
+                host.target_written_bytes += self.tiled.len() as u64;
+            }
+            if let Some(stencil) = self.stencil.as_mut().filter(|_| self.write_stencil) {
+                if pixels[depth_bytes..] != self.pixels[depth_bytes..] {
+                    stencil.surface.levels[0]
+                        .layout
+                        .tile(
+                            &pixels[depth_bytes..],
+                            self.width,
+                            self.height,
+                            1,
+                            &mut stencil.tiled,
+                        )
+                        .map_err(|_| DrawError::Skip("skipped_stencil_target_tile"))?;
+                    maps.write(backing, ctx, stencil.surface.base, &stencil.tiled)?;
+                    host.target_written_bytes += stencil.tiled.len() as u64;
+                }
+            }
+            if let Some(htile) = self.htile.as_ref().filter(|_| self.write_depth) {
+                htile.store(maps, backing, ctx, host)?;
+            }
+            return Ok(());
         }
         // A completed GPU draw can leave DB unchanged (depth disabled writes,
         // rejected fragments, or equal depth). Do not retile/write it then.
@@ -2996,6 +3645,234 @@ fn exec_access(body: Body) -> (bool, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn depth_view_state() -> DrawState {
+        let mut d = state::derive(
+            &opgpu_pm4::ShadowRegs::new(),
+            &PacketState::default(),
+            DrawPacket {
+                kind: DrawKind::Auto,
+                count: 3,
+                initiator: 2,
+                predicate: false,
+            },
+        );
+        d.depth.target = Some(state::DepthTarget {
+            z_info: 3 | (5 << 20),
+            stencil_info: 1 | (5 << 20),
+            depth_info: 0xc20,
+            z_read_base: 0x1000,
+            z_write_base: 0x1000,
+            stencil_read_base: 0x2000,
+            stencil_write_base: 0x2000,
+            size: 7 | (7 << 11),
+            slice: 63,
+            view: 0,
+            htile_base: 0x3000,
+        });
+        d
+    }
+
+    #[test]
+    fn nonwriting_d16_uses_only_read_plane_and_never_stores() {
+        for read_only_view in [false, true] {
+            let mut d = depth_view_state();
+            d.depth.depth_control = if read_only_view { 0x66 } else { 0x62 };
+            let target = d.depth.target.as_mut().unwrap();
+            target.z_info = 1 | (5 << 20);
+            target.z_write_base = 0x4000; // Unmapped, separate from the read plane.
+            target.view = if read_only_view {
+                fields::db_depth_view::Z_READ_ONLY.mask()
+            } else {
+                0
+            };
+            let read_base = u64::from(target.z_read_base) << 8;
+            let depth = resolve_depth(&d).ok().flatten().unwrap();
+            let original = vec![0xa5; depth.bytes as usize];
+            let mut maps = Mappings::default();
+            maps.create(2).unwrap();
+            maps.map(
+                2,
+                crate::Map {
+                    va: read_base,
+                    size: depth.bytes,
+                    attr: crate::GPU_READ,
+                    backing: 100,
+                    backing_offset: 0,
+                },
+            )
+            .unwrap();
+            let mut pages = crate::PageImages::default();
+            pages.insert(100, 0, original.clone()).unwrap();
+            let (reads, _) = read_set(&maps, &pages, 2, &d, &[], &[], &[])
+                .unwrap_or_else(|_| panic!("read set"));
+            assert_eq!(reads.ranges, [(read_base, read_base + depth.bytes)]);
+            let mut host = HostStats::default();
+            let mut frame = DepthFrame::load(
+                &maps, &pages, 2, &d, depth, None, 64, 64, &mut host, false, None,
+            )
+            .unwrap_or_else(|_| panic!("read-only D16 load"));
+            // Even a changed result must not probe or publish the write plane.
+            frame
+                .store(&maps, &mut pages, 2, &vec![0; 64 * 64 * 2], &mut host, None)
+                .unwrap_or_else(|_| panic!("read-only D16 store"));
+            let mut actual = vec![0; original.len()];
+            maps.read(&pages, 2, read_base, &mut actual).unwrap();
+            assert_eq!(actual, original);
+            assert_eq!(host.target_written_bytes, 0);
+        }
+    }
+
+    #[test]
+    fn z_read_only_view_preserves_depth_and_cleared_htile_publication() {
+        for htile in [false, true] {
+            let mut d = depth_view_state();
+            d.depth.depth_control = 0x36; // Z enabled, LEQUAL, write enabled.
+            d.depth.target.as_mut().unwrap().view = fields::db_depth_view::Z_READ_ONLY.mask();
+            let mut regs = opgpu_pm4::ShadowRegs::new();
+            if htile {
+                let tables = Tables::liverpool(RowSize::Kib2);
+                let layout = opgpu_tiling::Layout::new(
+                    &tables,
+                    opgpu_tiling::Surface {
+                        tile_index: 0,
+                        element_bytes: 4,
+                        pitch: 256,
+                        height: 256,
+                    },
+                )
+                .unwrap();
+                let b = layout.macro_geometry().unwrap().banks;
+                let target = d.depth.target.as_mut().unwrap();
+                target.z_info = 0xa0000003;
+                target.stencil_info = 0x20000001;
+                target.depth_info = 0xc40
+                    | b.bank_width.trailing_zeros() << 13
+                    | b.bank_height.trailing_zeros() << 15
+                    | b.macro_aspect.trailing_zeros() << 17
+                    | (b.banks.trailing_zeros() - 1) << 19;
+                target.size = 31 | (31 << 11);
+                target.slice = 1023;
+                regs.write(reg::DB_HTILE_SURFACE, [8]).unwrap();
+                regs.write(reg::DB_DEPTH_CLEAR, [0.75f32.to_bits()])
+                    .unwrap();
+            }
+            assert!(z_test(&d));
+            assert_eq!(d.depth.depth_func(), 3);
+            assert!(!z_write(&d));
+            assert!(!db_writes(&d));
+            let depth = resolve_depth(&d).ok().flatten().unwrap();
+            let metadata = htile::Layout::resolve(&regs, &d).ok().flatten();
+            assert_eq!(metadata.is_some(), htile);
+            let mut maps = Mappings::default();
+            maps.create(2).unwrap();
+            let mut pages = crate::PageImages::default();
+            let original = vec![0xa5; depth.bytes as usize];
+            let tags = ((0x2fffu32 << 4) | (0x2fff << 18)).to_le_bytes();
+            let mut planes = vec![(100, depth.base, original.clone())];
+            if let Some(metadata) = metadata {
+                planes.push((101, metadata.base, tags.repeat(metadata.bytes / 4)));
+            }
+            for (id, va, bytes) in &planes {
+                maps.map(
+                    2,
+                    crate::Map {
+                        va: *va,
+                        size: bytes.len() as u64,
+                        attr: crate::GPU_READ, // Read-only views require no guest write permission.
+                        backing: *id,
+                        backing_offset: 0,
+                    },
+                )
+                .unwrap();
+                pages.insert(*id, 0, bytes.clone()).unwrap();
+            }
+            let mut host = HostStats::default();
+            let mut frame = DepthFrame::load(
+                &maps, &pages, 2, &d, depth, metadata, 64, 64, &mut host, false, None,
+            )
+            .unwrap_or_else(|_| panic!("read-only load htile={htile}"));
+            assert!(!frame.write_depth);
+            if htile {
+                assert_eq!(frame.pixels, 0.75f32.to_le_bytes().repeat(64 * 64));
+            }
+            // Simulate a changed GPU result: publication must preserve every
+            // guest byte, including the raw plane hidden by a fast-clear tag.
+            let pixels = 0.5f32.to_le_bytes().repeat(64 * 64);
+            frame
+                .store(&maps, &mut pages, 2, &pixels, &mut host, None)
+                .unwrap_or_else(|_| panic!("read-only store htile={htile}"));
+            for (_, va, bytes) in planes {
+                let mut actual = vec![0; bytes.len()];
+                maps.read(&pages, 2, va, &mut actual).unwrap();
+                assert_eq!(actual, bytes);
+            }
+            assert_eq!(host.target_written_bytes, 0);
+        }
+    }
+
+    #[test]
+    fn stencil_read_only_view_masks_both_faces_and_preserves_plane() {
+        let mut d = depth_view_state();
+        d.depth.depth_control = 0x007007f1; // Both faces ALWAYS, Z off.
+        d.depth.stencil_control = (5 << 4) | (3 << 16); // INCR / REPLACE.
+        d.depth.stencil_ref_mask = 0x01ff_ff2a;
+        d.depth.stencil_ref_mask_bf = 0x01ff_ff63;
+        assert!(stencil_writes(&d));
+        assert!(db_writes(&d));
+        d.depth.target.as_mut().unwrap().view = fields::db_depth_view::STENCIL_READ_ONLY.mask();
+        let stencil = stencil_state(&d).unwrap_or_else(|_| panic!("stencil state"));
+        assert!(stencil.enabled);
+        for (face, reference) in [(stencil.front, 42), (stencil.back, 99)] {
+            assert_eq!(face.write_mask, 0);
+            assert_eq!(face.compare_mask, 255);
+            assert_eq!(face.reference, reference);
+        }
+        assert!(!stencil_writes(&d));
+        assert!(!db_writes(&d));
+        let depth = resolve_depth(&d).ok().flatten().unwrap();
+        let stencil = resolve_stencil(&d).ok().unwrap();
+        let mut maps = Mappings::default();
+        maps.create(2).unwrap();
+        let mut pages = crate::PageImages::default();
+        for (id, plane, bytes) in [
+            (
+                100,
+                &depth,
+                0.25f32.to_le_bytes().repeat(depth.bytes as usize / 4),
+            ),
+            (101, &stencil, vec![7; stencil.bytes as usize]),
+        ] {
+            maps.map(
+                2,
+                crate::Map {
+                    va: plane.base,
+                    size: plane.bytes,
+                    attr: crate::GPU_READ,
+                    backing: id,
+                    backing_offset: 0,
+                },
+            )
+            .unwrap();
+            pages.insert(id, 0, bytes).unwrap();
+        }
+        let mut host = HostStats::default();
+        let mut frame = DepthFrame::load(
+            &maps, &pages, 2, &d, depth, None, 64, 64, &mut host, false, None,
+        )
+        .unwrap_or_else(|_| panic!("stencil load"));
+        assert!(!frame.write_stencil);
+        let mut pixels = frame.pixels.clone();
+        pixels[64 * 64 * 4..].fill(42);
+        frame
+            .store(&maps, &mut pages, 2, &pixels, &mut host, None)
+            .unwrap_or_else(|_| panic!("stencil store"));
+        let mut actual = vec![0; stencil.bytes as usize];
+        maps.read(&pages, 2, stencil.base, &mut actual).unwrap();
+        assert_eq!(actual, vec![7; stencil.bytes as usize]);
+        assert_eq!(host.target_written_bytes, 0);
+    }
+
     #[test]
     fn uploads_round_partial_words_and_merge_overlapping_fixups_once() {
         assert_eq!(

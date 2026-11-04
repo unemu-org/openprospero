@@ -4,6 +4,8 @@
 use std::{ffi::CStr, sync::Mutex};
 
 mod batch;
+mod gfx7;
+pub use gfx7::{BlendState, DepthFormat, StencilState};
 mod guest_surface;
 pub use guest_surface::{SurfaceResult, SurfaceSource};
 mod host_import;
@@ -37,6 +39,7 @@ pub struct Vk {
     pipelines: Mutex<PipelineStore>,
     textures: Mutex<texture::Textures>,
     compute: Mutex<tiling::ComputeStore>,
+    depth_formats: [bool; 3],
     sampled_formats: std::collections::HashMap<i32, vk::FormatFeatureFlags>,
     batch: Mutex<Batch>,
     bda: ash::khr::buffer_device_address::Device,
@@ -47,6 +50,7 @@ pub struct Vk {
     guest_surfaces: Mutex<guest_surface::GuestSurfaces>,
     pub name: String,
     pub fragment_quads: bool,
+    sampler_anisotropy: bool,
 }
 
 fn next_identity() -> u64 {
@@ -106,6 +110,10 @@ fn load() -> Result<ash::Entry, String> {
 }
 
 impl Vk {
+    pub fn supports_anisotropy(&self, ratio: u32) -> bool {
+        ratio == 0
+            || (self.sampler_anisotropy && ratio as f32 <= self.limits.max_sampler_anisotropy)
+    }
     pub fn begin_submit(&self) {
         self.batch.lock().expect("batch poisoned").completed = None;
         self.pipelines
@@ -308,6 +316,7 @@ impl Vk {
                 .queue_family_index(family)
                 .queue_priorities(&prio)];
             let enabled = vk::PhysicalDeviceFeatures::default()
+                .sampler_anisotropy(feats.sampler_anisotropy != 0)
                 .shader_int64(true)
                 .fragment_stores_and_atomics(true)
                 .vertex_pipeline_stores_and_atomics(true);
@@ -345,6 +354,20 @@ impl Vk {
                     )
                 })
                 .collect();
+            // READ: MoltenVK MVKPixelFormats.mm maps D32_SFLOAT_S8_UINT to
+            // Depth32Float_Stencil8. Query the actual device, including transfer
+            // support, rather than assuming the mapping exists on every host.
+            // https://github.com/KhronosGroup/MoltenVK/blob/main/MoltenVK/MoltenVK/GPUObjects/MVKPixelFormats.mm
+            let depth_formats = [DepthFormat::D16, DepthFormat::D32, DepthFormat::D32S8].map(|f| {
+                instance
+                    .get_physical_device_format_properties(pd, f.vk())
+                    .optimal_tiling_features
+                    .contains(
+                        vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT
+                            | vk::FormatFeatureFlags::TRANSFER_SRC
+                            | vk::FormatFeatureFlags::TRANSFER_DST,
+                    )
+            });
             instance_guard.0 = None;
             let gpu = Vk {
                 _entry: entry,
@@ -361,6 +384,7 @@ impl Vk {
                 textures: Mutex::new(texture::Textures::default()),
                 compute: Default::default(),
                 sampled_formats,
+                depth_formats,
                 pipelines: Mutex::new(pipelines),
                 batch: Mutex::new(Batch::default()),
                 bda,
@@ -371,6 +395,7 @@ impl Vk {
                 guest_surfaces: Mutex::default(),
                 name,
                 fragment_quads,
+                sampler_anisotropy: feats.sampler_anisotropy != 0,
             };
             // A supported import path must establish both alias directions at
             // startup. Probe failures are errors, never an unsupported skip.
@@ -389,6 +414,14 @@ impl Vk {
             }
             Ok(gpu)
         }
+    }
+
+    pub fn supports_depth(&self, format: DepthFormat) -> bool {
+        self.depth_formats[match format {
+            DepthFormat::D16 => 0,
+            DepthFormat::D32 => 1,
+            DepthFormat::D32S8 => 2,
+        }]
     }
 
     fn prepare(
@@ -451,26 +484,23 @@ impl Vk {
                 .line_width(1.0);
             let ms = vk::PipelineMultisampleStateCreateInfo::default()
                 .rasterization_samples(vk::SampleCountFlags::TYPE_1);
-            let blend = [vk::PipelineColorBlendAttachmentState::default()
-                .blend_enable(info.blend)
-                .src_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
-                .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
-                .color_blend_op(vk::BlendOp::ADD)
-                .src_alpha_blend_factor(if info.blend_alpha_src {
-                    vk::BlendFactor::SRC_ALPHA
-                } else {
-                    vk::BlendFactor::ONE
-                })
-                .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
-                .alpha_blend_op(vk::BlendOp::ADD)
+            let blend = [info
+                .blend
+                .0
                 .color_write_mask(vk::ColorComponentFlags::from_raw(info.write_mask))];
             let cb = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend);
+            let stencil = info
+                .depth_buffer
+                .map_or(StencilState::default(), |d| d.stencil);
             let depth = vk::PipelineDepthStencilStateCreateInfo::default()
-                .depth_test_enable(info.depth_buffer.is_some())
-                .depth_write_enable(info.depth_buffer.is_some_and(|depth| depth.write))
+                .depth_test_enable(info.depth_buffer.is_some_and(|d| d.test))
+                .depth_write_enable(info.depth_buffer.is_some_and(|d| d.write))
                 .depth_compare_op(vk::CompareOp::from_raw(
-                    info.depth_buffer.map_or(7, |depth| depth.compare) as i32,
-                ));
+                    info.depth_buffer.map_or(7, |d| d.compare) as i32,
+                ))
+                .stencil_test_enable(stencil.enabled)
+                .front(stencil.front)
+                .back(stencil.back);
             // Core Vulkan 1.0 dynamic states; no optional extended-dynamic-state
             // feature is required on MoltenVK. Counts remain static (one each).
             let dynamic_states = [
@@ -491,7 +521,7 @@ impl Vk {
                     || groups > self.limits.max_compute_work_group_count[0]
                     || info.instances != 1
                     || !info.count.is_multiple_of(3)
-                    || !(32..=80).contains(&stride)
+                    || !(16..=80).contains(&stride)
                     || !stride.is_multiple_of(16)
                 {
                     return Err("vertex prepass extent".into());
@@ -535,7 +565,7 @@ impl Vk {
                 &cb,
                 &depth,
                 &dynamic,
-                info.depth_buffer.is_some(),
+                info.depth_buffer.map(|d| d.format.vk()),
             );
             key.texture_counts(counts);
             let pci = [vk::GraphicsPipelineCreateInfo::default()
@@ -561,6 +591,8 @@ impl Vk {
             drop(pipelines);
             let textures = self.texture_descriptors(info.textures, set_layouts)?;
             Ok(Prepared {
+                blend_constants: info.blend_constants,
+                stencil_reference: [stencil.front.reference, stencil.back.reference],
                 profile_key: info.profile_key,
                 guest_key: info.guest_key,
                 textures,
@@ -634,7 +666,7 @@ impl Vk {
     }
     /// Render into the scratch image. The caller inspects its shader status
     /// before commit_target; refusals/faults leave the committed image intact.
-    /// Returns linear D16 scratch bytes only when depth writes were enabled;
+    /// Returns depth/stencil transfer bytes when attachment writes were enabled;
     /// the caller must discard them with the colour result on a shader refusal.
     pub fn draw_resident(&self, info: &Draw<'_>) -> Result<Option<Vec<u8>>, String> {
         self.draw_resident_prepass(info, None)
@@ -689,6 +721,11 @@ impl Vk {
         {
             return Err("draw exceeds Vulkan device raster limits".into());
         }
+        if let Some(depth) = info.depth_buffer {
+            if !self.supports_depth(depth.format) {
+                return Err("unsupported Vulkan depth attachment format".into());
+            }
+        }
         let d = &self.device;
         if info.push.len() != 96 {
             return Err("draw ABI extent".into());
@@ -712,35 +749,35 @@ impl Vk {
                         .map(|source| self.surface_source_len(source))
                         .transpose()?
                         .unwrap_or(depth.pixels.len())
-                        != depth
-                            .tiling
-                            .map_or(info.width as usize * info.height as usize * 2, |p| {
-                                p.tiled_bytes()
-                            })
+                        != depth.tiling.map_or(
+                            info.width as usize * info.height as usize * depth.format.bytes(),
+                            |p| p.tiled_bytes(),
+                        )
                 {
-                    return Err("D16 attachment extent or comparison".into());
+                    return Err("depth attachment extent or comparison".into());
                 }
                 if let Some(p) = depth.tiling {
                     p.key(0)?;
                     if p.width != info.width
                         || p.height != info.height
                         || p.slices != 1
-                        || p.layout.surface().element_bytes != 2
+                        || (p.layout.surface().element_bytes as usize) != depth.format.bytes()
                         || p.conversion.is_some()
                     {
-                        return Err("D16 transfer plan".into());
+                        return Err("depth transfer plan".into());
                     }
                 }
                 if batch.depth.is_none() {
                     let objects = self.image_objects(
                         info.width,
                         info.height,
-                        vk::Format::D16_UNORM,
-                        vk::ImageAspectFlags::DEPTH,
+                        depth.format.vk(),
+                        depth.format.aspect(),
                         vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
                     )?;
                     batch.commands.push(Command::DepthLoad {
                         image: objects.image,
+                        format: depth.format,
                         pixels: depth.pixels.to_vec(),
                         tiling: depth.tiling.cloned(),
                         width: info.width,
@@ -749,12 +786,18 @@ impl Vk {
                     batch.depth = Some(objects);
                 }
                 let depth = batch.depth.as_ref().unwrap();
-                let att = [vk::Format::B8G8R8A8_UNORM, vk::Format::D16_UNORM].map(|format| {
+                let att = [
+                    vk::Format::B8G8R8A8_UNORM,
+                    info.depth_buffer.unwrap().format.vk(),
+                ]
+                .map(|format| {
                     vk::AttachmentDescription::default()
                         .format(format)
                         .samples(vk::SampleCountFlags::TYPE_1)
                         .load_op(vk::AttachmentLoadOp::LOAD)
                         .store_op(vk::AttachmentStoreOp::STORE)
+                        .stencil_load_op(vk::AttachmentLoadOp::LOAD)
+                        .stencil_store_op(vk::AttachmentStoreOp::STORE)
                         .initial_layout(vk::ImageLayout::GENERAL)
                         .final_layout(vk::ImageLayout::GENERAL)
                 });
@@ -829,8 +872,8 @@ impl Vk {
             self.image_objects(
                 info.width,
                 info.height,
-                vk::Format::D16_UNORM,
-                vk::ImageAspectFlags::DEPTH,
+                info.depth_buffer.unwrap().format.vk(),
+                info.depth_buffer.unwrap().format.aspect(),
                 vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
             )?
         } else {
@@ -838,9 +881,10 @@ impl Vk {
         };
         let mut depth_transfer = if let Some(depth) = info.depth_buffer {
             if depth.compare > 7
-                || depth.pixels.len() as u64 != u64::from(info.width) * u64::from(info.height) * 2
+                || depth.pixels.len() as u64
+                    != u64::from(info.width) * u64::from(info.height) * depth.format.bytes() as u64
             {
-                return Err("D16 attachment extent or comparison".into());
+                return Err("depth attachment extent or comparison".into());
             }
             let mut transfer = Buffer::new(
                 self,
@@ -856,12 +900,18 @@ impl Vk {
         // reverse dependency order. Commands complete before any resource is retired.
         unsafe {
             let (renderpass, framebuffer) = if info.depth_buffer.is_some() {
-                let att = [vk::Format::B8G8R8A8_UNORM, vk::Format::D16_UNORM].map(|format| {
+                let att = [
+                    vk::Format::B8G8R8A8_UNORM,
+                    info.depth_buffer.unwrap().format.vk(),
+                ]
+                .map(|format| {
                     vk::AttachmentDescription::default()
                         .format(format)
                         .samples(vk::SampleCountFlags::TYPE_1)
                         .load_op(vk::AttachmentLoadOp::LOAD)
                         .store_op(vk::AttachmentStoreOp::STORE)
+                        .stencil_load_op(vk::AttachmentLoadOp::LOAD)
+                        .stencil_store_op(vk::AttachmentStoreOp::STORE)
                         .initial_layout(vk::ImageLayout::GENERAL)
                         .final_layout(vk::ImageLayout::GENERAL)
                 });
@@ -990,13 +1040,16 @@ impl Vk {
                     d,
                     cmd,
                     objects.image,
-                    vk::ImageAspectFlags::DEPTH,
+                    info.depth_buffer.unwrap().format.aspect(),
                     vk::ImageLayout::UNDEFINED,
                     vk::AccessFlags::empty(),
                     vk::AccessFlags::TRANSFER_WRITE,
                 );
-                let regions =
-                    copy_region_aspect(info.width, info.height, vk::ImageAspectFlags::DEPTH);
+                let regions = info
+                    .depth_buffer
+                    .unwrap()
+                    .format
+                    .regions(info.width, info.height, 0);
                 // HOST writes to the staging buffer were included in the host
                 // barrier above; order them for the transfer stage as well.
                 let host = [vk::MemoryBarrier::default()
@@ -1022,7 +1075,7 @@ impl Vk {
                     d,
                     cmd,
                     objects.image,
-                    vk::ImageAspectFlags::DEPTH,
+                    info.depth_buffer.unwrap().format.aspect(),
                     vk::ImageLayout::GENERAL,
                     vk::AccessFlags::TRANSFER_WRITE,
                     vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
@@ -1046,19 +1099,25 @@ impl Vk {
             );
             prepared.record(d, cmd);
             d.cmd_end_render_pass(cmd);
-            if info.depth_buffer.is_some_and(|depth| depth.write) {
+            if info
+                .depth_buffer
+                .is_some_and(|depth| depth.write || depth.stencil.enabled)
+            {
                 let transfer = depth_transfer.as_ref().unwrap();
                 image_barrier_aspect(
                     d,
                     cmd,
                     objects.image,
-                    vk::ImageAspectFlags::DEPTH,
+                    info.depth_buffer.unwrap().format.aspect(),
                     vk::ImageLayout::GENERAL,
                     vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
                     vk::AccessFlags::TRANSFER_READ,
                 );
-                let regions =
-                    copy_region_aspect(info.width, info.height, vk::ImageAspectFlags::DEPTH);
+                let regions = info
+                    .depth_buffer
+                    .unwrap()
+                    .format
+                    .regions(info.width, info.height, 0);
                 d.cmd_copy_image_to_buffer(
                     cmd,
                     objects.image,
@@ -1098,7 +1157,10 @@ impl Vk {
                 textures.completed();
             }
         }
-        if let Some(depth) = info.depth_buffer.filter(|depth| depth.write) {
+        if let Some(depth) = info
+            .depth_buffer
+            .filter(|depth| depth.write || depth.stencil.enabled)
+        {
             let mut pixels = vec![0; depth.pixels.len()];
             depth_transfer.as_mut().unwrap().read(0, &mut pixels)?;
             Ok(Some(pixels))
@@ -1500,12 +1562,15 @@ impl Vk {
 
 #[derive(Clone, Copy)]
 pub struct DepthBuffer<'a> {
-    /// Linear D16_UNORM, at the colour attachment extent. Guest tiling stays in runtime.
+    /// Linear depth plane followed by S8 for D32S8. Guest tiling stays in runtime.
     pub pixels: &'a [u8],
     pub tiling: Option<&'a TransferPlan>,
     /// GFX7 CompareFrag and Vulkan CompareOp have the same 0..7 order.
     pub compare: u32,
+    pub test: bool,
     pub write: bool,
+    pub format: DepthFormat,
+    pub stencil: StencilState,
 }
 
 pub struct Draw<'a> {
@@ -1530,8 +1595,8 @@ pub struct Draw<'a> {
     pub write_mask: u32,
     pub count: u32,
     pub instances: u32,
-    pub blend: bool,
-    pub blend_alpha_src: bool,
+    pub blend: BlendState,
+    pub blend_constants: [f32; 4],
     pub depth_buffer: Option<DepthBuffer<'a>>,
     pub textures: [&'a [TextureBinding]; 2],
 }
@@ -2175,6 +2240,7 @@ mod tests {
                 textures: Default::default(),
                 compute: Default::default(),
                 sampled_formats: Default::default(),
+                depth_formats: [false; 3],
                 pipelines: Mutex::new(PipelineStore::empty_for_teardown_test()),
                 batch: Mutex::new(Batch::default()),
                 bda,
@@ -2185,6 +2251,7 @@ mod tests {
                 guest_surfaces: Mutex::default(),
                 name: String::new(),
                 fragment_quads: false,
+                sampler_anisotropy: false,
             }
         }
     }

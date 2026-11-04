@@ -90,12 +90,17 @@ impl Operation {
             + usize::from(self.lod)
     }
     fn needs_derivatives(self, r: &Resource, s: &Sampler) -> bool {
+        let modes = opgpu_gcn::interp::texture::Sampler::decode_native(s.words())
+            .expect("admitted sampler");
+        let anisotropy =
+            opgpu_gcn::interp::texture::Sampler::anisotropy(s.words()).expect("admitted sampler");
         self.query
             || (!self.load
                 && !self.lod
                 && !self.zero
-                && (s.0.filters()[0] != s.0.filters()[1]
-                    || (s.0.filters()[3] != 0 && r.desc.last_level() != 0)))
+                && (anisotropy != 0
+                    || modes.xy[0] != modes.xy[1]
+                    || (modes.mip != 0 && r.desc.last_level() != 0)))
     }
 }
 
@@ -282,8 +287,18 @@ pub(crate) fn emit(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
                     .map_err(abi(Some(o)))?;
                 let got = if let Some(image) = image {
                     let bounded = c.abi.native_image_bounded(o, ri, si);
-                    native::evaluate(c, o, op, r, s, image, bounded, addr, xy, unorm, go)?
+                    native::evaluate(c, o, op, r, s, image, bounded, addr, xy, q, unorm, go)?
                 } else {
+                    if opgpu_gcn::interp::texture::Sampler::anisotropy(s.words())
+                        .map_err(|why| unsupported(o, i, why))?
+                        != 0
+                    {
+                        return Err(unsupported(
+                            o,
+                            i,
+                            "sampler anisotropy requires a supported native route",
+                        ));
+                    }
                     sampling::evaluate(c, o, op, r, Some(s), addr, xy, q, unorm, go)?
                 };
                 for k in 0..4 {
