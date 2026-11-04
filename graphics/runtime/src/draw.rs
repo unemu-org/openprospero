@@ -1402,6 +1402,7 @@ impl DrawEngine {
         }
         // Compile first; unsupported instructions never allocate a device or change pixels.
         let mut shaders = Vec::new();
+        let mut shader_shapes = Vec::new();
         let mut runtime_parameters = Vec::new();
         let mut has_images = false;
         if self.gpu.is_none() && backing.shared_regions().is_some() {
@@ -1409,6 +1410,7 @@ impl DrawEngine {
         }
         let mut native_bindings = [Vec::new(), Vec::new()];
         let mut vertex_prepass = None;
+        let mut vertex_prepass_shape = None;
         for (shader, p) in d.shaders.iter().zip(&programs) {
             let launch = d.launch(shader.stage).map_err(|e| {
                 self.report_class(
@@ -1483,12 +1485,12 @@ impl DrawEngine {
             } else {
                 Default::default()
             };
-            let (native_routes, textures) = if self.texture_mode
+            let (native_routes, textures, native_reasons) = if self.texture_mode
                 == crate::native_textures::TextureMode::Hybrid
                 && !image_bindings.is_empty()
             {
                 let gpu = self.gpu.as_ref();
-                self.native_textures.plan_imported(
+                self.native_textures.plan_imported_with_reasons(
                     &image_bindings,
                     p,
                     maps,
@@ -1500,7 +1502,18 @@ impl DrawEngine {
                         .filter(|_| !self.disable_host_import && !self.cpu_tiling),
                 )
             } else {
-                (Default::default(), Vec::new())
+                let mut reasons = crate::shader::NativeReasons::new();
+                for (&site, b) in &image_bindings {
+                    for ri in 0..b.resources.len() {
+                        for si in 0..b.samplers.len().max(1) {
+                            reasons.insert(
+                                (site, ri, si),
+                                opgpu_gcn_spirv::image::NativeReason::TextureMode,
+                            );
+                        }
+                    }
+                }
+                (Default::default(), Vec::new(), reasons)
             };
             native_bindings[shaders.len()] = textures;
             let mut abi =
@@ -1517,7 +1530,8 @@ impl DrawEngine {
                     )
                     .with_depth_clear(z_clear(d).then_some(d.depth.depth_clear))
                     .with_images(image_bindings)
-                    .with_native_images(native_routes);
+                    .with_native_images(native_routes)
+                    .with_native_reasons(native_reasons);
             // Small draws retain the direct wrapper: its extra guest executions
             // cost less than allocating and dispatching an export buffer. Bound
             // exports and indices to the per-draw geometry budget. Its maximum
@@ -1548,6 +1562,7 @@ impl DrawEngine {
                 })?;
             if cache_vertex {
                 let stride = abi.vertex_record_bytes();
+                shader_shapes.push(abi.shape);
                 abi = abi.with_vertex_mode(crate::shader::VertexMode::Precompute);
                 let compute = self
                     .translations
@@ -1560,7 +1575,10 @@ impl DrawEngine {
                         );
                         DrawError::Skip("skipped_shader_compile")
                     })?;
+                vertex_prepass_shape = Some(abi.shape);
                 vertex_prepass = Some((compute, stride));
+            } else {
+                shader_shapes.push(abi.shape);
             }
             runtime_parameters.push(abi.runtime_words());
             shaders.push(words);
@@ -2234,6 +2252,11 @@ impl DrawEngine {
                 module
             };
             shaders[1] = replacement;
+            shader_shapes[1] = opgpu_gcn_spirv::shape::ShaderShape {
+                spirv: opgpu_gcn_spirv::shape::SpirvShape::from_words(&shaders[1])
+                    .expect("diagnostic fragment builder produced a valid module"),
+                ..Default::default()
+            };
         }
         let depth_transfer = self
             .depth_resident
@@ -2291,15 +2314,50 @@ impl DrawEngine {
             }),
         };
         self.native_attempts += 1;
-        let depth_output = gpu
-            .draw_resident_launch(
-                &info,
-                vertex_prepass
-                    .as_ref()
-                    .map(|(words, stride)| (words.as_ref(), *stride)),
-                launch,
-            )
-            .map_err(gpu_fault)?;
+        // Scalar counters avoid cloning the compilation history on cache hits.
+        let before_compiles = self.profile_draws.then(|| {
+            let stats = gpu.pipeline_stats();
+            stats.pipelines_created + stats.pipeline_failures
+        });
+        let draw_result = gpu.draw_resident_launch(
+            &info,
+            vertex_prepass
+                .as_ref()
+                .map(|(words, stride)| (words.as_ref(), *stride)),
+            launch,
+        );
+        if let Some(before) = before_compiles {
+            let stats = gpu.pipeline_stats();
+            if stats.pipelines_created + stats.pipeline_failures != before {
+                let mut stages = vec![
+                    crate::shader::StageShape {
+                        stage: 1,
+                        words: &shaders[0],
+                        shape: shader_shapes[0],
+                    },
+                    crate::shader::StageShape {
+                        stage: 16,
+                        words: &shaders[1],
+                        shape: shader_shapes[1],
+                    },
+                ];
+                if let (Some((words, _)), Some(shape)) = (&vertex_prepass, vertex_prepass_shape) {
+                    stages.push(crate::shader::StageShape {
+                        stage: 32,
+                        words,
+                        shape,
+                    });
+                }
+                for compilation in gpu.pipeline_compilations().iter().skip(before as usize) {
+                    for line in
+                        crate::shader::pipeline_shape_lines(profile_key, compilation, &stages)
+                    {
+                        eprintln!("{line}");
+                    }
+                }
+            }
+        }
+        let depth_output = draw_result.map_err(gpu_fault)?;
         if !defer {
             self.immediate_draws += 1;
         }

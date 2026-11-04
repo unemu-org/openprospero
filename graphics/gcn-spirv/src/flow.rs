@@ -235,6 +235,8 @@ impl<'p> Emitter<'p> {
     /// not: every path ends in `s_endpgm` or a return).
     pub fn program(&mut self, c: &mut Ctx) -> CResult<bool> {
         let st = structurize(self.p).map_err(CompileError::Cfg)?;
+        c.s.shape.source_loops += st.loops.len();
+        c.s.shape.duplicated_blocks += st.duplicated.len();
         self.region(c, &st.root)
     }
 
@@ -292,6 +294,7 @@ impl<'p> Emitter<'p> {
 
     /// The instructions of block `b` but its terminating branch.
     fn body(&mut self, c: &mut Ctx, b: BlockId) -> CResult<()> {
+        c.s.shape.block_instances += 1;
         let blk = self
             .p
             .blocks
@@ -863,6 +866,7 @@ impl<'p> Emitter<'p> {
     /// The subroutine's region tree inside a loop that runs once: its return is a
     /// `break`, structured from any depth of its selections.
     fn inline(&mut self, c: &mut Ctx, va: u64, sub: &Program, back: Word) -> CResult<Flow> {
+        c.s.shape.inlined_subroutines += 1;
         let mut e = Emitter::new(sub, Some(va), self.subs, self.hints);
         // A single block with a terminal return has no early exit to structure.
         // Do not wrap straight-line fetch code in a synthetic loop: after Metal

@@ -8438,7 +8438,7 @@ fn hybrid_native_formats_match_software_and_cpu_within_one_lsb() {
 fn hybrid_address_fixture(filtered: bool, address: u32, border: u32) -> opgpu_runtime::dump::Dump {
     use opgpu_drawstate::regs::reg;
     use opgpu_pm4::words::to_bytes;
-    // R8 expansion exercises border replacement of absent G/B/A components.
+    // R8 exercises border replacement of absent G/B/A components.
     let mut dump = hybrid_format_fixture(8, 1, 0, filtered);
     let page = page_mut(&mut dump, 0);
     let w = u32::from_le_bytes(page[3104..3108].try_into().unwrap());
@@ -8481,7 +8481,7 @@ fn hybrid_address_fixture(filtered: bool, address: u32, border: u32) -> opgpu_ru
 #[test]
 fn hybrid_native_address_offset_and_border_modules_validate() {
     for filtered in [false, true] {
-        for address in [0, 1, 2, 6] {
+        for address in 0..8 {
             for border in 0..3 {
                 let dump = hybrid_address_fixture(filtered, address, border);
                 let (runtime, pages, states) = rectangle_capture_states(&dump);
@@ -8496,7 +8496,7 @@ fn hybrid_native_address_offset_and_border_modules_validate() {
 }
 
 #[test]
-fn hybrid_border_and_unsupported_address_fixtures_use_their_actual_contracts() {
+fn hybrid_border_and_shader_address_fixtures_use_their_actual_contracts() {
     use opgpu_drawstate::state::Stage;
     for filtered in [false, true] {
         let dump = hybrid_address_fixture(filtered, 6, 0);
@@ -8513,7 +8513,8 @@ fn hybrid_border_and_unsupported_address_fixtures_use_their_actual_contracts() {
         );
 
         // gfx7.json's SQ_TEX_CLAMP: 6 is CLAMP_BORDER. Mirror-once/half-border
-        // modes 3/4/5/7 lack a proven native equivalent and must stay software.
+        // modes 3/4/5/7 now use the common GCN sampler with native texel fetches;
+        // they do not ask a hardware sampler to approximate their address rules.
         for address in [0, 1, 2, 3, 4, 5, 6, 7] {
             let dump = hybrid_address_fixture(filtered, address, 0);
             let (runtime, pages, states) = rectangle_capture_states(&dump);
@@ -8525,30 +8526,29 @@ fn hybrid_border_and_unsupported_address_fixtures_use_their_actual_contracts() {
                 opgpu_runtime::textures::discover(&runtime.mappings, &pages, 2, shader, &p, &[])
                     .unwrap();
             let mut cache = opgpu_runtime::native_textures::Cache::default();
-            let (routes, bindings) =
-                cache.plan(&images, &p, &runtime.mappings, &pages, 2, |_, _, _, _| true);
-            if matches!(address, 0 | 1 | 2 | 6) {
-                assert!(cache.stats.native_sites > 0);
-                assert!(!routes.is_empty() && !bindings.is_empty());
-            } else {
-                assert!(routes.is_empty() && bindings.is_empty());
-                assert_eq!(cache.stats.native_sites, 0);
-                assert!(cache
-                    .stats
-                    .fallbacks
-                    .get("native_address_mode")
-                    .is_some_and(|n| *n > 0));
-                assert_eq!(
-                    cache.stats.fallbacks.values().sum::<u64>(),
-                    cache.stats.software_sites
-                );
-            }
+            let (routes, bindings, reasons) = cache.plan_imported_with_reasons(
+                &images,
+                &p,
+                &runtime.mappings,
+                &pages,
+                2,
+                |_, _, _, _| true,
+                None,
+            );
+            assert!(cache.stats.native_sites > 0);
+            assert!(!routes.is_empty() && !bindings.is_empty());
+            // The filtered fixture also contains a LOD query. It keeps the
+            // shader-only LOD computation and is not a texture fetch fallback.
+            assert!(reasons
+                .values()
+                .all(|&why| why == opgpu_gcn_spirv::image::NativeReason::Query));
+            assert_eq!(cache.stats.software_sites, reasons.len() as u64);
         }
     }
 }
 
 #[test]
-#[ignore = "requires Vulkan; native/software/CPU offsets, repeat, mirror, edge and all standard borders on expanded R8"]
+#[ignore = "requires Vulkan; hybrid/software/CPU offsets, all address modes and standard borders on R8"]
 fn hybrid_native_address_offsets_and_borders_match_software_and_cpu() {
     for filtered in [false, true] {
         for address in 0..=7 {
@@ -8557,20 +8557,24 @@ fn hybrid_native_address_offsets_and_borders_match_software_and_cpu() {
                 let (runtime, pages, states) = rectangle_capture_states(&dump);
                 let cpu = draw_probe::colours(&runtime.mappings, &pages, states.last().unwrap());
                 let (native, engine) = hybrid_run_pixels(dump.clone(), Default::default());
-                if matches!(address, 0 | 1 | 2 | 6) {
-                    assert!(engine.native_texture_stats().native_sites > 0);
-                } else {
-                    let stats = engine.native_texture_stats();
-                    assert_eq!(stats.native_sites, 0);
-                    assert!(stats
-                        .fallbacks
-                        .get("native_address_mode")
-                        .is_some_and(|n| *n > 0));
-                }
+                // native_sites counts selections of native images, including
+                // hybrid fetches with the common GCN sampler for modes 3/4/5/7.
+                let stats = engine.native_texture_stats();
+                assert!(
+                    stats.native_sites > 0,
+                    "filtered={filtered} address={address} border={border}: {stats:?}"
+                );
+                assert!(
+                    !stats.fallbacks.contains_key("native_address_mode"),
+                    "filtered={filtered} address={address} border={border}: {stats:?}"
+                );
                 let mut software = opgpu_runtime::draw::DrawEngine::default();
                 software.texture_mode = opgpu_runtime::native_textures::TextureMode::Software;
                 let (software, _) = hybrid_run_pixels(dump, software);
-                assert_eq!(native, software, "native/software pixels must be identical");
+                assert_eq!(
+                    native, software,
+                    "hybrid/software pixels must be identical: filtered={filtered} address={address} border={border}"
+                );
                 for p in cpu.points {
                     let [x, y] = p.xy;
                     for (ch, c) in [2, 1, 0, 3].into_iter().enumerate() {

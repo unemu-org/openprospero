@@ -65,7 +65,8 @@ impl TextureBinding {
             {
                 return Err("native import alignment".into());
             }
-            t.plan.key(2)?;
+            t.plan
+                .key(if t.plan.conversion.is_some() { 2 } else { 0 })?;
         }
         let size = (d.width as usize)
             .checked_mul(d.height as usize)
@@ -82,7 +83,8 @@ impl TextureBinding {
             return Err("native texture pixel extent mismatch".into());
         }
         if let Some(t) = &d.tiled {
-            t.plan.key(2)?;
+            t.plan
+                .key(if t.plan.conversion.is_some() { 2 } else { 0 })?;
             if t.imported.map_or(t.bytes.len(), |r| r.len()) != t.plan.tiled_bytes()
                 || t.plan.width != d.width
                 || t.plan.height != d.height
@@ -91,7 +93,7 @@ impl TextureBinding {
             {
                 return Err("native tiled source extent".into());
             }
-            if t.plan.conversion.is_none()
+            if (t.plan.conversion.is_none() && !t.lookup.is_empty())
                 || t.plan
                     .conversion
                     .is_some_and(|c| c.lookup && t.lookup.len() != 1usize << c.bits)
@@ -521,7 +523,11 @@ impl Vk {
                         }
                         let dispatch = self.surface_dispatch(
                             &tiled.plan,
-                            2,
+                            if tiled.plan.conversion.is_some() {
+                                2
+                            } else {
+                                0
+                            },
                             tiled
                                 .imported
                                 .map_or(unique.staging.address, |r| r.address()),
@@ -548,7 +554,11 @@ impl Vk {
                         let g = unique.gpu.as_mut().unwrap();
                         g.dispatch = self.surface_dispatch(
                             &tiled.plan,
-                            2,
+                            if tiled.plan.conversion.is_some() {
+                                2
+                            } else {
+                                0
+                            },
                             import.address(),
                             g.linear.address,
                             g.lookup.address,
@@ -750,6 +760,60 @@ impl Vk {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn compact_raw_tiled_images_validate_without_component_expansion() {
+        use opgpu_tiling::{Layout, RowSize, Surface, Tables};
+        let tables = Tables::liverpool(RowSize::Kib2);
+        for bits in [8, 16, 32] {
+            for components in [1, 2, 4] {
+                let layout = Layout::new(
+                    &tables,
+                    Surface {
+                        tile_index: 8,
+                        element_bytes: bits / 8 * components,
+                        pitch: 64,
+                        height: 64,
+                    },
+                )
+                .unwrap();
+                let plan = TransferPlan::new(layout, 64, 64, 1).unwrap();
+                assert!(plan.conversion.is_none());
+                assert_eq!(
+                    plan.output_bytes(),
+                    64 * 64 * bits as usize / 8 * components as usize
+                );
+                let pixels: Arc<[u8]> = vec![0; plan.tiled_bytes()].into();
+                let mut b = TextureBinding {
+                    data: Arc::new(TextureData {
+                        id: 1,
+                        allocation: 1,
+                        bounded: true,
+                        width: 64,
+                        height: 64,
+                        format: texture_format(bits, components, 4).unwrap(),
+                        pixels: pixels.clone(),
+                        tiled: Some(TiledData {
+                            plan,
+                            bytes: pixels,
+                            imported: None,
+                            lookup: Arc::from([]),
+                        }),
+                    }),
+                    sampler: TextureSampler {
+                        max_anisotropy: 0,
+                        linear: false,
+                        mag_linear: false,
+                        address: [2, 2],
+                        border: 1,
+                        integer: true,
+                    },
+                };
+                b.validate().unwrap();
+                Arc::make_mut(&mut b.data).tiled.as_mut().unwrap().lookup = Arc::from([0]);
+                assert!(b.validate().unwrap_err().contains("lookup"));
+            }
+        }
+    }
     #[test]
     fn sparse_uploads_coalesce_changed_rows_and_preserve_staging_offsets() {
         let mut data = TextureData {

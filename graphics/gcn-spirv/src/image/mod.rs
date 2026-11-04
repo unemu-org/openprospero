@@ -11,9 +11,13 @@
 
 mod address;
 mod native;
+mod reason;
 mod resource;
 mod sampling;
-pub use native::{native_format, NativeFormat, SampleType};
+pub use native::{
+    hardware_sampling_reason, native_format, native_format_reason, NativeFormat, SampleType,
+};
+pub use reason::{NativeReason, ReasonCounts};
 pub use resource::{AdmissionError, Bindings, Resource, Sampler};
 
 use crate::{
@@ -267,7 +271,22 @@ pub(crate) fn emit(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
         if op.load {
             found = or(&mut c.s, found, rm)?;
             let go = and(&mut c.s, live, rm)?;
-            let got = sampling::evaluate(c, o, op, r, None, addr, xy, quad, unorm, go)?;
+            let image = c
+                .abi
+                .native_image(&mut c.s, o, ri, 0)
+                .map_err(abi(Some(o)))?;
+            let got = if let Some(image) = image {
+                c.s.shape.hybrid_reasons.record(NativeReason::Load);
+                let image = native::FetchImage {
+                    handle: image,
+                    raw: c.abi.native_image_raw(o, ri, 0),
+                };
+                sampling::evaluate_native(c, o, op, r, None, addr, xy, quad, unorm, go, image)?
+            } else {
+                let reason = c.abi.native_image_reason(o, ri, 0);
+                c.s.shape.software_reasons.record(reason);
+                sampling::evaluate(c, o, op, r, None, addr, xy, quad, unorm, go)?
+            };
             for k in 0..4 {
                 result[k] = c.s.select(u32, rm, got[k], result[k])?;
             }
@@ -287,8 +306,20 @@ pub(crate) fn emit(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
                     .map_err(abi(Some(o)))?;
                 let got = if let Some(image) = image {
                     let bounded = c.abi.native_image_bounded(o, ri, si);
-                    native::evaluate(c, o, op, r, s, image, bounded, addr, xy, q, unorm, go)?
+                    let raw = c.abi.native_image_raw(o, ri, si);
+                    let hardware = c.abi.native_image_hardware(o, ri, si);
+                    if hardware && c.abi.native_image_compact(o, ri, si) {
+                        c.s.shape.compact_native_sites += 1;
+                    }
+                    let reason = c.abi.native_image_reason(o, ri, si);
+                    let reason = (reason != NativeReason::HostUnavailable).then_some(reason);
+                    native::evaluate(
+                        c, o, op, r, s, image, bounded, raw, hardware, reason, addr, xy, q, unorm,
+                        go,
+                    )?
                 } else {
+                    let reason = c.abi.native_image_reason(o, ri, si);
+                    c.s.shape.software_reasons.record(reason);
                     if opgpu_gcn::interp::texture::Sampler::anisotropy(s.words())
                         .map_err(|why| unsupported(o, i, why))?
                         != 0

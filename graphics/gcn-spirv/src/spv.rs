@@ -64,6 +64,8 @@ pub struct Types {
 
 /// The module under construction.
 pub struct Spv {
+    /// Static lowering counters, discarded with an unsuccessful attempt.
+    pub shape: crate::shape::LoweringShape,
     /// The builder. Host ABIs use it directly for their own declarations.
     pub b: Builder,
     /// The common types.
@@ -107,6 +109,7 @@ impl Spv {
         let mut caps = BTreeSet::new();
         caps.insert(Capability::Shader as u32);
         Spv {
+            shape: Default::default(),
             b,
             t: Types { uvec2, ..t },
             glsl,

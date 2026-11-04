@@ -315,6 +315,29 @@ pub trait HostAbi {
     fn native_image_bounded(&self, _site: usize, _resource: usize, _sampler: usize) -> bool {
         false
     }
+    /// The image stores unsigned guest component bits, converted by the same
+    /// GCN helper as software texel reads (including normalized/float formats).
+    fn native_image_raw(&self, _site: usize, _resource: usize, _sampler: usize) -> bool {
+        false
+    }
+    /// Hardware-sampling admission, independent of the backing image's width.
+    fn native_image_hardware(&self, _site: usize, _resource: usize, _sampler: usize) -> bool {
+        false
+    }
+    /// Over-budget compact hardware sampling (a subset of native_image_hardware).
+    fn native_image_compact(&self, _site: usize, _resource: usize, _sampler: usize) -> bool {
+        false
+    }
+    /// The runtime decision that left this candidate on software. Admission
+    /// errors before translation are draw refusals, not software sampling sites.
+    fn native_image_reason(
+        &self,
+        _site: usize,
+        _resource: usize,
+        _sampler: usize,
+    ) -> crate::image::NativeReason {
+        crate::image::NativeReason::HostUnavailable
+    }
     /// A CPU-admitted native combined image sampler for this exact catalogue
     /// pair. None keeps the software path. Implementations key this selection
     /// and retain upload/descriptor owners through confirmed draw completion.

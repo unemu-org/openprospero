@@ -2,18 +2,126 @@
 // SPDX-License-Identifier: BSD-2-Clause
 //! CPU snapshot/detile cache. Physical spans and backing generations, rather
 //! than a virtual address alone, determine whether a native image stays valid.
-use crate::shader::NativeBindings;
+use crate::shader::{NativeBindings, NativeReasons};
 use crate::{Backing, Mappings};
 use opgpu_gcn::cfg::Program;
-use opgpu_gcn_spirv::image::{native_format, Bindings, Resource};
+use opgpu_gcn_spirv::image::{
+    hardware_sampling_reason, native_format_reason, Bindings, NativeReason, Resource, SampleType,
+};
 use opgpu_vulkan::{TextureBinding, TextureData, TextureSampler};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc,
+        Arc, Mutex, OnceLock,
     },
 };
+
+// Bound each source snapshot and actual resident image, not a hypothetical
+// RGBA32 expansion. 64 MiB admits a 4096x4096 RGBA8 atlas without multiplying
+// its footprint by four. Keep the guard for real expansions/oversized images:
+// several immutable versions and upload buffers can be alive during a submit.
+const MAX_NATIVE_TEXTURE_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+enum BudgetCheck {
+    SurfaceBytes,
+    ExpandedBytes,
+    PlanOutputBytes,
+}
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+struct BudgetShape {
+    check: BudgetCheck,
+    surface_bytes: u64,
+    snapshot_bytes: u64,
+    width: u32,
+    height: u32,
+    levels: u32,
+    data_format: u32,
+    num_format: u32,
+    expanded_bytes: usize,
+    plan_output_bytes: usize,
+}
+impl BudgetShape {
+    fn new(r: &Resource, format: i32, check: BudgetCheck) -> Self {
+        let t = r.descriptor();
+        let height = if t.rsrc_type() == 8 { 1 } else { t.height() };
+        let (bits, _) = r.component_layout();
+        let expanded_bytes = t.width() as usize
+            * height as usize
+            * 4
+            * if matches!(t.num_format(), 4 | 5) {
+                bits as usize / 8
+            } else {
+                4
+            };
+        Self {
+            check,
+            surface_bytes: r.surface().bytes,
+            snapshot_bytes: r.surface().levels[0].size,
+            width: t.width(),
+            height,
+            levels: t.last_level() + 1,
+            data_format: t.data_format(),
+            num_format: t.num_format(),
+            expanded_bytes,
+            plan_output_bytes: image_bytes(r, format),
+        }
+    }
+    fn line(&self) -> String {
+        format!("opgpu phase=native_texture_budget check={:?} surface_bytes={} snapshot_bytes={} width={} height={} levels={} data_format={} num_format={} expanded_bytes={} plan_output_bytes={} limit_bytes={}",
+            self.check, self.surface_bytes, self.snapshot_bytes, self.width, self.height, self.levels,
+            self.data_format, self.num_format, self.expanded_bytes, self.plan_output_bytes,
+            MAX_NATIVE_TEXTURE_BYTES)
+    }
+    fn record(self) {
+        // Repeated fallback draws must not flood the log. Only aggregate shape
+        // numbers form this key; no guest address, descriptor words or pixels.
+        static SEEN: OnceLock<Mutex<HashSet<BudgetShape>>> = OnceLock::new();
+        let mut seen = SEEN.get_or_init(Default::default).lock().unwrap();
+        if !seen.contains(&self) {
+            if seen.len() >= 256 {
+                seen.clear();
+            }
+            seen.insert(self);
+            eprintln!("{}", self.line());
+        }
+    }
+}
+
+fn raw_storage(r: &Resource, format: i32) -> bool {
+    let (bits, components) = r.component_layout();
+    opgpu_vulkan::texture_format(bits, components, 4) == Some(format)
+}
+
+fn compact_storage(r: &Resource, format: i32) -> bool {
+    let (bits, components) = r.component_layout();
+    raw_storage(r, format)
+        || opgpu_vulkan::texture_format(bits, components, r.descriptor().num_format())
+            == Some(format)
+}
+
+fn image_bytes(r: &Resource, format: i32) -> usize {
+    let t = r.descriptor();
+    let (bits, components) = r.component_layout();
+    let texel = if compact_storage(r, format) {
+        components as usize * bits as usize / 8
+    } else {
+        4 * if matches!(t.num_format(), 4 | 5) {
+            bits as usize / 8
+        } else {
+            4
+        }
+    };
+    t.width() as usize
+        * if t.rsrc_type() == 8 {
+            1
+        } else {
+            t.height() as usize
+        }
+        * texel
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TextureMode {
@@ -38,6 +146,9 @@ pub struct NativeTextureStats {
     /// across plan() calls, including synchronous replay after a deferred fault.
     /// Translation and pipeline compilation have separate cache counters.
     pub native_sites: u64,
+    /// Hardware samples using compact storage because exact expansion exceeds the budget.
+    /// Subset of native_sites, counted on cache hits too.
+    pub compact_native_sites: u64,
     pub bounded_sites: u64,
     /// Cumulative software selections across the same planning calls.
     pub software_sites: u64,
@@ -46,7 +157,7 @@ pub struct NativeTextureStats {
 #[derive(Default)]
 pub struct Cache {
     pub gpu_tiling: bool,
-    entries: HashMap<(u32, Vec<u32>), Entry>,
+    entries: HashMap<(u32, Vec<u32>, i32), Entry>,
     pub stats: NativeTextureStats,
     clock: u64,
 }
@@ -85,26 +196,51 @@ impl Cache {
         supported: impl Fn(i32, bool, u32, u32) -> bool,
         gpu: Option<&opgpu_vulkan::Vk>,
     ) -> (NativeBindings, Vec<TextureBinding>) {
+        let (routes, bindings, _) =
+            self.plan_imported_with_reasons(images, p, maps, backing, ctx, supported, gpu);
+        (routes, bindings)
+    }
+    pub fn plan_imported_with_reasons(
+        &mut self,
+        images: &BTreeMap<usize, Bindings>,
+        p: &Program,
+        maps: &Mappings,
+        backing: &impl Backing,
+        ctx: u32,
+        supported: impl Fn(i32, bool, u32, u32) -> bool,
+        gpu: Option<&opgpu_vulkan::Vk>,
+    ) -> (NativeBindings, Vec<TextureBinding>, NativeReasons) {
         let mut routes = NativeBindings::new();
+        let mut reasons = NativeReasons::new();
         let mut bindings: Vec<TextureBinding> = Vec::new();
         // One descriptor snapshot per draw, shared by repeated sample sites.
         // This table never survives plan(): an untracked guest store between
         // draws must be freshly observed, even without MAP/DIRTY notifications.
-        let mut snapshots = HashMap::<Vec<u32>, Result<Arc<TextureData>, &'static str>>::new();
+        let mut snapshots =
+            HashMap::<(Vec<u32>, i32), Result<Arc<TextureData>, NativeReason>>::new();
         for (&site, b) in images {
             let Some((_, i)) = p.insts.iter().find(|(o, _)| *o == site) else {
+                for ri in 0..b.resources.len() {
+                    for si in 0..b.samplers.len().max(1) {
+                        reasons.insert((site, ri, si), NativeReason::DescriptorUnresolved);
+                    }
+                }
                 continue;
             };
             for (ri, r) in b.resources.iter().enumerate() {
-                if b.samplers.is_empty() {
-                    let why = native_format(i, r, None).unwrap_err();
-                    self.stats.software_sites += 1;
-                    *self.stats.fallbacks.entry(why).or_default() += 1;
-                }
-                for (si, s) in b.samplers.iter().enumerate() {
+                let samplers: Vec<_> = if b.samplers.is_empty() {
+                    vec![(0, None)]
+                } else {
+                    b.samplers
+                        .iter()
+                        .enumerate()
+                        .map(|(si, s)| (si, Some(s)))
+                        .collect()
+                };
+                for (si, s) in samplers {
                     let result = (|| {
-                        let format = native_format(i, r, Some(s))?;
-                        let native_format = opgpu_vulkan::texture_format(
+                        let format = native_format_reason(i, r, s)?;
+                        let expanded_format = opgpu_vulkan::texture_format(
                             if matches!(format.number, 4 | 5) {
                                 format.bits
                             } else {
@@ -113,40 +249,110 @@ impl Cache {
                             4,
                             if matches!(format.number, 4 | 5) { 4 } else { 7 },
                         )
-                        .ok_or("native_vulkan_format")?;
-                        let modes = opgpu_gcn::interp::texture::Sampler::decode_native(s.words())
-                            .expect("admitted sampler");
-                        let max_anisotropy =
-                            opgpu_gcn::interp::texture::Sampler::anisotropy(s.words())
-                                .expect("admitted sampler");
+                        .ok_or(NativeReason::VulkanFormat)?;
+                        let modes = opgpu_gcn::interp::texture::Sampler::decode_native(
+                            s.map_or([0; 4], |s| s.words()),
+                        )
+                        .expect("admitted sampler");
+                        let max_anisotropy = opgpu_gcn::interp::texture::Sampler::anisotropy(
+                            s.map_or([0; 4], |s| s.words()),
+                        )
+                        .expect("admitted sampler");
+                        let t = r.descriptor();
+                        let height = if t.rsrc_type() == 8 { 1 } else { t.height() };
+                        let semantic_reason = hardware_sampling_reason(i, r, s);
+                        let linear = modes.xy.contains(&1);
+                        let guest_format = opgpu_vulkan::texture_format(
+                            format.bits,
+                            format.components,
+                            format.number,
+                        );
+                        let expanded_fits =
+                            image_bytes(r, expanded_format) <= MAX_NATIVE_TEXTURE_BYTES;
+                        let exact_expanded = expanded_fits
+                            && supported(
+                                expanded_format,
+                                max_anisotropy != 0 && linear,
+                                t.width(),
+                                height,
+                            );
+                        // Preserve pre-compact exact conversion and GCN filtering whenever
+                        // the expanded image fits. ASSUMED: only over-budget images may
+                        // use compact native UNORM hardware filtering at storage
+                        // precision (up to 1 LSB/channel against the GCN model), rather
+                        // than software sampling at roughly 100x the GPU cost.
+                        let compact_native = !expanded_fits
+                            && format.number == 0
+                            && semantic_reason.is_none()
+                            && guest_format
+                                .is_some_and(|f| supported(f, linear, t.width(), height));
+                        let hardware = compact_native || max_anisotropy != 0;
+                        let compact_hybrid = if exact_expanded || hardware {
+                            None
+                        } else {
+                            // Hybrid reads preserve exact GCN conversion and filtering,
+                            // including when expansion is unsupported by this device.
+                            (format.number == 7)
+                                .then_some(guest_format)
+                                .flatten()
+                                .filter(|&f| supported(f, false, t.width(), height))
+                                .or_else(|| {
+                                    opgpu_vulkan::texture_format(format.bits, format.components, 4)
+                                        .filter(|&f| {
+                                            (format.bits < 32 || matches!(format.number, 4 | 5))
+                                                && supported(f, false, t.width(), height)
+                                        })
+                                })
+                        };
+                        let native_format = if compact_native {
+                            guest_format.unwrap()
+                        } else {
+                            compact_hybrid.unwrap_or(expanded_format)
+                        };
+                        if !exact_expanded && !hardware && semantic_reason.is_none() {
+                            reasons.insert(
+                                (site, ri, si),
+                                if expanded_fits {
+                                    NativeReason::DeviceCapability
+                                } else {
+                                    NativeReason::TextureBudget
+                                },
+                            );
+                        }
                         let sampler = TextureSampler {
                             max_anisotropy,
-                            // Point fetches and component gathers bypass hardware
-                            // interpolation; GFX7 weights run in SPIR-V.
-                            linear: max_anisotropy != 0 && modes.xy[1] == 1,
-                            mag_linear: max_anisotropy != 0 && modes.xy[0] == 1,
+                            linear: hardware && modes.xy[1] == 1,
+                            mag_linear: hardware && modes.xy[0] == 1,
                             address: [
-                                modes.clamp[0],
+                                if matches!(modes.clamp[0], 0 | 1 | 2 | 6) {
+                                    modes.clamp[0]
+                                } else {
+                                    2
+                                },
                                 if r.descriptor().rsrc_type() == 8 {
                                     2
                                 } else {
-                                    modes.clamp[1]
+                                    if matches!(modes.clamp[1], 0 | 1 | 2 | 6) {
+                                        modes.clamp[1]
+                                    } else {
+                                        2
+                                    }
                                 },
                             ],
                             border: modes.border,
-                            integer: matches!(format.number, 4 | 5),
+                            integer: raw_storage(r, native_format)
+                                || matches!(format.number, 4 | 5),
                         };
-                        let t = r.descriptor();
-                        let height = if t.rsrc_type() == 8 { 1 } else { t.height() };
                         if !supported(
                             native_format,
                             sampler.linear || sampler.mag_linear,
                             t.width(),
                             height,
                         ) {
-                            return Err("native_device_format");
+                            return Err(NativeReason::DeviceCapability);
                         }
-                        let data = if let Some(result) = snapshots.get(r.words()) {
+                        let snapshot_key = (r.words().to_vec(), native_format);
+                        let data = if let Some(result) = snapshots.get(&snapshot_key) {
                             if result.is_ok() {
                                 self.stats.snapshot_hits += 1;
                                 self.stats.hits += 1;
@@ -155,7 +361,7 @@ impl Cache {
                         } else {
                             let result =
                                 self.get_imported(maps, backing, ctx, r, native_format, gpu);
-                            snapshots.insert(r.words().to_vec(), result.clone());
+                            snapshots.insert(snapshot_key, result.clone());
                             result?
                         };
                         let slot = if let Some(slot) = bindings
@@ -165,15 +371,25 @@ impl Cache {
                             slot
                         } else {
                             if bindings.len() >= 16 {
-                                return Err("native_descriptor_limit");
+                                return Err(NativeReason::DescriptorLimit);
                             }
                             bindings.push(TextureBinding { data, sampler });
                             bindings.len() - 1
                         };
                         Ok((
                             slot as u32,
-                            if bindings[slot].data.bounded && !sampler.integer {
-                                opgpu_gcn_spirv::image::SampleType::FloatBounded
+                            if compact_native {
+                                SampleType::CompactNativeFloat
+                            } else if hardware {
+                                match format.number {
+                                    4 => SampleType::NativeUint,
+                                    5 => SampleType::NativeSint,
+                                    _ => SampleType::NativeFloat,
+                                }
+                            } else if raw_storage(r, native_format) {
+                                SampleType::Raw
+                            } else if bindings[slot].data.bounded && !sampler.integer {
+                                SampleType::FloatBounded
                             } else {
                                 format.sample_type()
                             },
@@ -183,18 +399,23 @@ impl Cache {
                         Ok(v) => {
                             routes.insert((site, ri, si), v);
                             self.stats.native_sites += 1;
-                            self.stats.bounded_sites +=
-                                u64::from(v.1 == opgpu_gcn_spirv::image::SampleType::FloatBounded);
+                            self.stats.compact_native_sites +=
+                                u64::from(v.1 == SampleType::CompactNativeFloat);
+                            self.stats.bounded_sites += u64::from(matches!(
+                                v.1,
+                                SampleType::FloatBounded | SampleType::Raw
+                            ));
                         }
                         Err(why) => {
                             self.stats.software_sites += 1;
-                            *self.stats.fallbacks.entry(why).or_default() += 1;
+                            reasons.insert((site, ri, si), why);
+                            *self.stats.fallbacks.entry(why.label()).or_default() += 1;
                         }
                     }
                 }
             }
         }
-        (routes, bindings)
+        (routes, bindings, reasons)
     }
     #[cfg(test)]
     fn get(
@@ -206,6 +427,7 @@ impl Cache {
         format: i32,
     ) -> Result<Arc<TextureData>, &'static str> {
         self.get_imported(maps, backing, ctx, r, format, None)
+            .map_err(NativeReason::label)
     }
     fn get_imported(
         &mut self,
@@ -215,20 +437,29 @@ impl Cache {
         r: &Resource,
         format: i32,
         gpu: Option<&opgpu_vulkan::Vk>,
-    ) -> Result<Arc<TextureData>, &'static str> {
+    ) -> Result<Arc<TextureData>, NativeReason> {
         self.clock += 1;
         let used = self.clock;
         let refresh_started = std::time::Instant::now();
         let surface = r.surface();
-        let size = usize::try_from(surface.bytes).map_err(|_| "native_texture_extent")?;
-        if size > 64 * 1024 * 1024 {
-            return Err("native_texture_budget");
+        // Admission guarantees mip zero for every native/hybrid fetch. Snapshot
+        // only its padded surface: unused mips must not exhaust its budget or
+        // enlarge an imported transfer beyond the base-level plan's footprint.
+        let size =
+            usize::try_from(surface.levels[0].size).map_err(|_| NativeReason::TextureExtent)?;
+        if size > MAX_NATIVE_TEXTURE_BYTES {
+            BudgetShape::new(r, format, BudgetCheck::SurfaceBytes).record();
+            return Err(NativeReason::TextureBudget);
+        }
+        if !self.gpu_tiling && image_bytes(r, format) > MAX_NATIVE_TEXTURE_BYTES {
+            BudgetShape::new(r, format, BudgetCheck::ExpandedBytes).record();
+            return Err(NativeReason::TextureBudget);
         }
         // Partial/protected allocations remain software: do not fault or read
         // guest padding merely because the active sample could use native hardware.
         let segments = maps
             .read_segments(ctx, surface.base, size)
-            .map_err(|_| "native_partial_mapping")?;
+            .map_err(|_| NativeReason::PartialMapping)?;
         if self.gpu_tiling {
             if let Some(gpu) = gpu {
                 if r.descriptor().num_format() == 7 {
@@ -239,17 +470,25 @@ impl Cache {
             }
         }
         if self.gpu_tiling && r.descriptor().num_format() != 7 && size.is_multiple_of(4) {
-            if let Some(import) = gpu.and_then(|gpu| {
-                crate::draw::import_range(maps, backing, gpu, ctx, surface.base, size, false)
-                    .ok()
-                    .flatten()
-            }) {
-                if !import.is_word_aligned() {
-                    gpu.unwrap()
-                        .record_host_import_fallback("native_device_address_alignment", size);
-                    return Err("native_import_alignment");
-                }
-                let key = (ctx, r.words().to_vec());
+            if let Some(import) = gpu
+                .and_then(|gpu| {
+                    crate::draw::import_range(maps, backing, gpu, ctx, surface.base, size, false)
+                        .ok()
+                        .flatten()
+                })
+                .filter(|import| {
+                    if import.is_word_aligned() {
+                        true
+                    } else {
+                        // Upload a checked CPU snapshot instead of making an image
+                        // sample software merely because host import is unaligned.
+                        gpu.unwrap()
+                            .record_host_import_fallback("native_device_address_alignment", size);
+                        false
+                    }
+                })
+            {
+                let key = (ctx, r.words().to_vec(), format);
                 let old = self.entries.remove(&key);
                 let mut data =
                     gpu_texture_data(r, format, &[], old.as_ref().map(|e| e.data.as_ref()))?;
@@ -291,8 +530,8 @@ impl Cache {
             .into_iter()
             .map(|(id, off, n)| backing.generation(id, off, n).map(|v| (id, off, n, v)))
             .collect::<Result<Vec<_>, _>>()
-            .map_err(|_| "native_backing_generation")?;
-        let key = (ctx, r.words().to_vec());
+            .map_err(|_| NativeReason::BackingGeneration)?;
+        let key = (ctx, r.words().to_vec(), format);
         // Remove while refreshing: an error or failed native-format check
         // cannot leave new raw bytes paired with an old immutable host image.
         let entry = self.entries.remove(&key);
@@ -322,7 +561,7 @@ impl Cache {
         for (block, bytes) in raw.chunks_mut(4096).enumerate() {
             let changed = maps
                 .read_changed(backing, ctx, surface.base + (block * 4096) as u64, bytes)
-                .map_err(|_| "native_partial_mapping")?;
+                .map_err(|_| NativeReason::PartialMapping)?;
             dirty[block] |= changed;
             self.stats.checked_bytes += bytes.len() as u64;
             self.stats.changed_blocks += u64::from(dirty[block]);
@@ -388,7 +627,7 @@ impl Cache {
         let (copied, mut rows) = surface.levels[0]
             .layout
             .detile_changed(&raw, t.width(), height, 1, &mut linear, &dirty)
-            .map_err(|_| "native_detile")?;
+            .map_err(|_| NativeReason::TilingLayout)?;
         if old_data.is_none() {
             rows.fill(true);
         }
@@ -411,19 +650,23 @@ impl Cache {
         }
         let (bits, components) = r.component_layout();
         let integer = matches!(t.num_format(), 4 | 5);
+        let compact = compact_storage(r, format);
         let width = bits as usize / 8;
-        let out_component = if integer { width } else { 4 };
-        let row_bytes = t.width() as usize * out_component * 4;
+        let out_component = if integer || compact { width } else { 4 };
+        let out_components = if compact { components as usize } else { 4 };
+        let row_bytes = t.width() as usize * out_component * out_components;
         let expanded_len = row_bytes * height as usize;
-        if expanded_len > 64 * 1024 * 1024 {
-            return Err("native_texture_budget");
-        }
+        debug_assert_eq!(expanded_len, image_bytes(r, format));
         let mut pixels = old_data
             .as_ref()
             .map(|d| d.pixels.clone())
             .unwrap_or_else(|| vec![0; expanded_len].into());
         let dest = Arc::make_mut(&mut pixels);
-        let lookup = normalized_lookup(bits, t.num_format());
+        let lookup = if compact {
+            None
+        } else {
+            converted_lookup(bits, t.num_format())
+        };
         let one = if integer { 1 } else { 1f32.to_bits() };
         for (y, changed) in rows.into_iter().enumerate() {
             if !changed {
@@ -431,7 +674,12 @@ impl Cache {
             }
             let source =
                 &linear[y * t.width() as usize * element..(y + 1) * t.width() as usize * element];
-            if bits == 8 && components == 4 && lookup.is_some() {
+            if compact && t.num_format() != 7 {
+                dest[y * row_bytes..(y + 1) * row_bytes].copy_from_slice(source);
+                self.stats.converted_bytes += row_bytes as u64;
+                continue;
+            }
+            if !compact && bits == 8 && components == 4 && lookup.is_some() {
                 let table = lookup.unwrap();
                 for (raw, dest) in source
                     .iter()
@@ -442,13 +690,15 @@ impl Cache {
                 self.stats.converted_bytes += row_bytes as u64;
                 continue;
             }
-            for (source, dest) in source
-                .chunks_exact(element)
-                .zip(dest[y * row_bytes..(y + 1) * row_bytes].chunks_exact_mut(out_component * 4))
-            {
+            for (source, dest) in source.chunks_exact(element).zip(
+                dest[y * row_bytes..(y + 1) * row_bytes]
+                    .chunks_exact_mut(out_component * out_components),
+            ) {
                 dest.fill(0);
-                dest[3 * out_component..4 * out_component]
-                    .copy_from_slice(&one.to_le_bytes()[..out_component]);
+                if !compact {
+                    dest[3 * out_component..4 * out_component]
+                        .copy_from_slice(&one.to_le_bytes()[..out_component]);
+                }
                 for k in 0..components as usize {
                     let mut raw = [0; 4];
                     raw[..width].copy_from_slice(&source[k * width..(k + 1) * width]);
@@ -460,16 +710,16 @@ impl Cache {
                             (raw & 0x7f800000, raw & 0x7fffff, 0x7f800000)
                         };
                         if exp == mask || (exp == 0 && mant != 0) {
-                            return Err("native_float_special");
+                            return Err(NativeReason::FloatSpecial);
                         }
                     }
-                    let value = if integer {
+                    let value = if integer || compact {
                         raw
                     } else if let Some(table) = lookup {
                         table[raw as usize]
                     } else {
                         opgpu_gcn::interp::texture::component(raw, bits, t.num_format() as u8)
-                            .map_err(|_| "native_conversion")?
+                            .map_err(|_| NativeReason::Conversion)?
                     };
                     dest[k * out_component..(k + 1) * out_component]
                         .copy_from_slice(&value.to_le_bytes()[..out_component]);
@@ -537,13 +787,13 @@ fn gpu_texture_data(
     format: i32,
     raw: &[u8],
     old: Option<&TextureData>,
-) -> Result<Arc<TextureData>, &'static str> {
+) -> Result<Arc<TextureData>, NativeReason> {
     let t = r.descriptor();
     let height = if t.rsrc_type() == 8 { 1 } else { t.height() };
     let (bits, components) = r.component_layout();
     let integer = matches!(t.num_format(), 4 | 5);
     if opgpu_gcn::interp::texture::component(0, bits, t.num_format() as u8).is_err() {
-        return Err("native_conversion");
+        return Err(NativeReason::Conversion);
     }
     let mut bounded = true;
     // Native floating formats retain exactly the old special-value fallback.
@@ -563,7 +813,7 @@ fn gpu_texture_data(
                         (value & 0x7f800000, value & 0x7fffff, 0x7f800000)
                     };
                     if exp == mask || (exp == 0 && mant != 0) {
-                        return Err("native_float_special");
+                        return Err(NativeReason::FloatSpecial);
                     }
                     if bits == 32 {
                         let abs = value & 0x7fffffff;
@@ -574,8 +824,9 @@ fn gpu_texture_data(
             }
         }
     }
-    let lookup: Arc<[u32]> = if !integer && bits < 32 {
-        if let Some(table) = normalized_lookup(bits, t.num_format()) {
+    let compact = compact_storage(r, format);
+    let lookup: Arc<[u32]> = if !compact && !integer && bits < 32 {
+        if let Some(table) = converted_lookup(bits, t.num_format()) {
             Arc::from(table)
         } else {
             use std::sync::OnceLock;
@@ -593,17 +844,20 @@ fn gpu_texture_data(
     };
     let mut plan =
         opgpu_vulkan::TransferPlan::new(r.surface().levels[0].layout, t.width(), height, 1)
-            .map_err(|_| "native_texture_extent")?;
-    plan.conversion = Some(opgpu_vulkan::TransferConversion {
+            .map_err(|_| NativeReason::TransferLayout)?;
+    plan.conversion = (!compact).then_some(opgpu_vulkan::TransferConversion {
         bits,
         components,
         integer,
         lookup: !lookup.is_empty(),
     });
-    if plan.output_bytes() > 64 * 1024 * 1024 {
-        return Err("native_texture_budget");
+    if plan.output_bytes() > MAX_NATIVE_TEXTURE_BYTES {
+        BudgetShape::new(r, format, BudgetCheck::PlanOutputBytes).record();
+        return Err(NativeReason::TextureBudget);
     }
     let id = NEXT_TEXTURE.fetch_add(1, Ordering::Relaxed);
+    // Empty bytes are supplied only for an imported, non-float source.
+    debug_assert!(raw.is_empty() || raw.len() == plan.tiled_bytes());
     let pixels: Arc<[u8]> = Arc::from(raw);
     let tiled = Some(opgpu_vulkan::TiledData {
         plan,
@@ -623,13 +877,14 @@ fn gpu_texture_data(
     }))
 }
 
-fn normalized_lookup(bits: u32, number: u32) -> Option<&'static [u32]> {
+fn converted_lookup(bits: u32, number: u32) -> Option<&'static [u32]> {
     use std::sync::OnceLock;
-    static TABLES: [OnceLock<Vec<u32>>; 4] = [const { OnceLock::new() }; 4];
-    if !matches!(number, 0 | 1) || !matches!(bits, 8 | 16) {
+    static TABLES: [OnceLock<Vec<u32>>; 10] = [const { OnceLock::new() }; 10];
+    if !matches!(number, 0 | 1 | 2 | 3 | 6) || !matches!(bits, 8 | 16) {
         return None;
     }
-    let index = (usize::from(bits == 16) * 2) + number as usize;
+    let number_slot = if number == 6 { 4 } else { number as usize };
+    let index = usize::from(bits == 16) * 5 + number_slot;
     Some(TABLES[index].get_or_init(|| {
         (0..1u32 << bits)
             .map(|raw| opgpu_gcn::interp::texture::component(raw, bits, number as u8).unwrap())
@@ -641,6 +896,68 @@ fn normalized_lookup(bits: u32, number: u32) -> Option<&'static [u32]> {
 mod tests {
     use super::*;
     use crate::{Map, PageImages, GPU_READ, GPU_WRITE};
+    #[test]
+    fn budget_checks_log_only_decisive_shape_and_keep_real_expansion_bounded() {
+        let (maps, pages, r) = setup();
+        let mut words = r.words().to_vec();
+        words[2] = 4095 | 4095 << 14;
+        words[4] = 4095 << 13;
+        let atlas = Resource::new(&words).unwrap();
+        let expanded = opgpu_vulkan::texture_format(32, 4, 7).unwrap();
+        let compact = opgpu_vulkan::texture_format(8, 4, 4).unwrap();
+        let mut cache = Cache::default();
+        assert_eq!(
+            cache
+                .get_imported(&maps, &pages, 1, &atlas, expanded, None)
+                .unwrap_err(),
+            NativeReason::TextureBudget
+        );
+        assert_eq!(
+            gpu_texture_data(&atlas, expanded, &[], None).unwrap_err(),
+            NativeReason::TextureBudget
+        );
+        for check in [BudgetCheck::ExpandedBytes, BudgetCheck::PlanOutputBytes] {
+            let shape = BudgetShape::new(&atlas, expanded, check);
+            assert_eq!(shape.surface_bytes, 67108864);
+            assert_eq!(shape.expanded_bytes, 268435456);
+            assert_eq!(shape.plan_output_bytes, 268435456);
+            assert_eq!(shape.line(), format!("opgpu phase=native_texture_budget check={check:?} surface_bytes=67108864 snapshot_bytes=67108864 width=4096 height=4096 levels=1 data_format=10 num_format=0 expanded_bytes=268435456 plan_output_bytes=268435456 limit_bytes=67108864"));
+        }
+        assert_eq!(
+            BudgetShape::new(&atlas, compact, BudgetCheck::ExpandedBytes).plan_output_bytes,
+            MAX_NATIVE_TEXTURE_BYTES
+        );
+        words[2] = 4095 | 8191 << 14;
+        let oversized = Resource::new(&words).unwrap();
+        assert_eq!(
+            cache
+                .get_imported(&maps, &pages, 1, &oversized, compact, None)
+                .unwrap_err(),
+            NativeReason::TextureBudget
+        );
+        let shape = BudgetShape::new(&oversized, compact, BudgetCheck::SurfaceBytes);
+        assert_eq!(shape.surface_bytes, 134217728);
+        assert_eq!(shape.plan_output_bytes, 134217728);
+        assert!(cache.entries.is_empty());
+    }
+
+    #[test]
+    fn compact_and_expanded_views_have_separate_immutable_cache_entries() {
+        let (maps, pages, r) = setup();
+        let compact = opgpu_vulkan::texture_format(8, 4, 4).unwrap();
+        let expanded = opgpu_vulkan::texture_format(32, 4, 7).unwrap();
+        let mut cache = Cache::default();
+        let a = cache.get(&maps, &pages, 1, &r, compact).unwrap();
+        let b = cache.get(&maps, &pages, 1, &r, expanded).unwrap();
+        assert_ne!(a.id, b.id);
+        assert_ne!(a.allocation, b.allocation);
+        assert_eq!(a.pixels.len(), 64 * 64 * 4);
+        assert_eq!(b.pixels.len(), 64 * 64 * 16);
+        assert_eq!(&a.pixels[..4], &[17; 4]);
+        assert_eq!(&b.pixels[..4], &(17f32 / 255.).to_le_bytes());
+        assert_eq!(cache.get(&maps, &pages, 1, &r, compact).unwrap().id, a.id);
+        assert_eq!(cache.get(&maps, &pages, 1, &r, expanded).unwrap().id, b.id);
+    }
     #[test]
     fn repeated_sites_share_one_snapshot_but_untracked_next_draw_is_refreshed() {
         use std::cell::Cell;

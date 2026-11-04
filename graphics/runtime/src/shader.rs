@@ -21,8 +21,11 @@ pub(crate) const RECT_CORNERS: [[i8; 3]; 6] = [
     [0, 0, 1],
     [0, 1, 0],
 ];
+#[path = "shader_shape.rs"]
+mod shape_log;
 #[path = "shader_vertex.rs"]
 mod vertex_cache;
+pub(crate) use shape_log::{pipeline_shape_lines, StageShape};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) enum VertexMode {
@@ -73,8 +76,11 @@ pub(crate) fn key_fingerprint(value: &impl std::hash::Hash) -> u64 {
 
 pub type NativeBindings =
     std::collections::BTreeMap<(usize, usize, usize), (u32, opgpu_gcn_spirv::image::SampleType)>;
+pub type NativeReasons =
+    std::collections::BTreeMap<(usize, usize, usize), opgpu_gcn_spirv::image::NativeReason>;
 
 pub struct GraphicsAbi {
+    pub(crate) shape: opgpu_gcn_spirv::shape::ShaderShape,
     pub shader: Shader,
     pub launch: Launch,
     pub col_format: u32,
@@ -101,6 +107,7 @@ pub struct GraphicsAbi {
     interface: Vec<Word>,
     images: std::collections::BTreeMap<usize, opgpu_gcn_spirv::image::Bindings>,
     native_images: NativeBindings,
+    native_reasons: NativeReasons,
     native_variables: std::collections::BTreeMap<u32, (Word, Word)>,
     subroutines: Vec<u64>,
     exported: Word,
@@ -109,12 +116,15 @@ pub struct GraphicsAbi {
     subgroup_lane: Word,
     helper: Word,
 }
-/// Structural compiler inputs only. Exact admitted resource/target values are
+/// Structural compiler inputs and typed diagnostic decisions. Key the reasons
+/// too, so a cache hit cannot report a previous planning failure for this code.
+/// Exact admitted resource/target values are
 /// loaded from a private per-draw record; admission and GPU equality guards
 /// remain mandatory even when a structural translation hits the cache.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct AbiKey {
     native_images: NativeBindings,
+    native_reasons: NativeReasons,
     stage: Stage,
     launch: Launch,
     col_format: u32,
@@ -134,6 +144,7 @@ impl GraphicsAbi {
     pub(crate) fn compilation_key(&self) -> AbiKey {
         AbiKey {
             native_images: self.native_images.clone(),
+            native_reasons: self.native_reasons.clone(),
             stage: self.shader.stage,
             launch: self.launch.clone(),
             col_format: if self.shader.stage == Stage::Ps {
@@ -336,6 +347,7 @@ impl GraphicsAbi {
 
     pub fn new(shader: Shader, launch: Launch, col_format: u32, no_params: bool) -> Self {
         Self {
+            shape: Default::default(),
             shader,
             launch,
             col_format,
@@ -362,6 +374,7 @@ impl GraphicsAbi {
             interface: vec![],
             images: Default::default(),
             native_images: Default::default(),
+            native_reasons: Default::default(),
             native_variables: Default::default(),
             subroutines: Vec::new(),
             exported: 0,
@@ -411,6 +424,10 @@ impl GraphicsAbi {
     }
     pub fn with_native_images(mut self, bindings: NativeBindings) -> Self {
         self.native_images = bindings;
+        self
+    }
+    pub fn with_native_reasons(mut self, reasons: NativeReasons) -> Self {
+        self.native_reasons = reasons;
         self
     }
     fn varying(&mut self, s: &mut Spv, ty: Word, location: u32, flat: bool, linear: bool) -> Word {
@@ -580,10 +597,55 @@ impl GraphicsAbi {
     }
 }
 impl HostAbi for GraphicsAbi {
+    fn native_image_reason(
+        &self,
+        site: usize,
+        resource: usize,
+        sampler: usize,
+    ) -> opgpu_gcn_spirv::image::NativeReason {
+        self.native_reasons
+            .get(&(site, resource, sampler))
+            .copied()
+            .unwrap_or(opgpu_gcn_spirv::image::NativeReason::HostUnavailable)
+    }
     fn native_image_bounded(&self, site: usize, resource: usize, sampler: usize) -> bool {
+        // The planner's raw views convert <=16-bit components, or unfiltered
+        // 32-bit integers. Their float filtering intermediates are bounded.
         self.native_images
             .get(&(site, resource, sampler))
-            .is_some_and(|(_, kind)| *kind == opgpu_gcn_spirv::image::SampleType::FloatBounded)
+            .is_some_and(|(_, kind)| {
+                matches!(
+                    kind,
+                    opgpu_gcn_spirv::image::SampleType::FloatBounded
+                        | opgpu_gcn_spirv::image::SampleType::Raw
+                )
+            })
+    }
+    fn native_image_raw(&self, site: usize, resource: usize, sampler: usize) -> bool {
+        self.native_images
+            .get(&(site, resource, sampler))
+            .is_some_and(|(_, kind)| *kind == opgpu_gcn_spirv::image::SampleType::Raw)
+    }
+    fn native_image_hardware(&self, site: usize, resource: usize, sampler: usize) -> bool {
+        use opgpu_gcn_spirv::image::SampleType;
+        self.native_images
+            .get(&(site, resource, sampler))
+            .is_some_and(|(_, kind)| {
+                matches!(
+                    kind,
+                    SampleType::NativeFloat
+                        | SampleType::CompactNativeFloat
+                        | SampleType::NativeUint
+                        | SampleType::NativeSint
+                )
+            })
+    }
+    fn native_image_compact(&self, site: usize, resource: usize, sampler: usize) -> bool {
+        self.native_images
+            .get(&(site, resource, sampler))
+            .is_some_and(|(_, kind)| {
+                *kind == opgpu_gcn_spirv::image::SampleType::CompactNativeFloat
+            })
     }
     fn native_image(
         &mut self,
@@ -644,9 +706,12 @@ impl HostAbi for GraphicsAbi {
             }
             use opgpu_gcn_spirv::image::SampleType;
             let scalar = match kind {
-                SampleType::Float | SampleType::FloatBounded => s.t.f32,
-                SampleType::Uint => s.t.u32,
-                SampleType::Sint => s.t.i32,
+                SampleType::Float
+                | SampleType::FloatBounded
+                | SampleType::NativeFloat
+                | SampleType::CompactNativeFloat => s.t.f32,
+                SampleType::Uint | SampleType::Raw | SampleType::NativeUint => s.t.u32,
+                SampleType::Sint | SampleType::NativeSint => s.t.i32,
             };
             let image =
                 s.b.type_image(scalar, Dim::Dim2D, 0, 0, 0, 1, ImageFormat::Unknown, None);

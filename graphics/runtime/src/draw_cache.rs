@@ -6,7 +6,7 @@
 //! are refreshed even when the structural program hits the cache.
 use crate::shader::{AbiKey, GraphicsAbi};
 use opgpu_gcn::{cfg::Program, decode::Instruction};
-use opgpu_gcn_spirv::{compile_full, CompileError, Options};
+use opgpu_gcn_spirv::{compile_full_shape, shape::ShaderShape, CompileError, Options};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     sync::Arc,
@@ -84,7 +84,7 @@ struct Key {
 }
 #[derive(Default)]
 pub(super) struct Translations {
-    words: HashMap<Key, Arc<[u32]>>,
+    words: HashMap<Key, (Arc<[u32]>, ShaderShape)>,
     pub stats: TranslationStats,
     pub histogram: KeyHistogram,
 }
@@ -128,24 +128,37 @@ impl Translations {
             )),
         );
         self.histogram.observe(fields);
-        if let Some(words) = self.words.get(&key) {
+        if let Some((words, shape)) = self.words.get(&key) {
             self.stats.hits += 1;
+            abi.shape = *shape;
             return Ok(words.clone());
         }
         let started = Instant::now();
         let result = if abi.cached_vertex() {
             abi.cached_vertex_module()
+                .map(|words| opgpu_gcn_spirv::shape::Compilation {
+                    shape: ShaderShape {
+                        guest_sgprs: abi.launch.rsrc1.sgprs.min(104),
+                        guest_vgprs: abi.launch.rsrc1.vgprs.min(256),
+                        spirv: opgpu_gcn_spirv::shape::SpirvShape::from_words(&words)
+                            .expect("builder produced a valid module"),
+                        ..Default::default()
+                    },
+                    words,
+                })
                 .map_err(|error| CompileError::Abi {
                     offset: None,
                     error,
                 })
         } else {
-            compile_full(p, subs, abi, &options)
+            compile_full_shape(p, subs, abi, &options)
         };
         self.stats.compile_us += started.elapsed().as_micros() as u64;
-        let words: Arc<[u32]> = result?.into();
+        let compiled = result?;
+        abi.shape = compiled.shape;
+        let words: Arc<[u32]> = compiled.words.into();
         self.stats.compiled += 1;
-        self.words.insert(key, words.clone());
+        self.words.insert(key, (words.clone(), compiled.shape));
         Ok(words)
     }
 }
@@ -182,8 +195,13 @@ mod tests {
         let p = Program::build(&code, Kind::Shader).unwrap();
         let mut cache = Translations::default();
         let subs = BTreeMap::new();
-        let first = cache.compile(&p, &subs, &mut abi()).unwrap();
-        let same = cache.compile(&p, &subs, &mut abi()).unwrap();
+        let mut first_abi = abi();
+        let first = cache.compile(&p, &subs, &mut first_abi).unwrap();
+        let mut cached_abi = abi();
+        let same = cache.compile(&p, &subs, &mut cached_abi).unwrap();
+        assert_eq!(first_abi.shape, cached_abi.shape);
+        assert_eq!(cached_abi.shape.spirv.bytes, same.len() * 4);
+        assert!(cached_abi.shape.spirv.instructions > 0);
         assert!(Arc::ptr_eq(&first, &same));
         assert_eq!(cache.stats.compiled, 1);
         assert_eq!(cache.stats.hits, 1);

@@ -36,6 +36,7 @@ mod mask;
 pub mod mem;
 mod regs;
 mod salu;
+pub mod shape;
 pub mod spv;
 mod valu;
 
@@ -49,7 +50,6 @@ use std::collections::BTreeMap;
 use opgpu_gcn::cfg::{Kind, Program};
 use opgpu_gcn::decode::{Format, Instruction};
 use opgpu_gcn::interp::NO_EFFECT;
-use rspirv::binary::Assemble;
 use rspirv::spirv::FunctionControl;
 
 use regs::{abi, unimplemented, unsupported, CResult, Ctx, Launch, View};
@@ -101,6 +101,17 @@ pub fn compile_full(
     host: &mut dyn HostAbi,
     opts: &Options,
 ) -> Result<Vec<u32>, CompileError> {
+    compile_full_shape(p, subs, host, opts).map(|compiled| compiled.words)
+}
+
+/// Translate as [`compile_full`], retaining aggregate diagnostics from only the
+/// successful attempt. Collecting shape does not change emitted instructions.
+pub fn compile_full_shape(
+    p: &Program,
+    subs: &BTreeMap<u64, Program>,
+    host: &mut dyn HostAbi,
+    opts: &Options,
+) -> Result<shape::Compilation, CompileError> {
     if p.kind != Kind::Shader {
         return Err(CompileError::Shape(
             "a subroutine is translated at its call site",
@@ -157,7 +168,7 @@ fn attempt(
     launch: Launch,
     (vskip, stores): (bool, bool),
     hints: &mut flow::Hints,
-) -> Result<Option<Vec<u32>>, CompileError> {
+) -> Result<Option<shape::Compilation>, CompileError> {
     let mut s = Spv::new();
     host.begin(&mut s).map_err(abi(None))?;
     let void = s.t.void;
@@ -226,7 +237,12 @@ fn attempt(
     c.s.b.end_function()?;
 
     c.abi.entry(&mut c.s, main).map_err(abi(None))?;
-    Ok(Some(c.s.b.module().assemble()))
+    Ok(Some(shape::finish(
+        c.s.b.module(),
+        c.s.shape,
+        launch.sgprs,
+        launch.vgprs,
+    )))
 }
 
 /// Translate one instruction that is not a block's branch.
@@ -311,6 +327,9 @@ fn exec_rule(c: &Ctx, o: usize, i: &Instruction, ok: bool) -> CResult<()> {
 }
 
 fn instruction(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
+    if i.name().contains("movrel") {
+        c.s.shape.relative_register_sites += 1;
+    }
     match i.format {
         Format::Sop2 | Format::Sopk | Format::Sop1 | Format::Sopc | Format::Sopp => {
             salu::emit(c, o, i)
@@ -318,8 +337,14 @@ fn instruction(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
         Format::Exp => io::exp(c, o, i),
         Format::Vintrp => io::vintrp(c, o, i),
         Format::Vop1 | Format::Vop2 | Format::Vop3 | Format::Vopc => valu::emit(c, o, i),
-        Format::Smrd => mem::smrd(c, o, i),
-        Format::Mubuf | Format::Mtbuf => mem::buffer(c, o, i),
+        Format::Smrd => {
+            c.s.shape.scalar_memory_sites += 1;
+            mem::smrd(c, o, i)
+        }
+        Format::Mubuf | Format::Mtbuf => {
+            c.s.shape.buffer_sites += 1;
+            mem::buffer(c, o, i)
+        }
         Format::Mimg => image::emit(c, o, i),
         Format::Ds => Err(unimplemented(o, i, "LDS (port 8f)")),
         Format::Flat => Err(unimplemented(o, i, "FLAT (no GFX7 aperture model)")),

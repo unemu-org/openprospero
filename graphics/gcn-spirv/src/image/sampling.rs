@@ -177,6 +177,47 @@ pub(super) fn evaluate(
     unorm: bool,
     go: Word,
 ) -> CResult<[Word; 4]> {
+    evaluate_backend(c, o, op, r, sampler, addr, xy, q, unorm, go, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn evaluate_native(
+    c: &mut Ctx,
+    o: usize,
+    op: Operation,
+    r: &Resource,
+    sampler: Option<&Sampler>,
+    addr: &[Word],
+    xy: [Word; 2],
+    q: Option<Quad>,
+    unorm: bool,
+    go: Word,
+    image: native::FetchImage,
+) -> CResult<[Word; 4]> {
+    // Native admission guarantees that every selected texel is in mip zero;
+    // other guest levels may exist, but are never fetched by this operation.
+    evaluate_backend(c, o, op, r, sampler, addr, xy, q, unorm, go, Some(image))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_backend(
+    c: &mut Ctx,
+    o: usize,
+    op: Operation,
+    r: &Resource,
+    sampler: Option<&Sampler>,
+    addr: &[Word],
+    xy: [Word; 2],
+    q: Option<Quad>,
+    unorm: bool,
+    go: Word,
+    image: Option<native::FetchImage>,
+) -> CResult<[Word; 4]> {
+    if image.is_some() {
+        c.s.shape.hybrid_samples += 1;
+    } else {
+        c.s.shape.software_samples += 1;
+    }
     let t = c.s.t.u32;
     let zero = c.s.u32c(0);
     let s = sampler
@@ -282,6 +323,9 @@ pub(super) fn evaluate(
     let w1 = c.s.cmp(Op::INotEqual, mw, z)?;
     let mut values = [[zero; 4]; 2];
     for l in 0..=if single_level { 0 } else { r.desc.last_level() } {
+        if image.is_none() {
+            c.s.shape.software_levels += 1;
+        }
         let level = c.s.u32c(l);
         let a = c.s.cmp(Op::IEqual, l0, level)?;
         let a = and(&mut c.s, a, w0)?;
@@ -289,7 +333,7 @@ pub(super) fn evaluate(
         let b = and(&mut c.s, b, w1)?;
         let selected = or(&mut c.s, a, b)?;
         let lg = and(&mut c.s, go, selected)?;
-        let got = level_sample(c, o, op, r, s, l, addr, xy, unorm, linear, lg)?;
+        let got = level_sample(c, o, op, r, s, l, addr, xy, unorm, linear, lg, image)?;
         for k in 0..4 {
             values[0][k] = c.s.select(t, a, got[k], values[0][k])?;
             values[1][k] = c.s.select(t, b, got[k], values[1][k])?;
@@ -367,6 +411,7 @@ fn level_sample(
     unorm: bool,
     linear: Word,
     go: Word,
+    image: Option<native::FetchImage>,
 ) -> CResult<[Word; 4]> {
     let t = c.s.t.u32;
     let may_linear = !op.load && s.is_some_and(|s| s.xy.contains(&1));
@@ -426,6 +471,9 @@ fn level_sample(
     let mut taps = [[c.s.u32c(0); 4]; 4];
     let tap_count = if may_linear { 1 << dimensions } else { 1 };
     for (tap, got) in taps.iter_mut().enumerate().take(tap_count) {
+        if image.is_none() {
+            c.s.shape.software_taps += 1;
+        }
         let mut active = go;
         let mut inside = c.s.boolc(true);
         let mut coord = [0; 2];
@@ -459,6 +507,7 @@ fn level_sample(
             s.map_or(0, |s| s.border),
             active,
             op.load,
+            image,
         )?;
         if op.compare {
             let reference = finite(
@@ -516,26 +565,32 @@ fn texel(
     border: u32,
     go: Word,
     load: bool,
+    image: Option<native::FetchImage>,
 ) -> CResult<[Word; 4]> {
     let t = c.s.t.u32;
     let z = c.s.u32c(0);
     let integer = matches!(r.desc.num_format(), 4 | 5);
     let one = c.s.u32c(if integer { 1 } else { 1f32.to_bits() });
-    let at = r.level_parameter(level);
-    let plan = address::Plan::new(r.surface.levels[level as usize].layout);
-    let offset = address::Plan::emit_parameters(c, o, r, &plan, at + 4, xy[0], xy[1])?;
-    let wide = c.s.u64();
-    let base = r.parameter64(c, o, at + 2)?;
-    let va = c.s.add(wide, base, offset)?;
     let read = and(&mut c.s, go, inside)?;
-    let mut raw = [z, z, z, one];
-    for k in 0..r.components {
-        let off = c.s.u64c(u64::from(k * r.bits / 8));
-        let addr = c.s.add(wide, va, off)?;
-        let bits = c.s.u32c(r.bits);
-        let value = mem::read_bits(c, o, addr, bits, read)?;
-        raw[k as usize] = mem::image_to_reg(&mut c.s, value, r.bits, r.desc.num_format())?;
-    }
+    let mut raw = if let Some(image) = image {
+        native::fetch(c, r, image, xy, read)?
+    } else {
+        let at = r.level_parameter(level);
+        let plan = address::Plan::new(r.surface.levels[level as usize].layout);
+        let offset = address::Plan::emit_parameters(c, o, r, &plan, at + 4, xy[0], xy[1])?;
+        let wide = c.s.u64();
+        let base = r.parameter64(c, o, at + 2)?;
+        let va = c.s.add(wide, base, offset)?;
+        let mut raw = [z, z, z, one];
+        for k in 0..r.components {
+            let off = c.s.u64c(u64::from(k * r.bits / 8));
+            let addr = c.s.add(wide, va, off)?;
+            let bits = c.s.u32c(r.bits);
+            let value = mem::read_bits(c, o, addr, bits, read)?;
+            raw[k as usize] = mem::image_to_reg(&mut c.s, value, r.bits, r.desc.num_format())?;
+        }
+        raw
+    };
     for (k, v) in raw.iter_mut().enumerate() {
         let b = if border == 2 || (border == 1 && k == 3) {
             one
