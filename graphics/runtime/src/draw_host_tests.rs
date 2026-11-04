@@ -169,6 +169,75 @@ fn normal_verbosity_keeps_named_refusal_counters_without_formatted_catalogues() 
 }
 
 #[test]
+fn compact_refusal_signatures_include_decisive_draw_target_and_depth_fields() {
+    let (runtime, _, draws) = crate::capture_states::rectangle_capture_states(&fixture::fixture());
+    let regs = &runtime.state(fixture::CTX).unwrap().regs;
+    let mut d = draws.last().unwrap().clone();
+    d.draw.kind = DrawKind::Index2 {
+        index_addr: 0x1000,
+        max_size: 20,
+    };
+    d.draw.initiator = 7;
+    d.draw.count = 17;
+    d.draw.instances = 2;
+    d.draw.predicate = true;
+    d.primitive_type = 6;
+    let signature = refusal_summary::draw_signature(3, "skipped_draw_class", regs, &d).unwrap();
+    assert_eq!(signature, "draw refusal ctx=3 reason=skipped_draw_class kind=index2 initiator=0x7 count=17 instances=2 primitive_type=6 predicate=true");
+    d.draw.kind = DrawKind::Index2 {
+        index_addr: 0x2000,
+        max_size: 40,
+    };
+    assert_eq!(
+        Some(signature.clone()),
+        refusal_summary::draw_signature(3, "skipped_draw_class", regs, &d)
+    );
+    d.draw.predicate = false;
+    assert_ne!(
+        Some(signature),
+        refusal_summary::draw_signature(3, "skipped_draw_class", regs, &d)
+    );
+
+    let mut target = d.targets[0];
+    target.info = (10 << 2) | (1 << 8) | (2 << 11) | (1 << 18);
+    target.view = 0;
+    target.blend = 0x65010504;
+    d.targets = vec![target, state::ColorTarget { slot: 3, ..target }];
+    d.blend.color_control = 0xcc0010;
+    assert_eq!(refusal_summary::draw_signature(3, "skipped_target_format_or_blend", regs, &d).unwrap(),
+        "draw refusal ctx=3 reason=skipped_target_format_or_blend targets=2 [slot=0 format=10 number_type=1 comp_swap=2 slices=(0, 1) info=0x00041128 blend=0x65010504] [slot=3 format=10 number_type=1 comp_swap=2 slices=(0, 1) info=0x00041128 blend=0x65010504] color_control=0x00cc0010");
+
+    d.depth.depth_control = 0x12;
+    d.depth.render_control = 3;
+    d.depth.target = Some(state::DepthTarget {
+        z_info: 3,
+        stencil_info: 1,
+        depth_info: 0,
+        z_read_base: 5,
+        z_write_base: 6,
+        stencil_read_base: 7,
+        stencil_write_base: 7,
+        size: 0,
+        slice: 0,
+        view: 0,
+        htile_base: 0,
+    });
+    for reason in ["skipped_depth_stencil", "skipped_depth_target_format"] {
+        assert_eq!(refusal_summary::draw_signature(3, reason, regs, &d).unwrap(),
+            format!("draw refusal ctx=3 reason={reason} depth_control=0x00000012 render_control=0x00000003 target=present z_format=3 stencil_format=1 slices=(0, 1) z_read_write_equal=false stencil_read_write_equal=true"));
+    }
+    d.depth.target = None;
+    let signature = refusal_summary::draw_signature(
+        3,
+        "skipped_depth_stencil",
+        &opgpu_pm4::ShadowRegs::default(),
+        &d,
+    )
+    .unwrap();
+    assert!(signature.ends_with("target=none z_format=None stencil_format=None slices=None z_read_write_equal=None stencil_read_write_equal=None"));
+}
+
+#[test]
 fn vertex_export_prepass_validates_and_preserves_the_raster_interface() {
     use crate::shader::{GraphicsAbi, VertexMode};
     use opgpu_gcn_spirv::{

@@ -92,7 +92,7 @@ pub fn inspect_resources(
     (resources, result)
 }
 
-fn discover_inner(
+pub(crate) fn discover_inner(
     maps: &Mappings,
     backing: &impl Backing,
     ctx: u32,

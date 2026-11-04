@@ -16,6 +16,8 @@ mod cache;
 #[cfg(test)]
 #[path = "draw_host_tests.rs"]
 mod host_tests;
+#[path = "draw_refusals.rs"]
+mod refusal_summary;
 pub use cache::{KeyHistogramStats, TranslationStats};
 use opgpu_tiling::{RowSize, Tables};
 use std::collections::{BTreeMap, BTreeSet};
@@ -84,6 +86,7 @@ pub struct DrawEngine {
     pub textured_executed: u64,
     pub native_attempts: u64,
     pub refusals: BTreeMap<&'static str, u64>,
+    refusal_summary: refusal_summary::Summaries,
     pub shader_refusals: BTreeMap<&'static str, u64>,
     resident: Option<Resident>,
     uploaded: Option<(u32, u64)>,
@@ -286,6 +289,7 @@ impl DrawEngine {
         }
     }
     pub fn end_submit(&mut self) {
+        self.refusal_summary.end_batch();
         self.batching = false;
         if let Some(gpu) = &self.gpu {
             gpu.set_deferred(false);
@@ -968,6 +972,10 @@ impl DrawEngine {
             Err(DrawError::Skip(reason)) => {
                 let count = self.refusals.entry(reason).or_default();
                 *count += 1;
+                self.refusal_summary.record_refusal(ctx, reason);
+                if let Some(signature) = refusal_summary::draw_signature(ctx, reason, regs, &d) {
+                    self.refusal_summary.report(signature);
+                }
                 if self.verbose && self.reported.len() < 256 {
                     let log_started = std::time::Instant::now();
                     let class = refusal_class(ctx, reason, regs, &d, maps);
@@ -1332,7 +1340,22 @@ impl DrawEngine {
                     .filter(|r| r.dirty)
                     .map(|r| r.aliases.as_slice())
                     .unwrap_or_default();
-                crate::textures::discover(maps, backing, ctx, shader, p, aliases).map_err(|e| {
+                let mut descriptor = None;
+                crate::textures::discover_inner(
+                    maps,
+                    backing,
+                    ctx,
+                    shader,
+                    p,
+                    aliases,
+                    &mut |raw| {
+                        let mut words = [0; 8];
+                        words[..raw.len()].copy_from_slice(raw);
+                        descriptor =
+                            Some((opgpu_drawstate::descriptor::ImageRsrc(words), raw.len()));
+                    },
+                )
+                .map_err(|e| {
                     match e {
                         crate::textures::Error::Memory(e) => DrawError::Fault(e),
                         crate::textures::Error::Resident => {
@@ -1340,16 +1363,19 @@ impl DrawEngine {
                         }
                         crate::textures::Error::Unresolved(why) => DrawError::Skip(why),
                         crate::textures::Error::Admission(e) => {
-                            self.report_class(
-                                format!(
-                                    "image ctx={ctx} stage={:?} va={:#x} {e}",
-                                    shader.stage, shader.addr
-                                ),
-                                format!(
-                                    "image admission ctx={ctx} stage={:?} va={:#x} reason={e}",
-                                    shader.stage, shader.addr
-                                ),
-                            );
+                            // The observer runs before resource/sampler admission,
+                            // so even an invalid format retains its actual T#.
+                            if let Some((descriptor, words)) = descriptor {
+                                self.refusal_summary
+                                    .report(refusal_summary::image_signature(
+                                        ctx,
+                                        shader.stage,
+                                        shader.addr,
+                                        &e.to_string(),
+                                        descriptor,
+                                        words,
+                                    ));
+                            }
                             DrawError::Skip(e.reason())
                         }
                     }
