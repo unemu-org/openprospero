@@ -7900,6 +7900,44 @@ fn hybrid_run_pixels(
 }
 
 #[test]
+#[ignore = "requires Vulkan; repeated submit resets, cached pipelines, vertex prepasses and private native lookup buffers"]
+fn lifetime_churn_keeps_cached_pipelines_and_private_texture_tables_alive() {
+    // Authored fixtures only. Keep the same device while rebuilding guest RAM
+    // and mappings, alternating shader/layout classes and 8/16-bit lookup tables.
+    let fixtures = [
+        fixture::fixture(),
+        textured_fixture(false, 13),
+        hybrid_format_fixture(8, 1, 0, false),
+        hybrid_format_fixture(16, 1, 0, false),
+    ];
+    let mut engine = opgpu_runtime::draw::DrawEngine::default();
+    engine.force_vertex_prepass = true;
+    let mut expected = Vec::new();
+    let mut warm_pipelines = 0;
+    for round in 0..16 {
+        for (class, dump) in fixtures.iter().enumerate() {
+            let (pixels, next) = hybrid_run_pixels(dump.clone(), engine);
+            engine = next;
+            if round == 0 {
+                expected.push(pixels);
+            } else {
+                assert_eq!(pixels, expected[class], "round={round} class={class}");
+                assert_eq!(engine.pipeline_stats().pipelines_created, warm_pipelines);
+            }
+        }
+        if round == 0 {
+            warm_pipelines = engine.pipeline_stats().pipelines_created;
+        }
+    }
+    assert!(engine.pipeline_stats().pipeline_hits > 0);
+    assert!(engine.phase_stats().vertex_prepasses > 0);
+    assert!(engine.phase_stats().fence_waits >= 64);
+    assert!(engine.surface_stats().expansions > 0);
+    // Drop the device with all submissions completed and cache owners intact.
+    drop(engine);
+}
+
+#[test]
 #[ignore = "requires Vulkan; empty scissor executes the draw and completes without retiling or rewriting unchanged CB"]
 fn resident_unchanged_attachment_publication_avoids_guest_stores() {
     let mut dump = fixture::fixture();

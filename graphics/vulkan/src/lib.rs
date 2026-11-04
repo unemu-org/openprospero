@@ -583,7 +583,13 @@ impl Vk {
             .map_err(|_| "heap cache poisoned")?
             .take();
         if let Some(raw) = cached {
-            if raw.size >= size + 16384 {
+            let batch = self.batch.lock().map_err(|_| "batch poisoned")?;
+            // Queued draws may share a heap only through ordered GPU writes.
+            // After leaving deferred mode a host write would overwrite their
+            // inputs before they execute, even though no fence is pending yet.
+            let reusable = batch.enabled || !batch.references_buffer(raw.buffer);
+            drop(batch);
+            if reusable && raw.size >= size + 16384 {
                 self.batch.lock().map_err(|_| "batch poisoned")?.heap =
                     Some((raw.buffer, raw.address, raw.size));
                 return Ok(Buffer {
@@ -596,9 +602,9 @@ impl Vk {
                     recycle: true,
                 });
             }
-            // SAFETY: a returned heap lease has no in-flight users.
+            // SAFETY: retain queued users until the batch fence completes.
             unsafe {
-                self.retire_heap(raw);
+                self.retire_buffer(raw);
             }
         }
         let mut heap = Buffer::new(
@@ -1637,6 +1643,9 @@ impl<'a> Buffer<'a> {
         Ok(())
     }
     /// Upload explicit dirty ranges, mapping once and never scanning an old heap.
+    /// Only reusable heaps stage ordered writes. Private buffers (lookup tables,
+    /// imports and synchronous transfer scratch) are initialized immediately:
+    /// their owner can be dropped on preparation failure before the next batch.
     pub fn write_ranges(&mut self, ranges: &[(usize, &[u8])]) -> Result<(), String> {
         for &(offset, bytes) in ranges {
             if offset
@@ -1646,10 +1655,10 @@ impl<'a> Buffer<'a> {
                 return Err("buffer range extent".into());
             }
         }
-        if ranges.is_empty() {
+        if ranges.iter().all(|(_, bytes)| bytes.is_empty()) {
             return Ok(());
         }
-        if self.vk.deferred() {
+        if self.recycle && self.vk.deferred() {
             let mut batch = self.vk.batch.lock().map_err(|_| "batch poisoned")?;
             for &(offset, bytes) in ranges.iter().filter(|(_, bytes)| !bytes.is_empty()) {
                 batch.commands.push(Command::Upload {
@@ -1659,6 +1668,16 @@ impl<'a> Buffer<'a> {
                 });
             }
             return Ok(());
+        }
+        if self.recycle
+            && self
+                .vk
+                .batch
+                .lock()
+                .map_err(|_| "batch poisoned")?
+                .references_buffer(self.buffer)
+        {
+            return Err("host write with queued heap users".into());
         }
         // SAFETY: all ranges checked; caller has completed any prior GPU use.
         unsafe {
@@ -1679,39 +1698,7 @@ impl<'a> Buffer<'a> {
         Ok(())
     }
     pub fn write(&mut self, offset: usize, bytes: &[u8]) -> Result<(), String> {
-        if offset
-            .checked_add(bytes.len())
-            .is_none_or(|end| end > self.size)
-        {
-            return Err("buffer write extent".into());
-        }
-        if bytes.is_empty() {
-            return Ok(());
-        }
-        if self.vk.deferred() {
-            self.vk
-                .batch
-                .lock()
-                .map_err(|_| "batch poisoned")?
-                .commands
-                .push(Command::Upload {
-                    buffer: self.buffer,
-                    offset: offset as u64,
-                    bytes: bytes.to_vec(),
-                });
-            return Ok(());
-        }
-        // SAFETY: mapped extent and source are checked, copy is synchronous, then unmapped.
-        unsafe {
-            let p = self
-                .vk
-                .device
-                .map_memory(self.memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())
-                .map_err(err("map write"))?;
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), p.cast::<u8>().add(offset), bytes.len());
-            self.vk.device.unmap_memory(self.memory);
-        }
-        Ok(())
+        self.write_ranges(&[(offset, bytes)])
     }
     /// Compare exact page bytes, then map once and upload only changed pages.
     /// No hash collision or unreported guest write can make a page look clean.
@@ -1741,26 +1728,29 @@ impl<'a> Buffer<'a> {
 }
 impl Drop for Buffer<'_> {
     fn drop(&mut self) {
+        // Ownership transfers to cached images/imports leave an empty wrapper.
+        if self.buffer == vk::Buffer::null() && self.memory == vk::DeviceMemory::null() {
+            return;
+        }
+        let raw = CachedBuffer {
+            buffer: self.buffer,
+            memory: self.memory,
+            size: self.size,
+            address: self.address,
+            generation: self.generation,
+        };
         if self.recycle {
             if let Ok(mut cache) = self.vk.heap_cache.lock() {
-                let raw = CachedBuffer {
-                    buffer: self.buffer,
-                    memory: self.memory,
-                    size: self.size,
-                    address: self.address,
-                    generation: self.generation,
-                };
                 if let Some(old) = cache.replace(raw) {
                     unsafe {
-                        self.vk.retire_heap(old);
+                        self.vk.retire_buffer(old);
                     }
                 }
                 return;
             }
         }
         unsafe {
-            self.vk.device.destroy_buffer(self.buffer, None);
-            self.vk.device.free_memory(self.memory, None);
+            self.vk.retire_buffer(raw);
         }
     }
 }
@@ -1991,8 +1981,12 @@ impl Drop for InstanceGuard {
 }
 
 #[cfg(test)]
+mod lifetime_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use ash::vk::Handle;
 
     #[test]
     fn completed_submission_releases_ownership() {
@@ -2019,7 +2013,7 @@ mod tests {
             // quarantined Objects. Its driver destructor exits with status 99.
             let _heap = Buffer {
                 vk: &gpu,
-                buffer: vk::Buffer::null(),
+                buffer: vk::Buffer::from_raw(1),
                 memory: vk::DeviceMemory::null(),
                 size: 16384,
                 address: 16384,
@@ -2117,7 +2111,7 @@ mod tests {
     /// No loader/device/GPU is needed: the real Objects/Buffer destructors use
     /// ash tables whose heap destruction callback is a test failure. No Vulkan
     /// command is submitted; only the uncertain-completion result is injected.
-    fn teardown_test_device() -> Vk {
+    pub(super) fn teardown_test_device() -> Vk {
         unsafe extern "system" fn no_instance_proc(
             _: vk::Instance,
             _: *const std::ffi::c_char,

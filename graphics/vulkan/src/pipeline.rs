@@ -974,6 +974,8 @@ mod tests {
         use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
         static MODULE_CALLS: AtomicU64 = AtomicU64::new(0);
         static PIPELINE_CALLS: AtomicU64 = AtomicU64::new(0);
+        static PIPELINE_DESTROYS: AtomicU64 = AtomicU64::new(0);
+        static MODULE_DESTROYS: AtomicU64 = AtomicU64::new(0);
         unsafe extern "system" fn shader(
             _: vk::Device,
             _: *const vk::ShaderModuleCreateInfo<'_>,
@@ -1007,7 +1009,29 @@ mod tests {
         }
         unsafe extern "system" fn destroy(
             _: vk::Device,
-            _: vk::Pipeline,
+            pipeline: vk::Pipeline,
+            _: *const vk::AllocationCallbacks<'_>,
+        ) {
+            if pipeline != vk::Pipeline::null() {
+                PIPELINE_DESTROYS.fetch_add(1, Relaxed);
+            }
+        }
+        unsafe extern "system" fn destroy_module(
+            _: vk::Device,
+            _: vk::ShaderModule,
+            _: *const vk::AllocationCallbacks<'_>,
+        ) {
+            MODULE_DESTROYS.fetch_add(1, Relaxed);
+        }
+        unsafe extern "system" fn destroy_layout(
+            _: vk::Device,
+            _: vk::PipelineLayout,
+            _: *const vk::AllocationCallbacks<'_>,
+        ) {
+        }
+        unsafe extern "system" fn destroy_cache(
+            _: vk::Device,
+            _: vk::PipelineCache,
             _: *const vk::AllocationCallbacks<'_>,
         ) {
         }
@@ -1022,6 +1046,12 @@ mod tests {
                         pipeline as *const () as *const _
                     } else if name == c"vkDestroyPipeline" {
                         destroy as *const () as *const _
+                    } else if name == c"vkDestroyShaderModule" {
+                        destroy_module as *const () as *const _
+                    } else if name == c"vkDestroyPipelineLayout" {
+                        destroy_layout as *const () as *const _
+                    } else if name == c"vkDestroyPipelineCache" {
+                        destroy_cache as *const () as *const _
                     } else {
                         std::ptr::null()
                     }
@@ -1077,6 +1107,13 @@ mod tests {
             assert_eq!(cache.stats.distinct_keys, 1);
             assert_eq!(cache.stats.pipelines_created, 2);
             assert_eq!(cache.stats.pipeline_hits, 2);
+            // Creation, hits, deterministic rejection and begin_submit never
+            // retire successful pipelines/modules. Only device teardown does.
+            assert_eq!(PIPELINE_DESTROYS.load(Relaxed), 0);
+            assert_eq!(MODULE_DESTROYS.load(Relaxed), 0);
+            cache.destroy(&device);
+            assert_eq!(PIPELINE_DESTROYS.load(Relaxed), 2);
+            assert_eq!(MODULE_DESTROYS.load(Relaxed), 2);
         }
     }
     #[test]

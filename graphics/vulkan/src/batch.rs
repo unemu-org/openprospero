@@ -63,6 +63,18 @@ pub(super) struct Batch {
     pub stats: PhaseStats,
     pub completed: Option<std::time::Instant>,
 }
+impl Batch {
+    pub(super) fn references_buffer(&self, buffer: vk::Buffer) -> bool {
+        self.commands.iter().any(|c| match c {
+            Command::Upload { buffer: used, .. } | Command::Clear { buffer: used, .. } => {
+                *used == buffer
+            }
+            // The status word and guest translation root share the draw heap.
+            Command::Draw { status, .. } => status.0 == buffer,
+            _ => false,
+        })
+    }
+}
 pub struct BatchResult {
     pub flags: Vec<u32>,
     pub first_bad: Option<usize>,
@@ -444,15 +456,11 @@ fn backup_ranges(commands: &[Command]) -> Vec<(vk::Buffer, u64, u64)> {
     merged
 }
 impl Vk {
-    pub(super) unsafe fn retire_heap(&self, heap: CachedBuffer) {
+    pub(super) unsafe fn retire_buffer(&self, heap: CachedBuffer) {
         let mut batch = self.batch.lock().expect("batch poisoned");
-        if batch.commands.iter().any(|c| match c {
-            Command::Upload { buffer, .. } | Command::Clear { buffer, .. } => {
-                *buffer == heap.buffer
-            }
-            Command::Draw { status, .. } => status.0 == heap.buffer,
-            _ => false,
-        }) {
+        if batch.references_buffer(heap.buffer) {
+            // finish_batch holds these allocations through its submission fence
+            // and any prefix replay. Cancellation releases unsubmitted users.
             batch.retired.push(heap);
         } else {
             unsafe {
