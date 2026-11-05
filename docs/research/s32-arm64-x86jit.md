@@ -593,6 +593,39 @@ Findings that change this note for amd64 (slice design, not yet in ADR-018):
   `crtend.c` declare them weak and treat 0 as absent, and the stock static `rescue` has the same.
   The translator build accepts exactly those and fails on any other undefined symbol.
 
+**Note 2026-11-05, later: XI v2 (slice 2, stage A) and the first arm64 measurements.** Prototype
+code on `spike/s32-arm64-x86jit` (`09619730`); design and review dispositions in the private store
+(`s32-m1t2-slice.md`). MEASURED in the Mac VM (TCG), `tools/check.sh orbis --only xlate`, 43 of 44:
+
+- XI v2 adds a per-thread context block. It holds the guest registers in the image a native
+  syscall leaves (finding F1: native Orbis syscalls return through the full iret path, so
+  RCX = R10 and R11 = RFLAGS | IF). One accessor serves the unknown-syscall RIP, the 601 lazy-bind
+  check and the 634 snapshot. Guest FS base for 165 lives in the block.
+- The translator's run-time memory lives in a band `[0x7e0000000000, 0x7f0000000000)`. A per-call
+  policy on the translator's native calls replaces the native sysent copy of 3.4, because a copy
+  would stop the `syscall:freebsd` probes. Orbis calls refuse the hole and the band. The native
+  policy refuses descriptor and process creation, compatibility mmap (197) and zero-length msync.
+- A translated process never runs a guest signal handler before M3t. A caught signal kills it
+  with a named probe (containment), and its core dump is refused.
+- About 30 stackless fixtures of our own: translated equals native in stdout, exit status, the
+  `systrace_orbis` trace, return registers and the trapsignal record (signo, si_code, trapno,
+  address). This covers 13 trap kinds, 10 fault kinds, descriptor and address-space refusals and
+  both containment cases. NX keeps its documented divergence.
+- The translator's own native calls at start-up come from libc, libthr, jemalloc and Rust std. None
+  creates descriptors or processes.
+- The only failure is a lift gap in x86jit `5c7f991`: `clc`/`stc`/`cmc` lift only in Real16
+  (x86jit `xj-6vd.4`).
+
+MEASURED on arm64 (M0.4 remainder and M0.5, `op-xe1.26.2`), FreeBSD stable/15 arm64 under QEMU HVF
+with 8 vCPUs:
+
+- The static arm64 `orbis-xlate` runs its JIT.
+- x86jit's suite passes (946 tests).
+- x86jit's benchmark runs as fast as native macOS on the same Mac: fib32 65.7 against 67.4 ms, hot
+  loop 25.6 against 25.4 ms, so HVF adds no measurable compute cost.
+- With the opt-in `-accel hvf,tso=on` patch, `ACTLR_EL1` reads 0x2 (EnTSO) on CPU 0 and on
+  secondary CPU 7, and 0x0 with `tso=off`. TSO costs nothing measurable in that benchmark.
+
 ### 3.4 The translator runtime inside a Sony process
 
 One process now has two users of the same kernel objects: Sony code through the Orbis table, and the
