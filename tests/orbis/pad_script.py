@@ -4,6 +4,15 @@ import shlex
 
 BUTTONS = dict(cross=0x4000, circle=0x2000, triangle=0x1000, options=0x8, up=0x10, right=0x20,
                down=0x40, left=0x80, ps=0x80000000)
+# READ kernel/sys/compat/sce/sce_hid.h:159 and sce_hid.c:197: other bits fail EINVAL.
+SUPPORTED_BUTTONS = 0x800060f0
+MAX_DURATION_SECONDS = 600
+
+
+def supported_buttons():
+    return ','.join(name for name, mask in BUTTONS.items() if not mask & ~SUPPORTED_BUTTONS)
+
+
 LOGIN_ATTEMPTS = 3
 LOGIN_RETRY_MS = 5000
 LOGIN_GATES = {
@@ -40,21 +49,28 @@ def parse(text, wait):
         ms = int(seconds) * 1000 + int((fraction or "").ljust(3, "0"))
         if not previous <= ms < wait * 1000:
             raise ValueError("--pad-script times must be ordered, nonnegative and less than --wait")
+        if ms > MAX_DURATION_SECONDS * 1000:
+            raise ValueError("--pad-script duration must be at most 600 seconds")
         previous = ms
         if action in ("attach", "detach"):
             if button is not None:
                 raise ValueError("--pad-script attach/detach takes no button")
             attached, buttons = action == "attach", 0
         else:
+            if button in BUTTONS and BUTTONS[button] & ~SUPPORTED_BUTTONS:
+                raise ValueError(f'--pad-script button {button} (0x{BUTTONS[button]:x}) is unsupported '
+                                 'by this kernel (EINVAL); supported buttons: ' + supported_buttons())
             if button not in BUTTONS or not attached:
-                raise ValueError("--pad-script press/release needs an attached pad and a measured button: " +
-                                 ", ".join(BUTTONS))
+                raise ValueError("--pad-script press/release needs an attached pad and a supported button: " +
+                                 supported_buttons())
             if action == "press":
                 buttons |= BUTTONS[button]
             else:
                 buttons &= ~BUTTONS[button]
         steps.append(dict(index=len(steps), scheduled_ms=ms, action=action,
                           button=button, attached=attached, buttons=buttons))
+    if buttons:
+        raise ValueError("--pad-script must end neutral: release every held button or detach")
     return steps
 
 

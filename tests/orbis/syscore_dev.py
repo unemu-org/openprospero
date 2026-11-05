@@ -5,10 +5,10 @@ Commands talk directly to QEMU's stock sockets. All state/artifacts are private.
 """
 from argparse import Namespace
 import base64
+from collections import deque
 from contextlib import contextmanager
 import fcntl
 import gzip
-import io
 import json
 import os
 from pathlib import Path
@@ -23,6 +23,8 @@ import sys
 import time
 import zlib
 
+import pad_script
+
 
 # Preserve VM/build selection, including unset values, without recording the
 # caller's whole environment (which may contain unrelated credentials).
@@ -30,6 +32,8 @@ RELOAD_ENV = ('MAKEOBJDIRPREFIX', 'ACCEL', 'CPU', 'MEM', 'SMP', 'QEMU',
               'QEMU_PREFIX', 'QEMU_VHOST', 'LLVM_BIN', 'FREEBSD_SRC', 'PATH')
 SHUTDOWN_SECONDS = 30
 SHUTDOWN_DIAGNOSTIC_SECONDS = 15
+OBSERVER_MAX_SECONDS = 1800
+OBSERVER_MAX_BYTES = 16 * 1024 * 1024
 
 
 class DevStopRequested(RuntimeError):
@@ -349,7 +353,7 @@ def shutdown_vm(console, directory, run):
         return True
 
 
-def shell(directory, command, *, timeout=240, guest_timeout=180, max_output=1024 * 1024):
+def shell(directory, command, *, timeout=240, guest_timeout=180, max_output=1024 * 1024, on_line=None):
     """Run one bounded prison0 command through stock sh on existing COM2.
 
     A fresh marker rejects stale/partial replies. UART pacing matches Console;
@@ -363,12 +367,16 @@ def shell(directory, command, *, timeout=240, guest_timeout=180, max_output=1024
     # Thus SIGINT, a send timeout or a broken socket cannot poison later lines.
     wire = '\n:;\necho ' + base64.b64encode(body.encode()).decode() + ' | base64 -d | sh\n'
     deadline = time.monotonic() + timeout
-    data = b''
+    chunks = deque()
+    size = 0
+    pending = bytearray()
+    def diagnostic():
+        return b''.join(chunks).decode('utf-8', 'replace')
     def remaining():
         left = deadline - time.monotonic()
         if left <= 0:
             raise TimeoutError(f'dev guest command timed out after {timeout}s: {command}\n'
-                               + data.decode('utf-8', 'replace'))
+                               + diagnostic())
         return left
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as channel:
         try:
@@ -384,19 +392,42 @@ def shell(directory, command, *, timeout=240, guest_timeout=180, max_output=1024
                 part = channel.recv(65536)
                 if not part:
                     raise RuntimeError('dev serial disconnected before command completion:\n'
-                                       + data.decode('utf-8', 'replace'))
-                data = (data + part)[-max_output:]
-                match = pattern.search(data)
-                if match:
-                    output = data[:match.start()].decode('utf-8', 'replace')
-                    status = int(match[1])
-                    if status:
-                        reason = 'timed out' if status in (124, 137) else 'failed'
-                        raise RuntimeError(f'dev guest command {reason} ({status}): {command}\n{output}')
-                    return output
+                                       + diagnostic())
+                # Search only completed new lines. Never copy/rescan the whole
+                # export on each UART receive; streamed data goes straight to disk.
+                lines = part.split(b'\n')
+                for index, piece in enumerate(lines):
+                    pending.extend(piece)
+                    if len(pending) > max_output:
+                        del pending[:-max_output]
+                    if index == len(lines) - 1:
+                        break
+                    line = bytes(pending)
+                    pending.clear()
+                    match = pattern.fullmatch(b'\n' + line + b'\n')
+                    if match:
+                        output = diagnostic()
+                        status = int(match[1])
+                        if status:
+                            reason = 'timed out' if status in (124, 137) else 'failed'
+                            raise RuntimeError(f'dev guest command {reason} ({status}): {command}\n{output}')
+                        return output
+                    if on_line is not None:
+                        on_line(line.removesuffix(b'\r'))
+                    chunks.append(line + b'\n')
+                    size += len(line) + 1
+                    while size > max_output and chunks:
+                        excess = size - max_output
+                        first = chunks.popleft()
+                        if len(first) > excess:
+                            chunks.appendleft(first[excess:])
+                            size -= excess
+                        else:
+                            size -= len(first)
+
         except TimeoutError as error:
             raise TimeoutError(f'dev serial command timed out after {timeout}s: {command}\n'
-                               + data.decode('utf-8', 'replace')) from error
+                               + diagnostic()) from error
 
 
 def validate_up(a, harness):
@@ -438,7 +469,7 @@ def up(a, harness):
     environment['MAKEOBJDIRPREFIX'] = str(harness.OBJ)
     state = dict(version=2, phase='starting', owner='', qemu_owner='',
                  run_dir=str(Path(a.out, 'runs', a.label).resolve()),
-                 apps=shared_apps(a, harness),
+                 apps=shared_apps(a, harness), audio=bool(getattr(a, 'audio', None)),
                  restart=dict(argv=remembered, cwd=os.getcwd(), environment=environment))
     # Preserve exact argv/options/environment, including --private-lock.
     argv = [sys.executable, '-B', str(Path(harness.HERE, 'syscore_explore.py')),
@@ -503,8 +534,8 @@ def worker(a, harness):
 
 def deploy_observer_config(a):
     seconds = getattr(a, 'observer_seconds', 30)
-    if not isinstance(seconds, int) or not 1 <= seconds <= 300:
-        raise ValueError('--observer-seconds must be in 1..300')
+    if not isinstance(seconds, int) or not 1 <= seconds <= OBSERVER_MAX_SECONDS:
+        raise ValueError('--observer-seconds must be in 1..1800')
     source = getattr(a, 'observer', None)
     if source is None:
         return None
@@ -523,11 +554,90 @@ def deploy_observer_config(a):
 def send_deploy_observer(directory, observer):
     # Compress first, then bound each paced UART command independently. Even
     # incompressible 64 KiB source must fit shell()'s per-command send budget.
-    encoded = base64.b64encode(gzip.compress(observer['data'], mtime=0)).decode('ascii')
+    send_source(directory, 'observer-source', observer['data'])
+
+
+def send_source(directory, action, data):
+    """Reuse the bounded compressed UART upload for authored shell/D source."""
+    encoded = base64.b64encode(gzip.compress(data, mtime=0)).decode('ascii')
     for offset in range(0, len(encoded), 4096):
         mode = 'reset' if offset == 0 else 'append'
-        shell(directory, f'sh /mnt/dev-guest.sh observer-source {mode} {encoded[offset:offset + 4096]}')
-    shell(directory, 'sh /mnt/dev-guest.sh observer-source ready')
+        shell(directory, f'sh /mnt/dev-guest.sh {action} {mode} {encoded[offset:offset + 4096]}')
+    shell(directory, f'sh /mnt/dev-guest.sh {action} ready')
+
+
+def control_reply(output):
+    """COM2 multiplexes full terminal records with control command replies."""
+    return ''.join(line for line in output.splitlines(keepends=True)
+                   if not line.startswith('S24-TERMINAL '))
+
+
+def pad(a, harness):
+    directory = Path(a.out, 'dev').resolve()
+    generation = None
+    token = secrets.token_hex(8)
+    try:
+        with operation(directory):
+            read_state(directory, harness)
+            if getattr(a, 'cancel', False):
+                if a.script is not None:
+                    raise ValueError('dev pad --cancel takes no SCRIPT')
+                print(shell(directory, 'sh /mnt/dev-guest.sh pad-cancel',
+                            timeout=15, guest_timeout=8), end='')
+                return 0
+            if not 1 <= a.wait <= 86400:
+                raise ValueError('dev pad --wait must be in 1..86400')
+            if a.script is None:
+                raise ValueError('dev pad requires SCRIPT or --cancel')
+            steps = pad_script.parse(a.script, a.wait)
+            generation = directory / ('pad-' + token)
+            generation.mkdir()
+            (generation / 'plan.json').write_text(json.dumps(steps, indent=2) + '\n')
+            send_source(directory, 'pad-source', pad_script.guest_script(steps).encode('ascii'))
+            started = control_reply(shell(directory, f'sh /mnt/dev-guest.sh pad {token}',
+                                          timeout=15, guest_timeout=5))
+            match = re.search(r'^pad-job ([0-9]+) ' + token + r'\r?$', started, re.M)
+            if not match or int(match[1]) <= 1:
+                raise RuntimeError('missing pad job pid: ' + started)
+        deadline = time.monotonic() + a.wait + 10
+        while True:
+            # Short polls leave cancellation and down able to use COM2.
+            with operation(directory):
+                output = control_reply(shell(directory, f'sh /mnt/dev-guest.sh pad-status {token}',
+                                             timeout=15, guest_timeout=5))
+            if 'pad-script-worker-rc=' in output:
+                break
+            if output.strip() != 'pad-script-pending':
+                raise RuntimeError('dev pad incomplete:\n' + output)
+            if time.monotonic() >= deadline:
+                raise TimeoutError('dev pad deadline')
+            time.sleep(0.2)
+        summary = pad_script.summarize(steps, output.replace('\r\n', '\n'), '')
+        if (not summary['complete'] or any(step['status'] != 'applied' for step in summary['steps'])
+                or not re.search(r'^pad-script-worker-rc=0\r?$', output, re.M)
+                or 'PAD NEUTRAL FAILED:' in output):
+            raise RuntimeError('dev pad incomplete:\n' + output)
+        (generation / 'result.txt').write_text(output)
+        print(output, end='')
+        print(f'dev pad sent {len(steps)} steps; {generation}')
+    except BaseException as error:
+        cleanup = ''
+        # A busy refusal belongs to the existing caller; leave that job alone.
+        if not (isinstance(error, RuntimeError) and 'previous pad job still running' in str(error)):
+            try:
+                with operation(directory):
+                    read_state(directory, harness)
+                    # The start reply may be lost and another caller may have
+                    # replaced the job before this lock was reacquired.
+                    command = f'sh /mnt/dev-guest.sh pad-cancel {token}'
+                    shell(directory, command, timeout=15, guest_timeout=8)
+            except BaseException as cancel_error:
+                cleanup = f'\nPAD CANCELLATION FAILED: {cancel_error}; buttons may still be held'
+                print(cleanup, file=sys.stderr)
+        if generation is not None:
+            (generation / 'result.txt').write_text(f'{type(error).__name__}: {error}' + cleanup + '\n')
+        raise
+    return 0
 
 
 def deploy(a, harness):
@@ -595,9 +705,13 @@ def _down_session(directory, harness):
                 pass
         else:
             try:
-                shell(directory, 'touch /tmp/s24/dev.stop', timeout=10)
+                command = 'sh /mnt/dev-guest.sh down'
+                output = shell(directory, command, timeout=10)
+                if state.get('audio'):
+                    (run / 'sndstat-down.txt').write_text(output)
             except (OSError, RuntimeError, TimeoutError) as error:
                 (run / 'shutdown-request-error.txt').write_text(str(error) + '\n')
+                print(f'dev down guest cleanup failed: {error}', file=sys.stderr)
         while (harness.owner_alive(owner) or harness.owner_alive(qemu)) and time.monotonic() < deadline:
             time.sleep(0.2)
         # A current worker owns this lock through its clean window, diagnostic
@@ -704,50 +818,97 @@ def reload_kernel(a, harness):
         print(f'dev reload-kernel {status}; elapsed {time.monotonic() - started:.1f}s')
 
 
+class ObserverExport:
+    """Decode the existing base64/gzip frame incrementally into a private file."""
+    def __init__(self, stream):
+        self.stream = stream
+        self.started = self.ended = False
+        self.decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        self.size = 0
+        self.error = None
+
+    def line(self, line):
+        # Finish draining the serial reply even after corrupt input, so a retry
+        # or another command never queues behind the old export.
+        if self.error is not None:
+            return
+        try:
+            if line == b'S24-DEV-OBSERVER-DATA-BEGIN':
+                if self.started:
+                    raise ValueError('duplicate frame')
+                self.started = True
+            elif line == b'S24-DEV-OBSERVER-DATA-END':
+                if not self.started or not self.decoder.eof:
+                    raise ValueError('incomplete gzip frame')
+                self.ended = True
+            elif self.started and not self.ended and not line.startswith(b'S24-TERMINAL '):
+                compressed = base64.b64decode(b''.join(line.split()), validate=True)
+                # Bound expansion before writing, including a compressed bomb.
+                data = self.decoder.decompress(compressed, OBSERVER_MAX_BYTES + 1 - self.size)
+                self.size += len(data)
+                if self.size > OBSERVER_MAX_BYTES:
+                    raise ValueError('observer exceeds its 16 MiB limit')
+                if self.decoder.unused_data:
+                    raise ValueError('trailing compressed data')
+                self.stream.write(data)
+        except (ValueError, OSError, EOFError, zlib.error) as error:
+            self.error = error
+
+    def finish(self):
+        if self.error is not None:
+            raise ValueError(str(self.error)) from self.error
+        if not self.started or not self.ended:
+            raise ValueError('missing frame')
+
+
 def observer_logs(directory, harness):
     with operation(directory):
         read_state(directory, harness)
         info = shell(directory, 'sh /mnt/dev-guest.sh observer-info')
         match = re.search(r'^dev-observer (deploy-[a-z0-9-]+) ([0-9]+)\r?$', info, re.M)
-        if not match or not 0 <= int(match[2]) <= 302:
+        if not match or not 0 <= int(match[2]) <= OBSERVER_MAX_SECONDS + 2:
             raise RuntimeError('missing or invalid deploy observer information')
         generation = directory / match[1]
         if not generation.is_dir():
             raise ValueError('observer deploy directory is missing')
-        remaining = int(match[2])
-        result = shell(directory, 'sh /mnt/dev-guest.sh observer-wait',
-                       timeout=remaining + 15, guest_timeout=remaining + 10)
-        status = re.search(r'^observer-dtrace-status=([0-9]+)\r?$', result, re.M)
-        if not status:
+        deadline = time.monotonic() + int(match[2]) + 15
+    while True:
+        # Release both the lock and guest foreground shell between short polls.
+        # Ctrl-C leaves no guest wait command blocking pad/down.
+        with operation(directory):
+            read_state(directory, harness)
+            result = shell(directory, f'sh /mnt/dev-guest.sh observer-status {generation.name}',
+                           timeout=15, guest_timeout=5)
+            status = re.search(r'^observer-dtrace-status=([0-9]+)\r?$', result, re.M)
+            if status:
+                break
+        if control_reply(result).strip() != 'observer-pending':
             raise RuntimeError('missing deploy observer exit status')
+        if time.monotonic() >= deadline:
+            raise TimeoutError('deploy observer did not end within its deadline')
+        time.sleep(0.5)
+    # Revalidate after reacquiring: another deploy may have begun meanwhile.
+    with operation(directory):
+        read_state(directory, harness)
         for part, name in (('txt', 'observer.txt'), ('err', 'observer.err')):
-            # COM2 also carries live S24-TERMINAL lines. A short one arrives
-            # between whole base64 lines and is dropped; sh writes a line over
-            # 1 KiB in parts, which can split a base64 line. gzip's CRC rejects
-            # that, and the export is repeated (the guest file is unchanged).
-            for attempt in range(3):
-                output = shell(directory, f'sh /mnt/dev-guest.sh observer-export {part}',
-                               timeout=600, guest_timeout=590, max_output=6 * 1024 * 1024)
-                frame = re.search(r'^S24-DEV-OBSERVER-DATA-BEGIN\r?\n(.*?)'
-                                  r'^S24-DEV-OBSERVER-DATA-END\r?$', output, re.M | re.S)
-                try:
-                    if not frame:
-                        raise ValueError('missing frame')
-                    body = [line for line in frame[1].splitlines()
-                            if not line.startswith('S24-TERMINAL ')]
-                    compressed = base64.b64decode(''.join(''.join(body).split()), validate=True)
-                    with gzip.GzipFile(fileobj=io.BytesIO(compressed)) as stream:
-                        data = stream.read(4 * 1024 * 1024 + 1)
-                    break
-                except (ValueError, OSError, EOFError, zlib.error) as error:
-                    if attempt == 2:
-                        if not frame:
-                            raise RuntimeError(f'missing compressed observer {part} frame') from error
-                        raise RuntimeError(f'invalid compressed observer {part}: {error}') from error
-            if len(data) > 4 * 1024 * 1024:
-                raise RuntimeError(f'observer {part} exceeds its 4 MiB limit')
-            (generation / name).write_bytes(data)
-        ended = b'S24-DEV-OBSERVER-END' in (generation / 'observer.txt').read_bytes().splitlines()
+            temporary = generation / (name + '.new')
+            try:
+                for attempt in range(3):
+                    with temporary.open('wb') as stream:
+                        export = ObserverExport(stream)
+                        shell(directory, f'sh /mnt/dev-guest.sh observer-export {part} {generation.name}',
+                              timeout=600, guest_timeout=590, max_output=65536, on_line=export.line)
+                        try:
+                            export.finish()
+                            break
+                        except ValueError as error:
+                            if attempt == 2:
+                                raise RuntimeError(f'invalid compressed observer {part}: {error}') from error
+                temporary.replace(generation / name)
+            finally:
+                temporary.unlink(missing_ok=True)
+        with (generation / 'observer.txt').open('rb') as stream:
+            ended = any(line.rstrip(b'\r\n') == b'S24-DEV-OBSERVER-END' for line in stream)
         print(f'observer-dtrace-status={status[1]}')
         print(f'observer-end-marker={"present" if ended else "missing"}')
         print(f'dev observer logs: {generation}')
@@ -756,9 +917,14 @@ def observer_logs(directory, harness):
 
 def logs(a, harness):
     directory = Path(a.out, 'dev').resolve()
+    state = read_state(directory, harness, ready=False)
+    if state.get('phase') == 'ready' and state.get('audio'):
+        with operation(directory):
+            output = shell(directory, 'sh /mnt/dev-guest.sh audio-snapshot logs')
+            with Path(state['run_dir'], 'sndstat-logs.txt').open('a') as stream:
+                stream.write(output)
     if getattr(a, 'observer', False):
         return observer_logs(directory, harness)
-    state = read_state(directory, harness, ready=False)
     # klog includes sceKernelDebugOutText via sce_mdbg.c's printf, including
     # loop: lines. No remote tail process, bounded DTrace observer or log RPC.
     paths = [Path(state['run_dir'], name) for name in ('console.log', 'results.log')]
@@ -804,7 +970,7 @@ def main(a, harness):
     try:
         if a.dev_cmd == 'up':
             return worker(a, harness) if a.dev_worker else up(a, harness)
-        return {'deploy': deploy, 'down': down, 'logs': logs,
+        return {'deploy': deploy, 'pad': pad, 'down': down, 'logs': logs,
                 'reload-kernel': reload_kernel}[a.dev_cmd](a, harness)
     except (ValueError, OSError, RuntimeError, TimeoutError, subprocess.SubprocessError) as error:
         print(f'syscore_explore dev: {error}', file=sys.stderr)

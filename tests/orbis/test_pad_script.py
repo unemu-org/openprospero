@@ -460,9 +460,27 @@ procstat() { echo "procstat $*"; return "$STACK_RC"; }
                 pad_script.parse(text, 10)
         self.assertEqual(len(pad_script.parse(','.join(['0:attach'] * 1024), 1)), 1024)
 
-    def test_triangle_and_options_masks(self):
-        steps = pad_script.parse('0:attach,0:press:triangle,0:press:options,0:release:triangle', 1)
-        self.assertEqual([s['buttons'] for s in steps], [0, 0x1000, 0x1008, 0x8])
+    def test_script_must_finish_neutral_within_600_seconds(self):
+        for text in ('0:attach,1:press:cross',
+                     '0:attach,0:press:cross,0:press:circle,1:release:cross'):
+            with self.subTest(text=text), self.assertRaisesRegex(ValueError, 'end neutral.*release.*detach'):
+                pad_script.parse(text, 10)
+        for text in ('0:attach,601:detach', '600.001:attach'):
+            with self.subTest(text=text), self.assertRaisesRegex(ValueError, 'at most 600 seconds'):
+                pad_script.parse(text, 1000)
+        for end in ('600:detach', '600:release:cross'):
+            steps = pad_script.parse('0:attach,1:press:cross,' + end, 601)
+            self.assertEqual(steps[-1]['buttons'], 0)
+
+    def test_unsupported_buttons_refused_for_press_and_release(self):
+        for button in ('triangle', 'options'):
+            self.assertIn(button, pad_script.BUTTONS)  # Retain names for future kernel support.
+            for action in ('press', 'release'):
+                with self.subTest(button=button, action=action), self.assertRaisesRegex(
+                        ValueError, f'{button} .*unsupported.*EINVAL.*supported buttons'):
+                    pad_script.parse(f'0:attach,0:{action}:{button}', 1)
+        self.assertNotIn('triangle', pad_script.supported_buttons())
+        self.assertNotIn('options', pad_script.supported_buttons())
 
     def execute(self, steps, fail='none', terminal='', elapsed_ms=0):
         # Fake only the native sysctl/clock and sleep. Execute the exact generated

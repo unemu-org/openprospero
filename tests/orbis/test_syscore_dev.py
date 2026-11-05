@@ -1,6 +1,7 @@
 """Light host-only persistent S24 lifecycle tests; never start QEMU or firmware."""
 import argparse
 import base64
+from contextlib import contextmanager
 import gzip
 import io
 import json
@@ -16,8 +17,22 @@ from unittest.mock import MagicMock, patch
 
 import syscore_dev as dev
 import syscore_explore as harness
+import pad_script
 from test_syscore_storage import package
 from smoke import Channel
+
+
+def observer_reply(replies):
+    """Mock the shell transport while preserving its streamed line callback."""
+    pending = iter(replies) if not callable(replies) else None
+    def reply(directory, command, **kwargs):
+        output = replies(directory, command, **kwargs) if pending is None else next(pending)
+        if 'on_line' in kwargs:
+            for line in output.encode().splitlines():
+                kwargs['on_line'](line)
+            return ''
+        return output
+    return reply
 
 
 class DevHost(unittest.TestCase):
@@ -176,7 +191,7 @@ class DevHost(unittest.TestCase):
         source = self.root / 'observer.d'
         source.write_text('BEGIN { jail = $1; }\n')
         for command in (['deploy', str(self.app), '--observer', str(source)],
-                        ['deploy', str(self.app), '--observer', str(source), '--observer-seconds', '300'],
+                        ['deploy', str(self.app), '--observer', str(source), '--observer-seconds', '1800'],
                         ['logs', '--observer']):
             with self.subTest(command=command), patch.object(harness.sys, 'argv',
                     ['syscore', '--out', str(self.root), 'dev', *command]), \
@@ -185,13 +200,13 @@ class DevHost(unittest.TestCase):
                 args = main.call_args.args[0]
                 if command[0] == 'deploy':
                     config = dev.deploy_observer_config(args)
-                    self.assertEqual(config['seconds'], 300 if command[-1] == '300' else 30)
+                    self.assertEqual(config['seconds'], 1800 if command[-1] == '1800' else 30)
                     self.assertEqual(config['data'], source.read_bytes())
                 else:
                     self.assertTrue(args.observer)
         self.args.observer = source
-        for seconds in (0, -1, 301):
-            with self.subTest(seconds=seconds), self.assertRaisesRegex(ValueError, '1..300'):
+        for seconds in (0, -1, 1801):
+            with self.subTest(seconds=seconds), self.assertRaisesRegex(ValueError, '1..1800'):
                 self.args.observer_seconds = seconds
                 dev.deploy_observer_config(self.args)
         self.args.observer_seconds = 1
@@ -231,6 +246,267 @@ class DevHost(unittest.TestCase):
         self.assertEqual(commands[-2], 'sh /mnt/dev-guest.sh observer-source ready')
         self.assertRegex(commands[-1], r'^sh /mnt/dev-guest.sh deploy TMPS10071 deploy-[a-f0-9]+ 7$')
 
+    def test_cli_pad_and_sending_reports_the_authored_steps(self):
+        script = '0:attach,0:press:cross,0:release:cross'
+        with patch.object(harness.sys, 'argv', ['syscore', '--out', str(self.root), 'dev', 'pad', script]), \
+                patch.object(dev, 'main', return_value=0) as main:
+            self.assertEqual(harness.main(), 0)
+        args = main.call_args.args[0]
+        steps = pad_script.parse(script, 60)
+        journal = 'pad-start uptime_ms 1000\n' + ''.join(
+            f'pad-step {s["index"]} scheduled_ms 0 actual_ms 0 uptime_ms 1000 attached 1 '
+            f'buttons {s["buttons"]:08x} rc 0\n' for s in steps)
+        journal += 'pad-script-complete\npad-script-worker-rc=0\n'
+        with patch.object(harness, 'owner_alive', return_value=True), \
+                patch.object(dev, 'shell', side_effect=lambda d, c, **k: f'pad-job 123 {c.rsplit(" ", 1)[1]}\n' if c.startswith('sh /mnt/dev-guest.sh pad ') else journal) as shell, \
+                patch.object(dev.sys, 'stdout', new_callable=io.StringIO) as output:
+            self.assertEqual(dev.main(args, harness), 0)
+        commands = [c.args[1] for c in shell.call_args_list]
+        self.assertTrue(commands[0].startswith('sh /mnt/dev-guest.sh pad-source reset '))
+        data = gzip.decompress(base64.b64decode(commands[0].rsplit(' ', 1)[1]))
+        self.assertEqual(data.decode(), pad_script.guest_script(steps))
+        token = commands[-2].rsplit(' ', 1)[1]
+        self.assertRegex(token, r'^[0-9a-f]{16}$')
+        self.assertEqual(commands[-3:], ['sh /mnt/dev-guest.sh pad-source ready',
+                                       f'sh /mnt/dev-guest.sh pad {token}',
+                                       f'sh /mnt/dev-guest.sh pad-status {token}'])
+        self.assertEqual(shell.call_args.kwargs, dict(timeout=15, guest_timeout=5))
+        self.assertIn('buttons 00004000 rc 0', output.getvalue())
+        self.assertIn('dev pad sent 3 steps', output.getvalue())
+        generation, = self.directory.glob('pad-*')
+        self.assertEqual(json.loads((generation / 'plan.json').read_text()), steps)
+        self.assertEqual((generation / 'result.txt').read_text(), journal)
+
+    def test_cli_pad_cancel_and_busy_refusal_leave_existing_job_alone(self):
+        with patch.object(harness.sys, 'argv', ['syscore', '--out', str(self.root), 'dev', 'pad', '--cancel']), \
+                patch.object(dev, 'main', return_value=0) as main:
+            self.assertEqual(harness.main(), 0)
+        args = main.call_args.args[0]
+        self.assertIsNone(args.script)
+        self.assertTrue(args.cancel)
+        with patch.object(harness, 'owner_alive', return_value=True), \
+                patch.object(dev, 'shell', return_value='pad cancelled; neutral\n') as shell:
+            self.assertEqual(dev.pad(args, harness), 0)
+            shell.assert_called_once_with(self.directory, 'sh /mnt/dev-guest.sh pad-cancel',
+                                          timeout=15, guest_timeout=8)
+        args = argparse.Namespace(out=self.root, script='0:attach', wait=1)
+        with patch.object(harness, 'owner_alive', return_value=True), \
+                patch.object(dev, 'shell', side_effect=RuntimeError('previous pad job still running')) as shell:
+            with self.assertRaisesRegex(RuntimeError, 'previous pad job'):
+                dev.pad(args, harness)
+            self.assertEqual(shell.call_count, 1)
+
+    def test_pad_pending_interleaved_terminal_then_ctrl_c_cancels_and_releases_lock(self):
+        args = argparse.Namespace(out=self.root, script='0:attach', wait=1)
+        commands = []
+        def reply(directory, command, **kwargs):
+            commands.append(command)
+            if command.startswith('sh /mnt/dev-guest.sh pad '):
+                return f'pad-job 123 {command.rsplit(" ", 1)[1]}\n'
+            return 'S24-TERMINAL before\r\npad-script-pending\r\nS24-TERMINAL after\r\n'
+        def interrupt(_):
+            with dev.operation(self.directory):
+                pass
+            raise KeyboardInterrupt()
+        with patch.object(harness, 'owner_alive', return_value=True), \
+                patch.object(dev, 'shell', side_effect=reply), \
+                patch.object(dev.time, 'sleep', side_effect=interrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                dev.pad(args, harness)
+        token = commands[-2].rsplit(' ', 1)[1]
+        self.assertEqual(commands[-2:], [f'sh /mnt/dev-guest.sh pad-status {token}',
+                                       f'sh /mnt/dev-guest.sh pad-cancel {token}'])
+        with dev.operation(self.directory):
+            pass
+
+    def test_pad_pending_and_complete_ignore_terminal_before_and_after_sentinels(self):
+        args = argparse.Namespace(out=self.root, script='0:attach', wait=1)
+        journal = ('pad-start uptime_ms 1000\n'
+                   'pad-step 0 scheduled_ms 0 actual_ms 0 uptime_ms 1000 attached 1 buttons 00000000 rc 0\n'
+                   'pad-script-complete\npad-script-worker-rc=0\n')
+        replies = iter(['pad-script-pending\n', journal])
+        def reply(directory, command, **kwargs):
+            if 'pad-status' in command:
+                return ''.join('S24-TERMINAL before\n' + line + '\nS24-TERMINAL after\n'
+                               for line in next(replies).splitlines())
+            return f'S24-TERMINAL before\npad-job 123 {command.rsplit(" ", 1)[1]}\nS24-TERMINAL after\n'
+        with patch.object(harness, 'owner_alive', return_value=True), \
+                patch.object(dev, 'shell', side_effect=reply), patch.object(dev.time, 'sleep'):
+            self.assertEqual(dev.pad(args, harness), 0)
+        result, = self.directory.glob('pad-*/result.txt')
+        self.assertEqual(result.read_text(), journal)
+
+    def test_pad_refuses_bad_scripts_dead_sessions_and_incomplete_journals(self):
+        for script, wait in (('0:attach,0:press:triangle', 1), ('0:press:cross', 1),
+                             ('0:attach', 0), ('0:attach', 86401), ('0:attach,0:press:cross', 1)):
+            args = argparse.Namespace(out=self.root, script=script, wait=wait)
+            with self.subTest(script=script, wait=wait), patch.object(dev, 'shell') as shell, \
+                    patch.object(harness, 'owner_alive', return_value=True):
+                with self.assertRaises(ValueError):
+                    dev.pad(args, harness)
+                self.assertEqual(shell.call_count, 1)
+                self.assertRegex(shell.call_args.args[1], r'^sh /mnt/dev-guest.sh pad-cancel [0-9a-f]{16}$')
+                self.assertEqual(shell.call_args.kwargs, dict(timeout=15, guest_timeout=8))
+        args = argparse.Namespace(out=self.root, script='0:attach', wait=1)
+        with patch.object(harness, 'owner_alive', return_value=False), patch.object(dev, 'shell') as shell:
+            with self.assertRaisesRegex(ValueError, 'worker is gone'):
+                dev.pad(args, harness)
+            shell.assert_not_called()
+        for journal in ('pad-script-complete\npad-script-worker-rc=0\n', 'pad-start uptime_ms 1\n',
+                        'pad-start uptime_ms 1000\n'
+                        'pad-step 0 scheduled_ms 0 actual_ms 0 uptime_ms 1000 attached 1 buttons 00000000 rc 0\n'
+                        'pad-script-complete\nPAD NEUTRAL FAILED: buttons may still be held\n'
+                        'pad-script-worker-rc=0\n'):
+            with patch.object(harness, 'owner_alive', return_value=True), \
+                    patch.object(dev, 'shell', side_effect=lambda d, c, **k: f'pad-job 123 {c.rsplit(" ", 1)[1]}\n' if c.startswith('sh /mnt/dev-guest.sh pad ') else journal):
+                with self.assertRaisesRegex(RuntimeError, 'incomplete'):
+                    dev.pad(args, harness)
+
+    def test_pad_cancels_on_every_host_failure(self):
+        args = argparse.Namespace(out=self.root, script='0:attach,0:press:cross,0:release:cross', wait=1)
+        errors = (OSError('socket disconnected'), KeyboardInterrupt(), TimeoutError('transport'),
+                  RuntimeError('guest failed'), ValueError('validation failed'))
+        for stage in ('upload', 'start', 'poll', 'validate'):
+            for error in errors:
+                commands = []
+                def reply(directory, command, **kwargs):
+                    commands.append(command)
+                    if 'pad-cancel' in command:
+                        return ''
+                    trigger = (stage == 'upload' and 'pad-source' in command or
+                               stage == 'start' and command.startswith('sh /mnt/dev-guest.sh pad ') or
+                               stage == 'poll' and 'pad-status' in command)
+                    if trigger:
+                        raise error
+                    return f'pad-job 123 {command.rsplit(" ", 1)[1]}\n' if command.startswith('sh /mnt/dev-guest.sh pad ') else 'pad-script-worker-rc=0\n'
+                summary = dict(complete=True, steps=[dict(status='applied')] * 2)
+                with self.subTest(stage=stage, error=type(error).__name__), \
+                        patch.object(harness, 'owner_alive', return_value=True), \
+                        patch.object(dev, 'shell', side_effect=reply), \
+                        patch.object(pad_script, 'summarize', side_effect=error if stage == 'validate' else None,
+                                     return_value=summary):
+                    with self.assertRaises(type(error)):
+                        dev.pad(args, harness)
+                    generation = max(self.directory.glob('pad-*'), key=lambda p: p.stat().st_mtime_ns)
+                    self.assertEqual(commands[-1], f'sh /mnt/dev-guest.sh pad-cancel {generation.name[4:]}')
+                with dev.operation(self.directory):
+                    pass
+        # Missing events after a successful guest exit still require cancellation.
+        with patch.object(harness, 'owner_alive', return_value=True), \
+                patch.object(dev, 'shell', side_effect=lambda d, c, **k: f'pad-job 123 {c.rsplit(" ", 1)[1]}\n' if c.startswith('sh /mnt/dev-guest.sh pad ') else 'pad-script-worker-rc=0\n') as shell:
+            with self.assertRaisesRegex(RuntimeError, 'incomplete'):
+                dev.pad(args, harness)
+            self.assertRegex(shell.call_args.args[1], r'^sh /mnt/dev-guest.sh pad-cancel [0-9a-f]{16}$')
+
+    def test_pad_poll_deadline_and_failed_cancel_are_recorded(self):
+        args = argparse.Namespace(out=self.root, script='0:attach,0:press:cross,0:release:cross', wait=1)
+        def reply(directory, command, **kwargs):
+            if 'pad-cancel' in command:
+                raise OSError('cancel disconnected')
+            return f'pad-job 123 {command.rsplit(" ", 1)[1]}\n' if command.startswith('sh /mnt/dev-guest.sh pad ') else 'pad-script-pending\n'
+        with patch.object(harness, 'owner_alive', return_value=True), \
+                patch.object(dev, 'shell', side_effect=reply) as shell, \
+                patch.object(dev.time, 'monotonic', side_effect=[0, 12]):
+            with self.assertRaisesRegex(TimeoutError, 'dev pad deadline'):
+                dev.pad(args, harness)
+        self.assertRegex(shell.call_args.args[1], r'^sh /mnt/dev-guest.sh pad-cancel [0-9a-f]{16}$')
+        result, = self.directory.glob('pad-*/result.txt')
+        self.assertIn('PAD CANCELLATION FAILED', result.read_text())
+
+    def test_observer_wait_releases_lock_and_interruption_allows_pad_and_down(self):
+        generation = self.directory / 'deploy-abc'
+        generation.mkdir()
+        commands = []
+        def reply(directory, command, **kwargs):
+            commands.append(command)
+            if command.endswith('observer-info'):
+                return 'dev-observer deploy-abc 1802\n'
+            if 'observer-status' in command:
+                self.assertEqual(kwargs, dict(timeout=15, guest_timeout=5))
+                return 'S24-TERMINAL before\nobserver-pending\nS24-TERMINAL after\n'
+            return f'pad-job 123 {command.rsplit(" ", 1)[1]}\n' if command.startswith('sh /mnt/dev-guest.sh pad ') else 'pad-script-worker-rc=0\n'
+        def interrupt(_):
+            with dev.operation(self.directory):
+                pass
+            raise KeyboardInterrupt()
+        with patch.object(harness, 'owner_alive', return_value=True), \
+                patch.object(dev, 'shell', side_effect=reply), \
+                patch.object(dev.time, 'sleep', side_effect=interrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                dev.observer_logs(self.directory, harness)
+            args = argparse.Namespace(out=self.root, script='0:attach,0:press:cross,0:release:cross', wait=1)
+            with patch.object(pad_script, 'summarize', return_value=dict(
+                    complete=True, steps=[dict(status='applied')] * 2)):
+                self.assertEqual(dev.pad(args, harness), 0)
+        # Use real down retirement after the simulated VM/worker have exited.
+        dev.update_state(self.directory, phase='stopped')
+        with patch.object(harness, 'owner_alive', return_value=False), \
+                patch.object(harness, 'recover_known_dev_lock'):
+            self.assertEqual(dev.down(self.args, harness), 0)
+        self.assertFalse(any('observer-wait' in command for command in commands))
+
+    def test_large_chunked_observer_export_streams_within_the_existing_deadline(self):
+        # Authored random bytes defeat gzip's compression. Small receives expose
+        # repeated whole-buffer regex scans/copies without needing any real socket.
+        data = os.urandom(5 * 1024 * 1024)
+        encoded = base64.encodebytes(gzip.compress(data, mtime=0))
+        wire = (b'S24-DEV-OBSERVER-DATA-BEGIN\n' + encoded +
+                b'S24-DEV-OBSERVER-DATA-END\n\nDEV-fixture:0\n')
+        channel = MagicMock()
+        channel.__enter__.return_value = channel
+        channel.recv.side_effect = (wire[i:i+1024] for i in range(0, len(wire), 1024))
+        target = self.root / 'observer.txt'
+        started = time.monotonic()
+        with target.open('wb') as stream, patch.object(dev.socket, 'socket', return_value=channel), \
+                patch.object(dev.secrets, 'token_hex', return_value='fixture'), patch.object(dev.time, 'sleep'):
+            export = dev.ObserverExport(stream)
+            output = dev.shell(self.directory, 'sh /mnt/dev-guest.sh observer-export txt deploy-abc',
+                               timeout=600, guest_timeout=590, max_output=65536, on_line=export.line)
+            export.finish()
+        self.assertLess(time.monotonic() - started, 10, 'chunked export should be linear')
+        self.assertLessEqual(len(output.encode()), 65536)
+        self.assertEqual(target.read_bytes(), data)
+
+    def test_observer_decoder_rejects_output_above_16_mib(self):
+        with (self.root / 'observer.txt').open('wb') as stream:
+            export = dev.ObserverExport(stream)
+            export.line(b'S24-DEV-OBSERVER-DATA-BEGIN')
+            for line in base64.encodebytes(gzip.compress(b'x' * (dev.OBSERVER_MAX_BYTES + 1))).splitlines():
+                export.line(line)
+            export.line(b'S24-DEV-OBSERVER-DATA-END')
+            with self.assertRaisesRegex(ValueError, '16 MiB'):
+                export.finish()
+            self.assertLessEqual(stream.tell(), dev.OBSERVER_MAX_BYTES)
+
+    def test_pad_fragment_uses_selected_amd64_copyout_implementations(self):
+        source = Path(harness.HERE, 'dev_pad.d').read_text()
+        self.assertIn('fbt:kernel:copyout_*smap_*:entry', source)
+        self.assertNotIn('fbt::copyout:entry', source)
+
+    def test_long_observer_fetch_exceeds_old_duration_and_output_caps(self):
+        generation = self.directory / 'deploy-abc'
+        generation.mkdir()
+        trace = b'authored aggregate\n' * 250000 + b'S24-DEV-OBSERVER-END\n'
+        self.assertGreater(len(trace), 4 * 1024 * 1024)
+        def frame(data):
+            return ('S24-DEV-OBSERVER-DATA-BEGIN\n' + base64.b64encode(gzip.compress(data)).decode() +
+                    '\nS24-DEV-OBSERVER-DATA-END\n')
+        with patch.object(harness, 'owner_alive', return_value=True), patch.object(dev, 'shell', side_effect=observer_reply([
+                'dev-observer deploy-abc 1802\n', 'S24-TERMINAL before\nobserver-pending\nS24-TERMINAL after\n', 'S24-TERMINAL before\nobserver-dtrace-status=124\nS24-TERMINAL after\n', frame(trace), frame(b'')])) as shell:
+            self.assertEqual(dev.observer_logs(self.directory, harness), 0)
+        self.assertEqual(shell.call_args_list[1].kwargs, dict(timeout=15, guest_timeout=5))
+        self.assertEqual((generation / 'observer.txt').read_bytes(), trace)
+
+    def test_audio_logs_saves_sndstat_snapshot(self):
+        run = Path(self.state['run_dir'])
+        run.mkdir(parents=True)
+        dev.update_state(self.directory, audio=True)
+        with patch.object(harness, 'owner_alive', side_effect=[True, False]), \
+                patch.object(dev, 'shell', return_value='MEASURED sndstat logs\nunderruns 3\n') as shell:
+            self.assertEqual(dev.logs(self.args, harness), 0)
+        shell.assert_called_once_with(self.directory, 'sh /mnt/dev-guest.sh audio-snapshot logs')
+        self.assertIn('underruns 3', (run / 'sndstat-logs.txt').read_text())
+
     def test_observer_logs_wait_and_fetch_compressed_streams_into_the_deploy(self):
         generation = self.directory / 'deploy-abc'
         generation.mkdir()
@@ -243,12 +519,12 @@ class DevHost(unittest.TestCase):
                 self.assertEqual(directory, self.directory)
                 if command.endswith('observer-info'):
                     return 'dev-observer deploy-abc 2\n'
-                if command.endswith('observer-wait'):
-                    self.assertEqual(kwargs, dict(timeout=17, guest_timeout=12))
+                if 'observer-status' in command:
+                    self.assertEqual(kwargs, dict(timeout=15, guest_timeout=5))
                     return 'observer-dtrace-status=124\n'
-                part = command.rsplit(' ', 1)[-1]
+                part = command.split()[-2]
                 self.assertIn(f'observer-export {part}', command)
-                self.assertGreater(kwargs['max_output'], 1024 * 1024)
+                self.assertLessEqual(kwargs['max_output'], 65536)
                 encoded = base64.encodebytes(gzip.compress(streams[part])).decode()
                 lines = encoded.splitlines()
                 # Live terminal lines arrive between whole base64 lines on COM2.
@@ -256,7 +532,7 @@ class DevHost(unittest.TestCase):
                 body = '\n'.join(lines)
                 return f'S24-DEV-OBSERVER-DATA-BEGIN\n{body}\nS24-DEV-OBSERVER-DATA-END\n'
             with self.subTest(ended=ended), patch.object(harness, 'owner_alive', return_value=True), \
-                    patch.object(dev, 'shell', side_effect=reply) as shell, \
+                    patch.object(dev, 'shell', side_effect=observer_reply(reply)) as shell, \
                     patch.object(dev.sys, 'stdout', new_callable=io.StringIO) as output:
                 self.assertEqual(dev.logs(self.args, harness), 0)
                 self.assertEqual(shell.call_count, 4)
@@ -274,8 +550,8 @@ class DevHost(unittest.TestCase):
         for frame in ('missing', 'S24-DEV-OBSERVER-DATA-BEGIN\nYWJj\nS24-DEV-OBSERVER-DATA-END\n',
                       f'S24-DEV-OBSERVER-DATA-BEGIN\n{broken}\nS24-DEV-OBSERVER-DATA-END\n'):
             with self.subTest(frame=frame), patch.object(harness, 'owner_alive', return_value=True), \
-                    patch.object(dev, 'shell', side_effect=['dev-observer deploy-abc 0\n',
-                        'observer-dtrace-status=2\n', frame, frame, frame]) as shell:
+                    patch.object(dev, 'shell', side_effect=observer_reply(['dev-observer deploy-abc 0\n',
+                        'observer-dtrace-status=2\n', frame, frame, frame])) as shell:
                 with self.assertRaisesRegex(RuntimeError, 'compressed observer'):
                     dev.logs(self.args, harness)
                 self.assertEqual(shell.call_count, 5, 'three export attempts before refusing')
@@ -293,8 +569,8 @@ class DevHost(unittest.TestCase):
         err = 'S24-DEV-OBSERVER-DATA-BEGIN\n' + base64.b64encode(gzip.compress(b'')).decode() + \
             '\nS24-DEV-OBSERVER-DATA-END\n'
         with patch.object(harness, 'owner_alive', return_value=True), \
-                patch.object(dev, 'shell', side_effect=['dev-observer deploy-abc 0\n',
-                    'observer-dtrace-status=124\n', frames[0], frames[1], err]) as shell, \
+                patch.object(dev, 'shell', side_effect=observer_reply(['dev-observer deploy-abc 0\n',
+                    'observer-dtrace-status=124\n', frames[0], frames[1], err])) as shell, \
                 patch.object(dev.sys, 'stdout', new_callable=io.StringIO):
             self.assertEqual(dev.logs(self.args, harness), 0)
             self.assertEqual(shell.call_count, 5)
@@ -328,7 +604,7 @@ class DevHost(unittest.TestCase):
     def test_down_waits_for_clean_worker_exit_and_preserves_artifacts(self):
         alive = {'10 start': True, '20 start': True}
         def stop(directory, command, **kwargs):
-            self.assertEqual(command, 'touch /tmp/s24/dev.stop')
+            self.assertEqual(command, 'sh /mnt/dev-guest.sh down')
             alive.update({'10 start': False, '20 start': False})
             dev.update_state(directory, phase='stopped')
         with patch.object(harness, 'owner_alive', side_effect=lambda owner: alive[owner]), patch.object(
@@ -337,6 +613,19 @@ class DevHost(unittest.TestCase):
         self.assertFalse(self.directory.exists())
         self.assertEqual(len(list(self.root.glob('dev-ended-*/state.json'))), 1)
         self.assertEqual(dev.down(self.args, harness), 0)
+
+    def test_audio_down_requests_snapshot_before_stop_and_saves_it(self):
+        dev.update_state(self.directory, audio=True)
+        alive = {'10 start': True, '20 start': True}
+        def stop(directory, command, **kwargs):
+            self.assertEqual(command, 'sh /mnt/dev-guest.sh down')
+            alive.update({'10 start': False, '20 start': False})
+            dev.update_state(directory, phase='stopped')
+            return 'MEASURED sndstat down\nunderruns 3\n'
+        with patch.object(harness, 'owner_alive', side_effect=lambda owner: alive[owner]), \
+                patch.object(dev, 'shell', side_effect=stop):
+            self.assertEqual(dev.down(self.args, harness), 0)
+        self.assertIn('underruns 3', Path(self.state['run_dir'], 'sndstat-down.txt').read_text())
 
     def forced_down(self, *, reload=False, survive=False, changed_identity=False, zombie=False):
         alive = {'10 start': True, '20 start': True}
@@ -359,7 +648,7 @@ class DevHost(unittest.TestCase):
                     alive.update({'10 start': False, '20 start': False})
                     is_zombie[0] = False
         def shell(directory, command, **kwargs):
-            if command == 'touch /tmp/s24/dev.stop':
+            if command == 'sh /mnt/dev-guest.sh down':
                 events.append('request')
             else:
                 self.assertEqual(command, 'sh /mnt/dev-guest.sh shutdown-diagnostics')
@@ -449,7 +738,7 @@ class DevHost(unittest.TestCase):
                     patch.object(dev.time, 'sleep', side_effect=sleep), \
                     patch.object(dev, 'shell') as shell, patch.object(dev.os, 'kill') as kill:
                 self.assertEqual(dev.down(self.args, harness), 0)
-            shell.assert_called_once_with(self.directory, 'touch /tmp/s24/dev.stop', timeout=10)
+            shell.assert_called_once_with(self.directory, 'sh /mnt/dev-guest.sh down', timeout=10)
             kill.assert_not_called()
 
     def test_reload_continues_after_verified_forced_down_and_reports_phase_times(self):
@@ -518,7 +807,7 @@ class DevHost(unittest.TestCase):
         events = []
         def stop(directory, command, **kwargs):
             events.append('down')
-            self.assertEqual(command, 'touch /tmp/s24/dev.stop')
+            self.assertEqual(command, 'sh /mnt/dev-guest.sh down')
             dev.update_state(directory, phase='stopped', owner='', qemu_owner='')
         def boot(command, **kwargs):
             events.append('up')
@@ -1160,7 +1449,49 @@ class DevGuest(unittest.TestCase):
         (self.j / 'lnc_kick').mkdir()
         commands = {
             'jls': 'echo 42',
-            'ps': '''if [ "$1" = -ax ]; then
+            'sysctl': '''echo "sysctl $*" >> "$R/calls"
+case "$*" in
+"-n debug.s24_pad.control")
+    if [ -f "$R/pad-state" ] && [ -z "${PAD_ATTACHED:-}" ]; then
+        echo "$(cat "$R/pad-state"):1000"
+    else
+        echo "42:${PAD_ATTACHED:-1}:00000000:1000"
+    fi ;;
+*00004000)
+    [ "${PAD_FAIL:-0}" = 0 ] || exit 5
+    if [ "${PAD_BLOCK_HOLD:-0}" = 1 ]; then
+        while :; do echo 'child held 00004000' >> "$R/calls"; /bin/sleep 0.01; done
+    fi ;;
+*00000000)
+    [ "${PAD_FAIL_NEUTRAL:-0}" = 0 ] || exit 5
+    if [ -f "$R/fail-neutral-count" ] && grep -q '00004000' "$R/calls"; then
+        remaining=$(cat "$R/fail-neutral-count")
+        if [ "$remaining" -gt 0 ]; then
+            echo "$((remaining - 1))" > "$R/fail-neutral-count"; exit 5
+        fi
+    fi
+    if [ -f "$R/fail-neutral-once" ]; then
+        # Fail on cancellation, after the job's initial attach succeeds.
+        if grep -q '00004000' "$R/calls"; then rm -f "$R/fail-neutral-once"; exit 5; fi
+    fi ;;
+esac
+case "$*" in
+"-n debug.s24_pad.control="*) echo "${2#*=}" > "$R/pad-state" ;;
+esac''',
+            'cat': '''if [ "$*" = /dev/sndstat ]; then
+    echo 'authored channel underruns 3'
+else
+    exec /bin/cat "$@"
+fi''',
+            'ps': '''if [ "$1" = -ww ]; then
+    # Authored command-line fixture: never inspect host processes with ps.
+    if [ -n "${PAD_PROCESS_ARGS:-}" ]; then
+        echo "$PAD_PROCESS_ARGS"
+    else
+        read -r pid token < "$R/dev-pad.pid" || exit 1
+        echo "sh /mnt/dev-guest.sh pad-worker $token"
+    fi
+elif [ "$1" = -ax ]; then
     echo '42 123 Mon Nov 2 12:00:00 2026 eboot.bin'
     echo '42 124 Mon Nov 2 12:00:00 2026 eboot.bin'
     echo '99 125 Mon Nov 2 12:00:00 2026 eboot.bin'
@@ -1173,6 +1504,7 @@ fi''',
 touch "$R/title-signalled"''',
             'timeout': '''case $1 in
 --foreground) shift 4 ;;
+-k) shift 3 ;;
 -s)
     [ "$2" = INT ] && [ "$3" = -k ] && [ "$4" = 2 ] || exit 99
     echo "observer-timeout $*" >> "$R/calls"
@@ -1275,8 +1607,11 @@ exit "${LAUNCH_RC:-0}"''',
             path.write_text('#!/bin/sh\n' + body + '\n')
             path.chmod(0o755)
         self.addCleanup(self.finish_observer)
+        self.addCleanup(lambda: self.guest_command('pad-cancel'))
 
     def guest_command(self, *args, **env):
+        if args == ('pad',):
+            args = ('pad', dev.secrets.token_hex(8))
         return subprocess.run(['sh', str(Path(harness.HERE, 'syscore_dev_guest.sh')),
                                *args], capture_output=True, text=True,
             timeout=5, env=dict(os.environ, PATH=str(self.bin)+os.pathsep+os.environ['PATH'],
@@ -1293,6 +1628,299 @@ exit "${LAUNCH_RC:-0}"''',
         if (self.r / 'deploy-observer.pid').exists():
             result = self.guest_command('observer-wait')
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def run_pad(self, **env):
+        result = self.guest_command('pad', **env)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        token = result.stdout.split()[-1]
+        deadline = time.monotonic() + 3
+        while True:
+            result = self.guest_command('pad-status', token)
+            if 'pad-script-worker-rc=' in result.stdout:
+                break
+            self.assertLess(time.monotonic(), deadline, result.stdout)
+            time.sleep(0.01)
+        good = 'pad-script-worker-rc=0' in result.stdout
+        return subprocess.CompletedProcess(result.args, 0 if good else 1, result.stdout, result.stderr)
+
+    def test_pad_upload_runs_in_root_shell_and_reports_failures_with_neutral_cleanup(self):
+        steps = pad_script.parse('0:attach,0:press:cross,0:release:cross', 1)
+        data = pad_script.guest_script(steps).encode()
+        encoded = base64.b64encode(gzip.compress(data)).decode()
+        for mode, chunk in (('reset', encoded[:16]), ('append', encoded[16:])):
+            result = self.guest_command('pad-source', mode, chunk)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.guest_command('pad-source', 'ready').returncode, 0)
+        self.assertEqual((self.r / 'dev-pad.sh').read_bytes(), data)
+        result = self.run_pad()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('buttons 00004000 rc 0', result.stdout)
+        self.assertIn('pad-script-complete\n', result.stdout)
+        self.assertIn('pad-script-worker-rc=0', result.stdout)
+        self.assertTrue(pad_script.summarize(steps, result.stdout, '')['complete'])
+        (self.r / 'calls').write_text('')
+        result = self.run_pad(PAD_FAIL='1')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('buttons 00004000 rc 5', result.stdout)
+        self.assertIn('pad-script-worker-rc=1', result.stdout)
+        self.assertNotIn('pad-script-complete', result.stdout)
+        self.assertTrue((self.r / 'calls').read_text().endswith(
+            'sysctl -n debug.s24_pad.control=42:1:00000000\n'))
+
+    def wait_for_pad(self, marker, path='dev-pad.journal'):
+        deadline = time.monotonic() + 3
+        while (not (self.r / path).exists() or marker not in (self.r / path).read_text()
+               or marker.startswith('pad-script-worker-rc=') and (self.r / 'dev-pad.pid').exists()):
+            self.assertLess(time.monotonic(), deadline, f'missing {marker} in {path}')
+            time.sleep(0.01)
+
+    def test_pad_cancel_kills_job_and_children_before_neutral_with_retry(self):
+        steps = pad_script.parse('0:attach,0:press:cross,1:release:cross', 2)
+        for retry, action in ((False, 'pad-cancel'), (True, 'pad-cancel'), (False, 'down')):
+            with self.subTest(retry=retry, action=action):
+                (self.r / 'calls').write_text('')
+                (self.r / 'dev-pad.sh').write_text(pad_script.guest_script(steps))
+                if retry:
+                    (self.r / 'fail-neutral-once').touch()
+                result = self.guest_command('pad', PAD_BLOCK_HOLD='1')
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.wait_for_pad('00004000', 'calls')
+                pid = int((self.r / 'dev-pad.pid').read_text().split()[0])
+                os.kill(pid, 0)
+                result = self.guest_command(action)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn('attempt 2' if retry else 'attempt 1', result.stdout)
+                self.assertFalse((self.r / 'dev-pad.pid').exists())
+                calls = (self.r / 'calls').read_text()
+                self.assertTrue(calls.endswith('sysctl -n debug.s24_pad.control=42:1:00000000\n'), calls)
+                time.sleep(0.05)
+                self.assertEqual((self.r / 'calls').read_text(), calls, 'child input must stop before neutral')
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(pid, 0)
+
+    def test_running_pad_refuses_second_script_and_upload_without_stopping_first(self):
+        steps = pad_script.parse('0:attach,0:press:cross,1:release:cross', 2)
+        source = pad_script.guest_script(steps)
+        (self.r / 'dev-pad.sh').write_text(source)
+        self.assertEqual(self.guest_command('pad').returncode, 0)
+        self.wait_for_pad('buttons 00004000 rc 0')
+        pid = (self.r / 'dev-pad.pid').read_text()
+        for args in (('pad',), ('pad-source', 'reset', 'bad')):
+            result = self.guest_command(*args)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('previous pad job still running', result.stdout)
+            self.assertEqual((self.r / 'dev-pad.pid').read_text(), pid)
+            self.assertEqual((self.r / 'dev-pad.sh').read_text(), source)
+            os.kill(int(pid.split()[0]), 0)
+        self.assertEqual(self.guest_command('pad-cancel').returncode, 0)
+        # Cancellation retires the PID: another script can start immediately.
+        (self.r / 'dev-pad.sh').write_text(pad_script.guest_script(pad_script.parse('0:attach', 1)))
+        self.assertEqual(self.run_pad().returncode, 0)
+
+    def test_stale_pad_poll_and_cancel_do_not_affect_a_later_job(self):
+        steps = pad_script.parse('0:attach,0:press:cross,1:release:cross', 2)
+        (self.r / 'dev-pad.sh').write_text(pad_script.guest_script(steps))
+        self.assertEqual(self.guest_command('pad').returncode, 0)
+        self.wait_for_pad('buttons 00004000 rc 0')
+        pid, token = (self.r / 'dev-pad.pid').read_text().split()
+        pid = int(pid)
+        result = self.guest_command('pad-status', token + '0')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('pad job replaced', result.stdout)
+        calls = (self.r / 'calls').read_text()
+        result = self.guest_command('pad-cancel', token + '0')
+        self.assertEqual(result.returncode, 0)
+        self.assertIn('left the later job alone', result.stdout)
+        self.assertEqual((self.r / 'calls').read_text(), calls)
+        os.kill(pid, 0)
+        self.assertEqual(self.guest_command('pad-cancel').returncode, 0)
+
+    def test_lost_pad_start_reply_cannot_cancel_replacement_between_locks(self):
+        directory = self.root / 'dev'
+        directory.mkdir()
+        args = argparse.Namespace(out=self.root, script='0:attach', wait=1)
+        replacement = 'fedcba9876543210'
+        original_operation = dev.operation
+        started = []
+        replaced = []
+
+        @contextmanager
+        def operation(path):
+            try:
+                with original_operation(path):
+                    yield
+            finally:
+                if started and not replaced:
+                    # The startup lock has been released, but the failed host
+                    # has not reacquired it for cleanup. Start a real guest job.
+                    with original_operation(path):
+                        self.wait_for_pad('pad-script-worker-rc=0')
+                        steps = pad_script.parse('0:attach,0:press:cross,1:release:cross', 2)
+                        (self.r / 'dev-pad.sh').write_text(pad_script.guest_script(steps))
+                        result = self.guest_command('pad', replacement)
+                        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                        self.wait_for_pad('buttons 00004000 rc 0')
+                        replaced.append((self.r / 'dev-pad.pid').read_text())
+
+        def transport(path, command, **kwargs):
+            guest_args = command.split()[2:]
+            result = self.guest_command(*guest_args)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            if guest_args[0] == 'pad':
+                started.append(guest_args[1])
+                raise TimeoutError('lost start reply')
+            if guest_args[0] == 'pad-cancel':
+                self.assertEqual(guest_args[1:], started)
+                self.assertIn('left the later job alone', result.stdout)
+            return result.stdout
+
+        with patch.object(dev, 'read_state'), patch.object(dev, 'operation', operation), \
+                patch.object(dev, 'shell', side_effect=transport):
+            with self.assertRaisesRegex(TimeoutError, 'lost start reply'):
+                dev.pad(args, harness)
+        self.assertNotEqual(started[0], replacement)
+        self.assertEqual((self.r / 'dev-pad.pid').read_text(), replaced[0])
+        self.assertEqual((self.r / 'pad-state').read_text().strip(), '42:1:00004000')
+        os.kill(int(replaced[0].split()[0]), 0)
+        self.assertEqual(self.guest_command('pad-cancel', replacement).returncode, 0)
+
+    def test_reused_pid_and_stale_record_never_signal_an_unrelated_group(self):
+        source = Path(harness.HERE, 'syscore_dev_guest.sh').read_text().split('# Follow the jail-owned')[0]
+        # Model PID reuse and a dead worker with command doubles. No host ps or
+        # actual signal targets an unrelated process.
+        for alive, args in ((True, '/usr/bin/unrelated'),
+                            (True, 'sh /mnt/dev-guest.sh pad-worker fedcba'),
+                            (False, 'sh /mnt/dev-guest.sh pad-worker abcdef')):
+            for action in ('pad_idle', 'pad_cancel ""', 'pad_cancel abcdef'):
+                with self.subTest(alive=alive, args=args, action=action):
+                    (self.r / 'dev-pad.pid').write_text('12345 abcdef\n')
+                    (self.r / 'signals').write_text('')
+                    result = subprocess.run(['sh', '-c', source + '''
+kill() { echo "$*" >> "$R/signals"; return "$PAD_KILL_RC"; }
+pad_pid
+if pad_running; then echo 'unrelated process counted as worker'; exit 99; fi
+''' + action + '\n'], capture_output=True, text=True, timeout=5,
+                        env=dict(os.environ, PATH=str(self.bin) + os.pathsep + os.environ['PATH'],
+                                 R=str(self.r), J=str(self.j), PAD_PROCESS_ARGS=args,
+                                 PAD_KILL_RC='0' if alive else '1'))
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertNotIn('KILL', (self.r / 'signals').read_text())
+                    self.assertFalse((self.r / 'dev-pad.pid').exists())
+        # An already-retired record cannot cause scoped cleanup to write input.
+        calls = (self.r / 'calls').read_text()
+        self.assertEqual(self.guest_command('pad-cancel', 'abcdef').returncode, 0)
+        self.assertEqual((self.r / 'calls').read_text(), calls)
+
+    def test_hostless_failed_release_retries_neutral_and_retires_record(self):
+        steps = pad_script.parse('0:attach,0:press:cross,0:release:cross', 1)
+        (self.r / 'dev-pad.sh').write_text(pad_script.guest_script(steps))
+        # Release fails once, then the first worker cleanup write also fails.
+        (self.r / 'fail-neutral-count').write_text('2\n')
+        self.assertEqual(self.guest_command('pad').returncode, 0)
+        # No guest control call after startup: cleanup must work hostlessly.
+        self.wait_for_pad('pad-script-worker-rc=1')
+        journal = (self.r / 'dev-pad.journal').read_text()
+        self.assertIn('buttons 00004000 rc 0', journal)
+        self.assertIn('buttons 00000000 rc 5', journal)
+        self.assertIn('worker cleanup; neutral jid 42 attached 1 (attempt 2)', journal)
+        self.assertNotIn('pad-script-complete', journal)
+        self.assertEqual((self.r / 'pad-state').read_text().strip(), '42:1:00000000')
+        self.assertFalse((self.r / 'dev-pad.pid').exists())
+
+    def test_hostless_cleanup_failure_is_reported_and_preserves_original_status(self):
+        for status in (0, 7):
+            with self.subTest(status=status):
+                (self.r / 'calls').write_text('')
+                steps = pad_script.parse('0:attach,0:press:cross,0:release:cross', 1)
+                source = pad_script.guest_script(steps)
+                source = source.replace('pad_step 2 ', f'exit {status}\npad_step 2 ')
+                (self.r / 'dev-pad.sh').write_text(source)
+                (self.r / 'fail-neutral-count').write_text('3\n')
+                result = self.guest_command('pad-worker', 'abcdef', JID='42', PAD_START='1000')
+                self.assertEqual(result.returncode, status)
+                self.assertIn('PAD NEUTRAL FAILED: buttons may still be held', result.stdout + result.stderr)
+                self.assertIn(f'pad-script-worker-rc={status}', result.stdout)
+                self.assertEqual((self.r / 'fail-neutral-count').read_text().strip(), '0')
+                self.assertFalse((self.r / 'dev-pad.pid').exists())
+                self.assertEqual(self.guest_command('pad-cancel').returncode, 0)
+
+    def test_cancel_still_neutralizes_and_reports_a_job_that_does_not_stop(self):
+        # Command double for a delayed kernel/reaper exit. Do not signal a real
+        # unrelated process: only the pad functions see this kill replacement.
+        source = Path(harness.HERE, 'syscore_dev_guest.sh').read_text().split('# Follow the jail-owned')[0]
+        (self.r / 'dev-pad.pid').write_text('12345 abcdef\n')
+        result = subprocess.run(['sh', '-c', source + '\nkill() { return 0; }\npad_cancel ""\n'],
+            capture_output=True, text=True, timeout=5,
+            env=dict(os.environ, PATH=str(self.bin) + os.pathsep + os.environ['PATH'],
+                     R=str(self.r), J=str(self.j)))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('PAD CANCELLATION FAILED: job 12345 still running', result.stdout)
+        self.assertTrue((self.r / 'calls').read_text().endswith('control=42:1:00000000\n'))
+        self.assertTrue((self.r / 'dev-pad.pid').exists(), 'retain the PID while the job survives')
+        (self.r / 'dev-pad.pid').unlink()
+
+    def test_pad_finishes_neutral_without_host_polling_and_preserves_detached_cancel(self):
+        for final in ('0:release:cross', '0:detach'):
+            steps = pad_script.parse('0:attach,0:press:cross,' + final, 1)
+            (self.r / 'dev-pad.sh').write_text(pad_script.guest_script(steps))
+            self.assertEqual(self.guest_command('pad').returncode, 0)
+            self.wait_for_pad('pad-script-worker-rc=0')
+            self.assertFalse((self.r / 'dev-pad.pid').exists())
+            self.assertTrue((self.r / 'calls').read_text().endswith(
+                f'sysctl -n debug.s24_pad.control=42:{int(steps[-1]["attached"])}:00000000\n'))
+        result = self.guest_command('pad-cancel', PAD_ATTACHED='0')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('attached 0', result.stdout)
+        self.assertTrue((self.r / 'calls').read_text().endswith('control=42:0:00000000\n'))
+
+    def test_cancel_neutral_failure_is_loud_retriable_and_down_still_requests_stop(self):
+        for action in ('pad-cancel', 'down'):
+            (self.r / 'calls').write_text('')
+            result = self.guest_command(action, PAD_FAIL_NEUTRAL='1')
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('PAD NEUTRAL FAILED: buttons may still be held', result.stderr)
+            self.assertEqual((self.r / 'calls').read_text().count('control=42:1:00000000'), 3)
+        self.assertTrue((self.r / 'dev.stop').exists())
+        self.assertEqual(self.guest_command('pad-cancel').returncode, 0)
+
+    def test_audio_snapshots_only_when_enabled_and_before_launch_and_stop(self):
+        result = self.guest_command('audio-snapshot', 'up', AUDIO='0')
+        self.assertEqual(result.returncode, 0)
+        self.assertFalse((self.r / 'dev-sndstat-up.txt').exists())
+        self.assertFalse((self.r / 'calls').exists())
+        result = self.guest_command('audio-snapshot', 'up', AUDIO='1')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('sysctl hw.snd.verbose=2', (self.r / 'calls').read_text())
+        self.assertIn('underruns 3', (self.r / 'dev-sndstat-up.txt').read_text())
+        result = self.deploy(AUDIO='1')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertLess(result.stdout.index('MEASURED sndstat launch'), result.stdout.index('dev-launched'))
+        result = self.guest_command('audio-snapshot', 'logs', AUDIO='1')
+        self.assertEqual(result.returncode, 0)
+        self.assertIn('underruns 3', result.stdout)
+        result = self.guest_command('down', AUDIO='1')
+        self.assertEqual(result.returncode, 0)
+        self.assertTrue((self.r / 'dev.stop').exists())
+        self.assertIn('underruns 3', (self.r / 'dev-sndstat-down.txt').read_text())
+
+    def test_guest_observer_duration_and_generation_are_bounded(self):
+        for seconds in ('1801', '86400', '-1', 'bad'):
+            with self.subTest(seconds=seconds):
+                result = self.deploy(observer_seconds=seconds)
+                self.assertNotEqual(result.returncode, 0)
+        (self.r / 'deploy-observer.generation').write_text('deploy-new\n')
+        self.assertNotEqual(self.guest_command('observer-status', 'deploy-old').returncode, 0)
+        self.assertNotEqual(self.guest_command('observer-export', 'txt', 'deploy-old').returncode, 0)
+
+    def test_long_observer_duration_is_accepted_by_guest(self):
+        (self.r / 'deploy-observer.d').write_text('BEGIN { jail = $1; }\n')
+        result = self.deploy(observer_seconds=1800)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('seconds=1800', result.stdout)
+        self.assertIn('observer-timeout -s INT -k 2 1800 ', (self.r / 'calls').read_text())
+        result = self.guest_command('observer-info')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertRegex(result.stdout, r'dev-observer deploy-abc 18[0-9]{2}')
 
     def test_observer_starts_before_launch_and_keeps_running_until_collected(self):
         source = b'BEGIN { jail = $1; }\n'

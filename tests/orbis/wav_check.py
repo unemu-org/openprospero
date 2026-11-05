@@ -122,22 +122,85 @@ def measure(path, start=0.0, end=None):
     return result
 
 
+def activity(path, start=0.0, end=None, window_seconds=1.0):
+    """Measure all-channel RMS/peak and exact all-channel digital silence.
+
+    ASSUMED verdict policy: an active file with >=100 ms of contiguous
+    silence (including leading/trailing silence) has gaps. A zero crossing
+    alone is not a gap. This does not measure underruns or identify a source.
+    """
+    if (not math.isfinite(start) or (end is not None and not math.isfinite(end)) or
+            not math.isfinite(window_seconds) or not 0 < window_seconds <= 60):
+        raise ValueError('analysis interval must be finite; window must be in (0, 60] seconds')
+    windows = []
+    longest = run = nonzero = 0
+    with wave.open(str(path), 'rb') as wav:
+        rate, channels, width, frames = (wav.getframerate(), wav.getnchannels(),
+                                         wav.getsampwidth(), wav.getnframes())
+        if width != 2 or channels != 2 or rate != 48000:
+            raise ValueError('expected the capture policy: 48000 Hz stereo S16 PCM')
+        begin = int(start * rate)
+        stop = min(frames, int(end * rate) if end is not None else frames)
+        window_frames = int(window_seconds * rate)
+        if begin < 0 or stop <= begin or window_frames < 1:
+            raise ValueError('empty or invalid analysis interval/window')
+        wav.setpos(begin)
+        position = begin
+        while position < stop:
+            count = min(window_frames, stop - position)
+            data = wav.readframes(count)
+            if len(data) != count * channels * width:
+                raise ValueError('truncated PCM extent')
+            values = array.array('h', data)
+            if sys.byteorder != 'little':
+                values.byteswap()
+            local_run = local_longest = 0
+            for left, right in zip(values[::2], values[1::2]):
+                if left == 0 and right == 0:
+                    run += 1
+                    local_run += 1
+                    longest = max(longest, run)
+                    local_longest = max(local_longest, local_run)
+                else:
+                    nonzero += 1
+                    run = local_run = 0
+            windows.append(dict(start_seconds=position / rate, end_seconds=(position + count) / rate,
+                                rms_s16=math.sqrt(sum(x*x for x in values) / len(values)),
+                                peak_s16=max(map(abs, values)),
+                                longest_silence_seconds=local_longest / rate))
+            position += count
+    return dict(classification='MEASURED file activity', rate=rate, channels=channels,
+                sample_bits=width * 8, duration_seconds=frames / rate,
+                analyzed_start_seconds=begin / rate, analyzed_end_seconds=stop / rate,
+                window_seconds=window_frames / rate, windows=windows,
+                longest_silence_seconds=longest / rate,
+                screening='ASSUMED gaps: >=100 ms of exact all-channel digital silence, including edges',
+                verdict='silent' if nonzero == 0 else 'gaps' if longest >= rate / 10 else 'active')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('wav')
     parser.add_argument('--start', type=float, default=0)
     parser.add_argument('--end', type=float)
     parser.add_argument('--recover-to', help='recover a zero-length QEMU header into a NEW private file')
+    parser.add_argument('--activity', action='store_true', help='measure activity and digital silence instead of a 1 kHz match')
+    parser.add_argument('--window-seconds', type=float, default=1.0, help='activity window in seconds (default 1, at most 60)')
     args = parser.parse_args()
     try:
         path = recover(args.wav, args.recover_to) if args.recover_to else args.wav
-        result = measure(path, args.start, args.end)
+        result = (activity(path, args.start, args.end, args.window_seconds) if args.activity else
+                  measure(path, args.start, args.end))
         if args.recover_to:
             result['recovered_from'] = str(args.wav)
             result['recovery'] = 'MEASURED PCM extent; rebuilt RIFF/data lengths, original unchanged'
     except (ValueError, OSError, EOFError, wave.Error) as error:
         parser.exit(2, f'WAV: {error}\n')
     print(json.dumps(result, indent=2))
+    if args.activity:
+        print(f'MEASURED activity: {result["verdict"]}; longest digital silence '
+              f'{result["longest_silence_seconds"]:.6f} s')
+        return 1 if result['verdict'] == 'silent' else 0
     return 0 if result['tone_detected'] else 1
 
 

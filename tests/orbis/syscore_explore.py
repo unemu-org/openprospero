@@ -1234,7 +1234,7 @@ def main():
     r.add_argument("--audio", choices=("wav", "coreaudio"),
                    help="opt-in stock Intel HDA output, S16 stereo 48000 Hz; "
                         "wav writes <run>/audio.wav; requires private --out (default off)")
-    r.add_argument("--pad-script", help="S24 test-only SECONDS:attach,SECONDS:press:ps,SECONDS:release:ps,...; 1..1024 steps; buttons: cross,circle,triangle,options,up,right,down,left,ps")
+    r.add_argument("--pad-script", help="S24 test-only SECONDS:attach,SECONDS:press:ps,SECONDS:release:ps,...; 1..1024 steps; buttons: " + pad_script.supported_buttons())
     r.add_argument("--pad-module", type=Path, help="test-only s24_pad_test.ko; dev up defaults to state-based login when --pad-script is omitted")
     r.add_argument("--pad-native-trace", action="store_true",
                    help="bounded pid-provider Pad/PSM/setup-page scalar probes; fingerprinted 11.00 ShellUI only")
@@ -1302,7 +1302,11 @@ def main():
     deploy.add_argument('--observer', type=Path, help='authored launch DTrace script; ASCII, at most 64 KiB; '
                         'it must reference $1, the Sony jail ID')
     deploy.add_argument('--observer-seconds', type=int, default=30,
-                        help='launch observer timeout in seconds (1..300, default 30)')
+                        help='launch observer timeout in seconds (1..1800, default 30); use aggregate fragments for long captures')
+    pad = commands.add_parser('pad', help='send an authored S24 pad script to the ready session')
+    pad.add_argument('script', nargs='?', help='timed script, starting with 0:attach; at most 600 seconds; must finish neutral')
+    pad.add_argument('--cancel', action='store_true', help='stop the pad job and retry writing neutral')
+    pad.add_argument('--wait', type=int, default=60, help='script deadline in seconds (1..86400, default 60)')
     logs = commands.add_parser('logs', help='stream console/klog and guest results; Ctrl-C detaches')
     logs.add_argument('--observer', action='store_true', help='wait for and fetch the latest deploy observer')
     commands.add_parser('down', help='stop Sony processes and power off cleanly')

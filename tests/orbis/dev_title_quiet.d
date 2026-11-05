@@ -237,7 +237,9 @@ syscall:orbis::return
  * open of a /dev node, so device-level failures that report a status in a
  * buffer (not errno) can be attributed. */
 syscall:orbis::return
-/tracked[pid] && (probefunc == "ioctl" || probefunc == "orbis_ioctl")/
+/tracked[pid] && (probefunc == "ioctl" || probefunc == "orbis_ioctl") &&
+ (uint32_t)self->a1 != 0x8030482e && (uint32_t)self->a1 != 0x800c4802 &&
+ (uint32_t)self->a1 != 0x800c480a/
 {
     printf("%d pid %d tid %d ioctl fd %d req 0x%x arg 0x%x = %d errno %d\n",
         (timestamp - launch_t0) / 1000000, pid, tid, (int)self->a0, (uint32_t)self->a1,
@@ -252,16 +254,17 @@ syscall:orbis::return
         pid, tid, copyinstr(self->a0), (int)arg0);
 }
 
-/* AJM register/unregister/instance-create envelopes (t2-ajm-boot.md: i32
- * result at +0, module u32 at +8): which codec module a title asks for. */
+/* READ kernel/sys/compat/orbis/dev/ajm/ajm.h:14-22: result at +0;
+ * register/unregister module at +8, InstanceCreate codec at +16. */
 syscall:orbis::return
 /tracked[pid] && (probefunc == "ioctl" || probefunc == "orbis_ioctl") &&
     ((uint32_t)self->a1 == 0xc0288903 || (uint32_t)self->a1 == 0xc0288904 ||
-     (uint32_t)self->a1 == 0xc0288905) && self->a2 != 0/
+     (uint32_t)self->a1 == 0xc0288905) && self->a2 != 0 && errno == 0/
 {
-    printf("%d pid %d tid %d ajm req 0x%x result 0x%x module %d\n",
+    printf("%d pid %d tid %d ajm req 0x%x result 0x%x codec/module %d\n",
         (timestamp - launch_t0) / 1000000, pid, tid, (uint32_t)self->a1,
-        *(uint32_t *)copyin(self->a2, 4), *(uint32_t *)copyin(self->a2 + 8, 4));
+        *(uint32_t *)copyin(self->a2, 4),
+        *(uint32_t *)copyin(self->a2 + ((uint32_t)self->a1 == 0xc0288905 ? 16 : 8), 4));
 }
 
 orbis:::nosys

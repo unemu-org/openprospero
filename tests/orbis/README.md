@@ -36,8 +36,63 @@ firmware app during storage preparation.
 Shared `eboot.bin` must have at least one execute bit because p9fs passes host modes through; use `chmod a+x` on a private copy when needed.
 
 - Trophy-free VM policy (ADR-016): dev deploy mounts prison0's `/var/empty` read-only with stock nullfs over a title's `sce_sys/trophy` directory.
-- Launch observer: `dev deploy APP --observer tests/orbis/dev_title_launch.d --observer-seconds 30` (1..300 seconds) starts bounded DTrace before launch (the script must reference `$1`, the Sony jail ID; a start failure prints dtrace's error); `dev logs --observer` waits for completion and fetches compressed output into that deploy's `observer.txt` and `observer.err`.
-- Quiet and FMOD observers: `dev_title_quiet.d` keeps only failures, text, faults and IPC so a long title run fits the 4 MiB output limit. For FMOD initialization append `dev_fmod_init.d` (AudioOut/Mbus IPC and shared port rows) and then `dev_fmod_window.d` (every syscall plus raw user stacks for 250 ms after each AudioOut port reservation) and pass the concatenation as `--observer`. `dtrace -p` cannot attach to a SELF title (libproc refuses it), so these observers use only syscall, fbt and proc probes.
+- Launch observer: `dev deploy APP --observer tests/orbis/dev_title_launch.d --observer-seconds 30` (1..1800 seconds) starts bounded DTrace before launch (the script must reference `$1`, the Sony jail ID; a start failure prints dtrace's error); `dev logs --observer` waits for completion and fetches compressed output into that deploy's `observer.txt` and `observer.err`. Capture and export are bounded at 16 MiB per stream and 1800 seconds. Export decoding streams to disk; waiting polls briefly without keeping the operation lock or guest shell occupied. Ctrl-C detaches the wait. A running observer prevents redeploy until its deadline.
+- Quiet and FMOD observers: `dev_title_quiet.d` keeps failures, text, faults and IPC, excluding per-event records for the three HID requests aggregated by `dev_pad.d`. For FMOD initialization append `dev_fmod_init.d` (AudioOut/Mbus IPC and shared port rows) and then `dev_fmod_window.d` (every syscall plus raw user stacks for 250 ms after each AudioOut port reservation) and pass the concatenation as `--observer`. `dtrace -p` cannot attach to a SELF title (libproc refuses it), so these observers use only syscall, fbt and proc probes.
+
+`dev pad '0:attach,1:press:cross,2:release:cross'` sends an authored script
+to the ready session through the existing prison0 shell and
+`debug.s24_pad.control`. Offsets start at this command, using the same parser
+as `--pad-script`; begin each script with `0:attach`. `--wait` bounds script
+execution (default 60 seconds, at most 86400). Scripts last at most 600 seconds
+and must end with every button released or the pad detached. The command reports
+applied states, timestamps and return codes, and keeps `dev/pad-*/plan.json` and
+`result.txt`. One background guest shell job runs the script to its neutral end
+even after host disconnection. Its exit trap retries neutralization, preserves
+the script's exit status, reports cleanup failure and removes its own PID record.
+A running job refuses another script.
+`dev pad --cancel` kills that job's process group and retries a neutral write
+three times, preserving attachment; a failure is reported loudly. Polls and
+automatic cancellation use an opaque generation token recorded with the PID,
+so a lost start reply or reused PID cannot cancel a later job. Cancellation also
+checks the worker's command line before signalling its process group. Ctrl-C,
+transport errors, validation failures and incomplete journals trigger best-effort
+cancellation. `dev down` also cancels and neutralizes. READ
+`kernel/sys/compat/sce/sce_hid.h:159`: supported buttons
+are cross, circle, up, right, down, left and ps. Triangle and options retain
+their names in the parser table but fail validation before guest execution.
+
+Append `dev_pad.d` and `dev_audio.d` to the quiet observer for long captures.
+The pad fragment prints 10-second aggregates by PID, process name, ioctl
+request, kernel errno and returned sample count, plus successful reads containing any non-neutral
+button sample. READ `kernel/sys/compat/sce/sce_hid.c:619-714`: this count
+inspects our kernel's bounded copyout source, without dumping samples.
+The audio fragment prints one-second audiod write counts, successful bytes,
+maximum/total wall latency and maximum/total off-CPU time on the sound fd.
+It remembers `/dev/aout0` opens and can discover an already-open native PCM fd
+on its first `dsp_write` (READ `sce_audio.c:58-73`: aout0 aliases native dsp;
+that fallback cannot recover the original open pathname). Off-CPU time includes
+scheduling delays as well as blocking. Both fragments truncate aggregates
+each interval and flush a partial interval at END. They can also be used
+together without the quiet observer when only aggregates are wanted.
+ASSUMED steady 8-channel S32 48 kHz throughput is 1,536,000 B/s; compare with
+the observed bytes rather than treating this as an assertion.
+
+With `dev up --audio wav` (or `--audio coreaudio`), the guest sets
+`hw.snd.verbose=2` and captures `/dev/sndstat` at up, title launch, logs and
+down so channel underrun counters survive in the results. The host also saves
+`sndstat-logs.txt` and `sndstat-down.txt` in the run directory. No sound sysctl
+or snapshot is added when audio is off. Start a fresh session for these hooks.
+After down finalizes the private host WAV, run
+`python3 -B tests/orbis/wav_check.py "$DEV_OUT/runs/celeste-dev/audio.wav" --activity`.
+This reports RMS and peak in S16 units for each one-second window, per-window
+and global longest runs of exact all-channel digital silence, and a one-line
+silent/active/gaps verdict. `--window-seconds` changes the window; `--start` and
+`--end` restrict analysis. ASSUMED verdict policy: any nonzero signal is active;
+at least 100 ms contiguous silence, including edges, makes an active file
+"gaps". Silence alone does not establish an underrun. Exit status is 1 for
+silent, 0 for active/gaps, 2 for invalid input; existing tone analysis is
+unchanged without `--activity`. `--recover-to` can recover the existing exact
+unfinalized QEMU header into a new private WAV before analysis.
 
 READ (`graphics/runtime/src/vhost.rs:258`, submit/flip profiling): start `dev up` with
 `OPGPU_PROFILE_SYNC=1`, then run `python3 tests/orbis/flip_cadence.py LOG

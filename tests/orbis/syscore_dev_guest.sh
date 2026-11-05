@@ -5,6 +5,177 @@
 set -eu
 J=${J:-/jails/sony}
 R=${R:-/tmp/s24}
+if [ -r /mnt/s24.conf ]; then . /mnt/s24.conf; fi
+
+audio_snapshot() {
+    [ "${AUDIO:-0}" = 1 ] || return 0
+    # READ sound(4): verbose sndstat includes per-channel underrun counters.
+    sysctl hw.snd.verbose=2 || return 1
+    {
+        echo "MEASURED sndstat $1 $(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+        cat /dev/sndstat
+    } > "$R/dev-sndstat-$1.txt" || return 1
+    cat "$R/dev-sndstat-$1.txt"
+}
+
+pad_source() {
+    pad_idle || return 1
+    case $1 in
+    ready)
+        gzip -dc "$R/dev-pad.gz" > "$R/dev-pad.sh" || return 1
+        rm -f "$R/dev-pad.gz"; return ;;
+    reset) : > "$R/dev-pad.gz" ;;
+    append) ;;
+    *) return 1 ;;
+    esac
+    printf '%s\n' "$2" | base64 -d >> "$R/dev-pad.gz"
+}
+
+pad_pid() {
+    read -r pad_job pad_token < "$R/dev-pad.pid" || return 1
+    case $pad_job in ''|*[!0-9]*|0|1) echo 'invalid pad job pid'; return 1 ;; esac
+    case $pad_token in ''|*[!0-9a-f]*) echo 'invalid pad job token'; return 1 ;; esac
+}
+
+pad_running() {
+    [ -f "$R/dev-pad.pid" ] || return 1
+    [ "$(cat "$R/dev-pad.pid")" = "$pad_job $pad_token" ] || return 1
+    # A reused PID is not our worker; require its command line marker.
+    pad_args=$(ps -ww -p "$pad_job" -o args=) || return 1
+    case $pad_args in
+    *"sh "*"/dev-guest.sh pad-worker $pad_token"|*"sh "*"/syscore_dev_guest.sh pad-worker $pad_token")
+        kill -0 "$pad_job" 2>/dev/null ;;
+    *) return 1 ;;
+    esac
+}
+
+pad_idle() {
+    [ -f "$R/dev-pad.pid" ] || return 0
+    pad_pid || return 1
+    if pad_running; then
+        echo "previous pad job still running (pid $pad_job); use dev pad --cancel"
+        return 1
+    fi
+    rm -f "$R/dev-pad.pid"
+}
+
+pad() {
+    pad_idle || return 1
+    case $1 in ''|*[!0-9a-f]*) echo 'invalid pad job token'; return 1 ;; esac
+    JID=$(jls -j sony jid) || return 1
+    case $JID in ''|*[!0-9]*|0) echo 'invalid pad jail ID'; return 1 ;; esac
+    pad_value=$(sysctl -n debug.s24_pad.control) || return 1
+    PAD_START=${pad_value##*:}
+    case $PAD_START in ''|*[!0-9]*) echo 'invalid pad clock'; return 1 ;; esac
+    export PAD_START JID R
+    # READ FreeBSD stable/15 bin/sh/jobs.c:145-177,870-944: monitor mode creates a
+    # process group even without a tty. One job executes the authored script;
+    # there is no lease or supervisor. The same shell script supplies a command
+    # line marker for stale PID checks and owns cleanup after host disconnect.
+    set -m
+    sh "$0" pad-worker "$1" < /dev/null > "$R/dev-pad.journal" 2>&1 &
+    pad_started=$!
+    set +m
+    # Wait until the worker has published its record/journal identity. A short
+    # script may already have removed its PID record by the time we reply.
+    pad_ticks=0
+    until grep -q "^pad-job $pad_started $1$" "$R/dev-pad.journal"; do
+        [ "$pad_ticks" -lt 30 ] || { echo 'pad worker did not start'; return 1; }
+        sleep 0.1; pad_ticks=$((pad_ticks + 1))
+    done
+    echo "pad-job $pad_started $1"
+}
+
+pad_worker_exit() {
+    pad_worker_rc=$?
+    trap - EXIT
+    set +e
+    pad_neutral "$JID" 'worker cleanup'
+    echo "pad-script-worker-rc=$pad_worker_rc"
+    # Finish the journal before retiring our record so a replacement job can
+    # reuse that journal without late writes from this worker.
+    if [ "$(cat "$R/dev-pad.pid" 2>/dev/null)" = "$$ $pad_worker_token" ]; then
+        rm -f "$R/dev-pad.pid"
+    fi
+    exit "$pad_worker_rc"
+}
+
+pad_worker() {
+    pad_worker_token=$1
+    trap pad_worker_exit EXIT
+    trap 'exit 1' HUP INT TERM
+    printf '%s %s\n' "$$" "$pad_worker_token" > "$R/dev-pad.pid"
+    echo "pad-job $$ $pad_worker_token"
+    . "$R/dev-pad.sh"
+}
+
+pad_status() {
+    if [ -f "$R/dev-pad.pid" ] && pad_pid; then
+        [ "$pad_token" = "$1" ] || { echo 'pad job replaced'; return 1; }
+        if pad_running; then echo pad-script-pending; return 0; fi
+    fi
+    # Completion removes the PID record; the journal retains its generation.
+    grep -Eq "^pad-job [0-9]+ $1$" "$R/dev-pad.journal" || { echo 'pad job replaced'; return 1; }
+    cat "$R/dev-pad.journal"
+}
+
+pad_cancel() {
+    pad_cancel_rc=0
+    if [ -f "$R/dev-pad.pid" ]; then
+        pad_pid || return 1
+        if [ -n "$1" ] && [ "$pad_token" != "$1" ]; then
+            echo 'pad job replaced; cancellation left the later job alone'
+            return 0
+        fi
+        # A token alone does not make a reused PID safe to signal.
+        if pad_running; then
+            # Stop the whole job, including a sleep/sysctl child, before neutral.
+            kill -KILL -- "-$pad_job" 2>/dev/null || :
+            pad_ticks=0
+            # After SIGKILL the marker can disappear before the children.
+            while kill -0 -- "-$pad_job" 2>/dev/null && [ "$pad_ticks" -lt 30 ]; do
+                sleep 0.1; pad_ticks=$((pad_ticks + 1))
+            done
+            if kill -0 -- "-$pad_job" 2>/dev/null; then
+                echo "PAD CANCELLATION FAILED: job $pad_job still running"
+                pad_cancel_rc=1
+            else
+                rm -f "$R/dev-pad.pid"
+            fi
+        else
+            echo 'stale pad job record; no worker signalled'
+            rm -f "$R/dev-pad.pid"
+        fi
+    elif [ -n "$1" ]; then
+        echo 'no matching pad job; cancellation left later jobs alone'
+        return 0
+    fi
+    pad_jid=$(jls -j sony jid) || { echo 'PAD NEUTRAL FAILED: cannot resolve jail'; return 1; }
+    case $pad_jid in ''|*[!0-9]*|0) echo 'PAD NEUTRAL FAILED: invalid jail ID'; return 1 ;; esac
+    pad_neutral "$pad_jid" cancelled || return 1
+    return "$pad_cancel_rc"
+}
+
+pad_neutral() {
+    pad_tries=0
+    while [ "$pad_tries" -lt 3 ]; do
+        pad_tries=$((pad_tries + 1))
+        # Preserve attachment (including detached state), clear buttons only.
+        pad_value=$(sysctl -n debug.s24_pad.control) || pad_value=
+        pad_attached=${pad_value#*:}; pad_attached=${pad_attached%%:*}
+        case $pad_attached in
+        0|1)
+            if sysctl -n "debug.s24_pad.control=$1:$pad_attached:00000000" > /dev/null; then
+                echo "pad $2; neutral jid $1 attached $pad_attached (attempt $pad_tries)"
+                return 0
+            fi ;;
+        esac
+        echo "pad neutral attempt $pad_tries failed" >&2
+        sleep 0.1
+    done
+    echo 'PAD NEUTRAL FAILED: buttons may still be held; retry dev pad --cancel' >&2
+    return 1
+}
 
 # Follow the jail-owned nmdm drain, not prison0's UART/klog. The same file
 # supplies the normal run's === terminal === export and the login gates.
@@ -310,7 +481,7 @@ observer_worker() {
     }
     trap observer_finish EXIT
     trap 'exit 1' HUP INT TERM
-    (ulimit -f 8192; exec timeout -s INT -k 2 "$1" \
+    (ulimit -f 32768; exec timeout -s INT -k 2 "$1" \
         dtrace -q -x bufsize=16m -x switchrate=50hz -s "$R/deploy-observer-run.d" "$2") \
         > "$R/deploy-observer.txt" 2> "$R/deploy-observer.err" & observer_child=$!
     printf '%s\n' "$observer_child" > "$R/deploy-observer.child-pid"
@@ -375,7 +546,7 @@ observer_remaining() {
     observer_now=$(date +%s) || return 1
     observer_left=$((observer_deadline - observer_now))
     if [ "$observer_left" -lt 0 ]; then observer_left=0; fi
-    [ "$observer_left" -le 302 ] || return 1
+    [ "$observer_left" -le 1802 ] || return 1
     printf '%s\n' "$observer_left"
 }
 
@@ -399,7 +570,17 @@ observer_wait() {
     echo "observer-dtrace-status=$observer_status"
 }
 
+observer_status() {
+    [ "$(cat "$R/deploy-observer.generation")" = "$1" ] || return 1
+    if observer_running; then
+        echo observer-pending
+    else
+        observer_wait
+    fi
+}
+
 observer_export() {
+    [ -z "${2:-}" ] || [ "$(cat "$R/deploy-observer.generation")" = "$2" ] || return 1
     observer_idle || return 1
     case $1 in txt|err) ;; *) return 1 ;; esac
     [ -f "$R/deploy-observer.status" ] && [ -f "$R/deploy-observer.$1" ] || return 1
@@ -413,7 +594,7 @@ deploy() {
     generation=$2
     observer_seconds=${3:-0}
     case $observer_seconds in ''|*[!0-9]*) echo 'invalid observer duration'; return 1 ;; esac
-    [ "$observer_seconds" -ge 0 ] && [ "$observer_seconds" -le 300 ] || return 1
+    [ "$observer_seconds" -ge 0 ] && [ "$observer_seconds" -le 1800 ] || return 1
     case $title in
     [A-Z][A-Z][A-Z][A-Z][0-9][0-9][0-9][0-9][0-9]) ;;
     *) echo 'invalid TITLE_ID'; return 1 ;;
@@ -474,6 +655,7 @@ deploy() {
     if [ "$observer_seconds" -ne 0 ]; then
         observer_start "$observer_seconds" || return 1
     fi
+    audio_snapshot launch || return 1
     kick launch || return 1
     echo "dev-launched $title"
 }
@@ -484,16 +666,34 @@ fallback-signal) [ "$#" -eq 4 ]; fallback_signal "$2" "$3" "$4" ;;
 terminal) terminal ;;
 shutdown-diagnostics) shutdown_diagnostics ;;
 serve)
+    audio_snapshot up || exit 1
     stty -f /dev/cuau1 115200 raw -echo -ixon -ixoff clocal
     exec sh < /dev/cuau1 > /dev/cuau1 2>&1 ;;
 deploy) [ "$#" -eq 3 ] || [ "$#" -eq 4 ]; deploy "$2" "$3" "${4:-0}" ;;
+pad-source)
+    if [ "$2" = ready ]; then [ "$#" -eq 2 ]; else [ "$#" -eq 3 ]; fi
+    pad_source "$2" "${3:-}" ;;
+pad) [ "$#" -eq 2 ]; pad "$2" ;;
+pad-worker) [ "$#" -eq 2 ]; pad_worker "$2" ;;
+pad-status) [ "$#" -eq 2 ]; pad_status "$2" ;;
+pad-cancel) [ "$#" -le 2 ]; pad_cancel "${2:-}" ;;
+audio-snapshot) [ "$#" -eq 2 ]; audio_snapshot "$2" ;;
+down)
+    down_rc=0
+    if [ -f "$R/dev-pad.pid" ] || sysctl -n debug.s24_pad.control > /dev/null 2>&1; then
+        pad_cancel "" || down_rc=1
+    fi
+    audio_snapshot down || down_rc=1
+    touch "$R/dev.stop"
+    exit "$down_rc" ;;
 observer-source)
     if [ "$2" = ready ]; then [ "$#" -eq 2 ]; else [ "$#" -eq 3 ]; fi
     observer_source "$2" "${3:-}" ;;
 observer-worker) [ "$#" -eq 3 ]; observer_worker "$2" "$3" ;;
 observer-info) observer_info ;;
 observer-wait) observer_wait ;;
-observer-export) [ "$#" -eq 2 ]; observer_export "$2" ;;
+observer-status) [ "$#" -eq 2 ]; observer_status "$2" ;;
+observer-export) [ "$#" -eq 2 ] || [ "$#" -eq 3 ]; observer_export "$2" "${3:-}" ;;
 locate) [ "$#" -eq 2 ]; locate "$2" ;;
 trophy-type) [ "$#" -eq 2 ]; trophy_type "$2" ;;
 *) echo 'expected serve, shutdown-diagnostics or deploy TITLE_ID generation'; exit 2 ;;
