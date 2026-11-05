@@ -13,6 +13,8 @@ pub use host_import::{
     HostImportFallbackStats, HostImportStats, ImportedRange, SharedImportStatus, SharedRegion,
 };
 mod pipeline;
+mod preparation;
+pub use preparation::PreparationCacheStats;
 mod texture;
 mod tiling;
 use batch::{Batch, Command, Prepared, VertexPrepass};
@@ -37,6 +39,8 @@ pub struct Vk {
     heap_cache: std::sync::Mutex<Option<CachedBuffer>>,
     target_cache: std::sync::Mutex<Option<CachedTarget>>,
     pipelines: Mutex<PipelineStore>,
+    depth_renderpasses:
+        Mutex<preparation::Cache<vk::Format, std::sync::Arc<preparation::RenderPass>, 8>>,
     textures: Mutex<texture::Textures>,
     compute: Mutex<tiling::ComputeStore>,
     depth_formats: [bool; 3],
@@ -389,6 +393,7 @@ impl Vk {
                 sampled_formats,
                 depth_formats,
                 pipelines: Mutex::new(pipelines),
+                depth_renderpasses: Mutex::default(),
                 batch: Mutex::new(Batch::default()),
                 buffer_allocs: Default::default(),
                 buffer_alloc_us: Default::default(),
@@ -433,6 +438,7 @@ impl Vk {
         &self,
         info: &Draw<'_>,
         renderpass: vk::RenderPass,
+        shader_owners: Option<&[std::sync::Arc<[u32]>]>,
         prepass: Option<(&[u32], usize)>,
     ) -> Result<Prepared, String> {
         let d = &self.device;
@@ -442,7 +448,14 @@ impl Vk {
                 .pipelines
                 .lock()
                 .map_err(|_| "pipeline cache poisoned")?;
-            let modules = [pipelines.shader(d, info.vs)?, pipelines.shader(d, info.ps)?];
+            let modules = if let Some(words) = shader_owners {
+                [
+                    pipelines.shader_owned(d, &words[0])?,
+                    pipelines.shader_owned(d, &words[1])?,
+                ]
+            } else {
+                [pipelines.shader(d, info.vs)?, pipelines.shader(d, info.ps)?]
+            };
             let stages = [
                 vk::PipelineShaderStageCreateInfo::default()
                     .stage(vk::ShaderStageFlags::VERTEX)
@@ -692,6 +705,25 @@ impl Vk {
         prepass: Option<(&[u32], usize)>,
         launch: Option<LaunchSnapshot>,
     ) -> Result<Option<Vec<u8>>, String> {
+        self.draw_resident_launch_owned(info, prepass, launch, None)
+    }
+    /// Immutable translation owners avoid hashing full SPIR-V on repeated draws.
+    /// The slices must name the same allocations as the draw's VS and PS.
+    pub fn draw_resident_launch_owned(
+        &self,
+        info: &Draw<'_>,
+        prepass: Option<(&[u32], usize)>,
+        launch: Option<LaunchSnapshot>,
+        shader_owners: Option<&[std::sync::Arc<[u32]>]>,
+    ) -> Result<Option<Vec<u8>>, String> {
+        if let Some(words) = shader_owners {
+            if words.len() != 2
+                || !std::ptr::eq(words[0].as_ref(), info.vs)
+                || !std::ptr::eq(words[1].as_ref(), info.ps)
+            {
+                return Err("draw shader owner mismatch".into());
+            }
+        }
         let _queue_guard = self
             .submission
             .lock()
@@ -745,7 +777,6 @@ impl Vk {
         }
         if self.deferred() {
             let mut batch = self.batch.lock().map_err(|_| "batch poisoned")?;
-            let mut attachment = Objects::new(self);
             let (renderpass, framebuffer, depth_image) = if let Some(depth) = info.depth_buffer {
                 if depth.compare > 7
                     || depth
@@ -791,63 +822,22 @@ impl Vk {
                     batch.depth = Some(objects);
                 }
                 let depth = batch.depth.as_ref().unwrap();
-                let att = [
-                    vk::Format::B8G8R8A8_UNORM,
-                    info.depth_buffer.unwrap().format.vk(),
-                ]
-                .map(|format| {
-                    vk::AttachmentDescription::default()
-                        .format(format)
-                        .samples(vk::SampleCountFlags::TYPE_1)
-                        .load_op(vk::AttachmentLoadOp::LOAD)
-                        .store_op(vk::AttachmentStoreOp::STORE)
-                        .stencil_load_op(vk::AttachmentLoadOp::LOAD)
-                        .stencil_store_op(vk::AttachmentStoreOp::STORE)
-                        .initial_layout(vk::ImageLayout::GENERAL)
-                        .final_layout(vk::ImageLayout::GENERAL)
-                });
-                let color = [vk::AttachmentReference::default()
-                    .attachment(0)
-                    .layout(vk::ImageLayout::GENERAL)];
-                let z = vk::AttachmentReference::default()
-                    .attachment(1)
-                    .layout(vk::ImageLayout::GENERAL);
-                let sub = [vk::SubpassDescription::default()
-                    .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
-                    .color_attachments(&color)
-                    .depth_stencil_attachment(&z)];
-                unsafe {
-                    attachment.renderpass = d
-                        .create_render_pass(
-                            &vk::RenderPassCreateInfo::default()
-                                .attachments(&att)
-                                .subpasses(&sub),
-                            None,
-                        )
-                        .map_err(err("batch depth renderpass"))?;
-                    attachment.framebuffer = d
-                        .create_framebuffer(
-                            &vk::FramebufferCreateInfo::default()
-                                .render_pass(attachment.renderpass)
-                                .attachments(&[target.scratch.view, depth.view])
-                                .width(info.width)
-                                .height(info.height)
-                                .layers(1),
-                            None,
-                        )
-                        .map_err(err("batch depth framebuffer"))?;
-                }
-                (
-                    attachment.renderpass,
-                    attachment.framebuffer,
-                    Some(depth.image),
-                )
+                let key = preparation::FramebufferKey {
+                    color: target.scratch.view,
+                    depth: depth.view,
+                    format: info.depth_buffer.unwrap().format.vk(),
+                    width: info.width,
+                    height: info.height,
+                };
+                let depth_image = depth.image;
+                let (pass, framebuffer) = self.depth_framebuffer(&mut batch, key)?;
+                (pass.handle, framebuffer, Some(depth_image))
             } else {
                 (target.scratch.renderpass, target.scratch.framebuffer, None)
             };
             // Release the batch mutex while the pipeline cache compiles.
             drop(batch);
-            let mut prepared = self.prepare(info, renderpass, prepass)?;
+            let mut prepared = self.prepare(info, renderpass, shader_owners, prepass)?;
             prepared.launch = launch;
             let mut batch = self.batch.lock().map_err(|_| "batch poisoned")?;
             let (buffer, address, size) = batch.heap.ok_or("batch heap missing")?;
@@ -867,9 +857,6 @@ impl Vk {
                 depth_image,
                 status: (buffer, offset),
             });
-            if depth_image.is_some() {
-                batch.owners.push(attachment);
-            }
             batch.stats.queued_draws += 1;
             return Ok(None);
         }
@@ -905,44 +892,13 @@ impl Vk {
         // reverse dependency order. Commands complete before any resource is retired.
         unsafe {
             let (renderpass, framebuffer) = if info.depth_buffer.is_some() {
-                let att = [
-                    vk::Format::B8G8R8A8_UNORM,
-                    info.depth_buffer.unwrap().format.vk(),
-                ]
-                .map(|format| {
-                    vk::AttachmentDescription::default()
-                        .format(format)
-                        .samples(vk::SampleCountFlags::TYPE_1)
-                        .load_op(vk::AttachmentLoadOp::LOAD)
-                        .store_op(vk::AttachmentStoreOp::STORE)
-                        .stencil_load_op(vk::AttachmentLoadOp::LOAD)
-                        .stencil_store_op(vk::AttachmentStoreOp::STORE)
-                        .initial_layout(vk::ImageLayout::GENERAL)
-                        .final_layout(vk::ImageLayout::GENERAL)
-                });
-                let color = [vk::AttachmentReference::default()
-                    .attachment(0)
-                    .layout(vk::ImageLayout::GENERAL)];
-                let depth = vk::AttachmentReference::default()
-                    .attachment(1)
-                    .layout(vk::ImageLayout::GENERAL);
-                let sub = [vk::SubpassDescription::default()
-                    .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
-                    .color_attachments(&color)
-                    .depth_stencil_attachment(&depth)];
-                objects.renderpass = d
-                    .create_render_pass(
-                        &vk::RenderPassCreateInfo::default()
-                            .attachments(&att)
-                            .subpasses(&sub),
-                        None,
-                    )
-                    .map_err(err("depth render pass"))?;
+                let pass = self.depth_renderpass(info.depth_buffer.unwrap().format.vk())?;
+                objects.shared_renderpass = Some(pass.clone());
                 let views = [target.scratch.view, objects.view];
                 objects.framebuffer = d
                     .create_framebuffer(
                         &vk::FramebufferCreateInfo::default()
-                            .render_pass(objects.renderpass)
+                            .render_pass(pass.handle)
                             .attachments(&views)
                             .width(info.width)
                             .height(info.height)
@@ -950,11 +906,11 @@ impl Vk {
                         None,
                     )
                     .map_err(err("depth framebuffer"))?;
-                (objects.renderpass, objects.framebuffer)
+                (pass.handle, objects.framebuffer)
             } else {
                 (target.scratch.renderpass, target.scratch.framebuffer)
             };
-            let prepared = self.prepare(info, renderpass, prepass)?;
+            let prepared = self.prepare(info, renderpass, shader_owners, prepass)?;
             self.batch.lock().unwrap().stats.command_buffers += 1;
             objects.pool = d
                 .create_command_pool(
@@ -1237,6 +1193,9 @@ impl Vk {
                 // still-recorded image owners until completion instead of
                 // converting an allocation dependency into a guest fault.
                 let mut batch = self.batch.lock().map_err(|_| "batch poisoned")?;
+                // A driver can recycle view handles after destruction. Remove
+                // lookups before retiring their color attachment owners.
+                batch.framebuffers.clear();
                 if batch
                     .commands
                     .iter()
@@ -1852,6 +1811,7 @@ impl Drop for Vk {
             // must also be retired before destroying their device.
             if let Ok(batch) = self.batch.get_mut() {
                 batch.commands.clear();
+                batch.framebuffers.clear();
                 batch.owners.clear();
                 batch.depth = None;
                 for target in batch.retired_targets.drain(..) {
@@ -1876,6 +1836,7 @@ impl Drop for Vk {
                 }
                 cache.destroy(&self.device);
             }
+            self.depth_renderpasses.get_mut().unwrap().clear();
             self.device.destroy_device(None);
             self.instance.destroy_instance(None);
         }
@@ -1887,6 +1848,7 @@ struct Objects {
     memory: vk::DeviceMemory,
     view: vk::ImageView,
     renderpass: vk::RenderPass,
+    shared_renderpass: Option<std::sync::Arc<preparation::RenderPass>>,
     framebuffer: vk::Framebuffer,
     pool: vk::CommandPool,
     fence: vk::Fence,
@@ -1900,6 +1862,7 @@ impl Objects {
             memory: vk::DeviceMemory::null(),
             view: vk::ImageView::null(),
             renderpass: vk::RenderPass::null(),
+            shared_renderpass: None,
             framebuffer: vk::Framebuffer::null(),
             pool: vk::CommandPool::null(),
             fence: vk::Fence::null(),
@@ -2262,6 +2225,7 @@ mod tests {
                 sampled_formats: Default::default(),
                 depth_formats: [false; 3],
                 pipelines: Mutex::new(PipelineStore::empty_for_teardown_test()),
+                depth_renderpasses: Mutex::default(),
                 batch: Mutex::new(Batch::default()),
                 buffer_allocs: Default::default(),
                 buffer_alloc_us: Default::default(),

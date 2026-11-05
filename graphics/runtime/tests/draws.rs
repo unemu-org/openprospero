@@ -10042,3 +10042,45 @@ fn refused_depth_handoff_publishes_before_index_snapshot() {
     };
     assert_eq!(run(false), run(true));
 }
+
+#[test]
+#[ignore = "requires Vulkan/MoltenVK; repeated depth draws reuse preparation and preserve cold/warm pixels and labels"]
+fn preparation_caches_repeat_depth_draws_without_stale_parameters() {
+    use opgpu_pm4::{header::pkt3, opcode};
+    let mut dump = setup_depth_fixture((7 << 4) | 6, true);
+    edit_fixture_ib(&mut dump, |words| {
+        let at = words
+            .iter()
+            .position(|&w| w == pkt3(opcode::DRAW_INDEX_AUTO, 1, false))
+            .unwrap();
+        let draw = words[at..at + 3].to_vec();
+        words.splice(at..at + 3, draw.repeat(4));
+    });
+    let (cold_pixels, engine) = hybrid_run_pixels(dump.clone(), Default::default());
+    assert_eq!(engine.executed, 4);
+    let cold = engine.preparation_stats();
+    assert_eq!(cold[1].misses, 1, "one immutable depth render pass");
+    assert_eq!(cold[2].misses, 2, "front/scratch each own a framebuffer");
+    assert_eq!(cold[2].hits, 2);
+    let (warm_pixels, engine) = hybrid_run_pixels(dump.clone(), engine);
+    assert_eq!(cold_pixels, warm_pixels);
+    let warm = engine.preparation_stats();
+    assert_eq!(warm[0].misses, cold[0].misses);
+    assert_eq!(warm[0].hits - cold[0].hits, 8);
+    assert_eq!(warm[1].misses, cold[1].misses);
+    assert_eq!(warm[1].hits - cold[1].hits, 2);
+    // The previous batch's depth view was retired. Never carry its framebuffer
+    // through a batch boundary, even if a driver recycles the handle value.
+    assert_eq!(warm[2].misses - cold[2].misses, 2);
+    assert_eq!(warm[2].hits - cold[2].hits, 2);
+    let mut changed = dump;
+    edit_register(
+        &mut changed,
+        opgpu_drawstate::regs::reg::PA_SC_SCREEN_SCISSOR_BR,
+        16 | (64 << 16),
+    );
+    let (changed_cold, _) = hybrid_run_pixels(changed.clone(), Default::default());
+    let (changed_warm, _) = hybrid_run_pixels(changed, engine);
+    assert_ne!(changed_cold, cold_pixels);
+    assert_eq!(changed_cold, changed_warm);
+}

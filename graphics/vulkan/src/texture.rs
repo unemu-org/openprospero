@@ -126,6 +126,7 @@ pub struct TextureStats {
     pub image_evictions: u64,
     pub image_hits: u64,
     pub descriptor_sets: u64,
+    pub descriptor_updates: u64,
     pub uploaded_bytes: u64,
 }
 
@@ -749,6 +750,7 @@ impl Vk {
                 unsafe {
                     self.device.update_descriptor_sets(&writes, &[]);
                 }
+                cache.stats.descriptor_updates += 1;
                 at += 1;
             }
         }

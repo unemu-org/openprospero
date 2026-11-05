@@ -409,6 +409,8 @@ pub(super) struct PipelineStore {
     vertex_compute: HashMap<(vk::ShaderModule, vk::PipelineLayout), vk::Pipeline>,
     driver: vk::PipelineCache,
     shaders: HashMap<Vec<u32>, vk::ShaderModule>,
+    pub(super) shader_identities:
+        super::preparation::Cache<super::preparation::ShaderIdentity, vk::ShaderModule, 128>,
     shader_inputs: HashMap<vk::ShaderModule, (u64, usize, u64)>,
     pub compilations: Vec<PipelineCompilation>,
     pipelines: HashMap<PipelineKey, vk::Pipeline>,
@@ -442,6 +444,7 @@ impl PipelineStore {
             vertex_compute: HashMap::new(),
             driver: vk::PipelineCache::null(),
             shaders: HashMap::new(),
+            shader_identities: Default::default(),
             shader_inputs: HashMap::new(),
             compilations: Vec::new(),
             pipelines: HashMap::new(),
@@ -528,6 +531,7 @@ impl PipelineStore {
             vertex_compute: HashMap::new(),
             driver,
             shaders: HashMap::new(),
+            shader_identities: Default::default(),
             shader_inputs: HashMap::new(),
             compilations: Vec::new(),
             pipelines: HashMap::new(),
@@ -681,6 +685,20 @@ impl PipelineStore {
                 }
             }
         }
+    }
+    pub unsafe fn shader_owned(
+        &mut self,
+        device: &ash::Device,
+        words: &std::sync::Arc<[u32]>,
+    ) -> Result<vk::ShaderModule, String> {
+        let key = super::preparation::ShaderIdentity(words.clone());
+        if let Some(module) = self.shader_identities.get(&key) {
+            self.stats.shader_module_hits += 1;
+            return Ok(module);
+        }
+        let module = unsafe { self.shader(device, words) }?;
+        self.shader_identities.insert(key, module);
+        Ok(module)
     }
     pub unsafe fn shader(
         &mut self,
@@ -855,6 +873,7 @@ impl PipelineStore {
         std::fs::rename(&temp, path).map_err(|e| format!("{}: {e}", path.display()))
     }
     pub unsafe fn destroy(&mut self, device: &ash::Device) {
+        self.shader_identities.clear();
         unsafe {
             let mut compute = HashSet::new();
             for (_, p) in self.vertex_compute.drain() {
@@ -1060,6 +1079,14 @@ mod tests {
             let first = cache.shader(&device, &[1, 2, 3]).unwrap();
             assert_eq!(first, cache.shader(&device, &[1, 2, 3]).unwrap());
             assert_ne!(first, cache.shader(&device, &[1, 2, 4]).unwrap());
+            assert_eq!(MODULE_CALLS.load(Relaxed), 2);
+            let owned: std::sync::Arc<[u32]> = vec![1, 2, 3].into();
+            assert_eq!(cache.shader_owned(&device, &owned).unwrap(), first);
+            assert_eq!(cache.shader_owned(&device, &owned.clone()).unwrap(), first);
+            let changed: std::sync::Arc<[u32]> = vec![1, 2, 4].into();
+            assert_ne!(cache.shader_owned(&device, &changed).unwrap(), first);
+            assert_eq!(cache.shader_identities.stats.hits, 1);
+            assert_eq!(cache.shader_identities.stats.misses, 2);
             assert_eq!(MODULE_CALLS.load(Relaxed), 2);
             let infos = [vk::GraphicsPipelineCreateInfo::default()];
             let a = cache

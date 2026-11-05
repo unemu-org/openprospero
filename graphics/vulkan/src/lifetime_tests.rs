@@ -5,8 +5,9 @@ use super::*;
 use ash::vk::Handle;
 use std::{cell::RefCell, mem::ManuallyDrop};
 
-#[derive(Debug, PartialEq)]
-enum Event {
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Event {
+    Object(&'static str, u64),
     Destroy(u64),
     Free(u64),
     Submit,
@@ -64,7 +65,108 @@ unsafe extern "system" fn wait(
     record(Event::FenceComplete);
     vk::Result::SUCCESS
 }
-fn gpu() -> ManuallyDrop<Vk> {
+macro_rules! destroy_object {
+    ($name:ident, $ty:ty, $label:literal) => {
+        unsafe extern "system" fn $name(
+            _: vk::Device,
+            handle: $ty,
+            _: *const vk::AllocationCallbacks<'_>,
+        ) {
+            if !handle.is_null() {
+                record(Event::Object($label, handle.as_raw()));
+            }
+        }
+    };
+}
+destroy_object!(destroy_pass, vk::RenderPass, "renderpass");
+destroy_object!(destroy_framebuffer, vk::Framebuffer, "framebuffer");
+destroy_object!(destroy_view, vk::ImageView, "view");
+destroy_object!(destroy_image, vk::Image, "image");
+destroy_object!(destroy_fence, vk::Fence, "fence");
+destroy_object!(destroy_command_pool, vk::CommandPool, "command_pool");
+destroy_object!(
+    destroy_descriptor_pool,
+    vk::DescriptorPool,
+    "descriptor_pool"
+);
+destroy_object!(destroy_sampler, vk::Sampler, "sampler");
+thread_local! {
+    static NEXT: std::cell::Cell<u64> = const { std::cell::Cell::new(1000) };
+}
+fn next() -> u64 {
+    NEXT.with(|n| {
+        let value = n.get();
+        n.set(value + 1);
+        value
+    })
+}
+unsafe extern "system" fn create_pass(
+    _: vk::Device,
+    _: *const vk::RenderPassCreateInfo<'_>,
+    _: *const vk::AllocationCallbacks<'_>,
+    out: *mut vk::RenderPass,
+) -> vk::Result {
+    unsafe {
+        *out = vk::RenderPass::from_raw(next());
+    }
+    vk::Result::SUCCESS
+}
+unsafe extern "system" fn create_framebuffer(
+    _: vk::Device,
+    _: *const vk::FramebufferCreateInfo<'_>,
+    _: *const vk::AllocationCallbacks<'_>,
+    out: *mut vk::Framebuffer,
+) -> vk::Result {
+    unsafe {
+        *out = vk::Framebuffer::from_raw(next());
+    }
+    vk::Result::SUCCESS
+}
+unsafe extern "system" fn create_descriptor_pool(
+    _: vk::Device,
+    _: *const vk::DescriptorPoolCreateInfo<'_>,
+    _: *const vk::AllocationCallbacks<'_>,
+    out: *mut vk::DescriptorPool,
+) -> vk::Result {
+    unsafe {
+        *out = vk::DescriptorPool::from_raw(next());
+    }
+    vk::Result::SUCCESS
+}
+unsafe extern "system" fn allocate_sets(
+    _: vk::Device,
+    info: *const vk::DescriptorSetAllocateInfo<'_>,
+    out: *mut vk::DescriptorSet,
+) -> vk::Result {
+    unsafe {
+        for slot in 0..(*info).descriptor_set_count as usize {
+            *out.add(slot) = vk::DescriptorSet::from_raw(next());
+        }
+    }
+    vk::Result::SUCCESS
+}
+unsafe extern "system" fn update_sets(
+    _: vk::Device,
+    count: u32,
+    _: *const vk::WriteDescriptorSet<'_>,
+    _: u32,
+    _: *const vk::CopyDescriptorSet<'_>,
+) {
+    record(Event::Object("descriptor_write", count as u64));
+}
+unsafe extern "system" fn refuse_image(
+    _: vk::Device,
+    _: *const vk::ImageCreateInfo<'_>,
+    _: *const vk::AllocationCallbacks<'_>,
+    _: *mut vk::Image,
+) -> vk::Result {
+    record(Event::Object("image_allocation_attempt", 1));
+    vk::Result::ERROR_OUT_OF_DEVICE_MEMORY
+}
+pub(super) fn events() -> Vec<Event> {
+    EVENTS.with(|events| events.borrow().clone())
+}
+pub(super) fn gpu() -> ManuallyDrop<Vk> {
     EVENTS.with(|events| events.borrow_mut().clear());
     let mut gpu = ManuallyDrop::new(tests::teardown_test_device());
     // Only typed callbacks are called; no Vulkan loader or GPU is needed.
@@ -77,13 +179,37 @@ fn gpu() -> ManuallyDrop<Vk> {
                 b"vkUnmapMemory" => unmap as *const () as *const _,
                 b"vkQueueSubmit" => submit as *const () as *const _,
                 b"vkWaitForFences" => wait as *const () as *const _,
+                b"vkCreateRenderPass" => create_pass as *const () as *const _,
+                b"vkDestroyRenderPass" => destroy_pass as *const () as *const _,
+                b"vkCreateFramebuffer" => create_framebuffer as *const () as *const _,
+                b"vkDestroyFramebuffer" => destroy_framebuffer as *const () as *const _,
+                b"vkDestroyImageView" => destroy_view as *const () as *const _,
+                b"vkDestroyImage" => destroy_image as *const () as *const _,
+                b"vkCreateImage" => refuse_image as *const () as *const _,
+                b"vkDestroyFence" => destroy_fence as *const () as *const _,
+                b"vkDestroyCommandPool" => destroy_command_pool as *const () as *const _,
+                b"vkCreateDescriptorPool" => create_descriptor_pool as *const () as *const _,
+                b"vkDestroyDescriptorPool" => destroy_descriptor_pool as *const () as *const _,
+                b"vkAllocateDescriptorSets" => allocate_sets as *const () as *const _,
+                b"vkUpdateDescriptorSets" => update_sets as *const () as *const _,
+                b"vkDestroySampler" => destroy_sampler as *const () as *const _,
                 _ => std::ptr::null(),
             },
             vk::Device::null(),
         )
     };
+    gpu.limits.max_image_dimension2_d = 4096;
+    for format in texture::formats() {
+        gpu.sampled_formats.insert(
+            format,
+            vk::FormatFeatureFlags::SAMPLED_IMAGE
+                | vk::FormatFeatureFlags::TRANSFER_SRC
+                | vk::FormatFeatureFlags::TRANSFER_DST
+                | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR,
+        );
+    }
     // Fake instance tables deliberately cannot execute whole-device teardown.
-    // Each test explicitly releases every buffer it creates.
+    // Each test explicitly releases every resource it creates.
     gpu
 }
 fn buffer<'a>(gpu: &'a Vk, bytes: &mut [u8], id: u64, recycle: bool) -> Buffer<'a> {
@@ -307,4 +433,125 @@ fn leaving_deferred_mode_allocates_a_fresh_heap_for_host_writes() {
     assert_eq!(bytes, [9; 4]);
     gpu.discard_batch();
     assert!(gpu.batch.lock().unwrap().retired.is_empty());
+}
+
+fn framebuffer_key() -> preparation::FramebufferKey {
+    preparation::FramebufferKey {
+        color: vk::ImageView::from_raw(31),
+        depth: vk::ImageView::from_raw(32),
+        format: vk::Format::D16_UNORM,
+        width: 16,
+        height: 16,
+    }
+}
+#[test]
+fn framebuffer_cancellation_invalidates_recycled_views_before_owner_destruction() {
+    let gpu = gpu();
+    let key = framebuffer_key();
+    let first = {
+        let mut batch = gpu.batch.lock().unwrap();
+        let first = gpu.depth_framebuffer(&mut batch, key).unwrap().1;
+        assert_eq!(gpu.depth_framebuffer(&mut batch, key).unwrap().1, first);
+        first
+    };
+    // Same failed-prepare tail cleanup used by DrawEngine. No DepthLoad or
+    // Draw references remain. The lookup retires while its owner stays alive.
+    gpu.discard_unfinished_draw();
+    assert!(events().is_empty());
+    let second = gpu
+        .depth_framebuffer(&mut gpu.batch.lock().unwrap(), key)
+        .unwrap()
+        .1;
+    assert_ne!(
+        first, second,
+        "recycled view handles must not resurrect a lookup"
+    );
+    gpu.discard_batch();
+    assert!(events().contains(&Event::Object("framebuffer", first.as_raw())));
+    assert!(events().contains(&Event::Object("framebuffer", second.as_raw())));
+    assert!(!events()
+        .iter()
+        .any(|e| matches!(e, Event::Object("renderpass", _))));
+    gpu.depth_renderpasses.lock().unwrap().clear();
+    assert_eq!(
+        events()
+            .iter()
+            .filter(|e| matches!(e, Event::Object("renderpass", _)))
+            .count(),
+        1
+    );
+}
+#[test]
+fn framebuffer_and_renderpass_evictions_retain_owners_through_recovery_fences() {
+    let gpu = gpu();
+    {
+        let mut batch = gpu.batch.lock().unwrap();
+        for width in 1..=65 {
+            gpu.depth_framebuffer(
+                &mut batch,
+                preparation::FramebufferKey {
+                    width,
+                    ..framebuffer_key()
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!(batch.framebuffers.stats.evictions, 1);
+        assert_eq!(batch.owners.len(), 65);
+        assert!(
+            events().is_empty(),
+            "lookup eviction must not destroy a recorded framebuffer"
+        );
+    }
+    // Exercise actual renderpass cache eviction with held framebuffer owners.
+    // Mock Vulkan accepts synthetic formats to cover the eight-entry bound.
+    for format in 100..108 {
+        drop(gpu.depth_renderpass(vk::Format::from_raw(format)).unwrap());
+    }
+    assert!(
+        events().is_empty(),
+        "evicted D16 pass still has framebuffer owners"
+    );
+    let owners = {
+        let mut batch = gpu.batch.lock().unwrap();
+        batch.framebuffers.clear();
+        std::mem::take(&mut batch.owners)
+    };
+    let owners = finish_submission(owners, |_| gpu.submit_and_wait(&[], vk::Fence::null()));
+    assert_events(&[Event::Submit, Event::FenceComplete]);
+    let owners = finish_submission(owners, |_| gpu.submit_and_wait(&[], vk::Fence::null()));
+    assert_events(&[
+        Event::Submit,
+        Event::FenceComplete,
+        Event::Submit,
+        Event::FenceComplete,
+    ]);
+    drop(owners);
+    let done = events();
+    assert_eq!(
+        done.iter()
+            .filter(|e| matches!(e, Event::Object("framebuffer", _)))
+            .count(),
+        65
+    );
+    let pass = done
+        .iter()
+        .position(|e| matches!(e, Event::Object("renderpass", _)))
+        .unwrap();
+    let last_fb = done
+        .iter()
+        .rposition(|e| matches!(e, Event::Object("framebuffer", _)))
+        .unwrap();
+    assert!(
+        pass > last_fb,
+        "last framebuffer is destroyed before its shared renderpass"
+    );
+    gpu.depth_renderpasses.lock().unwrap().clear();
+    assert_eq!(
+        events()
+            .iter()
+            .filter(|e| matches!(e, Event::Object("renderpass", _)))
+            .count(),
+        9
+    );
 }

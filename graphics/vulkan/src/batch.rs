@@ -58,6 +58,11 @@ pub(super) struct Batch {
     pub commands: Vec<Command>,
     pub depth: Option<Objects>,
     pub owners: Vec<Objects>,
+    pub framebuffers: preparation::Cache<
+        preparation::FramebufferKey,
+        (std::sync::Arc<preparation::RenderPass>, vk::Framebuffer),
+        64,
+    >,
     pub retired: Vec<CachedBuffer>,
     pub retired_targets: Vec<CachedTarget>,
     // Upload snapshots cancelled before execution or undone by prefix recovery.
@@ -531,6 +536,7 @@ impl Vk {
             .iter()
             .any(|c| matches!(c, Command::DepthLoad { .. }))
         {
+            batch.framebuffers.clear();
             batch.depth = None;
         }
         drop(batch);
@@ -574,6 +580,7 @@ impl Vk {
         let invalid: Vec<_> = upload_ranges(&b.commands).collect();
         b.invalid_uploads.extend(invalid);
         b.commands.clear();
+        b.framebuffers.clear();
         b.owners.clear();
         b.depth = None;
         for target in b.retired_targets.drain(..) {
@@ -612,6 +619,7 @@ impl Vk {
         let _queue = self.submission.lock().map_err(|_| "queue poisoned")?;
         let (commands, enabled, _owners, _depth, retired, retired_targets) = {
             let mut batch = self.batch.lock().map_err(|_| "batch poisoned")?;
+            batch.framebuffers.clear();
             let enabled = batch.enabled;
             batch.enabled = false;
             (

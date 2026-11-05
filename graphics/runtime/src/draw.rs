@@ -72,6 +72,8 @@ pub struct DrawEngine {
     /// Differential control: exercise the vertex pre-pass on small public draws.
     pub force_vertex_prepass: bool,
     other_us: std::cell::Cell<[u64; 8]>,
+    preparation_before: [opgpu_vulkan::PreparationCacheStats; 3],
+    textures_before: opgpu_vulkan::TextureStats,
     /// Differential control for the depth-only to read-only depth handoff.
     pub eager_depth_publication: bool,
     held_depth: Option<(ResidentDepth, Vec<u8>)>,
@@ -329,6 +331,13 @@ impl DrawEngine {
             self.other_us.set(times);
         }
     }
+    /// Shader identity, depth render pass, depth framebuffer.
+    pub fn preparation_stats(&self) -> [opgpu_vulkan::PreparationCacheStats; 3] {
+        self.gpu
+            .as_ref()
+            .map(|g| g.preparation_stats())
+            .unwrap_or_default()
+    }
     pub fn begin_submit(&mut self) {
         self.batching = true;
         self.fault_serial = None;
@@ -336,8 +345,36 @@ impl DrawEngine {
         if let Some(gpu) = &self.gpu {
             gpu.begin_submit();
         }
+        if self.profile_sync {
+            // Diagnostics only (OPGPU_PROFILE_SYNC): snapshot counters only when reported.
+            self.preparation_before = self.preparation_stats();
+            self.textures_before = self.texture_stats();
+        }
     }
     pub fn end_submit(&mut self) {
+        if self.profile_sync {
+            for ((name, now), before) in
+                ["shader_identity", "depth_renderpass", "depth_framebuffer"]
+                    .into_iter()
+                    .zip(self.preparation_stats())
+                    .zip(self.preparation_before)
+            {
+                let delta = now.delta(before);
+                eprintln!(
+                    "opgpu: phase=prep_cache cache={name} hits={} misses={} evictions={}",
+                    delta.hits, delta.misses, delta.evictions
+                );
+            }
+        }
+        if self.profile_sync {
+            let now = self.texture_stats();
+            let old = self.textures_before;
+            eprintln!("opgpu: phase=texture_cache images_created={} images_updated={} images_reused_unchanged={} image_evictions={} uploaded_bytes={} descriptor_sets={} descriptor_updates={}",
+                now.images_created-old.images_created, now.images_updated-old.images_updated,
+                now.image_hits-old.image_hits, now.image_evictions-old.image_evictions,
+                now.uploaded_bytes-old.uploaded_bytes, now.descriptor_sets-old.descriptor_sets,
+                now.descriptor_updates-old.descriptor_updates);
+        }
         self.refusal_summary.end_batch();
         self.batching = false;
         if let Some(gpu) = &self.gpu {
@@ -2327,12 +2364,13 @@ impl DrawEngine {
             let stats = gpu.pipeline_stats();
             stats.pipelines_created + stats.pipeline_failures
         });
-        let draw_result = gpu.draw_resident_launch(
+        let draw_result = gpu.draw_resident_launch_owned(
             &info,
             vertex_prepass
                 .as_ref()
                 .map(|(words, stride)| (words.as_ref(), *stride)),
             launch,
+            Some(&shaders),
         );
         if let Some(before) = before_compiles {
             let stats = gpu.pipeline_stats();
