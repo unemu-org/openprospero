@@ -39,6 +39,19 @@ Shared `eboot.bin` must have at least one execute bit because p9fs passes host m
 - Launch observer: `dev deploy APP --observer tests/orbis/dev_title_launch.d --observer-seconds 30` (1..300 seconds) starts bounded DTrace before launch (the script must reference `$1`, the Sony jail ID; a start failure prints dtrace's error); `dev logs --observer` waits for completion and fetches compressed output into that deploy's `observer.txt` and `observer.err`.
 - Quiet and FMOD observers: `dev_title_quiet.d` keeps only failures, text, faults and IPC so a long title run fits the 4 MiB output limit. For FMOD initialization append `dev_fmod_init.d` (AudioOut/Mbus IPC and shared port rows) and then `dev_fmod_window.d` (every syscall plus raw user stacks for 250 ms after each AudioOut port reservation) and pass the concatenation as `--observer`. `dtrace -p` cannot attach to a SELF title (libproc refuses it), so these observers use only syscall, fbt and proc probes.
 
+READ (`graphics/runtime/src/vhost.rs:258`, submit/flip profiling): start `dev up` with
+`OPGPU_PROFILE_SYNC=1`, then run `python3 tests/orbis/flip_cadence.py LOG
+[--from-us N] [--to-us N] [--ctx N]` on `opgpu-backend.log` or a console log.
+It reports successful flips, flips per second, median/nearest-rank p90 flip
+intervals in microseconds, median submit `execute_us` (including errors), and
+submit/flip error counts per context. Bounds include both endpoints and default
+to the first/last cadence record across contexts; FPS divides successful flips
+by that common window's duration. Intervals use only successful flips inside
+the window; unavailable metrics print `n/a`. Error counts are a lower bound:
+requests the virtqueue drops for size are not logged, and a rejected request
+can repeat after more than 256 other distinct requests. Host test:
+`PYTHONPATH=tests/orbis python3 -B -m unittest -q test_flip_cadence`.
+
 Run from the repository root in bash. Set these variables to the **same
 values used by the working home-menu3 title run**:
 

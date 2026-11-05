@@ -13,7 +13,7 @@ use opgpu_vhost::{
     Backend,
 };
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{
         atomic::{fence, Ordering},
         Mutex,
@@ -22,6 +22,32 @@ use std::{
 
 pub const MAX_EVENTS: usize = 16_384;
 pub const MAX_COMMAND: usize = 16 + 32 + 128 * 16;
+/// Profiling identities kept to suppress duplicate cadence lines, bounded to
+/// about 256 * MAX_COMMAND bytes. Executed requests log exactly once (cached
+/// replays never log). A rejected request logs once while its identity is among
+/// the last 256 profiled ones; a stream of more distinct rejections can log a
+/// retransmitted rejection again. Requests the virtqueue drops before parsing
+/// (outside 16..=MAX_COMMAND bytes) are not logged. Diagnostics only: error
+/// counts are a lower bound in those cases.
+const PROFILED_IDENTITIES: usize = 256;
+
+fn submit_profile_line(bytes: &[u8], t_us: u128, execute_us: u128, ok: bool) -> Option<String> {
+    let ctx = u32::from_le_bytes(bytes.get(16..20)?.try_into().ok()?);
+    let submit = u64::from_le_bytes(bytes.get(24..32)?.try_into().ok()?);
+    let flip_token = u64::from_le_bytes(bytes.get(32..40)?.try_into().ok()?);
+    let result = if ok { "ok" } else { "error" };
+    Some(format!("opgpu: phase=submit ctx={ctx} submit={submit} flip_token={flip_token} t_us={t_us} execute_us={execute_us} result={result}"))
+}
+
+fn flip_profile_line(bytes: &[u8], t_us: u128, flip_us: u128, ok: bool) -> Option<String> {
+    let ctx = u32::from_le_bytes(bytes.get(16..20)?.try_into().ok()?);
+    let port = u32::from_le_bytes(bytes.get(20..24)?.try_into().ok()?);
+    let index = u32::from_le_bytes(bytes.get(24..28)?.try_into().ok()?);
+    let mode = u32::from_le_bytes(bytes.get(28..32)?.try_into().ok()?);
+    let submit = u64::from_le_bytes(bytes.get(40..48)?.try_into().ok()?);
+    let result = if ok { "ok" } else { "error" };
+    Some(format!("opgpu: phase=flip ctx={ctx} port={port} index={index} mode={mode} submit={submit} t_us={t_us} flip_us={flip_us} result={result}"))
+}
 
 /// Logical guest-RAM aperture (backing 0). Every access revalidates the current
 /// SET_MEM_TABLE; the worker holds its read lock for this entire borrowed call.
@@ -190,6 +216,9 @@ pub struct Session<C = HostClock> {
     pids: BTreeMap<u32, u32>,
     diagnostics: Diagnostics,
     clock: C,
+    profile_sync: bool,
+    profiled: BTreeSet<Vec<u8>>,
+    profiled_order: VecDeque<Vec<u8>>,
     event_seq: u32,
     admission: Mutex<proto::Dedup>,
     history: VecDeque<Executed>,
@@ -214,6 +243,9 @@ impl<C: Clock> Session<C> {
             pids: BTreeMap::new(),
             diagnostics: Diagnostics::default(),
             clock,
+            profile_sync: std::env::var_os("OPGPU_PROFILE_SYNC").is_some(),
+            profiled: BTreeSet::new(),
+            profiled_order: VecDeque::new(),
             event_seq: 0,
             admission: Mutex::new(proto::Dedup::default()),
             history: VecDeque::new(),
@@ -234,6 +266,47 @@ impl<C: Clock> Session<C> {
     /// Reserve/remember before execution. Synchronous core execution under the
     /// session lock is its in-flight state: duplicates cannot enter it twice.
     pub fn command(&mut self, ram: &GuestRam, bytes: &[u8]) -> Vec<Vec<u8>> {
+        let mut completion = Some((0, false)); // Rejections perform no execution.
+        let frames = self.command_frames(ram, bytes, &mut completion);
+        if self.profile_sync && !self.profiled.contains(bytes) {
+            if let Some((elapsed_us, ok)) = completion {
+                let ty = bytes
+                    .get(6..8)
+                    .map(|b| u16::from_le_bytes(b.try_into().unwrap()));
+                // READ (display.rs:221): Runtime::flip waits before returning.
+                // Both executed and rejected requests use the session clock here.
+                let line = match ty {
+                    Some(0x30) => {
+                        submit_profile_line(bytes, self.clock.elapsed_ns() / 1000, elapsed_us, ok)
+                    }
+                    Some(0x31) => {
+                        flip_profile_line(bytes, self.clock.elapsed_ns() / 1000, elapsed_us, ok)
+                    }
+                    _ => None,
+                };
+                if let Some(line) = line {
+                    // Keep exact identities, independently of replay eviction: even
+                    // malformed requests may be retransmitted. Bounded FIFO.
+                    if self.profiled.insert(bytes.to_vec()) {
+                        self.profiled_order.push_back(bytes.to_vec());
+                        while self.profiled_order.len() > PROFILED_IDENTITIES {
+                            if let Some(old) = self.profiled_order.pop_front() {
+                                self.profiled.remove(&old);
+                            }
+                        }
+                        println!("{line}");
+                    }
+                }
+            }
+        }
+        frames
+    }
+    fn command_frames(
+        &mut self,
+        ram: &GuestRam,
+        bytes: &[u8],
+        completion: &mut Option<(u128, bool)>,
+    ) -> Vec<Vec<u8>> {
         let h = match Header::parse(bytes) {
             Ok(h) => h,
             Err(_) => {
@@ -269,6 +342,7 @@ impl<C: Clock> Session<C> {
         }
         if let Some(old) = self.history.iter().find(|old| old.seq == h.seq) {
             return if old.command == bytes {
+                *completion = None;
                 old.frames.clone()
             } else {
                 Self::error(h.seq, ctx, submit_id, proto::E_BAD_MESSAGE)
@@ -326,7 +400,7 @@ impl<C: Clock> Session<C> {
         if let Some(d) = &mut self.runtime.draws {
             d.verbose = self.verbose;
             d.profile_other = true;
-            d.profile_sync = std::env::var_os("OPGPU_PROFILE_SYNC").is_some();
+            d.profile_sync = self.profile_sync;
         }
         let draw_before = self.runtime.draws.as_ref().map(|d| {
             (
@@ -369,6 +443,9 @@ impl<C: Clock> Session<C> {
         } else {
             Err(Fault::BadMessage("unsupported live command".into()))
         };
+        if self.profile_sync {
+            *completion = Some((execute_start.elapsed().as_micros(), result.is_ok()));
+        }
         if self.verbose && h.ty == 0x31 {
             let labels = self.runtime.flip_label_stats();
             println!(
@@ -824,6 +901,8 @@ impl<C: Clock + Send> Backend for Session<C> {
         self.event_seq = 0;
         self.admission.get_mut().unwrap().clear();
         self.history.clear();
+        self.profiled.clear();
+        self.profiled_order.clear();
         self.pending.clear();
         self.receives.clear();
         self.commands.clear();
@@ -886,6 +965,332 @@ impl<C: Clock + Send> Backend for Session<C> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn submit_profile_formats_ids_zero_token_and_both_results() {
+        let mut submit = crate::Submit {
+            ctx: 7,
+            queue: 12,
+            submit_id: 4_294_967_301,
+            flip_token: 0,
+            flags: 0,
+            ibs: vec![crate::Ib {
+                va: 0x1000,
+                dwords: 1,
+                kind: 0,
+            }],
+        };
+        let bytes = dump::submit_message(&submit, 123);
+        let line = submit_profile_line(&bytes, 20000, 345, true).unwrap();
+        assert_eq!(line, "opgpu: phase=submit ctx=7 submit=4294967301 flip_token=0 t_us=20000 execute_us=345 result=ok");
+        println!("{line}");
+        for len in 0..40 {
+            assert_eq!(submit_profile_line(&bytes[..len], 0, 0, true), None);
+        }
+        submit.flip_token = u64::MAX;
+        assert_eq!(
+            submit_profile_line(&dump::submit_message(&submit, 124), 20001, 0, false).unwrap(),
+            "opgpu: phase=submit ctx=7 submit=4294967301 flip_token=18446744073709551615 t_us=20001 execute_us=0 result=error"
+        );
+    }
+
+    #[test]
+    fn flip_profile_formats_dependency_not_argument_with_optional_labels() {
+        let mut body = Vec::new();
+        for value in [7u32, 2, u32::MAX, 1] {
+            body.extend(value.to_le_bytes());
+        }
+        body.extend(999u64.to_le_bytes()); // argument is not a dependency
+        body.extend(4_294_967_301u64.to_le_bytes());
+        for labels in [false, true] {
+            let mut body = body.clone();
+            if labels {
+                body.extend(0x1000u64.to_le_bytes());
+                body.extend(16u32.to_le_bytes());
+                body.extend(0u32.to_le_bytes());
+            }
+            let bytes = dump::message(0x31, 125, &body);
+            let line = flip_profile_line(&bytes, 36683, 16683, true).unwrap();
+            assert_eq!(line, "opgpu: phase=flip ctx=7 port=2 index=4294967295 mode=1 submit=4294967301 t_us=36683 flip_us=16683 result=ok");
+            if !labels {
+                println!("{line}");
+            }
+            for len in 0..48 {
+                assert_eq!(flip_profile_line(&bytes[..len], 0, 0, true), None);
+            }
+        }
+        body[24..32].copy_from_slice(&0u64.to_le_bytes());
+        assert_eq!(
+            flip_profile_line(&dump::message(0x31, 126, &body), 36684, 1, false).unwrap(),
+            "opgpu: phase=flip ctx=7 port=2 index=4294967295 mode=1 submit=0 t_us=36684 flip_us=1 result=error"
+        );
+    }
+
+    #[test]
+    fn profile_sync_logs_once_at_completion() {
+        const CHILD: &str = "OPGPU_TEST_CADENCE_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            struct WaitClock(u128);
+            impl Clock for WaitClock {
+                fn elapsed_ns(&mut self) -> u128 {
+                    self.0
+                }
+                fn wait_until_ns(&mut self, deadline: u128) -> Result<(), Fault> {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    self.0 = deadline;
+                    Ok(())
+                }
+            }
+            let (ram, prepared, submit) = prepared();
+            let original_submit = submit.clone();
+            let mut session = Session::new(WaitClock(1_000_000));
+            session.runtime = prepared.runtime;
+            let seq = Header::parse(&submit).unwrap().seq;
+            let ctx = u32::from_le_bytes(submit[16..20].try_into().unwrap());
+            let id = u64::from_le_bytes(submit[24..32].try_into().unwrap());
+            let completed = session.command(&ram, &submit);
+            assert_eq!(session.command(&ram, &submit), completed);
+            let mut body = Vec::new();
+            for value in [ctx, 0, u32::MAX, 1] {
+                body.extend(value.to_le_bytes());
+            }
+            body.extend(0u64.to_le_bytes());
+            body.extend(id.to_le_bytes());
+            let flip = dump::message(0x31, seq + 1, &body);
+            let completed = session.command(&ram, &flip);
+            assert_eq!(Header::parse(&completed[0]).unwrap().ty, 0x52);
+            assert_eq!(session.command(&ram, &flip), completed);
+            body[4..8].copy_from_slice(&9u32.to_le_bytes()); // invalid port
+            let invalid_flip = dump::message(0x31, seq + 2, &body);
+            let failed = session.command(&ram, &invalid_flip);
+            assert_eq!(Header::parse(&failed[0]).unwrap().ty, 0x5f);
+            assert_eq!(session.command(&ram, &invalid_flip), failed);
+            assert!(session.history.iter().all(|old| old.seq != seq + 2));
+            let mut submit = submit;
+            submit[12..16].copy_from_slice(&(seq + 3).to_le_bytes());
+            submit[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
+            let failed = session.command(&ram, &submit);
+            assert_eq!(Header::parse(&failed[0]).unwrap().ty, 0x5f);
+            assert_eq!(session.command(&ram, &submit), failed);
+            submit[12..16].copy_from_slice(&(seq + 4).to_le_bytes());
+            submit[44..48].copy_from_slice(&0u32.to_le_bytes()); // invalid IB count
+            let failed = session.command(&ram, &submit);
+            assert_eq!(failed[0][28..32], proto::E_BAD_MESSAGE.to_le_bytes());
+            assert_eq!(session.command(&ram, &submit), failed);
+            assert!(session.history.iter().all(|old| old.seq != seq + 4));
+            for mut conflict in [original_submit.clone(), flip.clone()] {
+                conflict[32] ^= 1;
+                let failed = session.command(&ram, &conflict);
+                assert_eq!(failed[0][28..32], proto::E_BAD_MESSAGE.to_le_bytes());
+                assert_eq!(session.command(&ram, &conflict), failed);
+            }
+            assert_eq!(session.command(&ram, &flip), completed);
+            // Evict replay history without forgetting profiling identities.
+            for offset in 5..70 {
+                assert!(session
+                    .command(&ram, &dump::create_message(100 + offset, 1, seq + offset))
+                    .is_empty());
+            }
+            assert_eq!(
+                session.command(&ram, &invalid_flip)[0][28..32],
+                proto::E_STALE.to_le_bytes()
+            );
+            assert_eq!(
+                session.command(&ram, &original_submit)[0][28..32],
+                proto::E_STALE.to_le_bytes()
+            );
+            return;
+        }
+        // Keep the environment shared by parallel unit tests unchanged.
+        for enabled in [false, true] {
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command.args([
+                "--exact",
+                "vhost::tests::profile_sync_logs_once_at_completion",
+                "--nocapture",
+            ]);
+            command.env(CHILD, "1").env_remove("OPGPU_PROFILE_SYNC");
+            if enabled {
+                command.env("OPGPU_PROFILE_SYNC", "1");
+            }
+            let output = command.output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            let lines: Vec<_> = stdout
+                .lines()
+                .filter(|line| {
+                    line.starts_with("opgpu: phase=submit ")
+                        || line.starts_with("opgpu: phase=flip ")
+                })
+                .collect();
+            if !enabled {
+                assert!(lines.is_empty(), "{stdout}");
+                continue;
+            }
+            assert_eq!(lines.len(), 7, "{stdout}");
+            assert!(lines[0].contains(" t_us=1000 "));
+            assert!(lines[1].contains(" t_us=16683 "));
+            let flip_us: u128 = lines[1]
+                .split_whitespace()
+                .find_map(|field| {
+                    field
+                        .strip_prefix("flip_us=")
+                        .map(|value| value.parse().unwrap())
+                })
+                .unwrap();
+            assert!(flip_us >= 2000, "{stdout}");
+            assert!(lines[0].ends_with("result=ok"));
+            assert!(lines[1].ends_with("result=ok"));
+            assert!(lines[2].ends_with("result=error"));
+            assert!(lines[3].ends_with("result=error"));
+            assert!(lines[4].ends_with("result=error"));
+            assert!(lines[5].ends_with("result=error"));
+            assert!(lines[6].ends_with("result=error"));
+        }
+    }
+
+    #[test]
+    fn profile_identities_stay_bounded() {
+        let (ram, mut session, submit) = prepared();
+        session.profile_sync = true;
+        let seq = Header::parse(&submit).unwrap().seq;
+        for index in 0..(PROFILED_IDENTITIES as u32 + 44) {
+            let mut body = Vec::new();
+            for value in [1u32, 0, index, 3] {
+                body.extend(value.to_le_bytes());
+            }
+            body.extend(0u64.to_le_bytes());
+            body.extend(0u64.to_le_bytes());
+            let mut bytes = dump::message(0x31, seq, &body);
+            bytes[0..4].copy_from_slice(&0u32.to_le_bytes()); // rejected: bad magic
+            session.command(&ram, &bytes);
+        }
+        assert_eq!(session.profiled.len(), PROFILED_IDENTITIES);
+        assert_eq!(session.profiled_order.len(), PROFILED_IDENTITIES);
+        session.reset();
+        assert!(session.profiled.is_empty() && session.profiled_order.is_empty());
+    }
+
+    #[test]
+    fn profile_sync_logs_rejections_once() {
+        const CHILD: &str = "OPGPU_TEST_CADENCE_REJECTION_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            for ty in [0x30, 0x31] {
+                for rejection in [
+                    "magic",
+                    "version0",
+                    "version2",
+                    "length",
+                    "oversize",
+                    "admission",
+                    "conflict",
+                    "stale",
+                ] {
+                    let (ram, mut session, submit) = prepared();
+                    let seq = Header::parse(&submit).unwrap().seq;
+                    let mut bytes = if ty == 0x30 {
+                        submit
+                    } else {
+                        let mut body = Vec::new();
+                        for value in [1u32, 0, u32::MAX, 3] {
+                            body.extend(value.to_le_bytes());
+                        }
+                        body.extend(0u64.to_le_bytes());
+                        body.extend(0u64.to_le_bytes());
+                        dump::message(ty, seq, &body)
+                    };
+                    match rejection {
+                        "magic" => bytes[0..4].copy_from_slice(&0u32.to_le_bytes()),
+                        "version0" => bytes[4..6].copy_from_slice(&0u16.to_le_bytes()),
+                        "version2" => bytes[4..6].copy_from_slice(&2u16.to_le_bytes()),
+                        "length" => bytes[8..12].copy_from_slice(&0u32.to_le_bytes()),
+                        "oversize" => {
+                            bytes.resize(MAX_COMMAND + 1, 0);
+                            bytes[8..12]
+                                .copy_from_slice(&((MAX_COMMAND + 1 - 16) as u32).to_le_bytes());
+                        }
+                        "admission" => bytes[12..16].copy_from_slice(&(seq + 65).to_le_bytes()),
+                        "conflict" | "stale" => {
+                            let latest = seq + u32::from(rejection == "stale");
+                            assert!(session
+                                .command(&ram, &dump::create_message(99, 1, latest))
+                                .is_empty());
+                        }
+                        _ => unreachable!(),
+                    }
+                    let before = (
+                        session.history.len(),
+                        session.diagnostics.commands,
+                        session.event_seq,
+                    );
+                    let failed = session.command(&ram, &bytes);
+                    let expected = if rejection == "stale" {
+                        proto::E_STALE
+                    } else {
+                        proto::E_BAD_MESSAGE
+                    };
+                    if rejection == "magic" {
+                        assert!(failed.is_empty());
+                    } else {
+                        assert_eq!(failed[0][28..32], expected.to_le_bytes(), "{rejection}");
+                    }
+                    assert_eq!(session.command(&ram, &bytes), failed, "{rejection}");
+                    assert_eq!(
+                        (
+                            session.history.len(),
+                            session.diagnostics.commands,
+                            session.event_seq
+                        ),
+                        before
+                    );
+                    assert_eq!(session.profiled.len(), usize::from(session.profile_sync));
+                    session.reset();
+                    assert!(session.profiled.is_empty());
+                }
+            }
+            return;
+        }
+        for enabled in [false, true] {
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command.args([
+                "--exact",
+                "vhost::tests::profile_sync_logs_rejections_once",
+                "--nocapture",
+            ]);
+            command.env(CHILD, "1").env_remove("OPGPU_PROFILE_SYNC");
+            if enabled {
+                command.env("OPGPU_PROFILE_SYNC", "1");
+            }
+            let output = command.output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            let lines: Vec<_> = stdout
+                .lines()
+                .filter(|line| line.starts_with("opgpu: phase="))
+                .collect();
+            assert_eq!(lines.len(), if enabled { 16 } else { 0 }, "{stdout}");
+            for (i, line) in lines.iter().enumerate() {
+                assert!(
+                    line.starts_with(if i < 8 {
+                        "opgpu: phase=submit "
+                    } else {
+                        "opgpu: phase=flip "
+                    }),
+                    "{line}"
+                );
+                assert!(line.contains(" t_us=1000 "), "{line}");
+                assert!(
+                    line.ends_with(if i < 8 {
+                        "execute_us=0 result=error"
+                    } else {
+                        "flip_us=0 result=error"
+                    }),
+                    "{line}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn graphics_mode_survives_transport_reset() {
         use opgpu_vhost::Backend;
