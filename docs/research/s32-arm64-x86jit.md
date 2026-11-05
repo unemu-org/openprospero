@@ -626,6 +626,35 @@ with 8 vCPUs:
 - With the opt-in `-accel hvf,tso=on` patch, `ACTLR_EL1` reads 0x2 (EnTSO) on CPU 0 and on
   secondary CPU 7, and 0x0 with `tso=off`. TSO costs nothing measurable in that benchmark.
 
+**Note 2026-11-05, evening: translated threads (slice 2, stage B) and x86jit `69c0305`.** Prototype
+code on `spike/s32-arm64-x86jit` (`357b68d1`). MEASURED in the Mac VM (TCG), `tools/check.sh orbis
+--only xlate --only thr_prio --only umtx --only thread_suspend --only syscalls --only self`, 86 of 86:
+
+- A guest `thr_new` (455) becomes a host thread. The translator prepares it in the kernel first
+  (`THR_PREPARE`), and the guest call adopts it, so the guest gets the native result and the
+  `systrace_orbis` trace stays native.
+- `thr_exit` (431) of the last guest thread exits the process, even while translator-internal
+  threads are alive. Eight live children, 2,000 create/exit cycles with flat RSS and the
+  last-thread exit match native.
+- No thread exits by unwinding through Rust: libthr's `pthread_exit` runs a forced unwind, so it
+  is called from a C trampoline only. A failed host thread creation is a translator failure (exit
+  70). The frozen XI ABI cannot carry a host errno to the guest.
+- x86jit `69c0305` closes every blocker asked for M1t and M2t's start: fences (`xj-0w3.1`),
+  `clc`/`stc`/`cmc`, `pushf`/`popf`, `iretq` and segment moves (`xj-6vd.4`), spans up to 2^47
+  (`xj-aau.2`), FreeBSD host-fault recovery (`xj-obx.12`) and a closed libcall table with no
+  implicit environment or file access (`xj-ir6.1`). The arm64 `dlsym` workaround is gone.
+- x86jit now raises #GP for non-canonical data addresses and #SS for SS references, as the SDM
+  does. This closes G13 for data accesses. QEMU TCG raises #GP for every non-canonical address
+  (QEMU 11.1.2 `target/i386/tcg/system/excp_helper.c:588-597`), so on the Mac the native side of
+  the #SS fixture is wrong. The verdict names that divergence.
+- The translator's identity window stays capped at 2^40, although x86jit allows 2^47. A 2^47
+  window would contain the translator band, so raising the cap belongs to M2t, together with a
+  guest view that leaves the band unmapped.
+
+Still open for M2t's done-when on the x86jit side: MXCSR as state (`xj-pi7.1`) and as rounding,
+FTZ and DAZ control in every tier (`xj-pi7.2`; the console's 0x9fc0 sets FTZ and DAZ), the x87
+forms (`xj-pi7.3`), and SSE4A/ADX (`xj-6vd.7`, needed for M5t/M6t and for the reference CPUID).
+
 ### 3.4 The translator runtime inside a Sony process
 
 One process now has two users of the same kernel objects: Sony code through the Orbis table, and the
