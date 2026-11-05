@@ -326,10 +326,25 @@ pub fn execute_message(
             let size = b.u64()?;
             let attr = if ty == 0x22 { Some(b.u32()?) } else { None };
             b.done()?;
+            let revokes_read = attr.is_none_or(|attr| attr & crate::GPU_READ == 0)
+                && runtime.mappings.entries(ctx)?.iter().any(|map| {
+                    map.attr & crate::GPU_READ != 0
+                        && map.va < va.saturating_add(size)
+                        && va < map.va + map.size
+                });
             if let Some(attr) = attr {
                 runtime.mappings.attr(ctx, va, size, attr)?;
             } else {
                 runtime.mappings.unmap(ctx, va, size)?;
+            }
+            // READ (kernel/sys/compat/orbis/dev/gc/gc_exec.c:458): revocation
+            // retires exports through UNMAP.
+            // Drop payload and import metadata immediately after any confirmed
+            // loss of readable authority, including in an inactive context.
+            if revokes_read {
+                if let Some(engine) = &mut runtime.draws {
+                    engine.forget_context(ctx);
+                }
             }
         }
         0x40 => {

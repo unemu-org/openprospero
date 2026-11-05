@@ -224,6 +224,9 @@ impl Runtime {
     }
     pub fn destroy(&mut self, ctx: u32) -> Result<(), Fault> {
         self.mappings.destroy(ctx)?;
+        if let Some(engine) = &mut self.draws {
+            engine.forget_context(ctx);
+        }
         self.states.remove(&ctx);
         self.display.destroy(ctx);
         Ok(())

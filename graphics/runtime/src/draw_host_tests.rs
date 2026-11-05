@@ -4,6 +4,138 @@ use super::*;
 use crate::PageImages;
 use std::cell::Cell;
 
+fn mirror_word(mirror: &Mirror, va: u64) -> [u8; 4] {
+    let mut bases = [None; crate::buffer_ranges::SLOTS];
+    bases[0] = Some(va);
+    let table = mirror.buffer_table(&bases, &[]);
+    let lo = u64::from(table[0]) | (u64::from(table[1]) << 32);
+    let limit = u64::from(table[2]) | (u64::from(table[3]) << 32);
+    assert!(va >= lo && va - lo < limit);
+    let offset = u64::from(table[4]) | (u64::from(table[5]) << 32);
+    let at = (offset + va - lo) as usize;
+    mirror.bytes[at..at + 4].try_into().unwrap()
+}
+
+#[test]
+fn destroy_and_read_revocation_drop_only_the_retired_context_mirror() {
+    struct Sink;
+    impl crate::Sink for Sink {
+        fn event(&mut self, _: crate::Event) {}
+        fn log(&mut self, _: crate::Log) {}
+    }
+    for (ty, size) in [
+        (0x11, 0),
+        (0x21, 8192),
+        (0x22, 8192),
+        (0x21, 4096),
+        (0x22, 4096),
+    ] {
+        let mut runtime = crate::Runtime::default();
+        let mut pages = PageImages::default();
+        let mut engine = DrawEngine::default();
+        for ctx in [1, 2] {
+            runtime.create(ctx).unwrap();
+            for off in [0, 4096] {
+                runtime
+                    .mappings
+                    .map(
+                        ctx,
+                        crate::Map {
+                            va: 0x4000 + off,
+                            size: 4096,
+                            attr: crate::GPU_READ | crate::GPU_WRITE,
+                            backing: ctx,
+                            backing_offset: off,
+                        },
+                    )
+                    .unwrap();
+            }
+            pages.insert(ctx, 0, vec![ctx as u8; 8192]).unwrap();
+            Mirror::refresh_cached(
+                engine.mirrors.entry(ctx),
+                &runtime.mappings,
+                &pages,
+                ctx,
+                None,
+                &mut engine.mirror_stats,
+                None,
+            )
+            .unwrap_or_else(|_| panic!("prime mirror"));
+        }
+        engine.uploaded = Some((if size == 4096 { 2 } else { 1 }, 7));
+        runtime.draws = Some(engine);
+        // A failed mutation and an ATTR that preserves readable authority must
+        // retain the coherent mirror. Only confirmed revocation invalidates it.
+        for (change, len, attr) in [(0x21, 8193u64, None), (0x22, 4096, Some(crate::GPU_READ))] {
+            let mut body = 1u32.to_le_bytes().to_vec();
+            body.extend(0x4000u64.to_le_bytes());
+            body.extend(len.to_le_bytes());
+            if let Some(attr) = attr {
+                body.extend(attr.to_le_bytes());
+            }
+            let result = crate::dump::execute_message(
+                &mut runtime,
+                &mut pages,
+                &crate::dump::message(change, 9, &body),
+                &mut crate::clock::HostClock::default(),
+                &mut Sink,
+            );
+            assert_eq!(result.is_err(), change == 0x21);
+            assert!(runtime.draws.as_mut().unwrap().mirrors.entry(1).is_some());
+        }
+        let mut body = 1u32.to_le_bytes().to_vec();
+        if ty != 0x11 {
+            body.extend(0x4000u64.to_le_bytes());
+            body.extend((size as u64).to_le_bytes());
+        }
+        if ty == 0x22 {
+            body.extend(crate::GPU_WRITE.to_le_bytes());
+        }
+        crate::dump::execute_message(
+            &mut runtime,
+            &mut pages,
+            &crate::dump::message(ty, 10, &body),
+            &mut crate::clock::HostClock::default(),
+            &mut Sink,
+        )
+        .unwrap();
+        let engine = runtime.draws.as_mut().unwrap();
+        assert!(engine.mirrors.entry(1).is_none());
+        assert!(engine.mirrors.entry(2).is_some());
+        assert_eq!(
+            engine.uploaded,
+            if size == 4096 { Some((2, 7)) } else { None }
+        );
+        if size == 4096 {
+            assert!(runtime
+                .mappings
+                .entries(1)
+                .unwrap()
+                .iter()
+                .any(|map| { map.va == 0x5000 && map.attr & crate::GPU_READ != 0 }));
+            let rebuilds = engine.mirror_stats.rebuild_missing;
+            Mirror::refresh_cached(
+                engine.mirrors.entry(1),
+                &runtime.mappings,
+                &pages,
+                1,
+                None,
+                &mut engine.mirror_stats,
+                None,
+            )
+            .unwrap_or_else(|_| panic!("rebuild after partial revocation"));
+            assert_eq!(engine.mirror_stats.rebuild_missing, rebuilds + 1);
+        }
+        if ty == 0x11 {
+            runtime.create(1).unwrap();
+            assert!(
+                runtime.draws.as_mut().unwrap().mirrors.entry(1).is_none(),
+                "recycled context ID must be cold"
+            );
+        }
+    }
+}
+
 #[test]
 fn rectlist_interp_mov_compiler_guard_preserves_flat_selectors() {
     use crate::shader::GraphicsAbi;
@@ -561,11 +693,29 @@ mod fixture;
 
 struct Counted {
     pages: PageImages,
+    tracked: bool,
+    change_queries: Cell<usize>,
     reads: Cell<usize>,
     writes: Vec<(u64, usize)>,
     publishes: usize,
 }
 impl Backing for Counted {
+    fn generation(&self, id: u32, off: u64, len: usize) -> Result<Option<u64>, String> {
+        if self.tracked {
+            self.pages.generation(id, off, len)
+        } else {
+            Ok(None)
+        }
+    }
+    fn revision(&self) -> Option<u64> {
+        self.tracked.then(|| self.pages.revision()).flatten()
+    }
+    fn changes_since(&self, revision: u64) -> Option<Vec<(u32, u64, u64)>> {
+        self.change_queries.set(self.change_queries.get() + 1);
+        self.tracked
+            .then(|| self.pages.changes_since(revision))
+            .flatten()
+    }
     fn check(&self, id: u32, off: u64, len: usize, write: bool) -> Result<(), String> {
         self.pages.check(id, off, len, write)
     }
@@ -612,6 +762,8 @@ fn setup(swap: u32) -> (Mappings, Counted, Resident) {
         runtime.mappings,
         Counted {
             pages,
+            tracked: true,
+            change_queries: Cell::new(0),
             reads: Cell::new(0),
             writes: Vec::new(),
             publishes: 0,
@@ -708,15 +860,23 @@ fn assert_reloads_stay_within_submits(contexts: &[u32]) {
         }
     }
     let mut engine = DrawEngine::default();
+    let mut drawn_contexts = BTreeSet::new();
     for (submit, &ctx) in contexts.iter().enumerate() {
         engine.begin_submit();
         for load in 0..2 {
+            let entered = engine.mirror_stats.residency_entered_pages;
+            let warm = !drawn_contexts.insert(ctx);
             assert_eq!(
                 engine
                     .execute(&runtime.mappings, &mut pages, ctx, regs, packets, *packet)
                     .unwrap(),
                 "draw_executed"
             );
+            assert_eq!(engine.mirror_stats.rebuild_ctx, 0);
+            assert_eq!(engine.mirror_stats.rebuilds, drawn_contexts.len() as u64);
+            if warm {
+                assert_eq!(engine.mirror_stats.residency_entered_pages, entered);
+            }
             // The first LOAD is fresh; only the second, after a publication
             // in this same submit, is a reload. Counters remain cumulative.
             assert_eq!(engine.target_loads, (submit * 2 + load + 1) as u64);
@@ -740,6 +900,256 @@ fn consecutive_submits_count_only_reloads_within_each_submit() {
 #[ignore = "requires headless Vulkan; target LOAD/reload counts across context switches"]
 fn interleaved_context_submits_count_only_reloads_within_each_submit() {
     assert_reloads_stay_within_submits(&[fixture::CTX, fixture::CTX + 1, fixture::CTX]);
+}
+
+#[test]
+#[ignore = "requires headless Vulkan; two host mirrors with shared-heap switches and CPU vertex writes"]
+fn interleaved_context_mirrors_upload_fresh_vertices_to_the_shared_heap() {
+    assert_interleaved_context_vertex_writes(None);
+}
+
+#[test]
+#[ignore = "requires Vulkan/MoltenVK; retained mirrors see WRITE_DATA, EOP and DMA_DATA through the shared heap"]
+fn interleaved_context_mirrors_upload_cp_and_dma_vertex_writes() {
+    for opcode in [
+        opgpu_pm4::opcode::WRITE_DATA,
+        opgpu_pm4::opcode::EVENT_WRITE_EOP,
+        opgpu_pm4::opcode::DMA_DATA,
+    ] {
+        assert_interleaved_context_vertex_writes(Some(opcode));
+    }
+}
+
+fn assert_interleaved_context_vertex_writes(writer: Option<u8>) {
+    let (mut runtime, mut pages, snapshots) =
+        crate::capture_states::rectangle_capture_snapshots(&fixture::fixture());
+    let (regs, packets, packet) = &snapshots[0];
+    let other = fixture::CTX + 1;
+    runtime.create(other).unwrap();
+    for map in runtime.mappings.entries(fixture::CTX).unwrap().to_vec() {
+        runtime.mappings.map(other, map).unwrap();
+    }
+    // B's command and DMA source MAPs also give it a different heap layout.
+    for (va, id) in [(0x4000, 4), (0x8000, 5)] {
+        runtime
+            .mappings
+            .map(
+                other,
+                crate::Map {
+                    va,
+                    size: 16384,
+                    attr: crate::GPU_READ,
+                    backing: id,
+                    backing_offset: 0,
+                },
+            )
+            .unwrap();
+        pages.insert(id, 0, vec![0; 16384]).unwrap();
+    }
+    let mut engine = DrawEngine {
+        disable_host_import: true,
+        force_vertex_prepass: true,
+        ..Default::default()
+    };
+    let mut baseline = Vec::new();
+    let mut entered = 0;
+    for (index, ctx) in [fixture::CTX, other, fixture::CTX].into_iter().enumerate() {
+        if index == 2 {
+            // Authored fixture vertices: move all three off screen while B
+            // owns the shared heap. A's cached payload must be revalidated.
+            if let Some(opcode) = writer {
+                use opgpu_pm4::{header::pkt3, opcode as op, words::to_bytes};
+                struct Sink;
+                impl crate::Sink for Sink {
+                    fn event(&mut self, _: crate::Event) {}
+                    fn log(&mut self, _: crate::Log) {}
+                }
+                let mut commands = Vec::new();
+                if opcode == op::DMA_DATA {
+                    let mut vertices = vec![0; 48];
+                    pages.read(0, 512, &mut vertices).unwrap();
+                    for vertex in 0..3 {
+                        vertices[vertex * 16..vertex * 16 + 4]
+                            .copy_from_slice(&(-4f32).to_le_bytes());
+                    }
+                    pages.write(5, 0, &vertices).unwrap();
+                    commands.extend([pkt3(opcode, 5, false), 0x60000000, 0x8000, 0, 0x4200, 1, 48]);
+                } else {
+                    for vertex in 0..3 {
+                        let va = 0x4200 + vertex * 16;
+                        if opcode == op::WRITE_DATA {
+                            commands.extend([
+                                pkt3(opcode, 3, false),
+                                1 << 8,
+                                va,
+                                1,
+                                (-4f32).to_bits(),
+                            ]);
+                        } else {
+                            commands.extend([
+                                pkt3(opcode, 4, false),
+                                0x514,
+                                va,
+                                1 | (1 << 29),
+                                (-4f32).to_bits(),
+                                0,
+                            ]);
+                        }
+                    }
+                }
+                pages.write(4, 0, &to_bytes(&commands)).unwrap();
+                // Keep the real engine attached while the executor flushes and
+                // publishes the CP store, as it does in the live runtime.
+                runtime.draws = Some(engine);
+                runtime
+                    .submit(
+                        &crate::Submit {
+                            ctx: other,
+                            queue: 0,
+                            submit_id: 7,
+                            flip_token: 0,
+                            flags: 0,
+                            ibs: vec![crate::Ib {
+                                va: 0x4000,
+                                dwords: commands.len() as u32,
+                                kind: 0,
+                            }],
+                        },
+                        &mut pages,
+                        &mut crate::clock::HostClock::default(),
+                        &mut Sink,
+                    )
+                    .unwrap();
+                engine = runtime.draws.take().unwrap();
+            } else {
+                for vertex in 0..3 {
+                    pages
+                        .write(0, 512 + vertex * 16, &(-4f32).to_le_bytes())
+                        .unwrap();
+                }
+            }
+            pages.write(2, 0, &vec![17; 16384]).unwrap();
+        }
+        engine.begin_submit();
+        assert_eq!(
+            engine
+                .execute(&runtime.mappings, &mut pages, ctx, regs, packets, *packet)
+                .unwrap(),
+            "draw_executed"
+        );
+        engine
+            .flush_for("submit_end", &runtime.mappings, &mut pages)
+            .unwrap();
+        engine.end_submit();
+        let mut target = vec![0; 16384];
+        pages.read(2, 0, &mut target).unwrap();
+        if index == 0 {
+            assert_ne!(target, vec![17; 16384]);
+            baseline = target;
+        } else if index == 1 {
+            assert_eq!(target, baseline);
+            entered = engine.mirror_stats.residency_entered_pages;
+        } else {
+            assert_eq!(
+                target,
+                vec![17; 16384],
+                "stale A vertices would redraw the triangle"
+            );
+            assert_eq!(engine.mirror_stats.residency_entered_pages, entered);
+        }
+    }
+    assert_eq!(engine.mirror_stats.rebuilds, 2);
+    assert_eq!(engine.mirror_stats.rebuild_ctx, 0);
+}
+
+#[test]
+#[ignore = "requires Vulkan/MoltenVK; a retained mirror sees the other context's GPU render-target publication"]
+fn interleaved_context_mirrors_refresh_gpu_publication_on_the_next_draw() {
+    let (mut runtime, mut pages, snapshots) =
+        crate::capture_states::rectangle_capture_snapshots(&fixture::fixture());
+    let (regs, packets, packet) = &snapshots[0];
+    let other = fixture::CTX + 1;
+    runtime.create(other).unwrap();
+    for map in runtime.mappings.entries(fixture::CTX).unwrap().to_vec() {
+        runtime.mappings.map(other, map).unwrap();
+    }
+    pages.insert(4, 0, vec![44; 4096]).unwrap();
+    runtime
+        .mappings
+        .map(
+            other,
+            crate::Map {
+                va: 0x4000,
+                size: 4096,
+                attr: crate::GPU_READ,
+                backing: 4,
+                backing_offset: 0,
+            },
+        )
+        .unwrap();
+    let mut engine = DrawEngine {
+        disable_host_import: true,
+        force_vertex_prepass: true,
+        ..Default::default()
+    };
+    let mut previous = vec![17; 16384];
+    let mut publication = None;
+    let mut entered = 0;
+    for (index, ctx) in [fixture::CTX, other, fixture::CTX].into_iter().enumerate() {
+        if index == 1 {
+            // Authored fixture PS: change mov v0,.5 to mov v0,1, so B's
+            // completed render publishes different bytes over A's old payload.
+            pages.write(0, 256, &0x7e0002f2u32.to_le_bytes()).unwrap();
+        }
+        engine.begin_submit();
+        assert_eq!(
+            engine
+                .execute(&runtime.mappings, &mut pages, ctx, regs, packets, *packet)
+                .unwrap(),
+            "draw_executed"
+        );
+        if let Some((offset, expected)) = publication {
+            assert_eq!(
+                mirror_word(
+                    engine.mirrors.entry(ctx).as_ref().unwrap(),
+                    fixture::TARGET + offset as u64
+                ),
+                expected
+            );
+            assert_eq!(engine.mirror_stats.residency_entered_pages, entered);
+        }
+        engine
+            .flush_for("submit_end", &runtime.mappings, &mut pages)
+            .unwrap();
+        engine.end_submit();
+        let mut target = vec![0; 16384];
+        pages.read(2, 0, &mut target).unwrap();
+        if index == 1 {
+            let offset = target
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(previous.as_chunks::<4>().0)
+                .position(|(a, b)| a != b)
+                .expect("B must publish a changed GPU pixel")
+                * 4;
+            let expected: [u8; 4] = target[offset..offset + 4].try_into().unwrap();
+            assert_ne!(
+                mirror_word(
+                    engine.mirrors.entry(fixture::CTX).as_ref().unwrap(),
+                    fixture::TARGET + offset as u64
+                ),
+                expected
+            );
+            publication = Some((offset, expected));
+            entered = engine.mirror_stats.residency_entered_pages;
+        } else if index == 2 {
+            assert_eq!(target, previous);
+        }
+        previous = target;
+    }
+    assert_eq!(engine.mirror_stats.rebuilds, 2);
+    assert_eq!(engine.mirror_stats.rebuild_ctx, 0);
 }
 
 fn sampled_counter_fixture() -> (crate::Runtime, PageImages, opgpu_pm4::ShadowRegs, DrawState) {
@@ -968,6 +1378,125 @@ fn changed_publication_writes_only_differences_and_preserves_cpu_winner() {
         assert_eq!(engine.host.target_written_bytes, 256);
         assert_eq!(backing.publishes, 1);
     }
+}
+
+#[test]
+fn inactive_context_mirror_refreshes_other_context_target_publication() {
+    for bounded in [false, true] {
+        check_inactive_context_publication(true, bounded);
+    }
+}
+
+#[test]
+fn untracked_inactive_context_mirror_refreshes_other_context_target_publication() {
+    for bounded in [false, true] {
+        check_inactive_context_publication(false, bounded);
+    }
+}
+
+fn check_inactive_context_publication(tracked: bool, bounded: bool) {
+    let (mut maps, mut backing, resident) = setup(1);
+    backing.tracked = tracked;
+    let other = fixture::CTX + 1;
+    maps.create(other).unwrap();
+    for map in maps.entries(fixture::CTX).unwrap().to_vec() {
+        maps.map(other, map).unwrap();
+    }
+    // The retained context has its own metadata and payload layout.
+    backing.pages.insert(4, 0, vec![44; 4096]).unwrap();
+    maps.map(
+        other,
+        crate::Map {
+            va: 0x4000,
+            size: 4096,
+            attr: crate::GPU_READ,
+            backing: 4,
+            backing_offset: 0,
+        },
+    )
+    .unwrap();
+    let mut engine = DrawEngine::default();
+    for ctx in [other, fixture::CTX] {
+        engine
+            .mirrors
+            .refresh_cached(&maps, &backing, ctx, None, &mut engine.mirror_stats, None)
+            .unwrap_or_else(|_| panic!("prime mirror"));
+    }
+    let entered = engine.mirror_stats.residency_entered_pages;
+    let revision = backing.pages.revision().unwrap();
+    assert_eq!(backing.revision(), tracked.then_some(revision));
+    let mut pixels = resident.baseline_pixels.clone();
+    pixels[..4].copy_from_slice(&[1, 2, 3, 4]);
+    // Exercise the actual CPU-wins render-target writeback path, without a
+    // Vulkan device: the pixels here stand for a completed GPU readback.
+    engine
+        .publish_target(&maps, &mut backing, resident, pixels)
+        .unwrap();
+    assert_eq!(backing.publishes, 1);
+    let published = backing.pages.revision().unwrap();
+    assert!(
+        published > revision,
+        "publication must advance the backing revision"
+    );
+    assert_eq!(backing.revision(), tracked.then_some(published));
+    if tracked {
+        assert_eq!(
+            backing.changes_since(revision),
+            backing.pages.changes_since(revision)
+        );
+        assert!(!backing.changes_since(revision).unwrap().is_empty());
+    }
+    assert_eq!(
+        mirror_word(
+            engine.mirrors.entry(other).as_ref().unwrap(),
+            fixture::TARGET
+        ),
+        [17; 4]
+    );
+    let queries = backing.change_queries.get();
+    let ranges = [(fixture::TARGET, fixture::TARGET + 4)];
+    engine
+        .mirrors
+        .refresh_cached(
+            &maps,
+            &backing,
+            other,
+            bounded.then_some(ranges.as_slice()),
+            &mut engine.mirror_stats,
+            None,
+        )
+        .unwrap_or_else(|_| panic!("refresh after publication"));
+    assert_eq!(
+        mirror_word(
+            engine.mirrors.entry(other).as_ref().unwrap(),
+            fixture::TARGET
+        ),
+        [1, 2, 3, 4]
+    );
+    assert_eq!(
+        backing.change_queries.get() - queries,
+        usize::from(tracked && !bounded)
+    );
+    if bounded {
+        // Bounded refreshes leave the full-refresh revision unchanged: the
+        // next full refresh must still consult changes_since for this context.
+        let queries = backing.change_queries.get();
+        engine
+            .mirrors
+            .refresh_cached(&maps, &backing, other, None, &mut engine.mirror_stats, None)
+            .unwrap_or_else(|_| panic!("full refresh after bounded publication"));
+        assert_eq!(backing.change_queries.get() - queries, usize::from(tracked));
+        assert_eq!(
+            mirror_word(
+                engine.mirrors.entry(other).as_ref().unwrap(),
+                fixture::TARGET
+            ),
+            [1, 2, 3, 4]
+        );
+    }
+    assert_eq!(engine.mirror_stats.rebuilds, 2);
+    assert_eq!(engine.mirror_stats.rebuild_ctx, 0);
+    assert_eq!(engine.mirror_stats.residency_entered_pages, entered);
 }
 
 #[test]

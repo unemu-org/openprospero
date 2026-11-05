@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: BSD-2-Clause
 //! Triangle lists/strips, MAP-backed fetch calls, VINTRP and guest-VA textures,
 //! with one BGRA8 target. Unsupported state is refused before GPU work.
-use crate::{mirror::Mirror, Backing, Fault, Mappings};
+#[cfg(test)]
+use crate::mirror::Mirror;
+use crate::{Backing, Fault, Mappings};
 use opgpu_drawstate::{
     regs::{fields, reg},
     state::{self, DrawKind, DrawPacket, DrawState, Missing, PacketState, Stage},
@@ -109,7 +111,7 @@ pub struct DrawEngine {
     pub shader_refusals: BTreeMap<&'static str, u64>,
     resident: Option<Resident>,
     uploaded: Option<(u32, u64)>,
-    mirror: Option<Mirror>,
+    mirrors: crate::mirror::Cache,
     pub mirror_stats: crate::mirror::MirrorStats,
     pub mirror_wide_reasons: BTreeMap<&'static str, u64>,
     mirror_budget_refusals: u64,
@@ -229,6 +231,13 @@ impl Resident {
     }
 }
 impl DrawEngine {
+    pub(crate) fn forget_context(&mut self, ctx: u32) {
+        self.mirrors.remove(ctx);
+        if self.uploaded.is_some_and(|(id, _)| id == ctx) {
+            self.uploaded = None;
+        }
+    }
+
     fn report_mirror_budget(
         &mut self,
         maps: &Mappings,
@@ -1846,8 +1855,7 @@ impl DrawEngine {
         let refresh_started = std::time::Instant::now();
         // Check launch capacity before touching the coherent mirror cache.
         crate::mirror::heap_size(0, launch_bytes, defer)?;
-        let construction = Mirror::refresh_cached(
-            &mut self.mirror,
+        let construction = self.mirrors.refresh_cached(
             maps,
             backing,
             ctx,
@@ -1864,7 +1872,7 @@ impl DrawEngine {
                 return Err(error);
             }
         };
-        let mut mirror = self.mirror.take().unwrap();
+        let mut mirror = self.mirrors.entry(ctx).take().unwrap();
         let elapsed = refresh_started.elapsed().as_micros() as u64;
         self.host.refresh_us += elapsed;
         self.host.mirror_refresh_us += elapsed;
@@ -2113,7 +2121,7 @@ impl DrawEngine {
         self.mirror_uploaded_bytes += uploads.iter().map(|(_, n)| *n as u64).sum::<u64>();
         self.mirror_cleared_bytes += clears.iter().map(|(_, n)| *n as u64).sum::<u64>();
         self.uploaded = Some((ctx, heap.generation()));
-        self.mirror = Some(mirror);
+        *self.mirrors.entry(ctx) = Some(mirror);
         let mut launch = defer.then(|| opgpu_vulkan::LaunchSnapshot {
             bytes: vec![0; heap_extent - fault_offset],
             address: base + fault_offset as u64,

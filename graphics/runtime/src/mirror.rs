@@ -164,6 +164,49 @@ impl CopySlots {
 }
 
 type Span = (u64, u64, usize, Option<u64>);
+/// Host mirrors for the two most recent drawing contexts, oldest first.
+/// READ (draw.rs:2065): switches still upload into the single shared device heap.
+#[derive(Default)]
+pub(crate) struct Cache {
+    entries: Vec<(u32, Option<Mirror>)>,
+}
+impl Cache {
+    pub fn refresh_cached(
+        &mut self,
+        maps: &Mappings,
+        backing: &impl Backing,
+        ctx: u32,
+        ranges: Option<&[(u64, u64)]>,
+        stats: &mut MirrorStats,
+        gpu: Option<&opgpu_vulkan::Vk>,
+    ) -> Result<Vec<(usize, usize)>, DrawError> {
+        if self.entries.iter().any(|&(id, _)| id == ctx) {
+            return Mirror::refresh_cached(self.entry(ctx), maps, backing, ctx, ranges, stats, gpu);
+        }
+        // Admit a new context before evicting a coherent retained mirror.
+        let mut mirror = None;
+        let changed = Mirror::refresh_cached(&mut mirror, maps, backing, ctx, ranges, stats, gpu)?;
+        *self.entry(ctx) = mirror;
+        Ok(changed)
+    }
+
+    pub fn entry(&mut self, ctx: u32) -> &mut Option<Mirror> {
+        if let Some(at) = self.entries.iter().position(|&(id, _)| id == ctx) {
+            let entry = self.entries.remove(at);
+            self.entries.push(entry);
+        } else {
+            if self.entries.len() == 2 {
+                self.entries.remove(0);
+            }
+            self.entries.push((ctx, None));
+        }
+        &mut self.entries.last_mut().unwrap().1
+    }
+
+    pub fn remove(&mut self, ctx: u32) {
+        self.entries.retain(|&(id, _)| id != ctx);
+    }
+}
 struct ResidencyPlan {
     entering: Vec<(u64, Option<u64>, Vec<Piece>)>,
     needed_copies: BTreeSet<u64>,
@@ -1178,6 +1221,405 @@ fn set_coverage(mask: &mut [u8], mut lo: usize, hi: usize) {
 mod tests {
     use super::*;
     use crate::{Map, PageImages, GPU_WRITE};
+
+    fn refresh_context(
+        cache: &mut Cache,
+        maps: &Mappings,
+        backing: &impl Backing,
+        ctx: u32,
+        stats: &mut MirrorStats,
+    ) -> Vec<(usize, usize)> {
+        cache
+            .refresh_cached(maps, backing, ctx, None, stats, None)
+            .unwrap_or_else(|_| panic!("refresh context {ctx}"))
+    }
+
+    fn context_fixture() -> (Mappings, PageImages) {
+        let mut maps = Mappings::default();
+        let mut backing = PageImages::default();
+        for ctx in 1..=3 {
+            maps.create(ctx).unwrap();
+            maps.map(ctx, mapping(0x4000, super::PAGE as u64, GPU_READ, ctx))
+                .unwrap();
+            backing
+                .insert(ctx, 0, vec![ctx as u8; super::PAGE])
+                .unwrap();
+        }
+        (maps, backing)
+    }
+
+    struct ContextBacking {
+        pages: PageImages,
+        tracked: bool,
+    }
+    impl Backing for ContextBacking {
+        fn check(&self, id: u32, off: u64, len: usize, write: bool) -> Result<(), String> {
+            self.pages.check(id, off, len, write)
+        }
+        fn read(&self, id: u32, off: u64, out: &mut [u8]) -> Result<(), String> {
+            self.pages.read(id, off, out)
+        }
+        fn write(&mut self, id: u32, off: u64, data: &[u8]) -> Result<(), String> {
+            self.pages.write(id, off, data)
+        }
+        fn generation(&self, id: u32, off: u64, len: usize) -> Result<Option<u64>, String> {
+            if self.tracked {
+                self.pages.generation(id, off, len)
+            } else {
+                Ok(None)
+            }
+        }
+        fn revision(&self) -> Option<u64> {
+            self.tracked.then(|| self.pages.revision()).flatten()
+        }
+        fn changes_since(&self, revision: u64) -> Option<Vec<(u32, u64, u64)>> {
+            self.tracked
+                .then(|| self.pages.changes_since(revision))
+                .flatten()
+        }
+    }
+
+    #[test]
+    fn two_context_mirrors_revalidate_cpu_writes_without_rebuilds_or_entering_pages() {
+        for tracked in [false, true] {
+            let (maps, pages) = context_fixture();
+            let mut backing = ContextBacking { pages, tracked };
+            let mut cache = Cache::default();
+            let mut stats = MirrorStats::default();
+            refresh_context(&mut cache, &maps, &backing, 1, &mut stats);
+            refresh_context(&mut cache, &maps, &backing, 2, &mut stats);
+            let entered = stats.residency_entered_pages;
+            for value in 10..14 {
+                // A's page changes while B is the drawing context. No MAP,
+                // label, DIRTY signal or inferred epoch certifies A as clean.
+                backing.write(1, 0, &[value; 4]).unwrap();
+                assert!(refresh_context(&mut cache, &maps, &backing, 2, &mut stats).is_empty());
+                let dirty = refresh_context(&mut cache, &maps, &backing, 1, &mut stats);
+                assert_eq!(dirty.iter().map(|p| p.1).sum::<usize>(), super::PAGE);
+                assert_eq!(
+                    word(cache.entry(1).as_ref().unwrap(), 0x4000, false),
+                    Some([value; 4])
+                );
+                assert!(refresh_context(&mut cache, &maps, &backing, 2, &mut stats).is_empty());
+            }
+            assert_eq!(stats.rebuilds, 2);
+            assert_eq!(stats.rebuild_missing, 2);
+            assert_eq!(stats.rebuild_ctx, 0);
+            assert_eq!(stats.residency_entered_pages, entered);
+            assert_eq!(stats.residency_left_pages, 0);
+            assert_eq!(stats.changed_revalidated, 4);
+        }
+    }
+
+    #[test]
+    fn inactive_context_mirror_sees_other_context_cp_and_dma_stores() {
+        use opgpu_pm4::{header::pkt3, opcode as op, words::to_bytes};
+        struct Sink;
+        impl crate::Sink for Sink {
+            fn event(&mut self, _: crate::Event) {}
+            fn log(&mut self, _: crate::Log) {}
+        }
+        for tracked in [false, true] {
+            let mut runtime = crate::Runtime::default();
+            let mut pages = PageImages::default();
+            for ctx in [1, 2] {
+                runtime.create(ctx).unwrap();
+                runtime
+                    .mappings
+                    .map(
+                        ctx,
+                        mapping(0x4000, super::PAGE as u64, GPU_READ | GPU_WRITE, 1),
+                    )
+                    .unwrap();
+            }
+            // Different metadata extents and payload offsets, sharing only the
+            // physical destination. B's command/source pages are not A's MAPs.
+            runtime
+                .mappings
+                .map(1, mapping(1 << 26, super::PAGE as u64, GPU_READ, 4))
+                .unwrap();
+            runtime
+                .mappings
+                .map(2, mapping(0x8000, super::PAGE as u64, GPU_READ, 2))
+                .unwrap();
+            runtime
+                .mappings
+                .map(2, mapping(0xc000, super::PAGE as u64, GPU_READ, 3))
+                .unwrap();
+            for id in 1..=4 {
+                pages.insert(id, 0, vec![id as u8; super::PAGE]).unwrap();
+            }
+            let mut backing = ContextBacking { pages, tracked };
+            let mut cache = Cache::default();
+            let mut stats = MirrorStats::default();
+            for ctx in [1, 2] {
+                refresh_context(&mut cache, &runtime.mappings, &backing, ctx, &mut stats);
+            }
+            assert_ne!(
+                cache.entries[0].1.as_ref().unwrap().metadata_bytes,
+                cache.entries[1].1.as_ref().unwrap().metadata_bytes
+            );
+            let entered = stats.residency_entered_pages;
+            for (opcode, body, expected) in [
+                (
+                    op::WRITE_DATA,
+                    vec![1 << 8, 0x4000, 0, 0x12345678],
+                    [0x12345678u32, 0x01010101],
+                ),
+                (
+                    op::EVENT_WRITE_EOP,
+                    vec![0x514, 0x4000, 2 << 29, 0xabcdef01, 0x23456789],
+                    [0xabcdef01, 0x23456789],
+                ),
+                (
+                    op::DMA_DATA,
+                    vec![0x60000000, 0xc000, 0, 0x4000, 0, 8],
+                    [0x03030303, 0x03030303],
+                ),
+            ] {
+                let mut words = vec![pkt3(opcode, (body.len() - 1) as u16, false)];
+                words.extend(body);
+                backing.write(2, 0, &to_bytes(&words)).unwrap();
+                let summary = runtime
+                    .submit(
+                        &crate::Submit {
+                            ctx: 2,
+                            queue: 0,
+                            submit_id: 1,
+                            flip_token: 0,
+                            flags: 0,
+                            ibs: vec![crate::Ib {
+                                va: 0x8000,
+                                dwords: words.len() as u32,
+                                kind: 0,
+                            }],
+                        },
+                        &mut backing,
+                        &mut crate::clock::HostClock::default(),
+                        &mut Sink,
+                    )
+                    .unwrap();
+                if opcode == op::DMA_DATA {
+                    assert_eq!(summary.dma_memory, 1);
+                }
+                refresh_context(&mut cache, &runtime.mappings, &backing, 2, &mut stats);
+                let changed =
+                    refresh_context(&mut cache, &runtime.mappings, &backing, 1, &mut stats);
+                assert_eq!(changed.iter().map(|p| p.1).sum::<usize>(), super::PAGE);
+                let mirror = cache.entry(1).as_ref().unwrap();
+                for (index, value) in expected.into_iter().enumerate() {
+                    assert_eq!(
+                        word(mirror, 0x4000 + index as u64 * 4, false),
+                        Some(value.to_le_bytes())
+                    );
+                }
+            }
+            assert_eq!(stats.rebuilds, 2);
+            assert_eq!(stats.rebuild_ctx, 0);
+            assert_eq!(stats.residency_entered_pages, entered);
+        }
+    }
+
+    #[test]
+    fn two_context_bounded_and_full_refreshes_keep_independent_revisions() {
+        let (mut maps, pages) = context_fixture();
+        maps.map(1, mapping(0x8000, super::PAGE as u64, GPU_READ, 2))
+            .unwrap();
+        let mut backing = ContextBacking {
+            pages,
+            tracked: true,
+        };
+        let mut cache = Cache::default();
+        let mut stats = MirrorStats::default();
+        Mirror::refresh_cached(
+            cache.entry(1),
+            &maps,
+            &backing,
+            1,
+            Some(&[(0x4000, 0x4004)]),
+            &mut stats,
+            None,
+        )
+        .unwrap_or_else(|_| panic!("initial bounded A"));
+        refresh_context(&mut cache, &maps, &backing, 2, &mut stats);
+        let entered = stats.residency_entered_pages;
+        for (id, value) in [(2, 42), (1, 73)] {
+            backing.write(id, 0, &[value; 4]).unwrap();
+            refresh_context(&mut cache, &maps, &backing, 2, &mut stats);
+            let excluded = if id == 2 { 0x4000 } else { 0x8000 };
+            let revision = cache.entry(1).as_ref().unwrap().revision;
+            Mirror::refresh_cached(
+                cache.entry(1),
+                &maps,
+                &backing,
+                1,
+                Some(&[(excluded, excluded + 4)]),
+                &mut stats,
+                None,
+            )
+            .unwrap_or_else(|_| panic!("bounded A"));
+            assert_eq!(cache.entry(1).as_ref().unwrap().revision, revision);
+            refresh_context(&mut cache, &maps, &backing, 2, &mut stats);
+            let dirty = refresh_context(&mut cache, &maps, &backing, 1, &mut stats);
+            assert!(!dirty.is_empty());
+            let mirror = cache.entry(1).as_ref().unwrap();
+            assert_eq!(mirror.revision, backing.revision());
+            assert_eq!(
+                word(mirror, u64::from(id) * 0x4000, false),
+                Some([value; 4])
+            );
+        }
+        assert_eq!(stats.rebuilds, 2);
+        assert_eq!(stats.rebuild_ctx, 0);
+        assert_eq!(stats.residency_entered_pages, entered + 1);
+    }
+
+    #[test]
+    fn one_context_budget_refusal_preserves_both_coherent_mirrors() {
+        let (mut maps, mut backing) = context_fixture();
+        let mut cache = Cache::default();
+        let mut stats = MirrorStats::default();
+        for ctx in [1, 2] {
+            refresh_context(&mut cache, &maps, &backing, ctx, &mut stats);
+        }
+        let a = cache.entry(1).as_mut().unwrap();
+        // Exercise production admission with one copy slot rather than
+        // allocating 256 MiB of payload to cross the real per-mirror bound.
+        a.slots = CopySlots::new(1);
+        a.slots.claim(0, 1);
+        let a_bytes = a.bytes.as_ptr();
+        let b_bytes = cache.entry(2).as_ref().unwrap().bytes.as_ptr();
+        maps.map(1, mapping(0x8000, super::PAGE as u64, GPU_READ, 3))
+            .unwrap();
+        assert!(matches!(
+            Mirror::refresh_cached(cache.entry(1), &maps, &backing, 1, None, &mut stats, None),
+            Err(DrawError::Skip("skipped_shader_mirror_budget"))
+        ));
+        assert_eq!(cache.entry(1).as_ref().unwrap().bytes.as_ptr(), a_bytes);
+        assert!(refresh_context(&mut cache, &maps, &backing, 2, &mut stats).is_empty());
+        let b = cache.entry(2).as_ref().unwrap();
+        assert_eq!(b.bytes.as_ptr(), b_bytes);
+        assert_eq!(word(b, 0x4000, false), Some([2; 4]));
+        assert_eq!(stats.rebuilds, 2);
+        assert_eq!(stats.rebuild_ctx, 0);
+        backing.write(2, 0, &[77; 4]).unwrap();
+        assert!(!refresh_context(&mut cache, &maps, &backing, 2, &mut stats).is_empty());
+        assert_eq!(
+            word(cache.entry(2).as_ref().unwrap(), 0x4000, false),
+            Some([77; 4])
+        );
+        Mirror::refresh_cached(
+            cache.entry(1),
+            &maps,
+            &backing,
+            1,
+            Some(&[(0x4000, 0x4004)]),
+            &mut stats,
+            None,
+        )
+        .unwrap_or_else(|_| panic!("bounded retry"));
+        assert_eq!(
+            word(cache.entry(1).as_ref().unwrap(), 0x4000, false),
+            Some([1; 4])
+        );
+        assert_eq!(stats.rebuild_maps, 1);
+    }
+
+    #[test]
+    fn refused_third_context_preserves_both_warm_mirrors() {
+        let (mut maps, mut backing) = context_fixture();
+        let mut cache = Cache::default();
+        let mut stats = MirrorStats::default();
+        for ctx in [1, 2] {
+            refresh_context(&mut cache, &maps, &backing, ctx, &mut stats);
+        }
+        let pointers: Vec<_> = cache
+            .entries
+            .iter()
+            .map(|(ctx, mirror)| (*ctx, mirror.as_ref().unwrap().bytes.as_ptr()))
+            .collect();
+        maps.map(3, mapping(0x8000, MIRROR_BUDGET as u64, GPU_READ, 4))
+            .unwrap();
+        assert!(matches!(
+            cache.refresh_cached(&maps, &backing, 3, None, &mut stats, None),
+            Err(DrawError::Skip("skipped_shader_mirror_budget"))
+        ));
+        assert_eq!(
+            cache
+                .entries
+                .iter()
+                .map(|(ctx, mirror)| (*ctx, mirror.as_ref().unwrap().bytes.as_ptr()))
+                .collect::<Vec<_>>(),
+            pointers
+        );
+        let entered = stats.residency_entered_pages;
+        for ctx in [1, 2] {
+            assert!(refresh_context(&mut cache, &maps, &backing, ctx, &mut stats).is_empty());
+            backing.write(ctx, 0, &[70 + ctx as u8; 4]).unwrap();
+            assert!(!refresh_context(&mut cache, &maps, &backing, ctx, &mut stats).is_empty());
+            assert_eq!(
+                word(cache.entry(ctx).as_ref().unwrap(), 0x4000, false),
+                Some([70 + ctx as u8; 4])
+            );
+        }
+        assert_eq!(stats.rebuilds, 2);
+        assert_eq!(stats.rebuild_ctx, 0);
+        assert_eq!(stats.residency_entered_pages, entered);
+    }
+
+    #[test]
+    fn third_context_evicts_the_least_recent_drawing_context() {
+        let (maps, backing) = context_fixture();
+        let mut cache = Cache::default();
+        let mut stats = MirrorStats::default();
+        for ctx in [1, 2, 1, 3] {
+            refresh_context(&mut cache, &maps, &backing, ctx, &mut stats);
+        }
+        assert_eq!(
+            cache.entries.iter().map(|p| p.0).collect::<Vec<_>>(),
+            [1, 3]
+        );
+        assert!(refresh_context(&mut cache, &maps, &backing, 1, &mut stats).is_empty());
+        assert_eq!(stats.rebuilds, 3);
+        refresh_context(&mut cache, &maps, &backing, 2, &mut stats);
+        assert_eq!(stats.rebuild_missing, 4);
+        assert_eq!(stats.rebuild_ctx, 0);
+        assert_eq!(
+            cache.entries.iter().map(|p| p.0).collect::<Vec<_>>(),
+            [1, 2]
+        );
+    }
+
+    #[test]
+    fn inactive_context_map_and_layout_changes_rebuild_only_its_mirror() {
+        let (mut maps, mut backing) = context_fixture();
+        let mut cache = Cache::default();
+        let mut stats = MirrorStats::default();
+        for ctx in [1, 2] {
+            refresh_context(&mut cache, &maps, &backing, ctx, &mut stats);
+        }
+        let slot = cache.entry(1).as_ref().unwrap().residents[&0x4000].slot;
+        backing.insert(4, 0, vec![44; super::PAGE]).unwrap();
+        maps.map(1, mapping(0x8000, super::PAGE as u64, GPU_READ, 4))
+            .unwrap();
+        assert!(refresh_context(&mut cache, &maps, &backing, 2, &mut stats).is_empty());
+        refresh_context(&mut cache, &maps, &backing, 1, &mut stats);
+        assert_eq!(stats.rebuild_maps, 1);
+        assert_eq!(stats.residency_entered_pages, 3);
+        let mirror = cache.entry(1).as_mut().unwrap();
+        assert_eq!(mirror.residents[&0x4000].slot, slot);
+        assert_eq!(word(mirror, 0x4000, false), Some([1; 4]));
+        assert_eq!(word(mirror, 0x8000, false), Some([44; 4]));
+        mirror.shared_layout = Some(Vec::new());
+        assert!(refresh_context(&mut cache, &maps, &backing, 2, &mut stats).is_empty());
+        refresh_context(&mut cache, &maps, &backing, 1, &mut stats);
+        assert_eq!(stats.rebuild_layout, 1);
+        // READ (Mirror::refresh_imported): changed shared layouts do not
+        // inherit residents; both of this context's pages enter again.
+        assert_eq!(stats.residency_entered_pages, 5);
+        assert_eq!(stats.rebuild_ctx, 0);
+        assert_eq!(stats.rebuilds, 4);
+    }
 
     #[test]
     fn rebuild_reasons_count_only_the_first_changed_condition() {
