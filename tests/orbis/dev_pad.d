@@ -96,7 +96,7 @@ fbt::sce_hid_ioctl:return
 /self->dp_active/
 {
     @dp_ioctls[pid, execname, self->dp_cmd, (int)arg1,
-        self->dp_cmd == 0x8030482e && arg1 == 0 ? (int64_t)curthread->td_retval[0] : 0] = count();
+        self->dp_cmd == 0x8030482e && arg1 == 0 ? (int64_t)curthread->td_uretoff.tdu_retval[0] : 0] = count();
 }
 
 fbt::sce_hid_ioctl:return
