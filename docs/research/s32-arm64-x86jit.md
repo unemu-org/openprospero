@@ -1934,6 +1934,16 @@ of M1t's done-when. It runs alongside M2t and M3t and does not gate M2t:
 
 Misaligned vector operands are covered: x86jit `69c0305` raises #GP for them.
 
+**Amendment 2026-11-05 (owner decision): M7a's build half is written in parallel with M2t–M6t.**
+The audits note (`s32-arm64-audits.md`, section 2) lists 16 compile and link repair groups. The ones
+that only separate amd64-only code from portable code (machine-dependent files, guest ABI constants
+instead of host macros, `sbinuptime` instead of `rdtsc` in `opgpu`) do not depend on XI and start
+now as target code. Their done-when: the kernel and `orbis.ko` build for arm64, the arm64 image boots
+under HVF and loads `orbis.ko`, and the amd64 gate stays green with no behaviour change. The repair
+groups that need the guest state in XI (signal delivery and sigreturn, the 634 snapshot, the lazy-bind
+RIP check) wait for M4's target XI, and so does the rest of M7a's done-when (the M1t fixtures on
+arm64, the arm64 gate stage). Validation stays serial: one VM or gate at a time.
+
 After M3t the owner decides whether H2 holds. If it does, ADR-018 is accepted, the spike closes and
 the beads below are created.
 
