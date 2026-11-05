@@ -349,6 +349,30 @@ prototype, see decision 1)
   - M9a's (`op-xe1.26.12`) done-when names the decision 10 metric;
   - `op-1y2.6` brings the cadence lines to main as target code before the measurement.
 
+## Amendments
+
+- **2026-11-05, decision 5: the guest view on the amd64 oracle reaches the Sony stack (owner
+  decision, M2t).** The original libkernel reads argc, argv and auxv on the Sony stack at
+  0x7fffffffc000, so the translator's identity window rises from 2^40 to `vm_map_max` (x86jit
+  `69c0305` allows spans to 2^47). The window then contains the translator band
+  `[0x7e0000000000, 0x7f0000000000)` as well as the hole. Both are left out of x86jit's region
+  table: instruction fetch, interpreter accesses, atomics and the translator's own copies there
+  fault as native code would (SIGSEGV), through a kernel rule in `RAISE_TRAP`. Compiled inline and
+  helper data accesses are bounded only by the span, so a wild Sony pointer into the hole or the
+  band reaches translator memory without a fault. That is accepted for the oracle mode, at no
+  per-access cost, until x86jit honours excluded ranges in every tier (an x86jit ask with a measured
+  cost). The design is in the private M2t slice-1 note; the named gap goes into `XI.md`.
+- **2026-11-05, decision 5: M7a's build half runs in parallel (owner decision).** The arm64
+  compile and link repairs that do not need guest state in XI start now as target code, beside
+  M2t–M6t. The XI-dependent repairs and the rest of M7a wait for M4. Validation stays serial (note
+  section 6, amendment 2026-11-05).
+- **2026-11-05, decision 8: Sony code under the fence-fixed pin (owner decision).** x86jit
+  `69c0305` contains the fence fix `xj-0w3.1`. The interpreter still ignores the ordering tier
+  (`xj-0w3.6`) and helper accesses have no barriers (`xj-0w3.7`). On the amd64 oracle the host is
+  TSO, so both M2t images may run translated now: the single-threaded libkernel-init image and the
+  two-thread `scePthreadCreate` image. On arm64 without EnTSO, decision 8's `AcqRel` rule still
+  needs `xj-0w3.6` and `xj-0w3.7`.
+
 ## Re-evaluation
 
 - The stop rule of decision 10.
