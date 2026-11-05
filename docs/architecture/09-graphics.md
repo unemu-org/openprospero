@@ -522,6 +522,18 @@ Strategy: S10 (`op-5ry.14`).
   A 4096x4096 RGBA8 atlas had sent Celeste's full-screen draw to software sampling (256 MiB
   expanded). On the Mac replay of the S33 window that draw went from 37.6 to 2.2 ms of GPU, and
   GPU time per frame (C-async arm) from 52 to 14.5 ms (MEASURED).
+- **Amendment 2026-11-05 (op-xe1.28.5): the host draw mirror is kept per drawing context.** The
+  runtime keeps host mirrors for the two most recent drawing contexts; a third context that draws
+  evicts the least recently used one, and only after its own mirror was admitted, so a budget
+  refusal leaves both retained mirrors intact. A switch back to a retained context revalidates
+  the selected pieces under the per-piece freshness rules of `graphics/protocol/SPEC.md` (no clean
+  epoch is inferred) instead of rebuilding the mirror and entering every page again. MAP changes
+  inherit unchanged residents while the shared import layout matches; a layout change rebuilds
+  without inheritance, as before. Destroying a context, or a confirmed UNMAP or ATTR that removes
+  readable authority from it, discards its entry. The op-xe1.22 bounds (256 MiB copy budget,
+  64 MiB metadata, 1,048,576 catalogue pages) apply per retained mirror, so the copy capacity is
+  512 MiB in total. The device keeps one shared 336 MiB deferred heap, and a switch still uploads
+  the selected mirror into it; a heap per retained context is step 3b (owner decision).
 
 ## Elements
 

@@ -81,9 +81,12 @@ and replay hashes at every label, one VM or gate at a time.
   (submit start/end, `WAIT_REG_MEM`, labels, EOP, CP stores); a CPU write racing queued draws is
   kept by the CPU-wins merge at publication. Expected 30-85 ms on the Legion, about 0 on the Mac
   (ASSUMED).
-- **Step 3a — one draw mirror per context** (the two most recent drawing contexts; MAP or
-  layout changes still rebuild with inherited residents; destroy, quarantine or revoke drops the
-  entry). Expected 70-115 ms on the Legion, 47-62 ms on the Mac (ASSUMED).
+- **Step 3a — one draw mirror per context** (the two most recent drawing contexts; MAP
+  changes rebuild with inherited residents while the shared import layout matches, and a layout
+  change rebuilds without inheritance as before; destroy or a confirmed revoke drops the entry).
+  Host mirrors only: a switch still uploads the selected mirror into the one shared device heap
+  (step 3b). Expected 70-115 ms on the Legion, 47-62 ms on the Mac (ASSUMED). Merged 2026-11-05
+  (bb33e815); live proof pending.
 - **Step 3b — a deferred heap per retained context (owner decision: 2 x 336 MiB).** Removes the
   whole-mirror re-upload on a switch, about 260 MB per frame on the Legion (80-130 ms, ASSUMED).
 - **Step 4 — colour and depth attachments leave the mirror read set** (gated by M2
