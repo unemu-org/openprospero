@@ -1,7 +1,8 @@
 # S32: arm64 audits of the Orbis personality
 
 2026-11-05. Preparation for `op-xe1.26.10` (M7a), with ordering/coherence inputs to
-`op-xe1.26.11` (M8a). Research only; no kernel, module, build-script or architecture changes.
+`op-xe1.26.11` (M8a). Sections 1–7 record the initial research-only audit. Section 8 records
+the later M7a-1 implementation result and supersedes its build-half proposals.
 Source snapshot: OpenProspero `ba22e13527d72c925e05b980e4d22e8b96901209`, branch
 `s32/arm64-audits`. `fbsd/` below means the read-only local FreeBSD checkout at
 `03d26200a599dfab5dfe4a1b5f1d2356d6210ef7`; repository paths are relative to the root.
@@ -11,10 +12,11 @@ and `kernel/sys/modules/` respectively. Thus every abbreviated `file:line` ident
 
 Markers:
 
-- **MEASURED:** counted or checked in this worktree; commands and limits are in section 7.
+- **MEASURED:** counted or checked in the initial audit (section 7), or recorded in the
+  supervisor validation logs named in section 8.
 - **READ:** source or document inspection, with `file:line`.
 - **ASSUMED:** proposed repair, effort estimate or runtime consequence; not demonstrated by a
-  kernel build or execution. All fixes below are proposals, even where the source defect is READ.
+  kernel build or execution. Fixes in sections 1–7 are proposals, even where the defect is READ.
 
 Inputs: [S32 design](s32-arm64-x86jit.md), sections 3.0–3.17, 5 and the M7a/M8a rows
 (`docs/research/s32-arm64-x86jit.md:1866`), and
@@ -443,3 +445,138 @@ Open decisions: XI v2 snapshot/ring ownership and guest validation APIs; the nat
 construction/export choice; misaligned native-amd64 ABI acceptance policy; coherent shared-RAM
 versus device-BAR attributes; translated core-dump policy; and the exact ARM runner command.
 Bead status/dependencies must be re-read by the supervisor because access was denied here.
+
+
+## 8. M7a-1 status (2026-11-05)
+
+M7a-1 (`op-xe1.26.10.1`) is the build half. It does not provide XI, translated execution or
+M7a's arm64 gate stage. The owner chose `kernel/conf/OPENPROSPERO_ARM64`: it includes
+`OPENPROSPERO`, sets its own ident and adds `COMPAT_FREEBSD10`. The amd64 configuration stays
+unchanged. ADR-018's two kernel configurations still apply.
+
+**READ (M7a-1 sources):** `SCE_HOST_AMD64` is defined in `sce/sce.h` only for `__amd64__`.
+It identifies the host, where native trapframes, mcontexts and FPU areas hold x86 user state.
+Guards use `defined(SCE_HOST_AMD64)`, an explicit `__aarch64__` refusal and `#error` for other
+hosts. M4 adds `sce_xi_translated()` inside the amd64 paths for the translated oracle, and
+replaces the arm64 placeholders. `grep -rn SCE_HOST_AMD64 kernel/sys` is the work list.
+Per-architecture directories wait for M4; nothing under `kernel/sys/<arch>/` may mirror a
+FreeBSD include path.
+
+### 8.1 C-group treatment and remaining placeholders
+
+The paths below use the abbreviations defined at the start of this note. This source review
+supersedes the initial audit's proposed build-half repairs, not its XI runtime obligations.
+
+| Group | M7a-1 treatment (READ) | arm64 before M4 |
+|---|---|---|
+| C01 | Native FPU setup stays in the amd64 block of `orbis/orbis_sysvec.c` | No setregs hook. Correction: arm64 lacks `fpstate_drop`; `fpu_save_area_reset` takes `struct vfpstate *` (`fbsd/sys/arm64/include/vfp.h:109`), not an x86 save area |
+| C02 | Native RIP logging stays in that block | No Orbis nosys hook |
+| C03 | Native fetch/retval register normalization stays in that block | No Orbis syscall hooks |
+| C04 | Auxv uses `SCE_SUPERPAGE_SIZE` (2 MiB), asserted against amd64 `NBPDR` | Auxv builder stays in the amd64 block |
+| C05 | The la48/la57 templates are referenced only in that block; the arm64 SYSINIT prints a refusal and publishes nothing | `sce_exec_sysvec` stays NULL; `imgact_sce` returns ENOEXEC. The static native arm64 sysvec mechanism stays open for M4 |
+| C06 | `modules/orbis/Makefile` selects `orbis_signal.c` only for `MACHINE_CPUARCH == "amd64"` | File is not compiled; arm64's make value is `aarch64` |
+| C07 | Sony siginfo offsets move to `orbis/orbis_signal.h`, included by sysvec on both architectures; native overlay assertions stay in the amd64 file | Common Sony assertions compile; native overlays do not |
+| C08 | Native delivery code stays in the amd64 signal file; its caller stays in the amd64 sysvec block | No sendsig hook |
+| C09 | Native sigreturn stays in the amd64 signal file; arm64 has a linking stub in sysvec | 417 returns ENOSYS |
+| C10 | No build-half edit to `sce/sce_signal_context.h`: its native kernel adapter is included only by the excluded signal file | 0 changed lines; XI-to-Sony conversion waits for M4 |
+| C11 | `sce/sce_thread_suspend.c` guards the native register snapshot | `sce_suspend_context` panics rather than fabricating guest state |
+| C12 | `sce/sce_priv.c` uses guest `SCE_SYSARCH_*` values, asserted against amd64 definitions | 165 FSBASE returns ENOSYS with a diagnostic; IOPERM returns EPERM and other operations EINVAL as on amd64 |
+| C13 | `sce/sce_dynlib_bind.c` guards native RIP admission | Lazy-bind admission refuses with EINVAL |
+| C14 | The bind failure uses guest `SCE_TRAP_PROTFLT` (9), asserted against amd64 `T_PROTFLT` | Compiles; unreachable before admission exists |
+| C15 | `sce/sce_vm.c` uses fixed guest `SCE_SUPERPAGE_SIZE` and `SCE_SUPERPAGE_SHIFT` | The 2 MiB/shift-21 rule is preserved |
+| C16 | `opgpu/opgpu.c` uses `get_cyclecount()` and `OPGPU_CYCLE_FREQ` | CNTVCT with CNTFRQ; amd64 retains inline rdtsc and tsc_freq. This supersedes the proposed sbinuptime conversion and preserves TCG cycle resolution |
+
+**READ:** the arm64 placeholders are unreachable by Sony processes while no sysentvec is
+published. Module preload does not enable Sony execution. The native ARM trapframe is never
+used as guest x86 state. The contracts check reads both configurations; without
+`COMPAT_FREEBSD10`, Orbis 42, 434 and 435 silently become `nosys` on arm64.
+
+**READ correction to C05:** unresolved kld symbols surface at load time, not necessarily at
+link time (`fbsd/sys/kern/link_elf.c:1500–1503`, `fbsd/sys/conf/kmod.mk` link flags).
+The successful build alone cannot prove module symbol coverage.
+
+### 8.2 amd64 equivalence (V5)
+
+**MEASURED (supervisor validation):** 4,349 scoped kernel objects are identical to the baseline.
+`config.c` and all `opt_*.h` are identical. The separate arm64 configuration adds no amd64
+config or option change. `systrace_orbis.ko` is identical. `orbis.ko` is identical after removing
+build-id and debuglink metadata. `opgpu.ko` code is identical: objdump output for `opgpu.o`
+matches. Only `.SUNW_ctf`/debug information grew by 10 bytes from the new types; whole-file
+identity is not claimed for opgpu. No kernel object exception was needed in this comparison.
+
+The review method retains the scoped object manifest, generated configuration comparison and
+stripped module comparison. If an incremental rebuild regenerates `vers.c`, only its `#N`
+counter may explain a `vers.o` difference; other changes require an explicit explanation.
+
+Full amd64 gate (`tools/check.sh all`), supervisor to fill:
+
+Full amd64 gate on the integration tree: `tools/check.sh all` PASS, 356/356 Orbis checks (MEASURED, `obj/check/20261105-183643`).
+
+### 8.3 arm64 build and symbols (V7)
+
+**MEASURED:** `tools/build/build.sh --arch arm64 all` exited 0. It built
+`OPENPROSPERO_ARM64` and all three local modules (`orbis`, `systrace_orbis`, `opgpu`). The
+compiled aarch64 layout assertions passed, including `orbis_freebsd_layout.h`,
+`orbis_freebsd_class_layout.h`, `orbis_start_layout.h` and the sysctl/umtx assertions.
+This proves the compiled layouts, not XI state handling or misaligned syscall compatibility.
+
+**MEASURED method gap:** the llvm-nm symbol script reports 14 `sys_kmq_*`/`sys_ksem_*` symbols
+as uncovered for `orbis.ko`, and `orbis_sysent`/`orbis_syscallnames` for `systrace_orbis.ko`.
+It reports none uncovered for `opgpu.ko`. The real loader preload and subsequent
+`kldload systrace_orbis` resolve those symbols (section 8.4). The llvm-nm method on ET_DYN
+klds therefore has a coverage gap; its uncovered list is not evidence of an unresolved symbol
+at runtime. The pre-VM symbol check is not recorded as a clean pass.
+
+**MEASURED timings:** the incremental arm64 run records world 52 s and kernel 10 s;
+`mkimage.sh --arch arm64` records 75 s. These do not estimate a clean build. The boot below
+finished all manual checks and shut down at 5 s kernel uptime. Firmware-to-shell latency was
+not separately timed. **READ/MEASURED limit:** WITH_REPRODUCIBLE_BUILD is set, but the dirty
+source tree's version string retains user/host metadata. arm64 build and image reproducibility
+were not established.
+
+### 8.4 Manual HVF boot (V9)
+
+**MEASURED:** the HVF guest reports 8 CPUs, `hw.machine_arch: aarch64` and
+`kern.features.compat_freebsd10: 1`. `orbis.ko`, `sem.ko` and `mqueuefs.ko` are preloaded.
+The arm64 SYSINIT prints the refusal below. systrace_orbis and opgpu load and unload with
+status 0. `kldunload orbis` returns 0 and leaves no module. A late load fails with status 1,
+prints `late loading refused` and leaves no module. The guest then shuts down cleanly.
+Console excerpt (command status labels are from the manual probe):
+
+```text
+hw.ncpu: 8
+hw.machine_arch: aarch64
+kern.features.compat_freebsd10: 1
+orbis: arm64: no Orbis sysentvec before XI (S32 M4); Sony executables are refused
+kldload-systrace=0
+kldload-opgpu=0
+unload-opgpu=0
+unload-systrace=0
+unload-orbis=0
+orbis-left=0
+sce: orbis.ko requires boot preload before native ELF; late loading refused
+late-load-orbis=1
+late-orbis-left=0
+All buffers synced.
+Uptime: 5s
+```
+
+This establishes native boot, preload, the exercised module lifecycle and the fail-closed
+late-load rule. It does not establish Sony execution, device behaviour, GPU transport, SMP
+ordering or ARM/HVF DMA coherence. arm64 starts APs after the preloaded Orbis SYSINITs;
+behaviour with the full image stays a later obligation.
+
+### 8.5 Deferred work and evidence
+
+Ordering gaps O01–O10 remain outside M7a-1. O01 and O07 need separate repairs and tests on
+both architectures. O02–O06 need synchronized rate-limit/settings/result handling. O08–O10
+remain with M8a's DMA/HVF coherence, unaligned publication and memory-attribute work. M4 must
+supply the guest-state paths, move common sysvec code out of the amd64 block and settle the
+static native arm64 sysvec mechanism. M7a still needs its arm64 gate stage and translated
+fixture equivalence. No new layout-assert or SYSINIT failure was found in this validation.
+
+Evidence for this result: the supervisor's private `s32/m7a1/val/` directory contains
+`base-kernel-o.sha`, `base/config.c`, `base/opt_*.h`, the baseline/stripped module artifacts,
+`v5-build.log`, `arm64-all.log`, `arm64-mkimage.log`, `symbols-report.json`,
+`symbols/*-uncovered.txt` and `arm64-console.log`. These are build and native FreeBSD boot
+artifacts. No Sony binary or retail kernel is needed for these checks.

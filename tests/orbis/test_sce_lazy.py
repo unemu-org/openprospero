@@ -43,6 +43,8 @@ class LazyBinding(unittest.TestCase):
 #define ELF64_R_SYM(x) ((x)>>32)
 #define ELF64_R_TYPE(x) ((uint32_t)(x))
 #define T_PROTFLT 9
+#define SCE_HOST_AMD64 1
+#define SCE_TRAP_PROTFLT 9
 #define SCE_DYNLIB_MAX_JMPREL 8192
 #define INT_MAX 2147483647
 #define SIGBUS 10

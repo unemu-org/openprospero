@@ -1,9 +1,10 @@
 #!/bin/sh
 #
-# Cross-build FreeBSD stable/15 world and the OPENPROSPERO kernel for amd64
+# Cross-build FreeBSD stable/15 world and the OPENPROSPERO kernel for amd64 or arm64
 # from macOS or Linux using the upstream tools/build/make.py.
 #
-# Usage: tools/build/build.sh [world|kernel|all|kernel-toolchain]   (default: all)
+# Usage: tools/build/build.sh [--arch amd64|arm64] [world|kernel|all|kernel-toolchain]
+# Defaults: amd64, all.
 #   kernel-toolchain: the host tools buildkernel needs, for a kernel-only obj tree
 #
 # Environment:
@@ -21,6 +22,17 @@
 # pinned commit's time unless the caller sets it (printed, with a warning when it differs).
 #
 set -eu
+
+ARCH=amd64
+if [ "${1:-}" = --arch ]; then
+	[ "$#" -ge 2 ] || { echo "build.sh: --arch needs amd64 or arm64" >&2; exit 2; }
+	ARCH=$2; shift 2
+fi
+case "$ARCH" in
+amd64) TARGET_ARCH=amd64; KERNCONF=OPENPROSPERO ;;
+arm64) TARGET_ARCH=aarch64; KERNCONF=OPENPROSPERO_ARM64 ;;
+*) echo "build.sh: unsupported architecture '$ARCH'" >&2; exit 2 ;;
+esac
 
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
 # Refuse a stale policy header or a policy for another firmware before building.
@@ -96,8 +108,8 @@ mk() {
 	    -j"$JOBS" \
 	    -DWITH_DISK_IMAGE_TOOLS_BOOTSTRAP \
 	    ${REPRODUCIBLE_ARG} \
-	    TARGET=amd64 TARGET_ARCH=amd64 \
-	    KERNCONF=OPENPROSPERO KERNCONFDIR="$REPO/kernel/conf" \
+	    TARGET="$ARCH" TARGET_ARCH="$TARGET_ARCH" \
+	    KERNCONF="$KERNCONF" KERNCONFDIR="$REPO/kernel/conf" \
 	    -DWITH_LOCAL_MODULES LOCAL_MODULES_DIR="$REPO/kernel/sys/modules" \
 	    LOCAL_MODULES="$LOCAL_MODULES" \
 	    "$@"
@@ -117,5 +129,5 @@ world)  step buildworld buildworld ;;
 kernel) step buildkernel buildkernel ;;
 kernel-toolchain) step kernel-toolchain kernel-toolchain ;;
 all)    step buildworld buildworld; step buildkernel buildkernel ;;
-*)      echo "usage: $0 [world|kernel|all|kernel-toolchain]" >&2; exit 1 ;;
+*)      echo "usage: $0 [--arch amd64|arm64] [world|kernel|all|kernel-toolchain]" >&2; exit 1 ;;
 esac

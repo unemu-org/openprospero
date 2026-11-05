@@ -1,12 +1,13 @@
 #!/bin/sh
 #
-# Build a bootable amd64 disk image (GPT, BIOS boot, UFS root) from an
+# Build a bootable disk image (GPT, BIOS on amd64 / UEFI on arm64, UFS root) from an
 # existing buildworld + buildkernel, without root privileges:
 # installworld/installkernel/distribution with -DNO_ROOT write a METALOG,
 # makefs(8) turns the staging tree + METALOG into a UFS image, and mkimg(1)
 # wraps it into a GPT disk. Same approach as release/tools/vmimage.subr.
 #
-# Usage: tools/build/mkimage.sh [output-dir]   (default: $MAKEOBJDIRPREFIX/image)
+# Usage: tools/build/mkimage.sh [--arch amd64|arm64] [output-dir]
+# Default directory: $MAKEOBJDIRPREFIX/image (amd64), or image-arm64.
 # Produces openprospero.raw and openprospero.qcow2 in output-dir.
 #
 # Environment: FREEBSD_SRC, MAKEOBJDIRPREFIX, JOBS, LLVM_VERSION, LLVM_BINDIR
@@ -15,6 +16,19 @@
 # per-provider images in output-dir/retail (RETAIL_SIZE_DA0Xn overrides).
 #
 set -eu
+
+ARCH=amd64
+if [ "${1:-}" = --arch ]; then
+	[ "$#" -ge 2 ] || { echo "mkimage.sh: --arch needs amd64 or arm64" >&2; exit 2; }
+	ARCH=$2; shift 2
+fi
+case "$ARCH" in
+amd64) TARGET_ARCH=amd64; KERNCONF=OPENPROSPERO; IMAGE_DIR=image ;;
+arm64) TARGET_ARCH=aarch64; KERNCONF=OPENPROSPERO_ARM64; IMAGE_DIR=image-arm64
+	[ -z "${RETAIL_FIRMWARE:-}" ] || { echo "mkimage.sh: arm64 retail images need the Orbis port (M8a)" >&2; exit 2; } ;;
+*) echo "mkimage.sh: unsupported architecture '$ARCH'" >&2; exit 2 ;;
+esac
+[ "$#" -le 1 ] || { echo "usage: $0 [--arch amd64|arm64] [output-dir]" >&2; exit 2; }
 
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
 FREEBSD_SRC=${FREEBSD_SRC:-$HOME/src/orbkit-dev/freebsd-src}
@@ -28,7 +42,7 @@ source_date_epoch "$FREEBSD_SRC"
 MAKEOBJDIRPREFIX=${MAKEOBJDIRPREFIX:-$HOME/src/orbkit-dev/obj}
 LLVM_VERSION=${LLVM_VERSION:-21}
 IMAGE_SIZE=${IMAGE_SIZE:-6g}
-OUT=${1:-$MAKEOBJDIRPREFIX/image}
+OUT=${1:-$MAKEOBJDIRPREFIX/$IMAGE_DIR}
 export MAKEOBJDIRPREFIX
 LOCAL_MODULES=${LOCAL_MODULES:-orbis systrace_orbis opgpu}
 # shellcheck disable=SC2086
@@ -46,7 +60,7 @@ Linux)
 esac
 
 STAGE=$OUT/stage
-OBJTOP=$MAKEOBJDIRPREFIX$FREEBSD_SRC/amd64.amd64
+OBJTOP=$MAKEOBJDIRPREFIX$FREEBSD_SRC/$ARCH.$TARGET_ARCH
 # Host tools bootstrapped by buildworld (makefs, mkimg, pwd_mkdb, ...).
 LEGACY=$OBJTOP/tmp/legacy
 PATH=$LEGACY/bin:$LEGACY/usr/bin:$LEGACY/usr/sbin:$PATH
@@ -54,8 +68,8 @@ export PATH
 
 mk() {
 	python3 "$FREEBSD_SRC/tools/build/make.py" $TOOLCHAIN --no-clean \
-	    -j"$JOBS" -DWITH_DISK_IMAGE_TOOLS_BOOTSTRAP TARGET=amd64 TARGET_ARCH=amd64 \
-	    KERNCONF=OPENPROSPERO KERNCONFDIR="$REPO/kernel/conf" \
+	    -j"$JOBS" -DWITH_DISK_IMAGE_TOOLS_BOOTSTRAP TARGET="$ARCH" TARGET_ARCH="$TARGET_ARCH" \
+	    KERNCONF="$KERNCONF" KERNCONFDIR="$REPO/kernel/conf" \
 	    -DWITH_LOCAL_MODULES LOCAL_MODULES_DIR="$REPO/kernel/sys/modules" \
 	    LOCAL_MODULES="$LOCAL_MODULES" \
 	    -DNO_ROOT DESTDIR="$STAGE" METALOG="$STAGE/METALOG" "$@"
@@ -82,6 +96,7 @@ add etc/fstab 0644 <<'EOT'
 # Device		Mountpoint	FStype	Options		Dump	Pass#
 /dev/gpt/rootfs		/		ufs	rw,noatime	1	1
 EOT
+if [ "$ARCH" = amd64 ]; then
 add etc/rc.conf 0644 <<'EOT'
 hostname="openprospero"
 dumpdev="NO"
@@ -121,6 +136,20 @@ autoboot_delay="1"
 beastie_disable="YES"
 orbis_load="YES"
 EOT
+else
+add etc/rc.conf 0644 <<'EOT'
+hostname="openprospero-arm64"
+dumpdev="NO"
+sendmail_enable="NONE"
+cron_enable="NO"
+EOT
+# EFI's console follows the firmware; virt uses a PL011 UART.
+add boot/loader.conf 0644 <<'EOT'
+autoboot_delay="1"
+beastie_disable="YES"
+orbis_load="YES"
+EOT
+fi
 
 # Extra files: IMAGE_EXTRA=<dir> is copied to / of the image (tests, scripts).
 if [ -n "${IMAGE_EXTRA:-}" ]; then
@@ -138,7 +167,9 @@ fi
 
 # Retail root underlay: persistent paths exist before Sony startup. Apply after
 # IMAGE_EXTRA so firmware contents survive and directory metadata stays exact.
-sh "$REPO/tools/build/sony-tree.sh" "$STAGE" "$REPO/config/sony-tree.mtree"
+if [ "$ARCH" = amd64 ]; then
+	sh "$REPO/tools/build/sony-tree.sh" "$STAGE" "$REPO/config/sony-tree.mtree"
+fi
 
 # makefs creates directories with mode 000 if their contents come first.
 env -i LC_COLLATE=C sort -u "$STAGE/METALOG" > "$STAGE/METALOG.sorted"
@@ -149,11 +180,27 @@ mv -f "$STAGE/METALOG.sorted" "$STAGE/METALOG"
     -o label=rootfs -o version=2 -o softupdates=1 \
     "$OUT/rootfs.ufs" METALOG )
 
+if [ "$ARCH" = amd64 ]; then
 mkimg -s gpt -f raw -t "$SOURCE_DATE_EPOCH" \
     -b "$STAGE/boot/pmbr" \
     -p freebsd-boot/bootfs:="$STAGE/boot/gptboot" \
     -p freebsd-ufs/rootfs:="$OUT/rootfs.ufs" \
     -o "$OUT/openprospero.raw"
+else
+	# UEFI removable-media path. Fix the FAT timestamp and volume serial.
+	rm -rf "$OUT/esp"
+	mkdir -p "$OUT/esp/EFI/BOOT"
+	cp -f "$STAGE/boot/loader.efi" "$OUT/esp/EFI/BOOT/BOOTAA64.EFI"
+	# -T precedes -o: msdos_parse_opts reads stampst while parsing options.
+	TZ=UTC makefs -t msdos -T "$SOURCE_DATE_EPOCH" -s 64m \
+	    -o fat_type=32 -o sectors_per_cluster=1 -o volume_label=EFISYS \
+	    -o volume_id=1 "$OUT/esp.img" "$OUT/esp"
+	mkimg -s gpt -f raw -t "$SOURCE_DATE_EPOCH" \
+	    -p efi/efiboot0:="$OUT/esp.img" \
+	    -p freebsd-ufs/rootfs:="$OUT/rootfs.ufs" \
+	    -o "$OUT/openprospero.raw"
+	rm -f "$OUT/esp.img"
+fi
 rm -f "$OUT/rootfs.ufs"
 
 if command -v qemu-img >/dev/null 2>&1; then

@@ -32,7 +32,10 @@ code.
   `ENOSYS` probe (`ENOSYS_PROBE_*`) cannot be live. Entries that are `COMPATn` in `stable/15` (15
   numbers, e.g. 188 `stat`) become live as `COMPATn|NOPROTO` only with `compat_set="native"` and the
   `COMPAT_FREEBSDn` option in the effective kernel configuration (without it the macro silently
-  gives `nosys`). `NOSTD` entries from modules (`ksem` 400–408, 441; `kmq` 457–462) require
+  gives `nosys`). The contracts check evaluates the effective options for both amd64
+  (`OPENPROSPERO`) and arm64 (`OPENPROSPERO_ARM64`). The arm64 configuration explicitly adds
+  `COMPAT_FREEBSD10` for 42, 434 and 435; without it these slots silently become `nosys`.
+  `NOSTD` entries from modules (`ksem` 400–408, 441; `kmq` 457–462) require
   `requires_module` and `MODULE_DEPEND(orbis, …)`, like the linux layer.
 - **libkernel start syscalls (op-gf6.10, `docs/research/m3-start-syscalls.md`):** FreeBSD numbers
   that the real libkernel 11.00 uses at start (3, 20, 121, 240, 253, 331, 340, 416, 431–435, 455,
@@ -142,6 +145,11 @@ reads 64 bytes by name) gives fresh `arc4random` bytes, at most 64 per read. The
   libkernel in userspace (orbatlas decision-17). The kernel does not know Sony codes.
 
 ## Elements
+
+On arm64, no Orbis sysentvec is published before XI (M4), so `imgact_sce` returns `ENOEXEC`
+(M7a-1). Guest ABI constants `SCE_SUPERPAGE_*` (2 MiB, shift 21), `SCE_TRAP_PROTFLT` (9) and
+`SCE_SYSARCH_*` name Sony/x86 values. They are distinct from host machine names; amd64 asserts
+that the values match its native definitions. Full XI behaviour stays with M4.
 
 | Element | File | Content |
 |---|---|---|

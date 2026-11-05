@@ -40,6 +40,8 @@ SHIM = r"""
 #define SCE_PAGE_SIZE (1UL<<14)
 #define SCE_PAGE_MASK (SCE_PAGE_SIZE-1)
 #define NBPDR (1UL<<21)
+#define SCE_SUPERPAGE_SHIFT 21
+#define SCE_SUPERPAGE_SIZE (1UL<<21)
 #define PDRSHIFT 21
 #define PROT_NONE 0
 #define PROT_READ 1

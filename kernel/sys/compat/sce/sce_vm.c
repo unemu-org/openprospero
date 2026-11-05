@@ -54,6 +54,11 @@
 #include <compat/orbis/orbis_proto.h>
 #include <compat/orbis/dev/gc/graphics.h>
 
+#if defined(SCE_HOST_AMD64)
+_Static_assert(SCE_SUPERPAGE_SIZE == NBPDR && SCE_SUPERPAGE_SHIFT == PDRSHIFT,
+    "guest superpage is amd64's 2 MiB page-directory page");
+#endif
+
 MALLOC_DECLARE(M_SCE_DYNLIB);
 
 /*
@@ -421,7 +426,7 @@ sce_mmap(struct thread *td, struct orbis_mmap_args *uap, bool direct, int mtype)
 		 */
 		align = flags & MAP_ALIGNMENT_MASK;
 		if (align == MAP_ALIGNED_SUPER)
-			align = size >= NBPDR ? MAP_ALIGNED(PDRSHIFT) :
+			align = size >= SCE_SUPERPAGE_SIZE ? MAP_ALIGNED(SCE_SUPERPAGE_SHIFT) :
 			    MAP_ALIGNED(SCE_PAGE_SHIFT);
 		else if (((u_int)align >> MAP_ALIGNMENT_SHIFT) < SCE_PAGE_SHIFT)
 			align = MAP_ALIGNED(SCE_PAGE_SHIFT);

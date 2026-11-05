@@ -993,6 +993,93 @@ class Kernel(unittest.TestCase):
             self.conf(d, "options Y\n")
             self.assertEqual(C.kernel_options(d, fb), {"Y"})
 
+    def test_arm64_kernel_options(self):
+        fb = C.DictReader({
+            "sys/arm64/conf/DEFAULTS": b"options ARM64_DEFAULT\n",
+            "sys/arm64/conf/GENERIC": b"include std.arm64\noptions ARM64_GENERIC\n",
+            "sys/arm64/conf/std.arm64": b"options COMPAT_FREEBSD11\n",
+            "sys/amd64/conf/DEFAULTS": b"options AMD64_DEFAULT\n",
+            "sys/amd64/conf/GENERIC": b"options COMPAT_FREEBSD10\n"}, "x", "FreeBSD")
+        with tempfile.TemporaryDirectory() as d:
+            self.conf(d, "include GENERIC\n")
+            self.conf(d, "include OPENPROSPERO\nident OPENPROSPERO_ARM64\n"
+                         "options COMPAT_FREEBSD10\n", name="OPENPROSPERO_ARM64")
+            self.assertEqual(C.kernel_options(d, fb, name="OPENPROSPERO_ARM64", arch="arm64"),
+                             {"ARM64_DEFAULT", "ARM64_GENERIC", "COMPAT_FREEBSD10",
+                              "COMPAT_FREEBSD11"})
+
+    def test_arm64_include_order(self):
+        fb = C.DictReader({
+            "sys/arm64/conf/GENERIC": b"options FROM_ARM64\n",
+            "sys/amd64/conf/GENERIC": b"options FROM_AMD64\n",
+            "sys/conf/GENERIC": b"options FROM_SYS_CONF\n",
+            "sys/conf/ONLY_SYS": b"options FROM_SYS_CONF\n"}, "x", "FreeBSD")
+        with tempfile.TemporaryDirectory() as d:
+            for name in ("GENERIC", "ONLY_SYS", "OURS", "DEFAULTS"):
+                self.conf(d, "options FROM_KERNEL_CONF\n", name=name)
+            for inc, want in (("GENERIC", "FROM_ARM64"), ("ONLY_SYS", "FROM_SYS_CONF"),
+                              ("OURS", "FROM_KERNEL_CONF")):
+                self.conf(d, f"include {inc}\n", name="OPENPROSPERO_ARM64")
+                self.assertEqual(C.kernel_options(d, fb, name="OPENPROSPERO_ARM64", arch="arm64"),
+                                 {want}, inc)
+            # A repository DEFAULTS is not read when the arm64 tree has none.
+            self.conf(d, "options Y\n", name="OPENPROSPERO_ARM64")
+            self.assertEqual(C.kernel_options(d, fb, name="OPENPROSPERO_ARM64", arch="arm64"),
+                             {"Y"})
+
+    def test_compat_option_required_on_both_arches(self):
+        fb = C.DictReader({
+            "sys/amd64/conf/GENERIC": b"options COMPAT_FREEBSD10\n",
+            "sys/arm64/conf/GENERIC": b"options COMPAT_FREEBSD11\n"}, "x", "FreeBSD")
+        with tempfile.TemporaryDirectory() as d:
+            self.conf(d, "include GENERIC\n")
+            self.conf(d, "include OPENPROSPERO\n", name="OPENPROSPERO_ARM64")
+            self.conf(d, 'compat_set="native"\n', name="syscalls.conf",
+                      sub="kernel/sys/compat/orbis")
+            env = C.Env(d, fb)
+            with self.assertRaises(C.ContractError) as e:
+                C.check_compat(42, "COMPAT10", env)
+            for text in ("syscall 42", "options COMPAT_FREEBSD10", "amd64", "arm64"):
+                self.assertIn(text, str(e.exception))
+            # The arm64 overlay supplies what amd64 already gets from GENERIC.
+            self.conf(d, "include OPENPROSPERO\noptions COMPAT_FREEBSD10\n",
+                      name="OPENPROSPERO_ARM64")
+            C.check_compat(42, "COMPAT10", C.Env(d, fb))
+
+    def test_compat10_434_and_435_need_arm64_option(self):
+        fb = C.DictReader({
+            "sys/amd64/conf/GENERIC": b"options COMPAT_FREEBSD10\n",
+            "sys/arm64/conf/GENERIC": b"options COMPAT_FREEBSD11\n"}, "x", "FreeBSD")
+        with tempfile.TemporaryDirectory() as d:
+            self.conf(d, "include GENERIC\n")
+            self.conf(d, "include OPENPROSPERO\n", name="OPENPROSPERO_ARM64")
+            self.conf(d, 'compat_set="native"\n', name="syscalls.conf",
+                      sub="kernel/sys/compat/orbis")
+            for nr in (434, 435):
+                with self.subTest(nr=nr), self.assertRaises(C.ContractError) as e:
+                    C.check_compat(nr, "COMPAT10", C.Env(d, fb))
+                self.assertIn(f"syscall {nr}", str(e.exception))
+                self.assertIn("options COMPAT_FREEBSD10", str(e.exception))
+
+    def test_module_sources_inside_make_conditional(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.module_tree(d, {"compat/orbis/a.c": "", "compat/orbis/b.c": ""},
+                             '.PATH: ${.CURDIR}/../../compat/orbis\nSRCS= a.c\n'
+                             '.if ${MACHINE_CPUARCH} == "amd64"\nSRCS+= b.c\n'
+                             '.elif ${MACHINE_CPUARCH} != "aarch64"\n.error unsupported\n.endif\n')
+            self.assertEqual(C.module_sources(d),
+                             [os.path.join(d, "kernel/sys/compat/orbis", n) for n in ("a.c", "b.c")])
+
+    def test_module_sources_refuses_indented_srcs(self):
+        with tempfile.TemporaryDirectory() as d:
+            for indent in (" ", "\t"):
+                with self.subTest(indent=indent):
+                    self.module_tree(d, {"compat/orbis/a.c": "", "compat/orbis/b.c": ""},
+                                     '.PATH: ${.CURDIR}/../../compat/orbis\nSRCS= a.c\n'
+                                     + indent + 'SRCS+= b.c\n')
+                    with self.assertRaisesRegex(C.ContractError, "indented SRCS"):
+                        C.module_sources(d)
+
     def module_tree(self, d, files, makefile=None):
         mdir = os.path.join(d, "kernel", "sys", "modules", "orbis")
         os.makedirs(mdir, exist_ok=True)

@@ -372,6 +372,17 @@ prototype, see decision 1)
   TSO, so both M2t images may run translated now: the single-threaded libkernel-init image and the
   two-thread `scePthreadCreate` image. On arm64 without EnTSO, decision 8's `AcqRel` rule still
   needs `xj-0w3.6` and `xj-0w3.7`.
+- **2026-11-05, decision 5: M7a-1 isolates host amd64 code.** `SCE_HOST_AMD64` means
+  host amd64, where native trapframes, mcontexts and FPU areas hold x86 user state. Test it with
+  `defined()`. arm64 branches refuse until XI exists. M4 adds `sce_xi_translated()` branches
+  inside the amd64 paths for the translated oracle and replaces the arm64 placeholders;
+  `grep -rn SCE_HOST_AMD64 kernel/sys` is the work list. `MACHINE_CPUARCH` selects
+  `orbis_signal.c` only on amd64. arm64 publishes no Orbis sysentvec before M4, so `imgact_sce`
+  returns `ENOEXEC`; constructing it from the static native arm64 sysvec stays open for M4.
+  The loader preloads `orbis.ko` on both architectures. Late `kldload` stays refused to preserve
+  activator order. Per-architecture directories wait for M4; no `kernel/sys/<arch>/` directory
+  may mirror a FreeBSD include path. C16 uses `get_cyclecount()` with a host frequency.
+  Ordering gaps O01–O10 are outside M7a-1. Results: `docs/research/s32-arm64-audits.md`, section 8.
 
 ## Re-evaluation
 

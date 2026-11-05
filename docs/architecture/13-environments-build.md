@@ -2,23 +2,63 @@
 
 ## Goal
 
-One kernel build and one VM image for the Mac (TCG), and the same kernel booted bare-metal on the AMD BC-250 board for integration tests and CI (owner decision 2026-10-21); since 2026-10-26 the Legion (Ryzen, Proxmox/KVM) is back as a bridge test host until the BC-250 is ready (ADR-003 amendment). Bare metal uses the same kernel with a different set of drivers, without a separate branch.
+The Mac has an amd64 TCG image for the daily gate and an arm64 HVF image for drawing and
+performance work (ADR-018). M7a-1 boots native FreeBSD on arm64 and preloads `orbis.ko`; Sony
+exec waits for XI (M4). The amd64 kernel also boots bare-metal on the AMD BC-250 for integration
+and CI. Since 2026-10-26 the Legion (Ryzen, Proxmox/KVM) is the bridge test host until the
+BC-250 is ready (ADR-003 amendment). Both architectures use one pinned source tree.
 
 ## Decisions
 
-- **Build:** `tools/build/build.sh`, that is the upstream `tools/build/make.py` with `KERNCONF=OPENPROSPERO` and `KERNCONFDIR` pointing to `kernel/conf` in this repository. It works on macOS and Linux, with the LLVM toolchain of the same version as the base compiler (`stable/15`: LLVM 21). No own build system. On hosts other than FreeBSD, buildworld needs `-DWITH_DISK_IMAGE_TOOLS_BOOTSTRAP` (makefs, mkimg). macOS needs one host patch (`tools/build/patches/macos-libsysdecode-mktables.patch`), kept until it is accepted upstream. A full build on the Mac M5 Pro: about 20 minutes (S08).
+- **Build:** `tools/build/build.sh [--arch amd64|arm64]` wraps upstream `tools/build/make.py`.
+  amd64 is the default (`KERNCONF=OPENPROSPERO`). arm64 selects `TARGET=arm64 TARGET_ARCH=aarch64`
+  and `KERNCONF=OPENPROSPERO_ARM64`. `KERNCONFDIR` points to this repository's `kernel/conf`.
+  The arm64 configuration includes `OPENPROSPERO` and adds `COMPAT_FREEBSD10`; amd64's
+  configuration is unchanged. Both build `orbis`, `systrace_orbis` and `opgpu` through
+  `LOCAL_MODULES`. It works on macOS and Linux with LLVM 21, matching `stable/15`.
+  On hosts other than FreeBSD, buildworld needs `-DWITH_DISK_IMAGE_TOOLS_BOOTSTRAP` (makefs,
+  mkimg). macOS needs `tools/build/patches/macos-libsysdecode-mktables.patch` until upstream
+  accepts it. The object trees are `$MAKEOBJDIRPREFIX$FREEBSD_SRC/amd64.amd64` and
+  `$MAKEOBJDIRPREFIX$FREEBSD_SRC/arm64.aarch64`; their kernel directories are
+  `sys/OPENPROSPERO` and `sys/OPENPROSPERO_ARM64`. Images default to `$MAKEOBJDIRPREFIX/image`
+  and `$MAKEOBJDIRPREFIX/image-arm64`. A full amd64 build on the Mac M5 Pro takes about 20 min
+  (S08). MEASURED M7a-1 incremental arm64 build: world 52 s, kernel 10 s; image 75 s.
+  These are incremental timings, not clean-build estimates (audit result, section 8).
 - **Pinned sources and reproducibility (op-bmr.40, `docs/research/m0-pin-sources.md`).** `tools/pins` pins the commit of FreeBSD `stable/15`, the version and commit of QEMU, and the named lists of patches. `build.sh`, `mkimage.sh` and `build-qemu-macos.sh` refuse a different commit, a tree with changes other than the patches (a comparison of contents, including untracked and ignored files) and a module outside `kernel/sys/modules/<name>`; `OP_PIN_OVERRIDE=1` gives a warning, and `check.sh` then reports UNPINNED. The build runs with `WITH_REPRODUCIBLE_BUILD` and `SOURCE_DATE_EPOCH` from the commit time of the pin; our modules map the path `kernel/sys` with the same flag as `kmod.mk`. Result (MEASURED): two clean kernel builds give 2 592 identical files, also from a different checkout path and a different `MAKEOBJDIRPREFIX`. The image differs only in GPT GUIDs, because `mkimg` on macOS ignores `-t` for UUIDs; the file system is identical. Buildworld was not compared twice (disk space).
-- **The VM image loads `orbis.ko` at boot** (`orbis_load="YES"` in `loader.conf`, op-s98.13), so after `tools/qemu/run.sh` the Sony binaries from `/root/orbis` run without `kldload`. The DTrace modules (`systrace_orbis`, `sdt`) remain manual (`kldload systrace_orbis sdt`), as by default in FreeBSD.
+- **Both VM images preload `orbis.ko`** (`orbis_load="YES"` in `loader.conf`, op-s98.13,
+  M7a-1), together with dependencies `sem.ko` and `mqueuefs.ko`. Late `kldload orbis` is refused
+  on both architectures to keep the Sony activator ahead of native ELF. On amd64, Sony binaries
+  from `/root/orbis` run after boot. arm64 refuses Sony exec with `ENOEXEC` until XI (M4).
+  DTrace modules (`systrace_orbis`, `sdt`) stay manual (`kldload systrace_orbis sdt`).
 - **One command:** `tools/check.sh [all|kernel|orbis --only …]` does the pin check, the contracts check, build, image, `smoke.py` and `tests/orbis/run.py`, a summary on one screen and exit code 0 only on full success. The tests and the command list are packed before the only image build; smoke and Orbis boot the same image. Before a merge, the check follows chapter 12 (the full gate for any change to code, tests, tools or the build); `check.sh orbis --only …` gives only a `PARTIAL` result for work on a change (chapter 12). Stage times: `timings.tsv`; profile of steps and checks: `profile.json`; measurements in `docs/research/gate-speed.md`. Test results from the guest go through the second serial port (COM2), to which only the `script(1)` session with the tests writes; the console serves for typing commands and detecting panics. Each step has frames with a random session marker, and the kernel messages are cut by the tests from `dmesg -a` between their own markers (op-57b, `docs/research/console-results.md`). The lock `$MAKEOBJDIRPREFIX/image.lock` protects `check.sh` from a second `check.sh` (separately run `run.sh`, `smoke.py`, `run.py` only checks the QEMU process test); a step that leaves processes behind is an error. Limitation: `SIGKILL` of `check.sh` itself leaves the lock as stale, and the message names the process group to check.
-- **Image:** QCOW2 from a clean build without root privileges (`installworld -DNO_ROOT`, makefs, mkimg; as `release/tools/vmimage.subr`), created in CI with the smoke test `tools/qemu/smoke.py` after every build. Boot to the shell in TCG on the Mac: about 15 s.
+- **Image:** QCOW2 from a build without root privileges (`installworld -DNO_ROOT`, makefs,
+  mkimg; pattern `release/tools/vmimage.subr`). The amd64 gate runs `tools/qemu/smoke.py`;
+  boot to its shell in TCG on the Mac takes about 15 s. `tools/build/mkimage.sh --arch arm64`
+  creates `image-arm64`, with a GPT `efi/efiboot0` partition containing a 64 MiB FAT32 ESP.
+  `EFI/BOOT/BOOTAA64.EFI` is the staged `boot/loader.efi`. `TZ=UTC makefs -T` uses
+  `SOURCE_DATE_EPOCH`, with `volume_id=1`, to fix FAT timestamps and the serial. This is a
+  reproducibility measure, not a measured arm64 image identity result. The arm64 image is
+  native FreeBSD only; retail firmware staging is refused.
+- **arm64 HVF boot:** `tools/qemu/run.sh --arch arm64` uses `qemu-system-aarch64`, `virt`,
+  `-accel hvf`, `-cpu host`, 4 GiB RAM and 8 vCPUs by default. UEFI uses a read-only code pflash
+  and a fresh copy of the vars template beside the image on every start. `EFI_CODE` and
+  `EFI_VARS` override the templates beside the QEMU prefix. One PL011 console uses stdio.
+  `RESULTS` and `RESULTS_CONTROL` are refused until the second PL011 is measured for M7a's
+  arm64 gate stage. MEASURED M7a-1: the manual checks and clean shutdown finished at 5 s
+  kernel uptime; firmware-to-shell latency was not separately timed. arm64 build
+  reproducibility is not claimed: the dirty tree's version string retains user/host metadata.
 - **CPU:** a pinned Zen 2 model and a pinned machine version, matched to the BC-250's Zen 2 CPU as closely as TCG allows: `-cpu EPYC-Rome-v1` with explicitly disabled features that TCG does not support, and `-machine pc-q35-<version>`. The alias `EPYC-Rome` alone does not guarantee the same CPUID: it resolves depending on the QEMU version and machine type, and TCG silently removes 11 features (`fxsr-opt`, `misalignsse`, `osvw`, `topoext`, `perfctr-core`, `clzero`, `ibpb`, `amd-stibp`, `nrip-save`, `xsavec`, `xsaves`; S08, QEMU 11.1.2). The list of disabled features is the metric of the "CPU instruction gap". The exact string is fixed after the BC-250's CPUID is recorded (S08b (`op-5ry.23`), `op-bmr.4`). Disabling `misalignsse` in CPUID does not disable the MM mode on real hardware (BC-250 bare metal or KVM), because the processor still honours it; TCG never honours it. `xsavec`, `xsaves` and `clzero` do not occur in the modules of PS4 11.00 or PS5 7.00, and the kernel saves the context through `xsaveopt`, so their absence in TCG has no effect (S19).
 - **QEMU:** stock on Linux; on macOS our own build (`--target-list=x86_64-softmmu
   --enable-vhost-user --disable-vhost-net --enable-slirp`) with the patch from `tools/qemu/patches/`, needed for the GPU transport: every S24 run with `--opgpu-no-draw` (the T2/T5 boot with the `opgpu` runtime) uses this build. Boot and ABI tests work on QEMU from Homebrew. Build recipe: `tools/qemu/build-qemu-macos.sh` (pinned version, patch from `tools/qemu/patches/`), and `run.sh` selects this build with `QEMU_VHOST=1`. A fix for upstream is ready in `tools/qemu/patches/upstream/`.
+  `QEMU_TARGET=aarch64 tools/qemu/build-qemu-macos.sh` uses `aarch64-softmmu` with
+  `--disable-pvg` on macOS. One builder handles both targets; the arm64 prefix defaults to
+  `qemu-aarch64`. Its HVF availability check lists compiled support; the manual boot proves
+  HVF runs on the host. The optional EnTSO patch and probe stay outside M7a-1.
 - **Machine roles:**
 
   | Machine | Role |
   |---|---|
-  | MacBook Pro M5 Pro, QEMU TCG | Kernel development, ABI and loader tests (M0–M2), GPU runtime with a window (M5) |
+  | MacBook Pro M5 Pro, QEMU TCG / HVF | amd64 TCG: daily gate and native ABI reference. arm64 HVF: drawing and performance target; M7a-1 native boot only until XI (M4) |
   | Legion (Ryzen, Proxmox/KVM; also hosts the owner's private Forgejo and its runner) | Bridge test host for gate and S24 under KVM (2026-10-26), until the BC-250 runs CI |
   | AMD BC-250 board (Zen 2 + RDNA 2), bare metal | CI, M3+ integration on real hardware; GPU role to be decided (S08b `op-5ry.23`) |
   | PS4 11.00 | Orbis reference |
@@ -61,7 +101,8 @@ The script adds no build step and no build system (ADR-010): it only reads what 
 ## What we do not do
 
 - We do not build the kernel in a TCG VM; the build runs natively on the host (macOS or Linux).
-- We do not keep a separate kernel for the Mac VM and the BC-250.
+- One source tree serves amd64 TCG/KVM and BC-250 bare metal, and the arm64 HVF VM.
+  The two kernel configurations and images are the ADR-018 exception.
 
 ## Unknowns
 

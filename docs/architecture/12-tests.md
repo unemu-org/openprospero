@@ -38,6 +38,11 @@ has a reference test on the console. Tests check compatibility of behavior, not 
 
 ## Full gate and test selection
 
+The daily gate remains amd64 (ADR-018, decision 9). arm64 joins at M7a's arm64 gate stage;
+M7a-1 uses the manual V9 HVF boot, preload, module load/unload and late-load refusal check.
+It does not run Orbis fixtures on arm64. The contracts step checks effective kernel options
+for both amd64 (`OPENPROSPERO`) and arm64 (`OPENPROSPERO_ARM64`).
+
 **`tools/check.sh all` is mandatory before every merge that changes code, tests or the build.** A
 partial run only serves work on a change; its success does not replace the full gate. The check
 before a merge follows from what the change touches (owner decision 2026-10-21):
@@ -89,7 +94,25 @@ boundaries and integrity of the dmesg slices are checked as before. `profile.jso
 phases, each step and the moment each check is judged; `check.sh` records the stage times in
 `timings.tsv`.
 
+## Machine-dependent changes: amd64 equivalence
+
+M7a-1's review method compares the amd64 build before and after a machine-dependent move.
+Compare `orbis.ko` with `cmp` after removing build-id and debuglink metadata. Compare a scoped
+manifest of kernel `.o` files, `config.c` and every `opt_*.h`. With the separate
+`OPENPROSPERO_ARM64` configuration, all amd64 kernel objects and configuration outputs are
+expected to stay identical. A changed build counter may explain only `vers.o`, with the
+`vers.c` diff limited to `#N`; any other difference needs an explanation. Compare module code
+per function if type/debug metadata prevents byte identity. MEASURED M7a-1: 4,349 kernel objects
+and configuration outputs identical; module results and limits are in
+[the audit result](../research/s32-arm64-audits.md#8-m7a-1-status-2026-11-05).
+The equivalence check supplements the full gate.
+
 ## Host unit tests
+
+The host shims select `SCE_HOST_AMD64` where they compile native state handling, even on an
+arm64 Mac. `test_dmem_units` compiles that branch with real amd64 headers. These checks do not
+exercise the arm64 placeholders or XI. The mmap shim also supplies the fixed guest superpage
+constants (M7a-1).
 
 `tools/check.sh` does not run the host unit tests; run them before a merge when the table above asks
 for them (all pass on `main`, 2026-10-26):

@@ -17,6 +17,7 @@ import run
 
 REPO = Path(__file__).resolve().parents[2]
 SHIM = r'''
+#define SCE_HOST_AMD64 1
 #include <assert.h>
 #include <errno.h>
 #include <limits.h>

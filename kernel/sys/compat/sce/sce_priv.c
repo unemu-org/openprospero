@@ -30,6 +30,13 @@
 #include <compat/sce/sce.h>
 #include <compat/orbis/orbis_proto.h>
 
+#if defined(SCE_HOST_AMD64)
+_Static_assert(SCE_SYSARCH_SET_IOPERM == I386_SET_IOPERM &&
+    SCE_SYSARCH_GET_FSBASE == AMD64_GET_FSBASE &&
+    SCE_SYSARCH_SET_FSBASE == AMD64_SET_FSBASE,
+    "guest sysarch operations are amd64's");
+#endif
+
 /* 165 sysarch(op, parms): see above. */
 _Static_assert(sizeof(struct orbis_sysarch_args) == sizeof(struct sysarch_args),
     "orbis_sysarch_args is sysarch_args");
@@ -38,10 +45,19 @@ int
 sys_orbis_sysarch(struct thread *td, struct orbis_sysarch_args *uap)
 {
 	switch (uap->op) {
-	case AMD64_GET_FSBASE:
-	case AMD64_SET_FSBASE:
+	case SCE_SYSARCH_GET_FSBASE:
+	case SCE_SYSARCH_SET_FSBASE:
+#if defined(SCE_HOST_AMD64)
 		return (sysarch(td, (struct sysarch_args *)uap));
-	case I386_SET_IOPERM:
+#elif defined(__aarch64__)
+		/* The guest FS base lives in XI (S32 M4). */
+		sce_unsupported(td, "sysarch", "op %d (FS base before XI): ENOSYS",
+		    uap->op);
+		return (ENOSYS);
+#else
+#error "sce_priv.c: unsupported architecture"
+#endif
+	case SCE_SYSARCH_SET_IOPERM:
 		sce_unsupported(td, "sysarch", "op %d (I/O ports): EPERM",
 		    uap->op);
 		return (EPERM);

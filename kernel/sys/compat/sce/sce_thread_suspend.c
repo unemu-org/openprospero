@@ -225,6 +225,7 @@ sce_suspend_context(struct thread *td, struct sce_thread_context *uc)
 
 	bzero(uc, sizeof(*uc));
 	bzero(&mc, sizeof(mc));
+#if defined(SCE_HOST_AMD64)
 	/* Called only by the target at syscall entry or AST, without PROC_LOCK.
 	 * Saves the target's live FPU and user bases, never the caller's. */
 	(void)get_mcontext(td, &mc, 0);
@@ -242,6 +243,14 @@ sce_suspend_context(struct thread *td, struct sce_thread_context *uc)
 	/* Do not advertise native flags for unimplemented Sony bases/XSAVE. */
 	uc->len = 0x480;
 	bcopy(mc.mc_fpstate, uc->fpstate, sizeof(uc->fpstate));
+#elif defined(__aarch64__)
+	/* No Sony thread runs on arm64 before XI (S32 M4): both callers, the
+	 * Orbis syscall entry and the MOD3 AST, act only for p_sysent ==
+	 * sce_exec_sysvec, which stays NULL. Never return a zeroed context. */
+	panic("%s: no x86-64 guest context before XI (S32 M4)", __func__);
+#else
+#error "sce_thread_suspend.c: unsupported architecture"
+#endif
 }
 
 static void

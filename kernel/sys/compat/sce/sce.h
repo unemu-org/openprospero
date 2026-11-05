@@ -28,6 +28,32 @@
 /* The fixed main stack of a Sony process, as on the PS4 (imgact_sce.c). */
 #define	SCE_MAIN_STACK_SIZE	(2 * 1024 * 1024)
 
+/*
+ * Guest x86-64 ABI values that FreeBSD names only in amd64 headers (S32 M7a-1):
+ * the 2 MiB superpage (MAP_ALIGNED_SUPER, AT_PAGESIZES), the trap number a
+ * lazy-binding fault reports, and the sysarch (165) operations. amd64 code
+ * asserts each against FreeBSD's name.
+ */
+#define	SCE_SUPERPAGE_SHIFT	21
+#define	SCE_SUPERPAGE_SIZE	(1 << SCE_SUPERPAGE_SHIFT)
+#define	SCE_TRAP_PROTFLT	9
+#define	SCE_SYSARCH_SET_IOPERM	4
+#define	SCE_SYSARCH_GET_FSBASE	128
+#define	SCE_SYSARCH_SET_FSBASE	129
+
+/*
+ * Host amd64 (S32, ADR-018). An untranslated Sony thread's x86-64 user state is
+ * the native trapframe, mcontext and FPU save area, and code under
+ * SCE_HOST_AMD64 reads it there. On arm64 that state lives in XI (S32 M4) and
+ * the aarch64 branches refuse until then. M4 also adds sce_xi_translated()
+ * branches inside the amd64 code for translated processes on the amd64
+ * oracle. `grep -rn SCE_HOST_AMD64 kernel/sys` is that work list. Test it
+ * with defined() only: kernel builds use -Wundef.
+ */
+#if defined(__amd64__)
+#define	SCE_HOST_AMD64		1
+#endif
+
 /* mdbg_service (601) operation that prints text (ps4-abi-console-run ps4abi.c). */
 #define	SCE_MDBG_OUT_TEXT	7
 /* OpenProspero-private resolver diagnostic; never claimed as a Sony opcode. */

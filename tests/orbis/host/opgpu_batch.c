@@ -75,13 +75,14 @@ static void *opgpu_reap(struct opgpu_softc *s,void *want){
  }
  return NULL;
 }
-static uint64_t rdtsc(void){return ticks++;}
+static uint64_t get_cyclecount(void){return ticks++;}
 static int virtqueue_enable_intr(void *vq){(void)vq;return 0;}
 static int msleep(void *p,int *lock,int flags,const char *why,int timeout){
  (void)p;(void)lock;(void)flags;(void)why;(void)timeout;
  if(finish_at)ticks+=10000; /* deterministic 10-ms polling, no wall-clock sleep */
  return 0;
 }
+#define OPGPU_CYCLE_FREQ tsc_freq
 /* CALL */
 static void reset(struct opgpu_softc *s){
  memset(s,0,sizeof(*s));s->epoch=7;s->timeout_ms=1;s->submit_timeout_ms=OPGPU_SUBMIT_TIMEOUT_DEFAULT_MS;s->nrx=32;

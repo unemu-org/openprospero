@@ -11,6 +11,7 @@
 # Environment:
 #   QEMU_SRC     source checkout (default: ~/src/orbkit-dev/qemu-src; cloned if missing)
 #   QEMU_PREFIX  install prefix (default: ~/src/orbkit-dev/qemu-vhost)
+#   QEMU_TARGET  x86_64 (default) or aarch64 (default prefix: ~/src/orbkit-dev/qemu-aarch64)
 #   QEMU_PATCH   kick-pipe (default, the ADR-011 patch) or upstream (the fix proposed upstream)
 #   QEMU_EXTRA   further patches from tools/qemu/patches/ by name, space-separated (default: none),
 #                e.g. QEMU_EXTRA=vhost-user-base-reconnect (op-5ry.34; not in ADR-011)
@@ -25,7 +26,13 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 # QEMU_TAG, QEMU_COMMIT, QEMU_URL and the patch names (op-bmr.40).
 . "$HERE/../pins"
 QEMU_SRC=${QEMU_SRC:-$HOME/src/orbkit-dev/qemu-src}
-QEMU_PREFIX=${QEMU_PREFIX:-$HOME/src/orbkit-dev/qemu-vhost}
+QEMU_TARGET=${QEMU_TARGET:-x86_64}
+case "$QEMU_TARGET" in
+x86_64) QEMU_PREFIX=${QEMU_PREFIX:-$HOME/src/orbkit-dev/qemu-vhost}; CONFIGURE_EXTRA= ;;
+aarch64) QEMU_PREFIX=${QEMU_PREFIX:-$HOME/src/orbkit-dev/qemu-aarch64}; CONFIGURE_EXTRA=--disable-pvg ;;
+*) echo "build-qemu-macos: QEMU_TARGET must be x86_64 or aarch64" >&2; exit 2 ;;
+esac
+QEMU_BINARY=$QEMU_PREFIX/bin/qemu-system-$QEMU_TARGET
 QEMU_PATCH=${QEMU_PATCH:-kick-pipe}
 JOBS=${JOBS:-$(sysctl -n hw.ncpu 2>/dev/null || echo 4)}
 QEMU_EXTRA=${QEMU_EXTRA:-}
@@ -100,12 +107,17 @@ BUILD=$QEMU_SRC/build-$(basename "$QEMU_PREFIX")
 mkdir -p "$BUILD"
 cd "$BUILD"
 if [ ! -f build.ninja ]; then
-	../configure --prefix="$QEMU_PREFIX" --target-list=x86_64-softmmu \
-	    --enable-vhost-user --disable-vhost-net --enable-slirp --disable-docs --disable-werror
+	# shellcheck disable=SC2086
+	../configure --prefix="$QEMU_PREFIX" --target-list="$QEMU_TARGET-softmmu" \
+	    --enable-vhost-user --disable-vhost-net --enable-slirp --disable-docs --disable-werror $CONFIGURE_EXTRA
 fi
 make -j"$JOBS"
 make install
-"$QEMU_PREFIX/bin/qemu-system-x86_64" --version | head -1
-"$QEMU_PREFIX/bin/qemu-system-x86_64" -device help 2>/dev/null | grep -q vhost-user-test-device-pci ||
+"$QEMU_BINARY" --version | head -1
+"$QEMU_BINARY" -device help 2>/dev/null | grep -q vhost-user-test-device-pci ||
 	{ echo "build-qemu-macos: vhost-user-test-device-pci missing from the build" >&2; exit 1; }
+if [ "$QEMU_TARGET" = aarch64 ]; then
+	"$QEMU_BINARY" -accel help | grep -qx hvf ||
+	    { echo "build-qemu-macos: hvf missing from the build" >&2; exit 1; }
+fi
 echo "build-qemu-macos: ok ($QEMU_PATCH${QEMU_EXTRA:+ + $QEMU_EXTRA}) -> $QEMU_PREFIX"

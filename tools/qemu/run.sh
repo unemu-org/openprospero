@@ -2,7 +2,7 @@
 #
 # Boot the OpenProspero image in QEMU with the serial console on stdio.
 #
-# Usage: tools/qemu/run.sh [extra qemu args...]
+# Usage: tools/qemu/run.sh [--arch amd64|arm64] [extra qemu args...]
 #   e.g. tools/qemu/run.sh -s -S      # wait for gdb on tcp::1234
 # Stock Intel HDA output uses a silent audiodev by default. An explicit
 # -audiodev (e.g. syscore_explore --audio wav) supplies its own audio devices.
@@ -23,11 +23,35 @@
 #           Unset: no second port. The path must not contain a comma (QEMU option syntax).
 #   RESULTS_CONTROL optional stock Unix socket for bidirectional COM2, with
 #           RESULTS retained as QEMU's chardev logfile (S24 persistent dev shell).
+#   arm64: defaults to image-arm64, HVF, host CPU and the local qemu-aarch64 prefix.
+#           One PL011 console on stdio; RESULTS and RESULTS_CONTROL are amd64-only.
+#   EFI_CODE arm64 UEFI code (default: ../share/qemu/edk2-aarch64-code.fd beside QEMU)
+#   EFI_VARS arm64 vars template (default: ../share/qemu/edk2-arm-vars.fd beside QEMU);
+#           copied to efi-vars.fd beside IMAGE for each run.
 #
 set -eu
 
+ARCH=amd64
+if [ "${1:-}" = --arch ]; then
+	[ "$#" -ge 2 ] || { echo "run.sh: --arch needs amd64 or arm64" >&2; exit 2; }
+	ARCH=$2; shift 2
+fi
+case "$ARCH" in
+amd64) IMAGE_DIR=image ;;
+arm64) IMAGE_DIR=image-arm64
+	if [ -n "${RESULTS:-}" ] || [ -n "${RESULTS_CONTROL:-}" ]; then
+		echo "run.sh: RESULTS and RESULTS_CONTROL are amd64-only until the second PL011 is measured" >&2
+		exit 2
+	fi ;;
+*) echo "run.sh: unsupported architecture '$ARCH'" >&2; exit 2 ;;
+esac
 MAKEOBJDIRPREFIX=${MAKEOBJDIRPREFIX:-$HOME/src/orbkit-dev/obj}
-IMAGE=${IMAGE:-$MAKEOBJDIRPREFIX/image/openprospero.qcow2}
+IMAGE=${IMAGE:-$MAKEOBJDIRPREFIX/$IMAGE_DIR/openprospero.qcow2}
+if [ "$ARCH" = arm64 ]; then
+	ACCEL=${ACCEL:-hvf}
+	CPU=${CPU:-host}
+	QEMU=${QEMU:-${QEMU_PREFIX:-$HOME/src/orbkit-dev/qemu-aarch64}/bin/qemu-system-aarch64}
+fi
 if [ -z "${ACCEL:-}" ]; then
 	if [ "$(uname -s)" = Linux ] && [ -w /dev/kvm ]; then ACCEL=kvm; else ACCEL=tcg; fi
 fi
@@ -63,13 +87,29 @@ default_audio=1
 for arg do
 	case "$arg" in -audiodev|-audiodev=*) default_audio=0 ;; esac
 done
-if [ "$default_audio" = 1 ]; then
+if [ "$default_audio" = 1 ] && [ "$ARCH" = amd64 ]; then
 	set -- -audiodev driver=none,id=gateaudio -device intel-hda \
 	    -device hda-output,audiodev=gateaudio "$@"
 fi
 
 SNAP=-snapshot
 [ "${PERSIST:-0}" = 1 ] && SNAP=
+
+if [ "$ARCH" = arm64 ]; then
+	EFI_CODE=${EFI_CODE:-$(dirname "$QEMU")/../share/qemu/edk2-aarch64-code.fd}
+	EFI_VARS=${EFI_VARS:-$(dirname "$QEMU")/../share/qemu/edk2-arm-vars.fd}
+	EFI_VARS_COPY=$(dirname "$IMAGE")/efi-vars.fd
+	cp -f "$EFI_VARS" "$EFI_VARS_COPY"
+	exec "$QEMU" \
+	    -M virt,highmem=on -accel "$ACCEL" -cpu "$CPU" -m "$MEM" -smp "$SMP" \
+	    -drive if=pflash,format=raw,readonly=on,file="$EFI_CODE" \
+	    -drive if=pflash,format=raw,file="$EFI_VARS_COPY" \
+	    -nographic -no-reboot \
+	    -drive file="$IMAGE",format="$FMT",if=none,id=root $SNAP \
+	    -device virtio-blk-pci,drive=root,bootindex=0 \
+	    -netdev user,id=net0 -device virtio-net-pci,netdev=net0 \
+	    "$@"
+fi
 
 exec "${QEMU:-qemu-system-x86_64}" \
     -accel "$ACCEL" -cpu "$CPU" -m "$MEM" -smp "$SMP" \

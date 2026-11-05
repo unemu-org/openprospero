@@ -25,7 +25,8 @@
  * QEMU hands the ring back with last_avail = used, so the request is served again): before each
  * request the driver drains such stale replies, matching them by cookie, and counts them.
  *
- * Latency is TSC cycles converted with tsc_freq (the timecounter has 1 us steps in TCG).
+ * Latency uses the cycle counter (TSC on amd64, CNTVCT on arm64), converted with
+ * OPGPU_CYCLE_FREQ (the timecounter has 1 us steps in TCG).
  * EVENT_IDX is negotiated when the back end offers it and hw.opgpu.event_idx=1 (default), read
  * at attach: kenv hw.opgpu.event_idx=0; kldunload opgpu; kldload opgpu.
  */
@@ -57,6 +58,16 @@
 #include <dev/virtio/virtio.h>
 #include <dev/virtio/virtqueue.h>
 #include <dev/virtio/opgpu/opgpu.h>
+
+/* Latency counter (see the header comment): the TSC on amd64, the generic
+ * timer's virtual count on arm64. get_cyclecount() is rdtsc() on amd64. */
+#if defined(__amd64__)
+#define	OPGPU_CYCLE_FREQ	tsc_freq
+#elif defined(__aarch64__)
+#define	OPGPU_CYCLE_FREQ	READ_SPECIALREG(cntfrq_el0)
+#else
+#error "opgpu.c: unsupported architecture"
+#endif
 
 /*
  * Device type 6 ("ioMemory"). It has to be a type QEMU knows by name: virtio_init() asserts that
@@ -195,8 +206,8 @@ cmp_u64(const void *a, const void *b)
 static uint64_t
 tsc_ns(uint64_t cycles)
 {
-	return (cycles / tsc_freq * 1000000000ULL +
-	    cycles % tsc_freq * 1000000000ULL / tsc_freq);
+	return (cycles / OPGPU_CYCLE_FREQ * 1000000000ULL +
+	    cycles % OPGPU_CYCLE_FREQ * 1000000000ULL / OPGPU_CYCLE_FREQ);
 }
 
 /*
@@ -428,7 +439,7 @@ opgpu_transport_call(void *arg, struct opgpu_transfer *x)
 	 * A cold host pipeline/device can exceed the short control deadline. Keep
 	 * the synchronous owner/callback alive for the execution budget; never ACK
 	 * early or synthesize labels to satisfy the control-traffic timeout. */
-	deadline = rdtsc() + tsc_freq / 1000 * (uint64_t)(x->submit_id != 0 ?
+	deadline = get_cyclecount() + OPGPU_CYCLE_FREQ / 1000 * (uint64_t)(x->submit_id != 0 ?
 	    sc->submit_timeout_ms : sc->timeout_ms);
 	for (;;) {
 		(void)opgpu_reap(sc, NULL);
@@ -438,7 +449,7 @@ opgpu_transport_call(void *arg, struct opgpu_transfer *x)
 			error = x->error;
 			break;
 		}
-		if (sc->detaching || rdtsc() > deadline) {
+		if (sc->detaching || get_cyclecount() > deadline) {
 			error = ETIMEDOUT;
 			opgpu_set_dead(sc, "runtime completion timeout");
 			break;
@@ -487,8 +498,8 @@ opgpu_call(struct opgpu_softc *sc, uint16_t type, uint64_t payload, uint64_t arg
 	    .length = 16, .seq = sc->seq, .payload = payload, .arg = arg };
 	memset(&r->rsp, 0, sizeof(r->rsp));
 
-	t0 = rdtsc();
-	deadline = t0 + tsc_freq / 1000 * (uint64_t)sc->timeout_ms;
+	t0 = get_cyclecount();
+	deadline = t0 + OPGPU_CYCLE_FREQ / 1000 * (uint64_t)sc->timeout_ms;
 	error = virtqueue_enqueue(sc->vq, r, r->sg, 1, 1);
 	if (error != 0)
 		return (error);
@@ -497,7 +508,7 @@ opgpu_call(struct opgpu_softc *sc, uint16_t type, uint64_t payload, uint64_t arg
 	for (;;) {
 		if (opgpu_reap(sc, r) == r)
 			break;
-		if (rdtsc() > deadline)
+		if (get_cyclecount() > deadline)
 			return (ETIMEDOUT);
 		/* Detach is waiting for us; the request stays in the ring like a timed-out one. */
 		if (sc->detaching)
@@ -515,7 +526,7 @@ opgpu_call(struct opgpu_softc *sc, uint16_t type, uint64_t payload, uint64_t arg
 			continue;
 		(void)msleep(sc, &sc->mtx, 0, "opgping", MAX(1, hz / 100));
 	}
-	*ns = tsc_ns(rdtsc() - t0);
+	*ns = tsc_ns(get_cyclecount() - t0);
 
 	if (r->rsp.magic != OPGPU_MAGIC || r->rsp.seq != r->req.seq ||
 	    r->rsp.type != type + 1 ||
@@ -636,7 +647,8 @@ opgpu_sysctl_timeout(SYSCTL_HANDLER_ARGS)
 	error = sysctl_handle_int(oidp, &v, 0, req);
 	if (error != 0 || req->newptr == NULL)
 		return (error);
-	/* The deadline is tsc_freq / 1000 * v: negative or huge values wrap. */
+	/* The cycle counter (TSC on amd64, CNTVCT on arm64) deadline uses
+	 * OPGPU_CYCLE_FREQ / 1000 * v: negative or huge values wrap. */
 	if (v < 1 || v > OPGPU_TIMEOUT_MAX_MS)
 		return (EINVAL);
 	sx_xlock(&sc->run);
@@ -686,10 +698,10 @@ opgpu_bench(struct opgpu_softc *sc, const char *what, volatile uint64_t *dst, ui
 	int error;
 
 	n = len / 8;
-	t0 = rdtsc();
+	t0 = get_cyclecount();
 	for (i = 0; i < n; i++)
 		dst[i] = (uint64_t)i * 0x9e3779b97f4a7c15ULL + sc->seq;
-	wns = tsc_ns(rdtsc() - t0);
+	wns = tsc_ns(get_cyclecount() - t0);
 	want = sum_words(dst, n);
 
 	sx_xlock(&sc->run);

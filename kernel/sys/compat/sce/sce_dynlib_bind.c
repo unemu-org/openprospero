@@ -23,9 +23,14 @@
 #include <vm/vm_map.h>
 #include <vm/vm_page.h>
 #include <vm/vm_extern.h>
+#include <compat/sce/sce.h>
 #include <compat/sce/sce_dynlib.h>
 
 MALLOC_DECLARE(M_SCE_DYNLIB);
+
+#if defined(SCE_HOST_AMD64)
+_Static_assert(SCE_TRAP_PROTFLT == T_PROTFLT, "guest protection fault is amd64's");
+#endif
 
 struct sce_bind_write {
  vm_offset_t at;
@@ -241,7 +246,13 @@ sce_dynlib_lazy_miss(struct thread *td, uint64_t handle, uint64_t index)
 
  sx_xlock(&sp->aspace->lock);
  if (sp->aspace->resolver_stub == 0 ||
+#if defined(SCE_HOST_AMD64)
      td->td_frame->tf_rip != sp->aspace->resolver_stub + 21 ||
+#elif defined(__aarch64__)
+     true ||	/* the guest RIP comes from XI (S32 M4): refuse */
+#else
+#error "sce_dynlib_bind.c: unsupported architecture"
+#endif
      handle > INT_MAX || index >= SCE_DYNLIB_MAX_JMPREL)
   goto out;
  obj = sce_dynlib_find_handle(sp, (int)handle);
@@ -309,7 +320,7 @@ out:
  ksiginfo_init_trap(&ksi);
  ksi.ksi_signo = SIGBUS;
  ksi.ksi_code = BUS_OBJERR;
- ksi.ksi_trapno = T_PROTFLT;
+ ksi.ksi_trapno = SCE_TRAP_PROTFLT;
  ksi.ksi_addr = (void *)(sp->aspace->resolver_stub + 19);
  trapsignal(td, &ksi);
  return (0);

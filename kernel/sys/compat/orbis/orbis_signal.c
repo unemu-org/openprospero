@@ -93,8 +93,6 @@ _Static_assert(offsetof(ucontext_t, uc_stack) - offsetof(ucontext_t, uc_link) ==
 _Static_assert(TF_HASSEGS == _MC_HASSEGS, "native segment flag");
 _Static_assert(sizeof(sigset_t) == 16, "Sony signal mask");
 _Static_assert(sizeof(siginfo_t) == 80, "11.00 siginfo size (ASSUMED tail)");
-_Static_assert(offsetof(siginfo_t, si_code) == 8, "Sony siginfo code");
-_Static_assert(offsetof(siginfo_t, si_addr) == 0x18, "Sony siginfo address");
 
 void
 orbis_sendsig_abi(sig_t catcher, ksiginfo_t *ksi, sigset_t *mask)

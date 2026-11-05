@@ -461,8 +461,9 @@ def check_compat(nr, kind, env):
     option = f"COMPAT_FREEBSD{COMPAT.fullmatch(kind).group(1)}"
     if option not in env.options():
         raise ContractError("compat", f"syscall {nr}: a live {kind} entry needs options "
-                                      f"{option} in the kernel configuration ({KERNCONF} and what "
-                                      "it includes)")
+                                      f"{option} in each kernel configuration "
+                                      f"({', '.join(f'{a}: {KERNCONFS[a]}' for a in KERNEL_ARCHES)} "
+                                      "and what they include)")
 
 
 def check_nostd(nr, module, func, env):
@@ -504,6 +505,8 @@ def gen_master(records, freebsd, env):
 # --- What a live COMPATn or NOSTD entry needs from outside the table ---------------------------
 
 KERNCONF = "OPENPROSPERO"
+KERNEL_ARCHES = ("amd64", "arm64")
+KERNCONFS = {"amd64": KERNCONF, "arm64": "OPENPROSPERO_ARM64"}
 CONF_LINE = re.compile(r"^\s*(include|options|option|nooptions|nooption)\s+(.*)$")
 CONF_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
 CONF_OPTION = re.compile(r'\s*([A-Za-z0-9_]+)(?:\s*=\s*(?:"[^"]*"|[^,\s"]+))?\s*(?:,|$)')
@@ -533,16 +536,16 @@ def strip_conf_comment(line):
     return line
 
 
-def kernel_options(repo, freebsd, name=KERNCONF):
+def kernel_options(repo, freebsd, name=KERNCONF, arch="amd64"):
     """The options the kernel is built with, read the way config(8) reads them when
-    Makefile.inc1 runs it (`cd sys/amd64/conf; config -I KERNCONFDIR -I KRNLCONFDIR
+    Makefile.inc1 runs it (`cd sys/<arch>/conf; config -I KERNCONFDIR -I KRNLCONFDIR
     KERNCONFDIR/<name>`, KERNCONFDIR = kernel/conf from tools/build/build.sh):
 
-    - DEFAULTS from the current directory, sys/amd64/conf, if it is there (main.cc), then
+    - DEFAULTS from the current directory, sys/<arch>/conf, if it is there (main.cc), then
       kernel/conf/<name>;
     - an include tries the current directory, then ../../conf (sys/conf) for a name that
       does not start with . or /, then the -I paths in the order config keeps them:
-      SLIST_INSERT_HEAD puts the last -I first, so sys/amd64/conf, then kernel/conf
+      SLIST_INSERT_HEAD puts the last -I first, so sys/<arch>/conf, then kernel/conf
       (lang.l include());
     - option/options add, nooption/nooptions remove (lang.l keywords).
 
@@ -563,10 +566,10 @@ def kernel_options(repo, freebsd, name=KERNCONF):
             return f.read()
 
     def find(n):
-        tries = [lambda: freebsd_file(f"sys/amd64/conf/{n}")]
+        tries = [lambda: freebsd_file(f"sys/{arch}/conf/{n}")]
         if not n.startswith((".", "/")):
             tries.append(lambda: freebsd_file(f"sys/conf/{n}"))
-        tries += [lambda: freebsd_file(f"sys/amd64/conf/{n}"),
+        tries += [lambda: freebsd_file(f"sys/{arch}/conf/{n}"),
                   lambda: repo_file(f"kernel/conf/{n}")]
         for t in tries:
             text = t()
@@ -594,7 +597,7 @@ def kernel_options(repo, freebsd, name=KERNCONF):
             for o in conf_options(rest, where):
                 (opts.add if kw.startswith("option") else opts.discard)(o)
 
-    defaults = freebsd_file("sys/amd64/conf/DEFAULTS")
+    defaults = freebsd_file(f"sys/{arch}/conf/DEFAULTS")
     if defaults is not None:
         parse(defaults, "DEFAULTS", 0)
     main = repo_file(f"kernel/conf/{name}")
@@ -616,6 +619,8 @@ def module_sources(repo):
     dirs, srcs = [curdir], []
     for line in text.splitlines():
         line = line.split("#", 1)[0]
+        if re.match(r"^\s+SRCS\s*\+?=", line):
+            raise ContractError("nostd", f"{MODULE_MAKEFILE}: indented SRCS line")
         m = re.match(r"^\.PATH:\s*(.*)$", line)
         if m:
             for d in m.group(1).split():
@@ -732,7 +737,9 @@ class Env:
         return self._cache[key]
 
     def options(self):
-        return self._get("options", lambda: kernel_options(self.repo, self.freebsd))
+        return self._get("options", lambda: set.intersection(*(
+            kernel_options(self.repo, self.freebsd, name=KERNCONFS[arch], arch=arch)
+            for arch in KERNEL_ARCHES)))
 
     def compat_set(self):
         def read():

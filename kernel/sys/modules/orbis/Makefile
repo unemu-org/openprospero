@@ -14,7 +14,12 @@
 
 KMOD=	orbis
 SRCS=	orbis_sysvec.c orbis_misc.c orbis_sysent.c orbis_syscalls.c
+# The native amd64 signal frame and 417; on arm64 they come from XI (S32 M4).
+.if ${MACHINE_CPUARCH} == "amd64"
 SRCS+=	orbis_signal.c
+.elif ${MACHINE_CPUARCH} != "aarch64"
+.error orbis: unsupported MACHINE_CPUARCH ${MACHINE_CPUARCH}
+.endif
 SRCS+=	imgact_sce.c sce_mdbg.c sce_dynlib.c sce_dynlib_sys.c sce_vm.c sce_dbg.c
 SRCS+=	sce_mincore.c
 SRCS+=	sce_event.c sce_priv.c sce_clock.c sce_image.c sce_sysctl.c

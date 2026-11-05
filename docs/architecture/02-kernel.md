@@ -3,21 +3,25 @@
 ## Goal
 
 A fork of FreeBSD `stable/15` that differs from upstream almost only in the `sys/compat/*`
-directories, one kernel configuration, and minimal hooks in places that `sys/compat` cannot reach.
+directories, two kernel configurations, and minimal hooks in places that `sys/compat` cannot reach.
 Rebasing onto later 15.x releases should be routine, not a project.
 
 ## Decisions
 
 - **Base:** `stable/15`, supported until 31 December 2029 (ADR-001). FreeBSD 11.4 stays only as a
   reference machine for differential tests.
-- **One configuration:** `kernel/conf/OPENPROSPERO` in this repository: `include GENERIC` plus
+- **Configurations (ADR-018, M7a-1):** amd64 uses `kernel/conf/OPENPROSPERO` in this repository:
+  `include GENERIC` plus
   explicitly listed `COMPAT_FREEBSD11`, `KDTRACE_HOOKS`, `KDB`, `KDB_TRACE`, `DDB`, `GDB` and
   `PRINTF_BUFR_SIZE=256` (op-57b: a printf/log record of up to 253 characters goes to msgbuf in one
   write, so tests read kernel messages in full; only the buffer size changes, 128 B more stack, no
   ABI change). The build
   points to it through `KERNCONFDIR`, so nothing is copied into the FreeBSD tree. `DDB` and `GDB` are
   not in the `GENERIC` of the `stable/15` branch (only in `sys/conf/std.debug`), so listing them
-  explicitly is necessary, not just tidy (S08).
+  explicitly is necessary, not just tidy (S08). arm64 uses `kernel/conf/OPENPROSPERO_ARM64`,
+  which includes `OPENPROSPERO`, sets its own ident and adds `COMPAT_FREEBSD10`. amd64 keeps its
+  configuration unchanged. arm64 GENERIC lacks that option; without it, Orbis 42, 434 and 435
+  silently become `nosys`. Both configurations use the same pinned source tree.
 - **Personalities as kernel modules built together with the kernel** through `LOCAL_MODULES` from
   `kernel/sys/modules` of this repository (a cross-build requires `-DWITH_LOCAL_MODULES`). One build,
   one version; apart from that, nothing in the FreeBSD tree changes (S17).
@@ -33,6 +37,26 @@ Rebasing onto later 15.x releases should be routine, not a project.
 - **Pattern:** `sys/compat/linux` and `sys/compat/freebsd32`. These are two existing FreeBSD
   personalities; everything they do (their own `sysentvec`, `imgact`, tables generated from
   `syscalls.master`, the DTrace provider `systrace_*`) we do the same way.
+
+- **Machine-dependent code (ADR-018, M7a-1):** `SCE_HOST_AMD64` in `compat/sce/sce.h` names a
+  host property, not an execution mode. Native x86 user state is in the amd64 trapframe,
+  mcontext and FPU area; arm64 guest state must come from XI. Use this guard pattern:
+
+  ```c
+  #if defined(SCE_HOST_AMD64)
+  /* Native amd64 state. M4 adds sce_xi_translated() here for the oracle. */
+  #elif defined(__aarch64__)
+  /* Refuse until XI supplies guest state (M4). */
+  #else
+  #error "unsupported architecture"
+  #endif
+  ```
+
+  The module Makefile selects amd64-only files such as `orbis_signal.c` through
+  `MACHINE_CPUARCH == "amd64"` (arm64's value is `aarch64`). Per-architecture directories wait
+  for M4; no `kernel/sys/<arch>/` directory may mirror a FreeBSD include path. The work list is
+  `grep -rn SCE_HOST_AMD64 kernel/sys`. The arm64 placeholders are listed in the code-quality
+  table and `docs/research/s32-arm64-audits.md`, section 8.
 
 ## Elements
 
@@ -56,7 +80,8 @@ Rebasing onto later 15.x releases should be routine, not a project.
 
 - We do not port code from the Sony kernel; we do not have it and do not reproduce its implementation.
 - We do not patch `GENERIC` or the shared configuration files.
-- We do not keep a separate kernel tree for the Mac VM and bare metal (BC-250).
+- One tree serves two architectures: amd64 for the TCG/KVM VM and bare metal (BC-250), arm64
+  for the Mac HVF VM (ADR-018).
 
 ## Unknowns
 

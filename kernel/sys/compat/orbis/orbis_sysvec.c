@@ -61,6 +61,7 @@ SDT_PROBE_DEFINE2(orbis, , , nosys, "int", "uint64_t");
 
 struct sysentvec orbis_sysvec;
 
+#if defined(SCE_HOST_AMD64)
 /*
  * Unknown or unimplemented system call: ENOSYS (never SIGSYS, never a fake
  * success), one rate-limited kernel log line and an SDT probe.
@@ -191,7 +192,7 @@ static void orbis_fixlimit(struct rlimit *, int);
 static int
 orbis_copyout_auxargs(struct image_params *imgp, uintptr_t base)
 {
-	u_long sizes[MAXPAGESIZES] = { SCE_PAGE_SIZE, NBPDR };
+	u_long sizes[MAXPAGESIZES] = { SCE_PAGE_SIZE, SCE_SUPERPAGE_SIZE };
 	Elf64_Auxinfo ai;
 	struct rlimit rl;
 	int error, i;
@@ -330,6 +331,32 @@ orbis_sysvec_uninit(void *arg __unused)
 		sce_exec_sysvec = NULL;
 }
 SYSUNINIT(orbis_sysvec, SI_SUB_EXEC, SI_ORDER_ANY, orbis_sysvec_uninit, NULL);
+
+#elif defined(__aarch64__)
+/*
+ * arm64 (S32, ADR-018): an Orbis thread's x86-64 state lives in XI, which
+ * arrives with M4 (op-xe1.26.7). Until then no Orbis sysentvec is built and
+ * sce_exec_sysvec stays NULL, so imgact_sce refuses every Sony executable
+ * with ENOEXEC; the module still loads (M7a-1, op-xe1.26.10.1).
+ */
+static void
+orbis_sysvec_init(void *arg __unused)
+{
+	printf("orbis: arm64: no Orbis sysentvec before XI (S32 M4); "
+	    "Sony executables are refused\n");
+}
+SYSINIT(orbis_sysvec, SI_SUB_EXEC, SI_ORDER_ANY, orbis_sysvec_init, NULL);
+
+/* 417 restores an x86-64 guest frame, which comes from XI (S32 M4). */
+int
+sys_orbis_sigreturn(struct thread *td __unused,
+    struct orbis_sigreturn_args *uap __unused)
+{
+	return (ENOSYS);
+}
+#else
+#error "orbis_sysvec.c: unsupported architecture"
+#endif
 
 /* DECLARE_MODULE(sce) is in imgact_sce.c; this names the file's version. */
 MODULE_VERSION(orbis, 1);
