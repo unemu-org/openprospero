@@ -1915,6 +1915,25 @@ of 3.16, after P2):
 | M2t | **Original libkernel and dynlib on amd64; checkpoint C1** | An orbsdk-built dynamic image with the original `libkernel.sprx` runs translated as it does natively: TLS, lazy binding through 601, 455 through `THR_PREPARE`/`ADOPT`, the virtual TSC (the `kern.proc.ptc` console experiment comes first), `rdtsc` conformance (3.11), MXCSR (`t1_mxcsr`, `strtod`) and the reference CPUID. **C1** uses r_c (section 6, hypothesis) and measures the translated-against-native slowdown on amd64, for a CPU-bound orbsdk image and for libkernel init, and the `svc` round trip with the FP publish against TCG. From these and M0.1/M0.3, G_x is projected for both frames and for boot. **Stop rule:** stop if the projected G_x > 0.5 · G_tcg on both frames and the boot projection misses (c), unless a named x86jit change with a measured effect closes the gap | G1, G3, G4, G5, G7, G9, G11, G13 |
 | M3t | **A Sony daemon; signals and suspend, on amd64** | The thread-suspend tests pass translated, with a spinning thread stopped within the retail ~1 ms. `mini-syscore.elf` reaches its first `rfork`. Copying fork and vfork are tested. Exact-state tests pass: faults in the interpreter, a helper and JIT code, and a return with an edited context. The shadow-table corners of 3.6 point 10 pass. **C2** (round 4): G2's exit checks and G1's trap sites are now real, so their measured cost replaces the M0.3(3) estimates in r_c, and C1's stop rule is applied again | G1, G2, G4, G13, G18, G19 |
 
+**Amendment 2026-11-05 (owner decision): M1t is split into M1t-a and M1t-b.** M1t-a is what slices
+1 and 2 delivered and closes M1t (`op-xe1.26.4`): XI v2 on Orbis-amd64, the gate, exec and auxv, the
+static translator for `x86_64-unknown-freebsd`, and about 30 of our own fixtures that match the
+native run in output, `systrace_orbis` trace, return registers, signal dispositions at entry,
+descriptor table and trap signals. M1t-a also covers translated threads with flat RSS over churn.
+MEASURED 86 of 86 in the Mac VM at `357b68d1` (note 3.3, 2026-11-05, evening). M1t-b holds the rest
+of M1t's done-when. It runs alongside M2t and M3t and does not gate M2t:
+
+- `s28_signal_frame` translated moves to M3t. Slice 2 decided that a translated process runs no
+  guest signal handler before M3t (containment, note 3.3).
+- Faults on every kind of access with exact RIP, GPRs and RFLAGS need XI v3 and x86jit's FreeBSD
+  host-fault recovery (in the pin since `69c0305`, not yet used by XI). They join M3t's exact-state
+  tests.
+- x86jit's first run under enforced page protections (its `Prot` is advisory; NX keeps its named
+  divergence).
+- The FP-publish cost and the `Mutex<Jit>` hold time on amd64. They join C1's measurements in M2t.
+
+Misaligned vector operands are covered: x86jit `69c0305` raises #GP for them.
+
 After M3t the owner decides whether H2 holds. If it does, ADR-018 is accepted, the spike closes and
 the beads below are created.
 
