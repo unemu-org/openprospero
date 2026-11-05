@@ -21,7 +21,7 @@ use std::{
 // RGBA32 expansion. 64 MiB admits a 4096x4096 RGBA8 atlas without multiplying
 // its footprint by four. Keep the guard for real expansions/oversized images:
 // several immutable versions and upload buffers can be alive during a submit.
-const MAX_NATIVE_TEXTURE_BYTES: usize = 64 * 1024 * 1024;
+use opgpu_vulkan::MAX_NATIVE_TEXTURE_BYTES;
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 enum BudgetCheck {
@@ -139,6 +139,9 @@ pub struct NativeTextureStats {
     pub changed_blocks: u64,
     pub converted_bytes: u64,
     pub generation_hits: u64,
+    pub imported_generation_hits: u64,
+    pub imported_tracked_versions: u64,
+    pub imported_untracked_versions: u64,
     pub evictions: u64,
     pub tiling_us: u64,
     pub refresh_us: u64,
@@ -167,6 +170,11 @@ struct Entry {
     raw: Vec<u8>,
     linear: Vec<u8>,
     data: Arc<TextureData>,
+}
+impl Entry {
+    fn unchanged(&self, spans: &[(u32, u64, usize, Option<u64>)]) -> bool {
+        !spans.is_empty() && spans.iter().all(|s| s.3.is_some()) && self.spans == spans
+    }
 }
 static NEXT_TEXTURE: AtomicU64 = AtomicU64::new(1);
 impl Cache {
@@ -460,6 +468,12 @@ impl Cache {
         let segments = maps
             .read_segments(ctx, surface.base, size)
             .map_err(|_| NativeReason::PartialMapping)?;
+        let spans = segments
+            .into_iter()
+            .map(|(id, off, n)| backing.generation(id, off, n).map(|v| (id, off, n, v)))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| NativeReason::BackingGeneration)?;
+        let key = (ctx, r.words().to_vec(), format);
         if self.gpu_tiling {
             if let Some(gpu) = gpu {
                 if r.descriptor().num_format() == 7 {
@@ -488,7 +502,26 @@ impl Cache {
                     }
                 })
             {
-                let key = (ctx, r.words().to_vec(), format);
+                if let Some(entry) = self.entries.get_mut(&key).filter(|entry| {
+                    entry.unchanged(&spans)
+                        && entry
+                            .data
+                            .tiled
+                            .as_ref()
+                            .is_some_and(|t| t.imported == Some(import))
+                }) {
+                    entry.used = used;
+                    self.stats.hits += 1;
+                    self.stats.generation_hits += 1;
+                    self.stats.imported_generation_hits += 1;
+                    self.stats.refresh_us += refresh_started.elapsed().as_micros() as u64;
+                    return Ok(entry.data.clone());
+                }
+                if spans.iter().all(|s| s.3.is_some()) {
+                    self.stats.imported_tracked_versions += 1;
+                } else {
+                    self.stats.imported_untracked_versions += 1;
+                }
                 let old = self.entries.remove(&key);
                 let mut data =
                     gpu_texture_data(r, format, &[], old.as_ref().map(|e| e.data.as_ref()))?;
@@ -498,8 +531,9 @@ impl Cache {
                     .as_mut()
                     .unwrap()
                     .imported = Some(import);
-                // Retain the stable allocation identity; content is freshly read
-                // by GPU expansion in this command interval, never CPU-scanned.
+                // READ: Backing::generation certifies all bytes or returns None.
+                // Untracked imports still expand anew in each command interval;
+                // no byte scan or submit-wide clean epoch certifies their contents.
                 if self.entries.len() >= 256 {
                     let oldest = self
                         .entries
@@ -515,7 +549,7 @@ impl Cache {
                     key,
                     Entry {
                         used,
-                        spans: Vec::new(),
+                        spans,
                         raw: Vec::new(),
                         linear: Vec::new(),
                         data: data.clone(),
@@ -526,19 +560,18 @@ impl Cache {
                 return Ok(data);
             }
         }
-        let spans = segments
-            .into_iter()
-            .map(|(id, off, n)| backing.generation(id, off, n).map(|v| (id, off, n, v)))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|_| NativeReason::BackingGeneration)?;
-        let key = (ctx, r.words().to_vec(), format);
         // Remove while refreshing: an error or failed native-format check
         // cannot leave new raw bytes paired with an old immutable host image.
         let entry = self.entries.remove(&key);
-        if entry
-            .as_ref()
-            .is_some_and(|entry| spans.iter().all(|s| s.3.is_some()) && entry.spans == spans)
-        {
+        if entry.as_ref().is_some_and(|entry| {
+            entry.unchanged(&spans)
+                && entry.data.tiled.is_some() == self.gpu_tiling
+                && entry
+                    .data
+                    .tiled
+                    .as_ref()
+                    .is_none_or(|t| t.imported.is_none())
+        }) {
             let mut entry = entry.unwrap();
             entry.used = used;
             let data = entry.data.clone();
@@ -896,6 +929,77 @@ fn converted_lookup(bits: u32, number: u32) -> Option<&'static [u32]> {
 mod tests {
     use super::*;
     use crate::{Map, PageImages, GPU_READ, GPU_WRITE};
+    #[test]
+    fn identity_requires_descriptor_format_context_and_exact_physical_generations() {
+        let (mut maps, mut pages, r) = setup();
+        let mut cache = Cache::default();
+        cache.gpu_tiling = true;
+        let format = opgpu_vulkan::texture_format(8, 4, 4).unwrap();
+        let first = cache.get(&maps, &pages, 1, &r, format).unwrap();
+        assert_eq!(
+            cache.get(&maps, &pages, 1, &r, format).unwrap().id,
+            first.id
+        );
+        let key = (1, r.words().to_vec(), format);
+        let entry = &cache.entries[&key];
+        let spans = entry.spans.clone();
+        assert!(entry.unchanged(&spans));
+        assert!(!entry.unchanged(&[]));
+        for field in 0..4 {
+            let mut changed = spans.clone();
+            match field {
+                0 => changed[0].0 += 1,
+                1 => changed[0].1 += 4,
+                2 => changed[0].2 -= 4,
+                _ => changed[0].3 = Some(changed[0].3.unwrap() + 1),
+            }
+            assert!(!entry.unchanged(&changed));
+        }
+        let mut unknown = spans;
+        unknown[0].3 = None;
+        assert!(!entry.unchanged(&unknown));
+        let mut words = r.words().to_vec();
+        words[3] ^= 1; // Component selection is part of the descriptor key.
+        let descriptor = Resource::new(&words).unwrap();
+        assert_ne!(
+            cache.get(&maps, &pages, 1, &descriptor, format).unwrap().id,
+            first.id
+        );
+        let expanded = opgpu_vulkan::texture_format(32, 4, 7).unwrap();
+        assert_ne!(
+            cache.get(&maps, &pages, 1, &r, expanded).unwrap().id,
+            first.id
+        );
+        maps.create(2).unwrap();
+        maps.map(
+            2,
+            Map {
+                va: 0x10000,
+                size: 16384,
+                attr: GPU_READ | GPU_WRITE,
+                backing: 1,
+                backing_offset: 0,
+            },
+        )
+        .unwrap();
+        assert_ne!(
+            cache.get(&maps, &pages, 2, &r, format).unwrap().id,
+            first.id
+        );
+        // Equal bytes with a changed generation must miss the generation key.
+        pages.write(1, 0, &[17]).unwrap();
+        let changed = vec![(1, 0, 16384, pages.generation(1, 0, 16384).unwrap())];
+        assert!(!cache.entries[&key].unchanged(&changed));
+        let hits = cache.stats.generation_hits;
+        cache.get(&maps, &pages, 1, &r, format).unwrap();
+        assert_eq!(cache.stats.generation_hits, hits);
+        // Switching transfer routes cannot return the old GPU snapshot.
+        cache.gpu_tiling = false;
+        let cpu = cache.get(&maps, &pages, 1, &r, format).unwrap();
+        assert!(cpu.tiled.is_none());
+        assert_ne!(cpu.id, first.id);
+    }
+
     #[test]
     fn budget_checks_log_only_decisive_shape_and_keep_real_expansion_bounded() {
         let (maps, pages, r) = setup();

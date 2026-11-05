@@ -74,6 +74,7 @@ pub struct DrawEngine {
     other_us: std::cell::Cell<[u64; 8]>,
     preparation_before: [opgpu_vulkan::PreparationCacheStats; 3],
     textures_before: opgpu_vulkan::TextureStats,
+    imported_textures_before: [u64; 3],
     /// Differential control for the depth-only to read-only depth handoff.
     pub eager_depth_publication: bool,
     held_depth: Option<(ResidentDepth, Vec<u8>)>,
@@ -349,9 +350,20 @@ impl DrawEngine {
             // Diagnostics only (OPGPU_PROFILE_SYNC): snapshot counters only when reported.
             self.preparation_before = self.preparation_stats();
             self.textures_before = self.texture_stats();
+            let native = &self.native_textures.stats;
+            self.imported_textures_before = [
+                native.imported_generation_hits,
+                native.imported_tracked_versions,
+                native.imported_untracked_versions,
+            ];
         }
     }
     pub fn end_submit(&mut self) {
+        let trim_started = self.profile_sync.then(std::time::Instant::now);
+        if let Some(gpu) = &self.gpu {
+            gpu.end_submit();
+        }
+        let trim_us = trim_started.map_or(0, |start| start.elapsed().as_micros());
         if self.profile_sync {
             for ((name, now), before) in
                 ["shader_identity", "depth_renderpass", "depth_framebuffer"]
@@ -369,11 +381,27 @@ impl DrawEngine {
         if self.profile_sync {
             let now = self.texture_stats();
             let old = self.textures_before;
-            eprintln!("opgpu: phase=texture_cache images_created={} images_updated={} images_reused_unchanged={} image_evictions={} uploaded_bytes={} descriptor_sets={} descriptor_updates={}",
+            eprintln!("opgpu: phase=texture_cache_storage image_retained_bytes={} image_idle_retained_bytes={} image_evicted_retained_bytes={} image_full_overwrites={} image_trims={} trim_us={}",
+                now.image_retained_bytes, now.image_idle_retained_bytes,
+                now.image_evicted_retained_bytes-old.image_evicted_retained_bytes,
+                now.image_full_overwrites-old.image_full_overwrites,
+                now.image_trims-old.image_trims,
+                trim_us);
+            eprintln!("opgpu: phase=texture_cache images_created={} images_updated={} images_reused_unchanged={} image_evictions={} uploaded_bytes={} descriptor_sets={} descriptor_updates={} image_misses={} image_version_misses={} image_reuse_blocked_referenced={} image_reuse_blocked_unready={} image_evicted_bytes={} image_cached_bytes={} image_referenced_bytes={} image_idle_budget_bytes={} image_working_set_bytes={}",
                 now.images_created-old.images_created, now.images_updated-old.images_updated,
                 now.image_hits-old.image_hits, now.image_evictions-old.image_evictions,
                 now.uploaded_bytes-old.uploaded_bytes, now.descriptor_sets-old.descriptor_sets,
-                now.descriptor_updates-old.descriptor_updates);
+                now.descriptor_updates-old.descriptor_updates,
+                now.image_misses-old.image_misses, now.image_version_misses-old.image_version_misses,
+                now.image_reuse_blocked_referenced-old.image_reuse_blocked_referenced,
+                now.image_reuse_blocked_unready-old.image_reuse_blocked_unready,
+                now.image_evicted_bytes-old.image_evicted_bytes, now.image_cached_bytes,
+                now.image_referenced_bytes, now.image_idle_budget_bytes, now.image_working_set_bytes);
+            let native = &self.native_textures.stats;
+            let [hits, tracked, untracked] = self.imported_textures_before;
+            eprintln!("opgpu: phase=texture_identity imported_generation_hits={} imported_tracked_versions={} imported_untracked_versions={}",
+                native.imported_generation_hits-hits, native.imported_tracked_versions-tracked,
+                native.imported_untracked_versions-untracked);
         }
         self.refusal_summary.end_batch();
         self.batching = false;

@@ -21,7 +21,10 @@ use batch::{Batch, Command, Prepared, VertexPrepass};
 pub use batch::{BatchResult, LaunchSnapshot, PhaseStats};
 pub use pipeline::{PipelineCompilation, PipelineKeyStats, PipelineShaderInput, PipelineStats};
 use pipeline::{PipelineKey, PipelineStore};
-pub use texture::{texture_format, TextureBinding, TextureData, TextureSampler, TextureStats};
+pub use texture::{
+    texture_format, TextureBinding, TextureData, TextureSampler, TextureStats,
+    MAX_NATIVE_TEXTURE_BYTES,
+};
 pub use tiling::{SurfaceStats, TiledData, TransferConversion, TransferPlan};
 
 use ash::vk;
@@ -123,10 +126,23 @@ impl Vk {
     }
     pub fn begin_submit(&self) {
         self.batch.lock().expect("batch poisoned").completed = None;
+        self.textures
+            .lock()
+            .expect("texture cache poisoned")
+            .begin_submit();
         self.pipelines
             .lock()
             .expect("pipeline cache poisoned")
             .begin_submit();
+    }
+
+    pub fn end_submit(&self) {
+        // READ: idle image destruction never waits on a fence. Trim once here,
+        // after completion releases draw owners, outside per-draw preparation.
+        self.textures
+            .lock()
+            .expect("texture cache poisoned")
+            .evict_idle();
     }
 
     pub fn pipeline_key_histogram(&self) -> PipelineKeyStats {

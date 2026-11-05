@@ -11,6 +11,9 @@ use std::{
     },
 };
 
+/// Bound each admitted image and snapshot; shared with runtime admission.
+pub const MAX_NATIVE_TEXTURE_BYTES: usize = 64 * 1024 * 1024;
+
 #[derive(Clone, Debug)]
 /// An immutable image version. IDs must be unique across versions and devices;
 /// neither its metadata nor pixels may change while an ID is reused.
@@ -125,6 +128,26 @@ pub struct TextureStats {
     pub images_updated: u64,
     pub image_evictions: u64,
     pub image_hits: u64,
+    pub image_misses: u64,
+    /// ID misses with a compatible allocation still in the cache.
+    pub image_version_misses: u64,
+    /// ID misses whose compatible versions are held by prepared draws.
+    pub image_reuse_blocked_referenced: u64,
+    pub image_reuse_blocked_unready: u64,
+    pub image_evicted_bytes: u64,
+    /// Texel gauges at the last cache trim, rather than cumulative counters.
+    pub image_cached_bytes: u64,
+    pub image_referenced_bytes: u64,
+    /// Budget and working set include all requested retained image storage.
+    pub image_idle_budget_bytes: u64,
+    pub image_working_set_bytes: u64,
+    /// Requested storage retained by images, transfer buffers and snapshots;
+    /// excludes driver allocation padding and opaque driver metadata.
+    pub image_retained_bytes: u64,
+    pub image_idle_retained_bytes: u64,
+    pub image_evicted_retained_bytes: u64,
+    pub image_full_overwrites: u64,
+    pub image_trims: u64,
     pub descriptor_sets: u64,
     pub descriptor_updates: u64,
     pub uploaded_bytes: u64,
@@ -175,8 +198,98 @@ pub(super) struct Textures {
     images: HashMap<u64, Arc<Image>>,
     used: HashMap<u64, u64>,
     clock: u64,
+    budget: ImageBudget,
     samplers: HashMap<TextureSampler, Arc<Sampler>>,
     pub stats: TextureStats,
+}
+// Count each logical surface once per submit, even for untracked content
+// versions. Retain the high-water mark so alternating contexts cannot shrink
+// the budget just before a larger working set returns.
+#[derive(Default)]
+struct ImageBudget {
+    working_set: HashMap<u64, usize>,
+    bytes: usize,
+    peak_bytes: usize,
+}
+impl ImageBudget {
+    fn begin_submit(&mut self) {
+        self.peak_bytes = self.peak_bytes.max(self.bytes);
+        self.working_set.clear();
+        self.bytes = 0;
+    }
+    fn touch(&mut self, allocation: u64, bytes: usize) {
+        let old = self.working_set.insert(allocation, bytes).unwrap_or(0);
+        self.bytes = self.bytes - old + bytes;
+        // A recharge can shrink an allocation within one submit; keep the peak.
+        self.peak_bytes = self.peak_bytes.max(self.bytes);
+    }
+    fn working_set_bytes(&self) -> usize {
+        self.bytes.max(self.peak_bytes)
+    }
+    fn idle_bytes(&self) -> usize {
+        // One maximum-sized image of headroom, bounded to 128..512 MiB.
+        // READ: MAX_NATIVE_TEXTURE_BYTES admits 64 MiB atlases. This budgets
+        // all retained image storage; pinned draws have a separate lifetime.
+        self.working_set_bytes()
+            .saturating_add(MAX_NATIVE_TEXTURE_BYTES)
+            .clamp(2 * MAX_NATIVE_TEXTURE_BYTES, 8 * MAX_NATIVE_TEXTURE_BYTES)
+    }
+}
+impl Textures {
+    pub(super) fn begin_submit(&mut self) {
+        self.budget.begin_submit();
+    }
+    /// Runs once per submit end on the draw engine's thread. ASSUMED: draws that
+    /// hold image references complete or cancel on that same serialized path, so
+    /// no reference drops between the idle sum and candidate selection below.
+    pub(super) fn evict_idle(&mut self) {
+        self.stats.image_trims += 1;
+        let total = self.images.values().map(|i| i.bytes).sum::<usize>();
+        let retained = self
+            .images
+            .values()
+            .map(|i| i.retained_bytes())
+            .sum::<usize>();
+        let referenced = self
+            .images
+            .values()
+            .filter(|i| Arc::strong_count(i) > 1)
+            .map(|i| i.bytes)
+            .sum::<usize>();
+        let mut idle_bytes = self
+            .images
+            .values()
+            .filter(|i| Arc::strong_count(i) == 1)
+            .map(|i| i.retained_bytes())
+            .sum::<usize>();
+        let budget = self.budget.idle_bytes();
+        let mut evicted = 0;
+        let mut evicted_retained = 0;
+        while idle_bytes > budget {
+            let idle = self
+                .images
+                .iter()
+                .filter(|(_, i)| Arc::strong_count(i) == 1)
+                .min_by_key(|(id, _)| self.used.get(id).copied().unwrap_or(0))
+                .map(|(&id, _)| id);
+            let Some(id) = idle else { break };
+            let image = self.images.remove(&id).unwrap();
+            let storage = image.retained_bytes();
+            idle_bytes -= storage;
+            evicted += image.bytes;
+            evicted_retained += storage;
+            self.used.remove(&id);
+            self.stats.image_evictions += 1;
+        }
+        self.stats.image_evicted_bytes += evicted as u64;
+        self.stats.image_evicted_retained_bytes += evicted_retained as u64;
+        self.stats.image_retained_bytes = (retained - evicted_retained) as u64;
+        self.stats.image_idle_retained_bytes = idle_bytes as u64;
+        self.stats.image_cached_bytes = (total - evicted) as u64;
+        self.stats.image_referenced_bytes = referenced as u64;
+        self.stats.image_idle_budget_bytes = budget as u64;
+        self.stats.image_working_set_bytes = self.budget.working_set_bytes() as u64;
+    }
 }
 struct Image {
     objects: Objects,
@@ -211,6 +324,15 @@ impl Drop for GpuImage {
     }
 }
 impl Image {
+    fn retained_bytes(&self) -> usize {
+        self.bytes
+            + self.staging.size
+            + self.pixels.len()
+            + self
+                .gpu
+                .as_ref()
+                .map_or(0, |g| g.linear.size + g.lookup.size)
+    }
     fn uploaded_bytes(&self) -> usize {
         if self.gpu.is_some() {
             return self.uploaded_raw;
@@ -221,6 +343,46 @@ impl Image {
             .map(|r| r.image_extent.height as usize * row)
             .sum()
     }
+}
+fn upload_barrier(
+    image: vk::Image,
+    initialized: bool,
+    full_overwrite: bool,
+) -> (vk::PipelineStageFlags, vk::ImageMemoryBarrier<'static>) {
+    // READ: tiled transfers replace every texel, and reuse requires confirmed
+    // completion plus sole Arc ownership. Discarding these old contents needs
+    // no dependency on shader reads from the completed submission. Partial CPU
+    // uploads must preserve the other rows and keep their previous layout.
+    let (stage, layout, access) = if initialized && !full_overwrite {
+        (
+            vk::PipelineStageFlags::ALL_COMMANDS,
+            vk::ImageLayout::GENERAL,
+            vk::AccessFlags::SHADER_READ,
+        )
+    } else {
+        (
+            vk::PipelineStageFlags::TOP_OF_PIPE,
+            vk::ImageLayout::UNDEFINED,
+            vk::AccessFlags::empty(),
+        )
+    };
+    (
+        stage,
+        vk::ImageMemoryBarrier::default()
+            .image(image)
+            .subresource_range(
+                vk::ImageSubresourceRange::default()
+                    .aspect_mask(vk::ImageAspectFlags::COLOR)
+                    .level_count(1)
+                    .layer_count(1),
+            )
+            .old_layout(layout)
+            .new_layout(vk::ImageLayout::GENERAL)
+            .src_access_mask(access)
+            .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED),
+    )
 }
 fn changed_rows(data: &TextureData, previous: Option<&[u8]>) -> Vec<vk::BufferImageCopy> {
     let row = data.pixels.len() / data.height as usize;
@@ -329,21 +491,16 @@ impl Descriptors {
                     &[],
                     &[],
                 );
-                image_barrier(
-                    d,
+                let (stage, barrier) =
+                    upload_barrier(image.objects.image, image.initialized, image.gpu.is_some());
+                d.cmd_pipeline_barrier(
                     cmd,
-                    image.objects.image,
-                    if image.initialized {
-                        vk::ImageLayout::GENERAL
-                    } else {
-                        vk::ImageLayout::UNDEFINED
-                    },
-                    if image.initialized {
-                        vk::AccessFlags::SHADER_READ
-                    } else {
-                        vk::AccessFlags::empty()
-                    },
-                    vk::AccessFlags::TRANSFER_WRITE,
+                    stage,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &[barrier],
                 );
                 let source = if let Some(gpu) = &image.gpu {
                     gpu.dispatch.record_timed(d, cmd, timer.as_deref_mut());
@@ -421,6 +578,7 @@ impl Vk {
                 cache.stats.image_hits += 1;
                 image
             } else {
+                cache.stats.image_misses += 1;
                 if !self.supports_texture(
                     data.format,
                     binding.sampler.linear || binding.sampler.mag_linear,
@@ -432,22 +590,37 @@ impl Vk {
                 // A completed image can be updated only when the cache owns
                 // its sole reference. Queued, cancelled-but-retained and prefix
                 // recovery draws keep their immutable versions alive via Arc.
-                let reusable = cache
-                    .images
-                    .iter()
-                    .find(|(_, i)| {
-                        i.allocation == data.allocation
-                            && i.width == data.width
-                            && i.height == data.height
-                            && i.format == data.format
-                            && i.gpu.is_some() == data.tiled.is_some()
-                            && i.staging.size >= data.pixels.len()
-                            && Arc::strong_count(i) == 1
-                            && i.ready.load(Ordering::Acquire)
-                    })
-                    .map(|(&id, _)| id);
+                let mut reusable = None;
+                let mut compatible = false;
+                let mut referenced = false;
+                let mut unready = false;
+                for (&id, image) in &cache.images {
+                    if image.allocation != data.allocation
+                        || image.width != data.width
+                        || image.height != data.height
+                        || image.format != data.format
+                        || image.gpu.is_some() != data.tiled.is_some()
+                        || image.staging.size < data.pixels.len()
+                    {
+                        continue;
+                    }
+                    compatible = true;
+                    if Arc::strong_count(image) > 1 {
+                        referenced = true;
+                    } else if !image.ready.load(Ordering::Acquire) {
+                        unready = true;
+                    } else {
+                        reusable = Some(id);
+                        break;
+                    }
+                }
+                cache.stats.image_version_misses += u64::from(compatible);
+                cache.stats.image_reuse_blocked_referenced +=
+                    u64::from(reusable.is_none() && referenced);
+                cache.stats.image_reuse_blocked_unready += u64::from(reusable.is_none() && unready);
                 let mut image = if let Some(id) = reusable {
                     cache.stats.images_updated += 1;
+                    cache.stats.image_full_overwrites += u64::from(data.tiled.is_some());
                     cache.used.remove(&id);
                     cache.images.remove(&id).unwrap()
                 } else {
@@ -599,7 +772,6 @@ impl Vk {
                 } else {
                     unique.regions =
                         changed_rows(data, unique.initialized.then_some(unique.pixels.as_ref()));
-                    unique.id = data.id;
                     unique
                         .ready
                         .store(unique.regions.is_empty(), Ordering::Release);
@@ -630,6 +802,7 @@ impl Vk {
                         }
                     }
                 }
+                unique.id = data.id;
                 unique.pixels = data.pixels.clone();
                 cache.stats.uploaded_bytes += unique.uploaded_bytes() as u64;
                 cache.images.insert(data.id, image.clone());
@@ -687,26 +860,12 @@ impl Vk {
                 cache.samplers.insert(config, s.clone());
                 s
             };
+            cache.budget.touch(data.allocation, image.retained_bytes());
             images.push(image);
             samplers.push(sampler);
         }
-        // Evict oldest idle images individually; clearing all idle objects
-        // at the budget boundary caused later recreations of unchanged IDs.
-        let mut bytes = cache.images.values().map(|i| i.bytes).sum::<usize>();
-        while bytes > 128 * 1024 * 1024 {
-            let idle = cache
-                .images
-                .iter()
-                .filter(|(_, i)| Arc::strong_count(i) == 1)
-                .min_by_key(|(id, _)| cache.used.get(id).copied().unwrap_or(0))
-                .map(|(&id, _)| id);
-            let Some(id) = idle else {
-                break;
-            };
-            bytes -= cache.images.remove(&id).unwrap().bytes;
-            cache.used.remove(&id);
-            cache.stats.image_evictions += 1;
-        }
+        // Trim once at end_submit, after completed draws release their owners.
+        // No destruction or repeated LRU scan in per-draw preparation.
         let sizes = [vk::DescriptorPoolSize::default()
             .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
             .descriptor_count(count as u32)];
@@ -762,6 +921,282 @@ impl Vk {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn image(gpu: &Vk, id: u64, bytes: usize) -> Image {
+        Image {
+            objects: Objects::new(gpu),
+            staging: CachedBuffer {
+                buffer: vk::Buffer::null(),
+                memory: vk::DeviceMemory::null(),
+                size: 0,
+                address: 0,
+                generation: 0,
+            },
+            gpu: None,
+            uploaded_raw: 0,
+            width: 1,
+            height: 1,
+            format: texture_format(8, 4, 4).unwrap(),
+            allocation: id,
+            pixels: Arc::from([]),
+            regions: Vec::new(),
+            initialized: true,
+            ready: AtomicBool::new(true),
+            id,
+            bytes,
+        }
+    }
+    fn binding(id: u64, allocation: u64) -> TextureBinding {
+        TextureBinding {
+            data: Arc::new(TextureData {
+                id,
+                allocation,
+                bounded: true,
+                width: 1,
+                height: 1,
+                format: texture_format(8, 4, 4).unwrap(),
+                pixels: Arc::from([1, 2, 3, 4]),
+                tiled: None,
+            }),
+            sampler: TextureSampler {
+                max_anisotropy: 0,
+                linear: false,
+                mag_linear: false,
+                address: [2, 2],
+                border: 0,
+                integer: true,
+            },
+        }
+    }
+
+    #[test]
+    fn descriptor_preparation_leaves_trimming_to_submit_end() {
+        let gpu = crate::lifetime_tests::gpu();
+        let binding = binding(1, 1);
+        {
+            let mut cache = gpu.textures.lock().unwrap();
+            for id in 1..=4 {
+                cache
+                    .images
+                    .insert(id, Arc::new(image(&gpu, id, MAX_NATIVE_TEXTURE_BYTES)));
+                cache.used.insert(id, id);
+            }
+            cache.samplers.insert(
+                binding.sampler,
+                Arc::new(Sampler {
+                    device: gpu.device.clone(),
+                    handle: vk::Sampler::null(),
+                }),
+            );
+        }
+        let descriptors = gpu
+            .texture_descriptors([&[binding], &[]], [vk::DescriptorSetLayout::null(); 2])
+            .unwrap();
+        assert_eq!(gpu.texture_stats().image_trims, 0);
+        assert_eq!(gpu.textures.lock().unwrap().images.len(), 4);
+        drop(descriptors);
+        gpu.end_submit();
+        let stats = gpu.texture_stats();
+        assert_eq!(stats.image_trims, 1);
+        assert_eq!(stats.image_evictions, 2);
+        assert_eq!(
+            stats.image_idle_retained_bytes,
+            (2 * MAX_NATIVE_TEXTURE_BYTES) as u64
+        );
+        assert!(
+            !crate::lifetime_tests::events().contains(&crate::lifetime_tests::Event::FenceComplete)
+        );
+        *gpu.textures.lock().unwrap() = Textures::default();
+    }
+
+    #[test]
+    fn full_overwrites_discard_old_contents_but_partial_uploads_preserve_them() {
+        for initialized in [false, true] {
+            let (stage, barrier) = upload_barrier(vk::Image::null(), initialized, true);
+            assert_eq!(stage, vk::PipelineStageFlags::TOP_OF_PIPE);
+            assert_eq!(barrier.old_layout, vk::ImageLayout::UNDEFINED);
+            assert!(barrier.src_access_mask.is_empty());
+            assert_eq!(barrier.new_layout, vk::ImageLayout::GENERAL);
+            assert_eq!(barrier.dst_access_mask, vk::AccessFlags::TRANSFER_WRITE);
+        }
+        let (stage, barrier) = upload_barrier(vk::Image::null(), true, false);
+        assert_eq!(stage, vk::PipelineStageFlags::ALL_COMMANDS);
+        assert_eq!(barrier.old_layout, vk::ImageLayout::GENERAL);
+        assert_eq!(barrier.src_access_mask, vk::AccessFlags::SHADER_READ);
+        let (_, barrier) = upload_barrier(vk::Image::null(), false, false);
+        assert_eq!(barrier.old_layout, vk::ImageLayout::UNDEFINED);
+    }
+
+    #[test]
+    fn referenced_and_unready_versions_allocate_instead_of_waiting() {
+        use crate::lifetime_tests::{events, Event};
+        for referenced in [false, true] {
+            let gpu = crate::lifetime_tests::gpu();
+            let mut old = image(&gpu, 1, 4);
+            old.staging.size = 4;
+            old.ready.store(referenced, Ordering::Release);
+            let old = Arc::new(old);
+            gpu.textures.lock().unwrap().images.insert(1, old.clone());
+            let held = referenced.then(|| old.clone());
+            drop(old);
+            let binding = binding(2, 1);
+            // The fake device refuses fresh allocations. Reaching that refusal
+            // without a submit/wait proves that a held version is left alone.
+            assert!(gpu
+                .texture_descriptors([&[binding], &[]], [vk::DescriptorSetLayout::null(); 2])
+                .is_err());
+            assert!(events().contains(&Event::Object("image_allocation_attempt", 1)));
+            assert!(!events().contains(&Event::Submit));
+            assert!(!events().contains(&Event::FenceComplete));
+            let stats = gpu.texture_stats();
+            assert_eq!(stats.image_reuse_blocked_referenced, u64::from(referenced));
+            assert_eq!(stats.image_reuse_blocked_unready, u64::from(!referenced));
+            assert_eq!(stats.images_updated, 0);
+            drop(held);
+            gpu.textures.lock().unwrap().images.clear();
+        }
+    }
+
+    #[test]
+    fn idle_budget_charges_transfer_storage_and_snapshots_without_waiting() {
+        let gpu = crate::lifetime_tests::gpu();
+        let atlas = MAX_NATIVE_TEXTURE_BYTES;
+        let mut cache = Textures::default();
+        for id in 0..5 {
+            let mut image = image(&gpu, id, atlas);
+            // Fake allocation sizes: no actual large allocation or GPU needed.
+            image.staging.size = atlas;
+            image.pixels = Arc::from([1, 2, 3, 4]);
+            let storage = image.retained_bytes();
+            assert_eq!(storage, 2 * atlas + 4);
+            cache.budget.touch(id, storage);
+            cache.used.insert(id, id);
+            cache.images.insert(id, Arc::new(image));
+        }
+        let held = cache.images[&0].clone();
+        cache.evict_idle();
+        assert_eq!(cache.stats.image_idle_budget_bytes, (8 * atlas) as u64);
+        assert_eq!(cache.stats.image_evictions, 1);
+        assert!(!cache.images.contains_key(&1));
+        assert!(cache.images.contains_key(&0));
+        assert_eq!(cache.stats.image_cached_bytes, (4 * atlas) as u64);
+        assert_eq!(cache.stats.image_retained_bytes, (8 * atlas + 16) as u64);
+        assert_eq!(
+            cache.stats.image_idle_retained_bytes,
+            (6 * atlas + 12) as u64
+        );
+        assert_eq!(
+            cache.stats.image_evicted_retained_bytes,
+            (2 * atlas + 4) as u64
+        );
+        assert!(
+            !crate::lifetime_tests::events().contains(&crate::lifetime_tests::Event::FenceComplete)
+        );
+        drop(held);
+    }
+
+    #[test]
+    fn idle_budget_keeps_the_peak_when_a_charge_shrinks_within_a_submit() {
+        let m = MAX_NATIVE_TEXTURE_BYTES;
+        let mut budget = ImageBudget::default();
+        budget.touch(1, 3 * m);
+        budget.touch(1, 2 * m);
+        budget.touch(2, m);
+        // 3M was live before the recharge; the budget must not drop below it.
+        assert_eq!(budget.working_set_bytes(), 3 * m);
+        assert_eq!(budget.idle_bytes(), 4 * m);
+    }
+
+    #[test]
+    fn idle_budget_retains_atlas_working_set_and_is_bounded() {
+        let atlas = MAX_NATIVE_TEXTURE_BYTES;
+        let mut budget = ImageBudget::default();
+        assert_eq!(budget.idle_bytes(), 2 * atlas);
+        for id in 0..5 {
+            budget.touch(id, atlas);
+        }
+        assert_eq!(budget.working_set_bytes(), 5 * atlas);
+        assert_eq!(budget.idle_bytes(), 6 * atlas);
+        // Fresh untracked versions of a surface do not inflate the working set.
+        budget.touch(0, atlas);
+        assert_eq!(budget.idle_bytes(), 6 * atlas);
+        budget.begin_submit();
+        assert_eq!(budget.idle_bytes(), 6 * atlas);
+        budget.touch(0, atlas);
+        assert_eq!(budget.idle_bytes(), 6 * atlas);
+        budget.begin_submit();
+        assert_eq!(budget.idle_bytes(), 6 * atlas);
+        for id in 0..256 {
+            budget.touch(id, atlas);
+        }
+        assert_eq!(budget.idle_bytes(), 8 * atlas);
+        budget.begin_submit();
+        assert_eq!(budget.idle_bytes(), 8 * atlas);
+        budget.begin_submit();
+        assert_eq!(budget.idle_bytes(), 8 * atlas);
+    }
+
+    #[test]
+    fn idle_eviction_keeps_referenced_images_and_removes_only_oldest_excess() {
+        let gpu = crate::lifetime_tests::gpu();
+        let atlas = MAX_NATIVE_TEXTURE_BYTES;
+        let mut cache = Textures::default();
+        for id in 0..6 {
+            cache.used.insert(id, id);
+            cache.images.insert(
+                id,
+                Arc::new(Image {
+                    objects: Objects::new(&gpu),
+                    staging: CachedBuffer {
+                        buffer: vk::Buffer::null(),
+                        memory: vk::DeviceMemory::null(),
+                        size: 0,
+                        address: 0,
+                        generation: 0,
+                    },
+                    gpu: None,
+                    uploaded_raw: 0,
+                    width: 4096,
+                    height: 4096,
+                    format: texture_format(8, 4, 4).unwrap(),
+                    allocation: id,
+                    pixels: Arc::from([]),
+                    regions: Vec::new(),
+                    initialized: true,
+                    ready: AtomicBool::new(true),
+                    id,
+                    bytes: atlas,
+                }),
+            );
+        }
+        for id in 0..3 {
+            cache.budget.touch(id, atlas);
+        }
+        let retained = cache.images[&0].clone();
+        cache.evict_idle();
+        assert_eq!(cache.stats.image_idle_budget_bytes, (4 * atlas) as u64);
+        assert_eq!(cache.stats.image_referenced_bytes, atlas as u64);
+        assert_eq!(cache.stats.image_cached_bytes, (5 * atlas) as u64);
+        assert!(!cache.images.contains_key(&1));
+        assert!(
+            cache.images.contains_key(&0),
+            "oldest referenced image survives"
+        );
+        assert_eq!(cache.stats.image_evictions, 1);
+        assert_eq!(cache.stats.image_evicted_bytes, atlas as u64);
+        drop(retained);
+        cache.evict_idle();
+        assert!(!cache.images.contains_key(&0));
+        assert_eq!(cache.stats.image_evictions, 2);
+        cache.begin_submit();
+        cache.begin_submit();
+        *gpu.textures.lock().unwrap() = cache;
+        gpu.end_submit();
+        let cache = std::mem::take(&mut *gpu.textures.lock().unwrap());
+        assert_eq!(cache.stats.image_cached_bytes, (4 * atlas) as u64);
+        assert_eq!(cache.stats.image_evictions, 2);
+        assert!(cache.images.contains_key(&2) && cache.images.contains_key(&5));
+    }
+
     #[test]
     fn compact_raw_tiled_images_validate_without_component_expansion() {
         use opgpu_tiling::{Layout, RowSize, Surface, Tables};

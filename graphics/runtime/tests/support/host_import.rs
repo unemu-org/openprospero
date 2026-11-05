@@ -826,3 +826,185 @@ fn private_host_import_fragmented_live_shapes() {
         fixtures.len()
     );
 }
+
+#[test]
+#[ignore = "requires MoltenVK host import; exact generations reuse images, full overwrites invalidate, untracked sources refresh"]
+fn imported_texture_generation_cache() {
+    if !capability() {
+        return;
+    }
+    // Author-owned, serialized RAM. Refuse GPU publication through the shared
+    // store capability so every write advances the exact PageImages generations.
+    struct Tracked {
+        shared: Shared,
+        versions: PageImages,
+        tracked: bool,
+    }
+    impl Backing for Tracked {
+        fn shared_regions(&self) -> Option<Vec<(u32, u64, opgpu_vulkan::SharedRegion)>> {
+            self.shared.shared_regions()
+        }
+        fn shared_region(
+            &self,
+            id: u32,
+            off: u64,
+            len: usize,
+        ) -> Option<opgpu_vulkan::SharedRegion> {
+            self.shared.shared_region(id, off, len)
+        }
+        fn shared_write_region(
+            &self,
+            _: u32,
+            _: u64,
+            _: usize,
+        ) -> Result<opgpu_vulkan::SharedRegion, &'static str> {
+            Err("test_requires_tracked_publication")
+        }
+        fn generation(&self, id: u32, off: u64, len: usize) -> Result<Option<u64>, String> {
+            if self.tracked {
+                self.versions.generation(id, off, len)
+            } else {
+                Ok(None)
+            }
+        }
+        fn check(&self, id: u32, off: u64, len: usize, write: bool) -> Result<(), String> {
+            self.shared.check(id, off, len, write)
+        }
+        fn read(&self, id: u32, off: u64, out: &mut [u8]) -> Result<(), String> {
+            self.shared.read(id, off, out)
+        }
+        fn write(&mut self, id: u32, off: u64, bytes: &[u8]) -> Result<(), String> {
+            self.shared.write(id, off, bytes)?;
+            self.versions.write(id, off, bytes)
+        }
+    }
+    use opgpu_pm4::{header::pkt3, opcode};
+    let mut fixture = textured_fixture(false, 13);
+    edit_fixture_ib(&mut fixture, |words| {
+        let at = words
+            .iter()
+            .position(|&w| w == pkt3(opcode::DRAW_INDEX_AUTO, 1, false))
+            .unwrap();
+        // Two draws retain references to the same unchanged image in one batch.
+        let draw = words[at..at + 3].to_vec();
+        words.splice(at..at, draw);
+    });
+    let texture_len = page_mut(&mut fixture.clone(), 3).len();
+    for tracked in [true, false] {
+        let mut versions = PageImages::default();
+        for (id, off, bytes) in regions(&fixture) {
+            versions.insert(id, off, bytes).unwrap();
+        }
+        let mut pages = Tracked {
+            shared: memory(&fixture),
+            versions,
+            tracked,
+        };
+        let mut runtime = Runtime::default();
+        runtime.draws = Some(Default::default());
+        let mut submit = None;
+        for record in &fixture.records {
+            if let Record::Message(message) = record {
+                if matches!(
+                    opgpu_vhost::proto::Message::parse(message),
+                    Some(Ok((_, opgpu_vhost::proto::Message::Submit { .. })))
+                ) {
+                    submit = Some(message.clone());
+                } else {
+                    dump::execute_message(
+                        &mut runtime,
+                        &mut pages,
+                        message,
+                        &mut Time,
+                        &mut Output::default(),
+                    )
+                    .unwrap();
+                }
+            }
+        }
+        let submit = submit.unwrap();
+        let mut previous_output = Vec::new();
+        for frame in 0..4 {
+            // Even an equal-byte tracked write changes the imported version.
+            // The next frame then changes the rendered colour as well.
+            if frame >= 2 {
+                let mut texture = vec![0; texture_len];
+                pages.read(3, 0, &mut texture).unwrap();
+                if frame == 3 {
+                    texture.fill(193);
+                }
+                pages.write(3, 0, &texture).unwrap();
+            }
+            let before = runtime.draws.as_ref().unwrap().texture_stats();
+            let native_before = runtime
+                .draws
+                .as_ref()
+                .unwrap()
+                .native_texture_stats()
+                .clone();
+            let summary = dump::execute_message(
+                &mut runtime,
+                &mut pages,
+                &submit,
+                &mut Time,
+                &mut Output::default(),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(summary.faults, 0);
+            assert_eq!(summary.skipped_draws, 0);
+            let engine = runtime.draws.as_ref().unwrap();
+            let after = engine.texture_stats();
+            let native = engine.native_texture_stats();
+            assert_eq!(after.image_trims - before.image_trims, 1);
+            assert!(after.image_idle_retained_bytes <= after.image_idle_budget_bytes);
+            assert!(
+                engine.host_import_stats().texture_bytes > 0,
+                "must exercise imported texture expansion"
+            );
+            assert_eq!(
+                native.checked_bytes, 0,
+                "imports must never be byte-compared"
+            );
+            if tracked {
+                assert_eq!(
+                    native.imported_tracked_versions - native_before.imported_tracked_versions,
+                    u64::from(frame != 1)
+                );
+                assert!(native.imported_generation_hits > native_before.imported_generation_hits);
+                if frame == 1 {
+                    assert_eq!(after.images_created, before.images_created);
+                    assert_eq!(after.images_updated, before.images_updated);
+                    assert_eq!(after.image_hits - before.image_hits, 2);
+                    assert_eq!(after.image_full_overwrites, before.image_full_overwrites);
+                } else if frame >= 2 {
+                    assert_eq!(
+                        after.image_full_overwrites - before.image_full_overwrites,
+                        1
+                    );
+                }
+            } else {
+                assert_eq!(
+                    native.imported_untracked_versions - native_before.imported_untracked_versions,
+                    2
+                );
+                if frame > 0 {
+                    assert_eq!(after.images_created, before.images_created);
+                    assert_eq!(
+                        after.image_full_overwrites - before.image_full_overwrites,
+                        2
+                    );
+                }
+            }
+            let mut output = vec![0; 16384];
+            pages.read(2, 0, &mut output).unwrap();
+            if frame == 1 {
+                assert_eq!(output, previous_output);
+            }
+            if frame == 3 {
+                assert_ne!(output, previous_output);
+            }
+            previous_output = output;
+        }
+    }
+}
