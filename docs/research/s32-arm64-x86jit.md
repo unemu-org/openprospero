@@ -655,6 +655,30 @@ Still open for M2t's done-when on the x86jit side: MXCSR as state (`xj-pi7.1`) a
 FTZ and DAZ control in every tier (`xj-pi7.2`; the console's 0x9fc0 sets FTZ and DAZ), the x87
 forms (`xj-pi7.3`), and SSE4A/ADX (`xj-6vd.7`, needed for M5t/M6t and for the reference CPUID).
 
+**Note 2026-11-05, night: first light of M2t (slice M2t-1).** Prototype code on
+`spike/s32-arm64-x86jit` (merge of D6); design and logs in the private store
+(`s32-m2t-slice1.md`, `m2t-s1-*`). MEASURED in the Mac VM (TCG), full gate `tools/check.sh all`,
+404 of 404, exit 0:
+
+- Two orbsdk images of our own, linked against the original 11.00 `libkernel.sprx`, run translated
+  by x86jit `d5f2069` through libkernel init into `main` and exit as natively. Every traced Orbis
+  record is equal per thread (1641 records for the single-threaded image, 1659 for the one that
+  creates and joins a thread), as are stdout, exit status and trap records.
+- The guest view now reaches `vm_map_max`; the hole and the translator band are left out of
+  x86jit's region table (ADR-018 amendment 2026-11-05). CPU identity, `rdtsc` and selectors come
+  from the host on this oracle; MXCSR is seeded from the kernel (0x9fc0).
+- Discovery took the x86jit pin from `69c0305` to `d5f2069`: the v3 memory forms (`xj-6vd.12`,
+  first stop `VPSHUFLW xmm, m128, imm8`), MXCSR state and controls, x87 forms, and Long64 MMX
+  (`xj-6vd.5`, stop `PXOR mm, mm`). Stops were decoded privately; only form names left the store.
+- The native calibration needed exact rules, not loose matches: `retval[1]` compared only for
+  syscalls that write it (otherwise the caller's RDX must be preserved), bijective renaming of
+  kernel-allocated ids (event flags, semaphores, budgets, HID registrations, IPMI KIDs, TIDs) with
+  ids returned through pointers recorded by DTrace, causal cross-thread ordering (DTrace
+  timestamps are not ordered across CPUs), and one named normalisation for the join wait on the
+  child's exit word.
+- First timings (not C1): native exec to exit about 1.05 s; translated 13.7 s, of which 11.7 s
+  is eager JIT compilation under TCG, for 704 guest syscalls. C1 is slice M2t-2.
+
 ### 3.4 The translator runtime inside a Sony process
 
 One process now has two users of the same kernel objects: Sony code through the Orbis table, and the
