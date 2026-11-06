@@ -16,6 +16,7 @@ Changes to the FreeBSD tree outside `sys/compat` are allowed only as named hooks
 | kqueue slot −12 (dependency without a patch) | sys/compat/sce/sce_event.c (kqueue_add_filteropts) | Sony filters −13/−14/−15/−20/−23 in the free EVFILT_SENDFILE slot, with the filter packed into the upper byte of the ident, unique thanks to validation (S03, op-5xv.6); works as long as stable/15 does not use the slot | accepted 2026-10-18; hook in kern_event.c only if Prospero needs more filters |
 | Export `kern__umtx_op` and the existing `struct umtx_copyops` (op-mol.21) | `sys/kern/kern_umtx.c`, `sys/sys/umtx.h`; `tools/build/patches/umtx-copyops.patch` (+21/−14) | Orbis `_umtx_op` reuses the existing freebsd32 copy-operations dispatch; Sony selector, flag and clock policy stays in `sys/compat/sce/sce_umtx.c`; no operation body changes | accepted 2026-10-22; to be reported upstream |
 | Upstream fix: `OSIOCAIFADDR_IN6` compat conversion (op-ddb.3) | `sys/netinet6/in6.c`; `tools/build/patches/in6-oaliasreq.patch` (+4/−2) | Verbatim FreeBSD main c109a681 (2026-10-05): the pre-10.x request is converted in a local `struct in6_aliasreq` instead of storing `ifra_vhid` past the 128-byte buffer `sys_ioctl` copied in (stack-protector panic when SceShellCore issues the command, S24 r36/r38); not a hook | accepted 2026-10-22 (owner); removed once the MFC reaches the pinned stable/15 |
+| Optional sysentvec callbacks `sv_trapsignal` and `sv_sigpost` (S32 M3t, op-xe1.26.6.1) | `sys/sys/sysent.h`; `sys/kern/kern_sig.c` (beginning of `trapsignal`; right after each `postsig_done`) | A translated Sony process (ADR-018) must take a synchronous host trap from JIT code before FreeBSD applies signal policy, so the guest gets exact state even when the signal is masked or ignored; and the translator must learn of a guest signal only after the guest mask/reset bookkeeping has committed. NULL for every other ABI: behaviour unchanged. Design: private S32 M3t-1 slice and its packet-Q ledger | accepted by the owner 2026-11-06 for the S32 prototype; target code with review at M4 |
 
 ## Consequences
 
@@ -56,6 +57,14 @@ With every new hook and with every rebase onto a subsequent 15.x release.
   - **Hook.** One exported entry into the existing operation dispatch with a caller-supplied `struct umtx_copyops` (the mechanism `freebsd32__umtx_op` already uses), plus profile flags if Sony extensions need them. The patch has no OpenProspero names and can be proposed upstream.
   - **Adapter.** Sony numbering, flags and layouts are translated in `sys/compat/sce`.
   - **Rejected.** A separate FreeBSD-9-derived umtx engine in `sys/compat`. It would avoid the patch, but it doubles the synchronization machinery, and every upstream fix to `kern_umtx.c` would have to be ported by hand.
+
+- **2026-11-06 (owner decision): two optional sysentvec callbacks for translated signals.** The
+  sys/compat-only interception (shadow dispositions, surrogate handlers) cannot keep exact guest state
+  for a host fault that arrives while the guest has the signal masked, because FreeBSD applies its
+  policy inside `trapsignal` before any ABI code runs. `sv_trapsignal` lets an ABI consume a resolved
+  synchronous trap at the start of `trapsignal`; `sv_sigpost` notifies the ABI after `postsig_done`.
+  Both default to NULL; no other ABI changes behaviour. The patch lives in `tools/build/patches` with
+  the other register entries and is reviewed like them.
 
 ## Sources
 
