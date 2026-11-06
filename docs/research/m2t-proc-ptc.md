@@ -181,3 +181,21 @@ merging to main (slice-1 sections 2.2, 2.6 and 9). Console execution and O7
 remain owner work; the virtual-TSC definition and conformance fixture follow
 that measurement. Beads storage was inaccessible in this sandbox
 (`openat LOCK: operation not permitted`), so issue status could not be updated.
+
+## Result: owner run 2026-11-06 (MEASURED)
+
+PS4 11.00 (firmware 11.008.001), app form TMPS10054, stamp `e53bd78+op6b12860f`; capture in
+`tests/experiments/m2t_proc_ptc.app.expected` (relations and sizes only; `private 0`, so no raw
+values were recorded; loader address lines are left out as in the other app results).
+
+- `machdep.tsc_freq` resolves and reads as an 8-byte value; usable as the TSC frequency.
+- `kern.proc.ptc` resolves (12-byte MIB) and reads as an 8-byte `u64` with no error.
+- Within one process it is constant: equal in three main-thread rounds and in the child thread.
+- It is never later than the TSC read around it (`base_not_after_tsc 1` in every round).
+- Converted with `machdep.tsc_freq`, the interval from `kern.proc.ptc` to the read overlaps clock 15
+  within 1 ms in every round, on both threads; it does not match clock 4.
+
+So `kern.proc.ptc` is the TSC value at process start, and clock 15 is the process time
+`(rdtsc - kern.proc.ptc) / tsc_freq`. This confirms the hypothesis of the S32 note, section 3.11,
+and defines the virtual TSC contract for M2t: per-process base fixed at start, monotonic counter,
+clock 15 derived from it. The payload contrast run is still optional.

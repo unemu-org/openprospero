@@ -1,0 +1,46 @@
+<118>run.begin m2t_proc_ptc
+<118>stamp    commit {commit}   package IV0000-TMPS10054_00-OPEXPHOST0000000.pkg   title TMPS10054
+<118>stamp    firmware 11.008.001 (0x11008001), rc 0
+<118>sce.ptc read_only 1 private 0; unmeasured; app first, payload contrast
+<118>sce.ptc name machdep.tsc_freq op name2oid rc 0 cf 0 size 8 outside 0 valid 1
+<118>sce.ptc name machdep.tsc_freq op size rc 0 cf 0 size 8
+<118>sce.ptc name machdep.tsc_freq who main round 0 op read rc 0 cf 0 size 8 outside 0 valid_u64 1 tsc_ordered 1 tsc_bracket_ordered 1 tsc_previous_comparable 0 tsc_previous_ordered 0
+<118>sce.ptc op frequency usable 1
+<118>sce.ptc name kern.proc.ptc op name2oid rc 0 cf 0 size 12 outside 0 valid 1
+<118>sce.ptc name kern.proc.ptc op size rc 0 cf 0 size 8
+<118>sce.ptc who main round 0 op clock id 15 edge before rc 0 cf 0 outside 0 valid 1
+<118>sce.ptc who main round 0 op clock id 4 edge before rc 0 cf 0 outside 0 valid 1
+<118>sce.ptc name kern.proc.ptc who main round 0 op read rc 0 cf 0 size 8 outside 0 valid_u64 1 tsc_ordered 1 tsc_bracket_ordered 1 tsc_previous_comparable 1 tsc_previous_ordered 1
+<118>sce.ptc who main round 0 op clock id 4 edge after rc 0 cf 0 outside 0 valid 1
+<118>sce.ptc who main round 0 op clock id 15 edge after rc 0 cf 0 outside 0 valid 1
+<118>sce.ptc who main round 0 op constant comparable 0 equal 0 base_not_after_tsc 1
+<118>sce.ptc who main round 0 op compare clock 15 valid 1 overlap 1 age_before_clock 0 within_1ms 1 within_10ms 1 within_100ms 1 within_1s 1
+<118>sce.ptc who main round 0 op compare clock 4 valid 1 overlap 0 age_before_clock 1 within_1ms 0 within_10ms 0 within_100ms 0 within_1s 0
+<118>sce.ptc who main round 1 op clock id 15 edge before rc 0 cf 0 outside 0 valid 1
+<118>sce.ptc who main round 1 op clock id 4 edge before rc 0 cf 0 outside 0 valid 1
+<118>sce.ptc name kern.proc.ptc who main round 1 op read rc 0 cf 0 size 8 outside 0 valid_u64 1 tsc_ordered 1 tsc_bracket_ordered 1 tsc_previous_comparable 1 tsc_previous_ordered 1
+<118>sce.ptc who main round 1 op clock id 4 edge after rc 0 cf 0 outside 0 valid 1
+<118>sce.ptc who main round 1 op clock id 15 edge after rc 0 cf 0 outside 0 valid 1
+<118>sce.ptc who main round 1 op constant comparable 1 equal 1 base_not_after_tsc 1
+<118>sce.ptc who main round 1 op compare clock 15 valid 1 overlap 1 age_before_clock 0 within_1ms 1 within_10ms 1 within_100ms 1 within_1s 1
+<118>sce.ptc who main round 1 op compare clock 4 valid 1 overlap 0 age_before_clock 1 within_1ms 0 within_10ms 0 within_100ms 0 within_1s 0
+<118>sce.ptc who main round 2 op clock id 15 edge before rc 0 cf 0 outside 0 valid 1
+<118>sce.ptc who main round 2 op clock id 4 edge before rc 0 cf 0 outside 0 valid 1
+<118>sce.ptc name kern.proc.ptc who main round 2 op read rc 0 cf 0 size 8 outside 0 valid_u64 1 tsc_ordered 1 tsc_bracket_ordered 1 tsc_previous_comparable 1 tsc_previous_ordered 1
+<118>sce.ptc who main round 2 op clock id 4 edge after rc 0 cf 0 outside 0 valid 1
+<118>sce.ptc who main round 2 op clock id 15 edge after rc 0 cf 0 outside 0 valid 1
+<118>sce.ptc who main round 2 op constant comparable 1 equal 1 base_not_after_tsc 1
+<118>sce.ptc who main round 2 op compare clock 15 valid 1 overlap 1 age_before_clock 0 within_1ms 1 within_10ms 1 within_100ms 1 within_1s 1
+<118>sce.ptc who main round 2 op compare clock 4 valid 1 overlap 0 age_before_clock 1 within_1ms 0 within_10ms 0 within_100ms 0 within_1s 0
+<118>sce.ptc op thread_symbols create 1 join 1
+<118>sce.ptc op create rc 0
+<118>sce.ptc who child round 3 op clock id 15 edge before rc 0 cf 0 outside 0 valid 1
+<118>sce.ptc who child round 3 op clock id 4 edge before rc 0 cf 0 outside 0 valid 1
+<118>sce.ptc name kern.proc.ptc who child round 3 op read rc 0 cf 0 size 8 outside 0 valid_u64 1 tsc_ordered 1 tsc_bracket_ordered 1 tsc_previous_comparable 1 tsc_previous_ordered 1
+<118>sce.ptc who child round 3 op clock id 4 edge after rc 0 cf 0 outside 0 valid 1
+<118>sce.ptc who child round 3 op clock id 15 edge after rc 0 cf 0 outside 0 valid 1
+<118>sce.ptc who child round 3 op constant comparable 1 equal 1 base_not_after_tsc 1
+<118>sce.ptc who child round 3 op compare clock 15 valid 1 overlap 1 age_before_clock 0 within_1ms 1 within_10ms 1 within_100ms 1 within_1s 1
+<118>sce.ptc who child round 3 op compare clock 4 valid 1 overlap 0 age_before_clock 1 within_1ms 0 within_10ms 0 within_100ms 0 within_1s 0
+<118>sce.ptc op join rc 0
+<118>run.end m2t_proc_ptc
