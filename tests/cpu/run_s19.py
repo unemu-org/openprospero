@@ -9,6 +9,7 @@ Writes <out>/sse4a-<accel>-<cpu>.txt and console-<accel>-<cpu>.log.
 """
 import argparse
 import os
+from pathlib import Path
 import platform
 import subprocess
 import sys
@@ -40,7 +41,7 @@ def main():
         f.truncate((len(data) + 511) // 512 * 512 + 512)
 
     accel = os.environ.get("ACCEL") or ("kvm" if os.access("/dev/kvm", os.W_OK) else "tcg")
-    cpu = os.environ.get("CPU", "EPYC-Rome")
+    cpu = os.environ.get("CPU") or Path(REPO, "tools/qemu/amd64-cpu.txt").read_text().strip()
     tag = f"{accel}-{cpu}"
     log = open(os.path.join(a.out, f"console-{tag}.log"), "wb")
     c = Console([os.path.join(REPO, "tools", "qemu", "run.sh"),

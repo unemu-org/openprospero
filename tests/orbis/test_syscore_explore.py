@@ -329,4 +329,7 @@ class RetailCpu(unittest.TestCase):
         family, model, stepping = 22, 19, 1
         eax = ((family - 0xf) << 20) | ((model >> 4) << 16) | (0xf << 8) | ((model & 0xf) << 4) | stepping
         self.assertEqual(eax, 0x00710f31)
-        self.assertEqual(s24.RETAIL_CPU, f"EPYC-Rome,family={family},model={model},stepping={stepping}")
+        self.assertEqual(s24.RETAIL_CPU,
+                         "EPYC-Rome-v1,-fxsr-opt,-misalignsse,-osvw,-topoext,-perfctr-core,"
+                         "-clzero,-ibpb,-amd-stibp,-nrip-save,-xsavec,-xsaves"
+                         f",family={family},model={model},stepping={stepping}")

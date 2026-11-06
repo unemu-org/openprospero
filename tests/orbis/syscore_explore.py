@@ -301,7 +301,9 @@ def image(a):
     print(f"image: {a.out}/image (source {head}{' dirty kernel' if dirty else ''})")
 
 
-RETAIL_CPU = "EPYC-Rome,family=22,model=19,stepping=1"
+# Keep the oracle feature set; only leaf 1's identity differs for the retail SoC check.
+RETAIL_CPU = (Path(REPO, "tools/qemu/amd64-cpu.txt").read_text().strip()
+              + ",family=22,model=19,stepping=1")
 SECTIONS = ("setup", "final", "stdout", "terminal", "deci", "klog", "trace", "cores", "files", "stacks", "teardown", "pad-script", "pad-native", "observer", "user-app", "user-appmeta", "mms", "lnc_kick")
 
 

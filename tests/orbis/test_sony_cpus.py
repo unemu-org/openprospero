@@ -19,6 +19,48 @@ REPO = Path(__file__).resolve().parents[2]
 
 
 class CpuPolicy(unittest.TestCase):
+    def launcher_args(self, extra=(), **overrides):
+        with tempfile.TemporaryDirectory(prefix="oracle-cpu-launch-") as tmp:
+            qemu = Path(tmp, "qemu")
+            qemu.write_text(f"#!{sys.executable}\nimport json,sys\nprint(json.dumps(sys.argv[1:]))\n")
+            qemu.chmod(0o755)
+            env = {k: v for k, v in os.environ.items()
+                   if k not in ("CPU", "ACCEL", "RESULTS", "RESULTS_CONTROL")}
+            env.update(QEMU=str(qemu), IMAGE=str(Path(tmp, "unused.qcow2")), **overrides)
+            result = subprocess.run(["sh", str(REPO / "tools/qemu/run.sh"), *extra], env=env,
+                                    capture_output=True, text=True, check=True, timeout=5)
+            return json.loads(result.stdout)
+
+    def test_amd64_cpu_and_machine_pins_for_both_accelerators(self):
+        expected = ("EPYC-Rome-v1,-fxsr-opt,-misalignsse,-osvw,-topoext,-perfctr-core,"
+                    "-clzero,-ibpb,-amd-stibp,-nrip-save,-xsavec,-xsaves")
+        for accel in ("tcg", "kvm"):
+            for cpu in (None, "", "max,+sse4a", syscore_explore.RETAIL_CPU):
+                with self.subTest(accel=accel, cpu=cpu):
+                    overrides = dict(ACCEL=accel)
+                    if cpu is not None:
+                        overrides["CPU"] = cpu
+                    args = self.launcher_args(**overrides)
+                    self.assertEqual(args.count("-cpu"), 1)
+                    self.assertEqual(args[args.index("-cpu") + 1], cpu or expected)
+                    self.assertEqual(args[args.index("-accel") + 1], accel)
+                    self.assertEqual(args.count("-machine"), 1)
+                    self.assertEqual(args[args.index("-machine") + 1], "pc-q35-11.1")
+
+    def test_vhost_machine_properties_preserve_the_pinned_type(self):
+        args = self.launcher_args(("-machine", "memory-backend=opgpu_ram"), ACCEL="tcg")
+        self.assertEqual([args[i + 1] for i, arg in enumerate(args) if arg == "-machine"],
+                         ["pc-q35-11.1", "memory-backend=opgpu_ram"])
+
+    def test_arm64_keeps_hvf_and_host_cpu(self):
+        with tempfile.TemporaryDirectory(prefix="arm64-cpu-launch-") as tmp:
+            vars_template = Path(tmp, "vars.fd")
+            vars_template.write_bytes(b"authored EFI vars fixture")
+            args = self.launcher_args(("--arch", "arm64"), EFI_VARS=str(vars_template))
+        self.assertEqual(args[args.index("-cpu") + 1], "host")
+        self.assertEqual(args[args.index("-accel") + 1], "hvf")
+        self.assertEqual(args[args.index("-M") + 1], "virt,highmem=on")
+
     def test_launcher_defaults_to_eight_and_keeps_explicit_native_overrides(self):
         with tempfile.TemporaryDirectory(prefix="sony-cpu-launch-") as tmp:
             qemu = Path(tmp, "qemu")

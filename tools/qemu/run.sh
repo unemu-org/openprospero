@@ -10,7 +10,7 @@
 # Environment:
 #   IMAGE   disk image (default: $MAKEOBJDIRPREFIX/image/openprospero.qcow2)
 #   ACCEL   tcg (default on macOS) or kvm (default on Linux when /dev/kvm exists)
-#   CPU     CPU model (default: EPYC-Rome)
+#   CPU     CPU model/features (amd64 default: amd64-cpu.txt beside this script)
 #   MEM     guest memory (default: 4G)
 #   SMP     guest CPUs (default: 8, like PS4; Sony harnesses require at least 8)
 #   QEMU    QEMU binary (default: qemu-system-x86_64 from PATH; S09 needs a vhost-user build)
@@ -55,7 +55,9 @@ fi
 if [ -z "${ACCEL:-}" ]; then
 	if [ "$(uname -s)" = Linux ] && [ -w /dev/kvm ]; then ACCEL=kvm; else ACCEL=tcg; fi
 fi
-CPU=${CPU:-EPYC-Rome}
+# O6 (2026-11-06), chapter 13: share the pinned TCG feature set with KVM,
+# S24's retail CPUID override and S19's result labels. CPU replaces it in full.
+CPU=${CPU:-$(cat "$(dirname "$0")/amd64-cpu.txt")}
 MEM=${MEM:-4G}
 SMP=${SMP:-8}
 
@@ -113,7 +115,7 @@ fi
 
 exec "${QEMU:-qemu-system-x86_64}" \
     -accel "$ACCEL" -cpu "$CPU" -m "$MEM" -smp "$SMP" \
-    -machine q35 -nographic -no-reboot \
+    -machine pc-q35-11.1 -nographic -no-reboot \
     -drive file="$IMAGE",format="$FMT",if=none,id=root $SNAP \
     -device virtio-blk-pci,drive=root,bootindex=0 \
     -netdev user,id=net0 -device virtio-net-pci,netdev=net0 \
