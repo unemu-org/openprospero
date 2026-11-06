@@ -1968,6 +1968,15 @@ groups that need the guest state in XI (signal delivery and sigreturn, the 634 s
 RIP check) wait for M4's target XI, and so does the rest of M7a's done-when (the M1t fixtures on
 arm64, the arm64 gate stage). Validation stays serial: one VM or gate at a time.
 
+**Amendment 2026-11-06 (owner decision): C1 becomes diagnostic and moves to M10.** ADR-018
+decision 10 already set "go" and puts the stop rule at M9a; no later code depends on C1's numbers.
+The full C1 protocol (frozen manifests, three sessions of ten repetitions, intervals) is stopped
+after its correctness step: on arm64 under HVF all 48 `c1run` invocations of our own workloads
+validated against the reference checksums. The tooling (`c1run`, `c1gate`, the C1 harness and
+projection worksheet, on the spike branch) stays for M10's performance closure. What is known now
+is enough to steer: on the amd64 oracle, eager JIT compilation is about 85% of translated libkernel
+init (11.7 of 13.7 s against 1.05 s native), so AOT for system modules (G20) is the main lever.
+
 After M3t the owner decides whether H2 holds. If it does, ADR-018 is accepted, the spike closes and
 the beads below are created.
 
