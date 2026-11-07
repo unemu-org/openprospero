@@ -17,6 +17,7 @@ Changes to the FreeBSD tree outside `sys/compat` are allowed only as named hooks
 | Export `kern__umtx_op` and the existing `struct umtx_copyops` (op-mol.21) | `sys/kern/kern_umtx.c`, `sys/sys/umtx.h`; `tools/build/patches/umtx-copyops.patch` (+21/−14) | Orbis `_umtx_op` reuses the existing freebsd32 copy-operations dispatch; Sony selector, flag and clock policy stays in `sys/compat/sce/sce_umtx.c`; no operation body changes | accepted 2026-10-22; to be reported upstream |
 | Upstream fix: `OSIOCAIFADDR_IN6` compat conversion (op-ddb.3) | `sys/netinet6/in6.c`; `tools/build/patches/in6-oaliasreq.patch` (+4/−2) | Verbatim FreeBSD main c109a681 (2026-10-05): the pre-10.x request is converted in a local `struct in6_aliasreq` instead of storing `ifra_vhid` past the 128-byte buffer `sys_ioctl` copied in (stack-protector panic when SceShellCore issues the command, S24 r36/r38); not a hook | accepted 2026-10-22 (owner); removed once the MFC reaches the pinned stable/15 |
 | Optional sysentvec callbacks `sv_trapsignal` and `sv_sigpost` (S32 M3t, op-xe1.26.6.1) | `sys/sys/sysent.h`; `sys/kern/kern_sig.c` (beginning of `trapsignal`; right after each `postsig_done`) | A translated Sony process (ADR-018) must take a synchronous host trap from JIT code before FreeBSD applies signal policy, so the guest gets exact state even when the signal is masked or ignored; and the translator must learn of a guest signal only after the guest mask/reset bookkeeping has committed. NULL for every other ABI: behaviour unchanged. Design: private S32 M3t-1 slice and its packet-Q ledger | accepted by the owner 2026-11-06 for the S32 prototype; target code with review at M4 |
+| Optional sysentvec callback `sv_sigadmit` (S32 M3t-3, op-xe1.26.6) | `sys/sys/sysent.h`; `sys/kern/kern_sig.c` (signal selection before the pending signal is dequeued) | A translated Sony process that is forking must defer caught guest signals while keeping them pending in the native queue, so masks, counters and order stay native; fatal, stop and debugger signals keep native progress. NULL for every other ABI: behaviour unchanged. Design: private S32 M3t-3 slice and its packet-Q ledger | accepted by the owner 2026-11-07 for the S32 prototype; target code with review at M4 |
 
 ## Consequences
 
@@ -65,6 +66,16 @@ With every new hook and with every rebase onto a subsequent 15.x release.
   synchronous trap at the start of `trapsignal`; `sv_sigpost` notifies the ABI after `postsig_done`.
   Both default to NULL; no other ABI changes behaviour. The patch lives in `tools/build/patches` with
   the other register entries and is reviewed like them.
+
+- **2026-11-07 (owner decision): optional sysentvec callback `sv_sigadmit` for signal admission
+  during process lifecycle transactions.** S32 M3t-3 (copying fork of a translated process) freezes
+  caught guest signal delivery while the fork is in progress and keeps those signals pending
+  natively (owner decision O4). `sendsig` and the 2026-11-06 hooks run only after the signal has been
+  dequeued, so no existing boundary can leave it pending. `sv_sigadmit` is asked, under the native
+  signal locks, before a caught signal is selected for delivery; it may defer it, and the scan
+  continues so fatal, default-stop and debugger work still progresses. Queueing, counting, masks and
+  actions stay native. NULL for every other ABI. The patch joins `sysentvec-signal-hooks.patch` and
+  is reviewed like the other register entries.
 
 ## Sources
 
