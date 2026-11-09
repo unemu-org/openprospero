@@ -383,6 +383,27 @@ prototype, see decision 1)
   activator order. Per-architecture directories wait for M4; no `kernel/sys/<arch>/` directory
   may mirror a FreeBSD include path. C16 uses `get_cyclecount()` with a host frequency.
   Ordering gaps O01–O10 are outside M7a-1. Results: `docs/research/s32-arm64-audits.md`, section 8.
+- **2026-11-09, milestone order: arm64 first (owner decision).** The amd64-first order built and
+  verified translation on a host that does not need it, under TCG emulation, while the target
+  host ran no Sony process. The order changes:
+  1. M3t closes on the evidence it has: the narrowed M3t-3 core passes 125/125 (V13, x86jit
+     `e0be30d`), the full Mac gate passes apart from named NOT EXERCISED gaps, and the remaining
+     gaps go to the risk map. No further amd64-only verification work.
+  2. **A1, arm64 personality on the prototype.** An Orbis sysentvec on arm64, built from the static
+     native arm64 sysvec, and the XI kernel parts that are amd64-only today: signal delivery and
+     sigreturn, the 634 snapshot, the lazy-bind RIP check, 417 and the 165 FS base. Work list:
+     `grep -rn SCE_HOST_AMD64 kernel/sys`. This happens on the spike branch; the M4 target-code
+     rewrite and review follow once the arm64 path runs, and spike code still does not reach
+     `main` without that review.
+  3. **A2, translated tests on arm64.** The existing translated fixtures run on the Mac under HVF at
+     native speed. The Legion KVM host runs the native oracle (native Sony runs with the reference
+     CPU profile) and bisects mismatches between the translator and arm64 deltas (decision 8:
+     `xj-0w3.6` and `xj-0w3.7` move onto the critical path).
+  4. SysCore and ShellUI come up translated directly on arm64 (M8a). M5t and M6t on amd64 are
+     dropped as separate milestones. M3t-4 (the rfork(RFMEM) child on the x86jit restricted
+     interpreter, x86jit decision-15) serves both architectures.
+  5. The amd64 TCG full gate becomes a rare reference run. Development runs go to Legion KVM and
+     to the Mac under HVF.
 
 ## Re-evaluation
 
