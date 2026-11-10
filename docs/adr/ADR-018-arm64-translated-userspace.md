@@ -447,6 +447,16 @@ prototype, see decision 1)
      token and sequence in `c`) at most every 10 s and at exit. The first numbers point at two
      x86jit faults: the fault-metadata code map (xj-2jb.7) and recompilation after victim-free
      invalidations (xj-2jb.8). The tier-up threshold stays at N = 32 until both are pinned.
+  3. **Code coherence is range-based (2026-11-10 evening).** The translator no longer drops a
+     process's whole code cache after mapping-class syscalls. It derives ranges from syscall
+     arguments, follows direct-memory aliases through a per-process provenance map, and reads a
+     kernel loader completion record after dynlib loads and unloads (XI CTL 17, sequence in
+     `xc_aux[0]`). Batch map, truncation, `setrlimit(RLIMIT_STACK)`, unidentified shared
+     backing and anything uncertain still flush fully. `XI_REPORT_MEM` grows to field ids
+     1-59 (`docs/research/s32-translator-memory.md`).
+  4. **Guest RAM for the GPU path lives in POSIX shm on macOS** (`memory-backend-shm`, as chapter
+     09 specifies). A shared file on the private USB volume panicked the Mac. Arm64 runs use
+     16 GiB guests; the target is the native 8 GiB.
 
 ## Re-evaluation
 
