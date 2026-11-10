@@ -405,6 +405,34 @@ prototype, see decision 1)
   5. The amd64 TCG full gate becomes a rare reference run. Development runs go to Legion KVM and
      to the Mac under HVF.
 
+- **2026-11-10, M8a on the prototype: SysCore to the ShellUI home menu on arm64 (supervisor
+  decisions under the arm64-first order, spike branch `spike/s32-arm64`).** Original 11.00
+  mini-syscore, SceSysAvControl, SceSysCore, ShellCore, ShellUI and their daemons run translated
+  under HVF; ShellUI renders through the Mac GPU backend and a scripted pad logs in to the home
+  menu (`docs/research/s32-m8a-syscore-arm64.md`). The decisions that made it run:
+  1. **System boot translates every Sony image.** `debug.sce_xlate.exec_translate_all` (default
+     0) selects translation for Sony images without an exec manifest row; rows keep their
+     decision. Authored test chains stay strict. A default for production boots comes with M4.
+  2. **Translated execution is interpreter-first.** Eager foreground compilation was compile-bound
+     (x86jit measures about 50x slower than its interpreter on run-once code) and made ShellUI
+     miss ShellCore's heartbeat. `XI_START_TIER_BG` with a log2 threshold (N = 32 today) interprets
+     blocks first and tiers up in the background, without regions. It is selected through the
+     start flags until it becomes the default.
+  3. **The process clock on arm64 uses the counter translated RDTSC returns.** `kern.proc.ptc`,
+     `machdep.tsc_freq` and clock 15 use CNTVCT_EL0 at CNTFRQ_EL0 (24 MHz under HVF). Sony code
+     divides by this frequency; zero killed SceSysAvControl. An x86-like TSC frequency stays open.
+  4. **x86 protection semantics for translated mappings.** x86 cannot express write-only or
+     execute-only pages, so 477, 74 and 379 add native PROT_READ when write or execute is
+     requested; Sony metadata keeps the requested protection. `mlockall`/`munlockall` succeed
+     without wiring, because the vmspace also holds the translator's mappings. Guest placement on
+     arm64 stays above `XI_GUEST_MINUSER` (0x10000), the runtime identity view's floor.
+  5. **GPU on arm64 reuses the amd64 vhost-user path unchanged.** Type-3 dmem gets write-back host
+     backing on arm64, where write-combining is device-like memory.
+  6. **x86jit pin `56dc9c2`**, the code-memory stopgap. Translated system processes still hold
+     several GiB of translator memory (ShellUI about 5 GiB); the Cranelift upgrade with an x86jit
+     code-memory provider (x86jit decision-17) is the fix. Runs use 32 GiB guests until then.
+  The prototype code stays on the spike branch; M4 rewrites and reviews it as target code.
+
 ## Re-evaluation
 
 - The stop rule of decision 10.
