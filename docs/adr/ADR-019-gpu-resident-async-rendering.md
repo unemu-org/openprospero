@@ -1,0 +1,128 @@
+# ADR-019 — GPU-resident, asynchronous rendering on unified memory
+
+Status: proposed 2026-11-10. The policy is an owner decision ("we are aiming for 60 fps, not
+full correctness", 2026-11-10); the text awaits the owner's acceptance.
+
+## Context
+
+- **The goal.** Celeste at 60 fps on the Mac, the reference host: an arm64 guest under HVF,
+  x86jit-translated original Sony userspace (ADR-018), the GPU backend `graphics/runtime` and
+  `graphics/vulkan` on MoltenVK. A frame has 16.7 ms.
+- **Where a frame goes today.** On the arm64 Celeste title the last 60 frames of two runs take
+  464 and 558 ms (MEASURED, private `m9a-pin-r13`, `m9a-rinv-r16` backend logs). The single
+  backend worker spends 219-235 ms on Celeste's 22 draws: about 70 ms waiting on fences (every
+  batch waits synchronously), 73-80 ms of CPU preparation, 31-33 ms of CPU depth tiling (D32 and
+  S8 are not tiled on the GPU) and 24-27 ms of mirror refresh. GnmCompositor costs another
+  118-160 ms (up to 350 ms in other runs) drawing into buffers that are not flipped while the
+  title is foreground; about 120-150 ms is guest and transport time outside the backend.
+- **The contract that costs it.** Chapter 09 publishes every attachment to guest RAM before each
+  label, EOP and flip and re-validates inputs by byte comparison (READ,
+  `docs/architecture/09-graphics.md`, publication rules; `graphics/protocol/SPEC.md`). S33 showed
+  that removing publication alone does not reach 33 ms: preparation, freshness checks, serial
+  waits and tiling are separate floors (`docs/research/s33-gpu-resident.md`, Floors, Verdict).
+- **Unified memory is already used, but synchronously.** Guest RAM is imported into Vulkan without
+  copies on Apple Silicon (`VK_EXT_external_memory_host` in 256 MiB windows, 4 KiB views for
+  fragmented guest addresses; `docs/research/t5-host-import.md`), and most tiling runs on the GPU.
+  The remaining cost is the synchronous model, CPU preparation and the work that still falls back
+  to the CPU, not copying.
+- **What platforms guarantee.** Vulkan and MoltenVK guarantee host visibility of device writes to
+  imported coherent memory after a device-to-host dependency and observed completion. They do not
+  document a GPU-written word as a safe completion signal for a CPU that polls it concurrently.
+  Apple's shared storage requires changes to complete before the other processor accesses them.
+- **The translator can see CPU writes.** x86jit tracks guest stores per page (code, watch and dirty
+  bitmaps), and XI is already the kernel-translator interface. Complete writer coverage (kernel
+  writes, aliases, other processes, DMA) is not established yet.
+- **Reference only.** unemups4 renders Celeste at 35-40 fps with GPU-resident resources and
+  asynchronous submission (owner fact, S33 note). This decision neither depends on its code nor
+  adopts its per-title policies.
+
+## Decision
+
+1. **Execution is asynchronous and ordered, PS4-like.** The CPU command processor decodes, checks
+   MAP authority, records work and submits it with a completion ticket; it does not wait for each
+   batch. Draws, transfers, conversions and publication operations are encoded in submission order
+   with explicit Vulkan memory dependencies. A completion service observes fences or timelines,
+   checks fault status, delivers labels, interrupts and SUBMIT_COMPLETE, and retires resources.
+2. **Labels stay faithful; two paths.** On the documented path the completion service release-
+   stores each label after the GPU work and its eager outputs are complete. An Apple-only direct
+   path, where the GPU writes the label itself after its payload, may be enabled only after a
+   startup and test qualification of live visibility, payload-before-label ordering and aligned
+   32/64-bit atomicity under concurrent CPU polling. Labels, EOP, interrupts, flips, WAIT
+   semantics and fault prefixes keep their meaning on both paths; nothing is fabricated or skipped.
+3. **Attachments stay resident in GPU memory.** Colour, depth, stencil and HTILE live in versioned
+   native images across draws and submits. They are converted to GCN layout in guest RAM on the
+   GPU, and only when a consumer needs bytes: a CPU read that the design can intercept, a buffer or
+   software-sampler consumer, a byte capture, or verify mode. Labels, query results, readback
+   destinations and general buffer outputs remain eager.
+4. **First stage accepts stale CPU reads of attachments.** Until access guards exist (decision 6),
+   a guest CPU read of an attachment's guest RAM may see older bytes. This is the main thing given
+   up; verify mode (decision 8) detects it generically. Access guards that materialize before a
+   CPU read are a later step, taken when a title needs them or verify mode finds a reader.
+5. **CPU writes are tracked, not compared.** Reusable GPU inputs (textures, heaps) are invalidated
+   by dirty generations reported through XI from x86jit's store tracking and from kernel writers,
+   instead of per-draw byte comparison. Where tracking coverage is incomplete, the faithful refresh
+   remains.
+6. **Scanout comes from GPU images.** A flip presents the completed native image of the registered
+   buffer. CPU-drawn surfaces keep RAM scanout. Port selection, timing, blanking, label rotation
+   and FLIP_DONE are unchanged.
+7. **Contexts run concurrently.** Bounded context lanes with their own execution resources, one
+   Vulkan queue first, one event publisher and a display scheduler, as in the op-1y2.5 design;
+   the guest driver allows concurrent outstanding transfers.
+8. **Generic modes only.** Three global modes: faithful (today's contract, the correctness
+   reference), resident (this ADR) and verify (runs both paths from identical inputs, compares,
+   publishes the faithful result). Title IDs, executable names and per-game policies are
+   forbidden (S11 rules).
+9. **Order of work by payoff.** (a) persistent context heaps, descriptor pooling and wider
+   preparation caching; (b) D32/S8 and HTILE on the GPU; (c) concurrent transport, tickets,
+   asynchronous submission and the completion service; (d) GPU-side CP writes and dependency-based
+   WAITs; (e) resident attachments and direct scanout; (f) dirty generations instead of compares;
+   then the full-screen shader cost and the compositor (op-1y2.14). Each step is measured on
+   paired live Mac runs (at least six per arm, same image) with correctness checks.
+10. **The protocol is versioned.** The GPU protocol gains a negotiated v2 for tickets, dirty
+    epochs and materialization requests; v1 keeps the faithful behaviour. XI stays the only
+    kernel-translator interface.
+
+## Consequences
+
+- The host worker stops blocking on fences; CPU preparation, tiling and refresh leave the common
+  path step by step. Expected first combined result (ASSUMED, from the measurements): 185-264 ms
+  per frame, 3.8-5.4 fps. 60 fps further needs title CPU preparation of a few milliseconds, GPU
+  work well under 16.7 ms (S33 measured 64 ms of batch GPU work in an older replay, 37.6 ms of it
+  one full-screen draw), much smaller guest and transport gaps and a fix for the compositor's
+  hidden drawing. This ADR removes the architectural floor; it does not promise the number.
+- Chapter 09's publication rules and SPEC.md change with each implemented step (dated
+  amendments). The faithful path stays as the reference and the fallback.
+- New machinery: tickets and ownership until completion, a completion service, image versions,
+  dirty epochs, a materialization path and verify mode. Each needs race, fault and teardown tests.
+
+### What is given up
+
+- A continuously current, byte-exact image of attachments in guest RAM; until access guards
+  exist, a guest CPU read of an attachment may see stale bytes.
+- Per-draw discovery of racing CPU writes by byte comparison.
+- Identical timing of unsynchronized observations before a release.
+- On the direct-label path only: the documented Vulkan visibility guarantee, replaced by a
+  qualified platform assumption.
+
+## Re-evaluation
+
+- Verify mode finds a stale CPU observation, a missed writer, a wrong resource version or a
+  completion-order mismatch that matters to a title: add access guards or narrow residency
+  generically; never a per-title exception.
+- The direct-label qualification fails on a macOS or MoltenVK update: fall back to the documented
+  path.
+- Tracking, materialization or version retention consume the savings.
+- Title and compositor GPU work stays above the frame budget after the host floors are gone: the
+  next decision concerns shader translation or a native Metal backend (the M5.6 question).
+
+## Sources
+
+- `docs/architecture/09-graphics.md` (publication rules, host import, S33 decision).
+- `graphics/protocol/SPEC.md`.
+- `docs/research/s33-gpu-resident.md`, `docs/research/t5-frame-cost.md`,
+  `docs/research/t5-host-import.md`, `docs/research/s32-translator-memory.md`,
+  `docs/research/s32-m9a-celeste-arm64.md`.
+- ADR-010, ADR-011, ADR-018; beads op-1y2.5, op-1y2.14, op-xe1.28.
+- Private designs (2026-11-10): `s32/op-1y2.5-concurrency-design-2026-11-10.md`,
+  `s32/adr019-gpu-resident-design-2026-11-10.md`, `s32/adr019-unified-memory-design-2026-11-10.md`
+  under `/Volumes/Dane/orbkit-dev/private`.
