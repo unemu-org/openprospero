@@ -432,6 +432,21 @@ prototype, see decision 1)
      several GiB of translator memory (ShellUI about 5 GiB); the Cranelift upgrade with an x86jit
      code-memory provider (x86jit decision-17) is the fix. Runs use 32 GiB guests until then.
   The prototype code stays on the spike branch; M4 rewrites and reviews it as target code.
+- **2026-11-10, M9a on the prototype: Celeste to its title screen on arm64 (supervisor decisions
+  under the arm64-first order, spike branch `spike/s32-arm64`).** The owner's Celeste dump runs
+  translated under HVF through the S24 development session and draws its animated title on the Mac
+  (`docs/research/s32-m9a-celeste-arm64.md`). Measured at the title: about 1.8 flips per second,
+  each frame about 240 ms of Mac GPU backend work and about 325 ms of guest time.
+  1. **The S24 development session runs on arm64.** `dev up/deploy/pad/logs/down` reuse the arm64
+     run path; the app tree is a read-only virtio-9p export and the original LNC launches it.
+     The prison0 command shell has its own virtio serial port (`/dev/ttyV0.2`) because QEMU drops
+     virtio serial output while no client is connected to the port's socket; results stay on the
+     file-backed port 1. Kernel reload and module overlays stay refused on arm64.
+  2. **Translator memory is reported per process.** x86jit `bfc6930` adds `Vm::memory_stats()`;
+     translated processes send it as `XI_REPORT_MEM` (kind 59, one record per field, a lifetime
+     token and sequence in `c`) at most every 10 s and at exit. The first numbers point at two
+     x86jit faults: the fault-metadata code map (xj-2jb.7) and recompilation after victim-free
+     invalidations (xj-2jb.8). The tier-up threshold stays at N = 32 until both are pinned.
 
 ## Re-evaluation
 
