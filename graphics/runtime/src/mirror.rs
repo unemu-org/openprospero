@@ -35,6 +35,11 @@ pub(crate) fn heap_size(
 
 #[derive(Clone, Copy, Default, Debug)]
 pub struct MirrorStats {
+    /// Additional diagnostics only; never used to decide freshness.
+    pub profile_comparisons: bool,
+    pub compared_pieces: u64,
+    pub generation_reused_pieces: u64,
+    pub imported_checked_pieces: u64,
     /// Translation metadata rebuilds, never ordinary residency changes.
     pub rebuilds: u64,
     pub rebuild_missing: u64,
@@ -904,7 +909,13 @@ impl Mirror {
             // Stable imported pages need no CPU walk or generation check.
             stats.imported_bytes += self.imported_readable;
             stats.checked_pieces += self.imported_pieces;
+            if stats.profile_comparisons {
+                stats.imported_checked_pieces += self.imported_pieces;
+            }
             if revision.is_some() && revision == self.revision {
+                if stats.profile_comparisons {
+                    stats.generation_reused_pieces += self.copy_pieces.len() as u64;
+                }
                 stats.reused_bytes += self.readable - self.imported_readable;
                 return Ok(Vec::new());
             }
@@ -945,6 +956,9 @@ impl Mirror {
             let piece = &mut self.residents.get_mut(&va).unwrap().pieces[index];
             stats.checked_pieces += 1;
             if self.imported.contains_key(&(va as usize)) {
+                if stats.profile_comparisons {
+                    stats.imported_checked_pieces += 1;
+                }
                 stats.imported_bytes += piece.len as u64;
                 continue;
             }
@@ -952,12 +966,18 @@ impl Mirror {
                 .generation(piece.id, piece.off, piece.len)
                 .map_err(|e| crate::Fault::address(piece.va, piece.len as u64, e))?;
             if piece.loaded && version.is_some() && version == piece.version {
+                if stats.profile_comparisons {
+                    stats.generation_reused_pieces += 1;
+                }
                 stats.reused_bytes += piece.len as u64;
                 continue;
             }
             backing
                 .check(piece.id, piece.off, piece.len, false)
                 .map_err(|e| crate::Fault::address(piece.va, piece.len as u64, e))?;
+            if stats.profile_comparisons {
+                stats.compared_pieces += 1;
+            }
             if backing
                 .read_changed(
                     piece.id,

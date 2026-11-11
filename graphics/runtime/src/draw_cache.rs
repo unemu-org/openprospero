@@ -89,12 +89,23 @@ pub(super) struct Translations {
     pub histogram: KeyHistogram,
 }
 impl Translations {
+    #[cfg(test)]
     pub fn compile(
         &mut self,
         p: &Program,
         subs: &BTreeMap<u64, Program>,
         abi: &mut GraphicsAbi,
     ) -> Result<Arc<[u32]>, CompileError> {
+        self.compile_profiled(p, subs, abi, &opgpu_vulkan::PreparationProfile::default())
+    }
+    pub fn compile_profiled(
+        &mut self,
+        p: &Program,
+        subs: &BTreeMap<u64, Program>,
+        abi: &mut GraphicsAbi,
+        profile: &opgpu_vulkan::PreparationProfile,
+    ) -> Result<Arc<[u32]>, CompileError> {
+        let prep = profile.mark();
         debug_assert_eq!(p.kind, opgpu_gcn::cfg::Kind::Shader);
         debug_assert!(subs
             .values()
@@ -108,31 +119,35 @@ impl Translations {
             gcn_nan: options.nan == opgpu_gcn_spirv::NanMode::Gcn,
         };
         let mut fields = abi.specialization_fields();
-        fields.insert("code", crate::shader::key_fingerprint(&key.program));
-        fields.insert(
-            "subroutine_code",
-            crate::shader::key_fingerprint(&key.subroutines),
-        );
+        fields.insert("code", fingerprint(&key.program, profile));
+        fields.insert("subroutine_code", fingerprint(&key.subroutines, profile));
         fields.insert(
             "subroutine_addresses",
-            crate::shader::key_fingerprint(&subs.keys().collect::<Vec<_>>()),
+            fingerprint(&subs.keys().collect::<Vec<_>>(), profile),
         );
         fields.insert(
             "legacy_key",
-            crate::shader::key_fingerprint(&(
-                &key.program,
-                subs.iter()
-                    .map(|(va, p)| (*va, &p.insts))
-                    .collect::<Vec<_>>(),
-                fields["legacy_abi"],
-            )),
+            fingerprint(
+                &(
+                    &key.program,
+                    subs.iter()
+                        .map(|(va, p)| (*va, &p.insts))
+                        .collect::<Vec<_>>(),
+                    fields["legacy_abi"],
+                ),
+                profile,
+            ),
         );
         self.histogram.observe(fields);
-        if let Some((words, shape)) = self.words.get(&key) {
+        let cached = self.words.get(&key);
+        profile.finish(prep, opgpu_vulkan::PrepPhase::TranslationKey, 0);
+        if let Some((words, shape)) = cached {
+            profile.count(opgpu_vulkan::PrepCounter::TranslationHits, 1);
             self.stats.hits += 1;
             abi.shape = *shape;
             return Ok(words.clone());
         }
+        profile.count(opgpu_vulkan::PrepCounter::TranslationMisses, 1);
         let started = Instant::now();
         let result = if abi.cached_vertex() {
             abi.cached_vertex_module()
@@ -163,6 +178,46 @@ impl Translations {
     }
 }
 
+fn fingerprint(value: &impl std::hash::Hash, profile: &opgpu_vulkan::PreparationProfile) -> u64 {
+    if !profile.enabled() {
+        return crate::shader::key_fingerprint(value);
+    }
+    use std::hash::Hasher;
+    struct Counted {
+        inner: std::collections::hash_map::DefaultHasher,
+        bytes: u64,
+    }
+    macro_rules! forward {
+        ($($method:ident: $ty:ty),*) => {$(
+            fn $method(&mut self, value: $ty) {
+                self.bytes += std::mem::size_of::<$ty>() as u64;
+                self.inner.$method(value);
+            }
+        )*};
+    }
+    impl Hasher for Counted {
+        fn finish(&self) -> u64 {
+            self.inner.finish()
+        }
+        fn write(&mut self, bytes: &[u8]) {
+            self.bytes += bytes.len() as u64;
+            self.inner.write(bytes);
+        }
+        forward!(write_u8: u8, write_u16: u16, write_u32: u32, write_u64: u64, write_u128: u128, write_usize: usize,
+                 write_i8: i8, write_i16: i16, write_i32: i32, write_i64: i64, write_i128: i128, write_isize: isize);
+    }
+    let mut hasher = Counted {
+        inner: Default::default(),
+        bytes: 0,
+    };
+    value.hash(&mut hasher);
+    profile.count(
+        opgpu_vulkan::PrepCounter::TranslationFingerprintBytes,
+        hasher.bytes,
+    );
+    hasher.finish()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -171,6 +226,18 @@ mod tests {
         state::{Shader, Stage},
     };
     use opgpu_gcn::cfg::Kind;
+    #[test]
+    fn counted_fingerprints_preserve_hashes() {
+        let profile = opgpu_vulkan::PreparationProfile::default();
+        profile.set_enabled(true);
+        let value = (vec![1u32, 2, 3], 7u8, -9i64, Some("structural state"));
+        assert_eq!(
+            fingerprint(&value, &profile),
+            crate::shader::key_fingerprint(&value)
+        );
+        let fields = profile.stats().fields_since(Default::default(), 0);
+        assert!(!fields.contains("prep_translation_fingerprint_bytes=0"));
+    }
     fn abi() -> GraphicsAbi {
         let shader = Shader {
             stage: Stage::Ps,

@@ -155,8 +155,7 @@ pub(super) struct VertexPrepass {
 impl Drop for VertexPrepass {
     fn drop(&mut self) {
         unsafe {
-            self.device.destroy_buffer(self.output.buffer, None);
-            self.device.free_memory(self.output.memory, None);
+            std::mem::take(&mut self.output).release(&self.device);
         }
     }
 }
@@ -480,7 +479,7 @@ impl Vk {
             batch.retired.push(heap);
         } else {
             unsafe {
-                heap.destroy(&self.device);
+                heap.release(&self.device);
             }
         }
     }
@@ -590,7 +589,7 @@ impl Vk {
         }
         for heap in b.retired.drain(..) {
             unsafe {
-                heap.destroy(&self.device);
+                heap.release(&self.device);
             }
         }
         drop(b);
@@ -616,6 +615,7 @@ impl Vk {
         destinations: [Option<ImportedRange>; 2],
         held_depth: Option<(SurfaceResult, ImportedRange)>,
     ) -> Result<BatchResult, String> {
+        let plan_mark = self.preparation_profile.mark();
         let _queue = self.submission.lock().map_err(|_| "queue poisoned")?;
         let (commands, enabled, _owners, _depth, retired, retired_targets) = {
             let mut batch = self.batch.lock().map_err(|_| "batch poisoned")?;
@@ -648,7 +648,7 @@ impl Vk {
             }
             let ranges = backup_ranges(&commands);
             let size = ranges.iter().map(|(_, a, z)| z - a).sum::<u64>() as usize;
-            let backup = Buffer::new(
+            let backup = Buffer::scratch_preparation(
                 self,
                 size.max(4),
                 vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
@@ -666,7 +666,7 @@ impl Vk {
                     };
                     plan.filter(|p| p.source.is_some())
                         .map(|p| {
-                            Buffer::new(
+                            Buffer::scratch_preparation(
                                 self,
                                 p.tiled_bytes().next_multiple_of(4),
                                 vk::BufferUsageFlags::TRANSFER_SRC
@@ -681,6 +681,8 @@ impl Vk {
             let held_publication = held_depth
                 .map(|(result, destination)| self.retained_publication(result, destination, false))
                 .transpose()?;
+            self.preparation_profile
+                .finish(plan_mark, PrepPhase::BatchPlan, 0);
             let mut executed = self.execute_batch(
                 &commands,
                 None,
@@ -786,6 +788,10 @@ impl Vk {
                 target.initialized = false;
             }
         }
+        let release_mark = self.preparation_profile.mark();
+        // Drop recorded draw owners only after both speculative and prefix
+        // submissions completed. Snapshots have moved to GuestSurfaces or died.
+        drop(commands);
         drop(_owners);
         drop(_depth);
         for target in retired_targets {
@@ -795,10 +801,12 @@ impl Vk {
         }
         for heap in retired {
             unsafe {
-                heap.destroy(&self.device);
+                heap.release(&self.device);
             }
         }
         self.collect_published_surfaces();
+        self.preparation_profile
+            .finish(release_mark, PrepPhase::BatchRelease, 0);
         result
     }
     fn execute_batch<'a>(
@@ -891,7 +899,7 @@ impl Vk {
         // Payload copies only read its prefix; shaders update disjoint status
         // words in the suffix. This needs no second allocation or mapping.
         let launch_start = size.next_multiple_of(8);
-        let mut staging = Buffer::new(
+        let mut staging = Buffer::scratch(
             self,
             (launch_start + launch_size).max(8),
             vk::BufferUsageFlags::TRANSFER_SRC | compute_usage,
@@ -944,7 +952,7 @@ impl Vk {
                 }
             })
             .sum::<u64>();
-        let mut status = Buffer::new(
+        let mut status = Buffer::scratch(
             self,
             (count * 4).max(4),
             vk::BufferUsageFlags::TRANSFER_DST | compute_usage,
@@ -959,7 +967,7 @@ impl Vk {
                 None
             }
         });
-        let mut readback = Buffer::new(
+        let mut readback = Buffer::scratch(
             self,
             imported_colour
                 .unwrap_or(pixels.len())
@@ -984,7 +992,7 @@ impl Vk {
         let depth_format = depth.map(|(_, _, _, f)| f);
         let mut depth_readback = depth
             .map(|(_, w, h, format)| {
-                Buffer::new(
+                Buffer::scratch(
                     self,
                     w as usize * h as usize * format.bytes(),
                     vk::BufferUsageFlags::TRANSFER_DST,
@@ -1001,7 +1009,7 @@ impl Vk {
                 _ => None,
             };
             if let Some(plan) = plan {
-                let linear = Buffer::new(
+                let linear = Buffer::scratch(
                     self,
                     plan.linear_bytes().next_multiple_of(4),
                     compute_usage
@@ -1031,7 +1039,7 @@ impl Vk {
         }
         let colour_linear = colour_output
             .map(|(_, p)| {
-                Buffer::new(
+                Buffer::scratch(
                     self,
                     p.linear_bytes().next_multiple_of(4),
                     compute_usage | vk::BufferUsageFlags::TRANSFER_DST,
@@ -1051,7 +1059,7 @@ impl Vk {
             .transpose()?;
         let depth_linear = depth_output
             .map(|(_, p)| {
-                Buffer::new(
+                Buffer::scratch(
                     self,
                     p.linear_bytes().next_multiple_of(4),
                     compute_usage | vk::BufferUsageFlags::TRANSFER_DST,
@@ -1060,7 +1068,7 @@ impl Vk {
             .transpose()?;
         // The host-visible output contains guest-layout bytes, including padding.
         if let Some((_, p)) = depth_output {
-            depth_readback = Some(Buffer::new(
+            depth_readback = Some(Buffer::scratch(
                 self,
                 p.tiled_bytes().next_multiple_of(4),
                 compute_usage

@@ -163,6 +163,7 @@ impl Vk {
             size: b.size,
             address: b.address,
             generation: 0,
+            allocation: b.allocation.take(),
         };
         let mut store = self.guest_surfaces.lock().unwrap();
         store.next += 1;
@@ -226,8 +227,8 @@ impl Vk {
         for id in dead {
             let s = store.results.remove(&id).unwrap();
             unsafe {
-                s.baseline.destroy(&self.device);
-                s.output.destroy(&self.device);
+                s.baseline.release(&self.device);
+                s.output.release(&self.device);
             }
         }
     }
@@ -262,6 +263,7 @@ impl Vk {
             address: buffer.address,
             generation: 0,
             recycle: false,
+            allocation: None,
         };
         let mut out = vec![0; size];
         let read = borrowed.read(0, &mut out);
@@ -364,7 +366,7 @@ impl Vk {
             .lock()
             .map_err(|_| "surface store poisoned")?;
         store.pipeline(&self.device)?;
-        let changed = Buffer::new(
+        let changed = Buffer::scratch(
             self,
             4,
             vk::BufferUsageFlags::STORAGE_BUFFER

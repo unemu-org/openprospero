@@ -99,9 +99,15 @@ pub struct Map {
     pub backing_offset: u64,
 }
 
+type AliasEntry = ((u32, u64, usize), Vec<(u64, u64)>);
+const ALIAS_CACHE_ENTRIES: usize = 16;
+const ALIAS_CACHE_RANGES: usize = 4096;
 #[derive(Default)]
 pub struct Mappings {
     contexts: BTreeMap<u32, Arc<Vec<Map>>>,
+    // Pure MAP metadata, never backing contents or generations. At most 1 MiB
+    // of ranges; every successful table mutation invalidates the whole cache.
+    alias_cache: std::sync::Mutex<std::collections::VecDeque<AliasEntry>>,
 }
 
 fn end(va: u64, size: u64) -> Result<u64, Fault> {
@@ -161,6 +167,7 @@ impl Mappings {
     /// Owned per-context MAP snapshot for a cancellable, read-only scanout job.
     pub fn snapshot(&self, ctx: u32) -> Self {
         Self {
+            alias_cache: Default::default(),
             contexts: self
                 .contexts
                 .get(&ctx)
@@ -173,11 +180,13 @@ impl Mappings {
         if self.contexts.contains_key(&ctx) {
             return Err(Fault::BadMessage("context already exists".into()));
         }
+        self.alias_cache.get_mut().unwrap().clear();
         self.contexts.insert(ctx, Arc::new(Vec::new()));
         Ok(())
     }
     pub fn destroy(&mut self, ctx: u32) -> Result<(), Fault> {
         self.contexts.remove(&ctx).ok_or(Fault::NoContext(ctx))?;
+        self.alias_cache.get_mut().unwrap().clear();
         Ok(())
     }
     pub fn map(&mut self, ctx: u32, map: Map) -> Result<(), Fault> {
@@ -195,6 +204,7 @@ impl Mappings {
             return Err(Fault::address(map.va, map.size, "overlapping MAP"));
         }
         Arc::make_mut(maps).insert(index, map);
+        self.alias_cache.get_mut().unwrap().clear();
         Ok(())
     }
 
@@ -263,6 +273,7 @@ impl Mappings {
             }
         }
         *maps = Arc::new(changed);
+        self.alias_cache.get_mut().unwrap().clear();
         Ok(())
     }
     pub fn attr(&mut self, ctx: u32, va: u64, size: u64, attr: u32) -> Result<(), Fault> {
@@ -281,6 +292,16 @@ impl Mappings {
         va: u64,
         len: usize,
     ) -> Result<Vec<(u64, u64)>, Fault> {
+        let key = (ctx, va, len);
+        if let Some((_, aliases)) = self
+            .alias_cache
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(k, _)| *k == key)
+        {
+            return Ok(aliases.clone());
+        }
         let mut by_backing: BTreeMap<u32, Vec<(u64, u64)>> = BTreeMap::new();
         for (id, off, n) in self.spans(ctx, va, len as u64, 0)? {
             by_backing
@@ -307,6 +328,13 @@ impl Mappings {
             }
         }
         merge_ranges(&mut result);
+        if result.len() <= ALIAS_CACHE_RANGES {
+            let mut cache = self.alias_cache.lock().unwrap();
+            if cache.len() == ALIAS_CACHE_ENTRIES {
+                cache.pop_front();
+            }
+            cache.push_back((key, result.clone()));
+        }
         Ok(result)
     }
     pub fn read(
@@ -627,5 +655,108 @@ mod tests {
             maps.read_aliases(2, 0x4004, 16).unwrap(),
             [(0x4004, 0x4014), (0x600e, 0x6010)]
         );
+    }
+}
+
+#[cfg(test)]
+mod alias_cache_tests {
+    use super::*;
+    fn setup() -> Mappings {
+        let mut m = Mappings::default();
+        m.create(1).unwrap();
+        m.map(
+            1,
+            Map {
+                va: 4096,
+                size: 8192,
+                attr: GPU_READ,
+                backing: 1,
+                backing_offset: 0,
+            },
+        )
+        .unwrap();
+        m
+    }
+    #[test]
+    fn alias_cache_invalidates_for_maps_permissions_unmap_and_context_recreation() {
+        let mut m = setup();
+        assert_eq!(m.read_aliases(1, 4096, 4).unwrap(), [(4096, 4100)]);
+        assert_eq!(m.read_aliases(1, 4096, 4).unwrap(), [(4096, 4100)]);
+        assert_eq!(m.alias_cache.lock().unwrap().len(), 1);
+        let snapshot = m.snapshot(1);
+        m.map(
+            1,
+            Map {
+                va: 16384,
+                size: 4,
+                attr: GPU_READ,
+                backing: 1,
+                backing_offset: 0,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            m.read_aliases(1, 4096, 4).unwrap(),
+            [(4096, 4100), (16384, 16388)]
+        );
+        assert_eq!(snapshot.read_aliases(1, 4096, 4).unwrap(), [(4096, 4100)]);
+        m.attr(1, 16384, 4, GPU_WRITE).unwrap();
+        assert_eq!(m.read_aliases(1, 4096, 4).unwrap(), [(4096, 4100)]);
+        m.unmap(1, 4096, 4).unwrap();
+        assert!(m.read_aliases(1, 4096, 4).is_err());
+        m.destroy(1).unwrap();
+        assert!(m.read_aliases(1, 4096, 4).is_err());
+        m.create(1).unwrap();
+        assert!(m.read_aliases(1, 4096, 4).is_err());
+    }
+    #[test]
+    fn alias_cache_bounds_and_failed_queries_preserve_exact_results() {
+        let mut m = setup();
+        for i in 0..32 {
+            assert_eq!(
+                m.read_aliases(1, 4096 + i, 4).unwrap(),
+                [(4096 + i, 4100 + i)]
+            );
+        }
+        assert_eq!(m.alias_cache.lock().unwrap().len(), ALIAS_CACHE_ENTRIES);
+        assert!(m.read_aliases(1, 0, 4).is_err());
+        assert_eq!(m.alias_cache.lock().unwrap().len(), ALIAS_CACHE_ENTRIES);
+        assert_eq!(m.read_aliases(1, 4096, 4).unwrap(), [(4096, 4100)]);
+        // A failed MAP does not change either the table or its cached result.
+        assert!(m
+            .map(
+                1,
+                Map {
+                    va: 4096,
+                    size: 4,
+                    attr: GPU_READ,
+                    backing: 2,
+                    backing_offset: 0
+                }
+            )
+            .is_err());
+        assert_eq!(m.read_aliases(1, 4096, 4).unwrap(), [(4096, 4100)]);
+    }
+    #[test]
+    fn alias_cache_does_not_retain_oversized_results() {
+        let mut m = setup();
+        for i in 0..ALIAS_CACHE_RANGES {
+            m.map(
+                1,
+                Map {
+                    va: 32768 + i as u64 * 8,
+                    size: 4,
+                    attr: GPU_READ,
+                    backing: 1,
+                    backing_offset: 0,
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            m.read_aliases(1, 4096, 4).unwrap().len(),
+            ALIAS_CACHE_RANGES + 1
+        );
+        assert!(m.alias_cache.lock().unwrap().is_empty());
     }
 }

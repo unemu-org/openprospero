@@ -1,0 +1,296 @@
+// SPDX-License-Identifier: BSD-2-Clause
+//! Opt-in, exclusive CPU preparation accounting. Never used for cache identity.
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Mutex,
+};
+use std::time::Instant;
+
+#[derive(Clone, Copy)]
+#[repr(usize)]
+pub enum PrepPhase {
+    State,
+    Program,
+    TextureDiscovery,
+    TextureLookup,
+    Translation,
+    Attachment,
+    Vertex,
+    ReadSet,
+    Device,
+    Heap,
+    Parameters,
+    Draw,
+    Publication,
+    ShaderModule,
+    PipelineKey,
+    PipelineLookup,
+    Descriptor,
+    TextureBind,
+    VertexPrepass,
+    RunRest,
+    TranslationKey,
+    Packet,
+    Retire,
+    Alloc,
+    DrawState,
+    DrawDiagnostic,
+    DrawDepthPlan,
+    DrawCall,
+    DrawCommit,
+    RunCleanup,
+    AttachmentAlias,
+    AttachmentColourCheck,
+    AttachmentDepthCheck,
+    AttachmentDepthLoad,
+    DeviceCapabilities,
+    DeviceLoad,
+    ImportMapping,
+    ImportBacking,
+    ImportView,
+    PublicationCheck,
+    PublicationExecute,
+    BatchPlan,
+    BatchRelease,
+    DrawValidation,
+    DrawAttachment,
+    DrawEnqueue,
+    AttachmentDepthVersions,
+    AttachmentStencilCheck,
+    AttachmentDepthPermission,
+    DescriptorPool,
+    DescriptorSets,
+    DescriptorReset,
+    ImmediateAttachment,
+    ImmediateRecord,
+    ImmediateRelease,
+    ImmediateReadback,
+}
+const N: usize = 56;
+const NAMES: [&str; N] = [
+    "state",
+    "program",
+    "texture_discovery",
+    "texture_lookup",
+    "translation",
+    "attachment",
+    "vertex",
+    "read_set",
+    "device",
+    "heap",
+    "parameters",
+    "draw",
+    "publication",
+    "shader_module",
+    "pipeline_key",
+    "pipeline_lookup",
+    "descriptor",
+    "texture_bind",
+    "vertex_prepass",
+    "run_rest",
+    "translation_key",
+    "packet",
+    "retire",
+    "alloc",
+    "draw_state",
+    "draw_diagnostic",
+    "draw_depth_plan",
+    "draw_call",
+    "draw_commit",
+    "run_cleanup",
+    "attachment_alias",
+    "attachment_colour_check",
+    "attachment_depth_check",
+    "attachment_depth_load",
+    "device_capabilities",
+    "device_load",
+    "import_mapping",
+    "import_backing",
+    "import_view",
+    "publication_check",
+    "publication_execute",
+    "batch_plan",
+    "batch_release",
+    "draw_validation",
+    "draw_attachment",
+    "draw_enqueue",
+    "attachment_depth_versions",
+    "attachment_stencil_check",
+    "attachment_depth_permission",
+    "descriptor_pool",
+    "descriptor_sets",
+    "descriptor_reset",
+    "immediate_attachment",
+    "immediate_record",
+    "immediate_release",
+    "immediate_readback",
+];
+#[derive(Clone, Copy)]
+#[repr(usize)]
+pub enum PrepCounter {
+    DescriptorPools,
+    DescriptorSets,
+    DescriptorWrites,
+    HeapAllocs,
+    HeapHits,
+    BufferAllocs,
+    BufferBytes,
+    TextureHits,
+    TextureMisses,
+    TranslationFingerprintBytes,
+    TextureFreshnessPieces,
+    TranslationHits,
+    TranslationMisses,
+    NativeCacheHits,
+    NativeCacheMisses,
+    TextureBufferAllocs,
+    VertexBufferAllocs,
+    BufferPoolHits,
+    BufferPoolMisses,
+    DescriptorPoolHits,
+}
+const COUNTERS: [&str; 20] = [
+    "descriptor_pools",
+    "descriptor_sets",
+    "descriptor_writes",
+    "heap_allocs",
+    "heap_hits",
+    "buffer_allocs",
+    "buffer_bytes",
+    "texture_hits",
+    "texture_misses",
+    "translation_fingerprint_bytes",
+    "texture_freshness_pieces",
+    "translation_hits",
+    "translation_misses",
+    "native_cache_hits",
+    "native_cache_misses",
+    "texture_buffer_allocs",
+    "vertex_buffer_allocs",
+    "buffer_pool_hits",
+    "buffer_pool_misses",
+    "descriptor_pool_hits",
+];
+#[derive(Clone, Copy)]
+pub struct PrepStats {
+    ns: [u128; N],
+    counters: [u64; 20],
+}
+impl Default for PrepStats {
+    fn default() -> Self {
+        Self {
+            ns: [0; N],
+            counters: [0; 20],
+        }
+    }
+}
+/// One serial execution lane. Scopes may nest, but must finish in stack order.
+/// No clocks, locks, allocations or counter updates when disabled.
+#[derive(Default)]
+pub struct PreparationProfile {
+    enabled: AtomicBool,
+    stats: Mutex<PrepStats>,
+}
+pub struct PrepMark {
+    start: Instant,
+    children: u128,
+}
+impl PreparationProfile {
+    pub fn set_enabled(&self, enabled: bool) {
+        self.enabled.store(enabled, Ordering::Relaxed);
+    }
+    pub fn enabled(&self) -> bool {
+        self.enabled.load(Ordering::Relaxed)
+    }
+    pub fn stats(&self) -> PrepStats {
+        *self.stats.lock().expect("preparation profile poisoned")
+    }
+    pub fn mark(&self) -> Option<PrepMark> {
+        if !self.enabled() {
+            return None;
+        }
+        let children = self.stats().ns.iter().sum();
+        Some(PrepMark {
+            start: Instant::now(),
+            children,
+        })
+    }
+    pub fn finish(&self, mark: Option<PrepMark>, phase: PrepPhase, excluded_us: u64) {
+        if let Some(mark) = mark {
+            let elapsed = mark.start.elapsed().as_nanos();
+            self.finish_ns(mark.children, elapsed, phase, excluded_us);
+        }
+    }
+    fn finish_ns(&self, before: u128, elapsed: u128, phase: PrepPhase, excluded_us: u64) {
+        let mut stats = self.stats.lock().expect("preparation profile poisoned");
+        let children = stats.ns.iter().sum::<u128>().saturating_sub(before);
+        stats.ns[phase as usize] +=
+            elapsed.saturating_sub(children + u128::from(excluded_us) * 1000);
+    }
+    pub fn count(&self, counter: PrepCounter, value: u64) {
+        if self.enabled() {
+            self.stats
+                .lock()
+                .expect("preparation profile poisoned")
+                .counters[counter as usize] += value;
+        }
+    }
+}
+impl PrepStats {
+    /// The budget is the unchanged legacy other_us. Independent microsecond
+    /// clocks can round across boundaries. Keep raw attribution and use a signed
+    /// remainder; a negative remainder also appears as prep_overlap_us.
+    pub fn fields_since(&self, before: Self, budget_us: u128) -> String {
+        let mut attributed = 0;
+        let mut fields = Vec::new();
+        for (i, name) in NAMES.iter().enumerate() {
+            let raw = self.ns[i].saturating_sub(before.ns[i]) / 1000;
+            attributed += raw;
+            fields.push(format!("prep_{name}_us={raw}"));
+        }
+        fields.push(format!(
+            "other_rest_us={}",
+            budget_us as i128 - attributed as i128
+        ));
+        fields.push(format!(
+            "prep_overlap_us={}",
+            attributed.saturating_sub(budget_us)
+        ));
+        for (i, name) in COUNTERS.iter().enumerate() {
+            fields.push(format!(
+                "prep_{name}={}",
+                self.counters[i].saturating_sub(before.counters[i])
+            ));
+        }
+        fields.join(" ")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn disabled_and_nested_accounting_and_budget() {
+        let p = PreparationProfile::default();
+        assert!(p.mark().is_none());
+        p.count(PrepCounter::DescriptorSets, 2);
+        assert_eq!(p.stats().counters, [0; 20]);
+        p.set_enabled(true);
+        p.finish_ns(0, 4000, PrepPhase::Descriptor, 0);
+        // A 10 us outer scope includes 4 us of children and 2 us of old phases.
+        p.finish_ns(0, 10000, PrepPhase::Draw, 2);
+        assert_eq!(p.stats().ns.iter().sum::<u128>(), 8000);
+        let fields = p.stats().fields_since(PrepStats::default(), 7);
+        let get = |name: &str| {
+            fields
+                .split_whitespace()
+                .find_map(|f| f.strip_prefix(name))
+                .unwrap()
+                .parse::<i128>()
+                .unwrap()
+        };
+        let sum: i128 = NAMES.iter().map(|n| get(&format!("prep_{n}_us="))).sum();
+        assert_eq!(sum + get("other_rest_us="), 7);
+        assert_eq!(get("prep_overlap_us="), 1);
+    }
+}

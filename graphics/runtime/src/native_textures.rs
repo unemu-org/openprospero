@@ -160,6 +160,7 @@ pub struct NativeTextureStats {
 #[derive(Default)]
 pub struct Cache {
     pub gpu_tiling: bool,
+    pub preparation_profile: Option<Arc<opgpu_vulkan::PreparationProfile>>,
     entries: HashMap<(u32, Vec<u32>, i32), Entry>,
     pub stats: NativeTextureStats,
     clock: u64,
@@ -446,6 +447,32 @@ impl Cache {
         format: i32,
         gpu: Option<&opgpu_vulkan::Vk>,
     ) -> Result<Arc<TextureData>, NativeReason> {
+        if let Some(profile) = self.preparation_profile.clone() {
+            let hits = self.stats.hits;
+            let result = self.get_imported_inner(maps, backing, ctx, r, format, gpu);
+            if result.is_ok() {
+                profile.count(
+                    if self.stats.hits != hits {
+                        opgpu_vulkan::PrepCounter::NativeCacheHits
+                    } else {
+                        opgpu_vulkan::PrepCounter::NativeCacheMisses
+                    },
+                    1,
+                );
+            }
+            return result;
+        }
+        self.get_imported_inner(maps, backing, ctx, r, format, gpu)
+    }
+    fn get_imported_inner(
+        &mut self,
+        maps: &Mappings,
+        backing: &impl Backing,
+        ctx: u32,
+        r: &Resource,
+        format: i32,
+        gpu: Option<&opgpu_vulkan::Vk>,
+    ) -> Result<Arc<TextureData>, NativeReason> {
         self.clock += 1;
         let used = self.clock;
         let refresh_started = std::time::Instant::now();
@@ -596,6 +623,9 @@ impl Cache {
                 .read_changed(backing, ctx, surface.base + (block * 4096) as u64, bytes)
                 .map_err(|_| NativeReason::PartialMapping)?;
             dirty[block] |= changed;
+            if let Some(profile) = &self.preparation_profile {
+                profile.count(opgpu_vulkan::PrepCounter::TextureFreshnessPieces, 1);
+            }
             self.stats.checked_bytes += bytes.len() as u64;
             self.stats.changed_blocks += u64::from(dirty[block]);
         }

@@ -10084,3 +10084,6 @@ fn preparation_caches_repeat_depth_draws_without_stale_parameters() {
     assert_ne!(changed_cold, cold_pixels);
     assert_eq!(changed_cold, changed_warm);
 }
+
+#[path = "support/pooling.rs"]
+mod pooling;

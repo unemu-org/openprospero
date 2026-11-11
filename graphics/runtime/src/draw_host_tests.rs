@@ -2272,3 +2272,87 @@ fn residency_growth_invalidates_former_launch_tail_without_metadata_rebuild() {
     }
     assert_eq!(gpu, m.bytes);
 }
+
+#[test]
+fn profile_mirror_counts_comparisons_separately_from_generation_reuse() {
+    let mut maps = Mappings::default();
+    maps.create(1).unwrap();
+    maps.map(
+        1,
+        crate::Map {
+            va: 0x4000,
+            size: 4096,
+            attr: crate::GPU_READ,
+            backing: 1,
+            backing_offset: 0,
+        },
+    )
+    .unwrap();
+    let mut backing = Counted {
+        pages: PageImages::default(),
+        tracked: true,
+        change_queries: Cell::new(0),
+        reads: Cell::new(0),
+        writes: Vec::new(),
+        publishes: 0,
+    };
+    backing.pages.insert(1, 0, vec![17; 4096]).unwrap();
+    let mut cache = None;
+    let mut stats = crate::mirror::MirrorStats {
+        profile_comparisons: true,
+        ..Default::default()
+    };
+    let selected = [(0x4000, 0x5000)];
+    Mirror::refresh_cached(
+        &mut cache,
+        &maps,
+        &backing,
+        1,
+        Some(&selected),
+        &mut stats,
+        None,
+    )
+    .unwrap_or_else(|_| panic!("initial mirror"));
+    assert_eq!(stats.compared_pieces, 1);
+    Mirror::refresh_cached(
+        &mut cache,
+        &maps,
+        &backing,
+        1,
+        Some(&selected),
+        &mut stats,
+        None,
+    )
+    .unwrap_or_else(|_| panic!("tracked reuse"));
+    assert_eq!(stats.compared_pieces, 1);
+    assert_eq!(stats.generation_reused_pieces, 1);
+    backing.tracked = false;
+    Mirror::refresh_cached(
+        &mut cache,
+        &maps,
+        &backing,
+        1,
+        Some(&selected),
+        &mut stats,
+        None,
+    )
+    .unwrap_or_else(|_| panic!("untracked compare"));
+    assert_eq!(stats.compared_pieces, 2);
+    let reads = backing.reads.get();
+    stats.profile_comparisons = false;
+    Mirror::refresh_cached(
+        &mut cache,
+        &maps,
+        &backing,
+        1,
+        Some(&selected),
+        &mut stats,
+        None,
+    )
+    .unwrap_or_else(|_| panic!("unprofiled compare"));
+    assert_eq!(stats.compared_pieces, 2);
+    assert!(
+        backing.reads.get() > reads,
+        "profiling must not control freshness"
+    );
+}

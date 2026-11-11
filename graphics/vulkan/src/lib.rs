@@ -4,6 +4,8 @@
 use std::{ffi::CStr, sync::Mutex};
 
 mod batch;
+mod cpu_profile;
+pub use cpu_profile::{PrepCounter, PrepMark, PrepPhase, PrepStats, PreparationProfile};
 mod gfx7;
 pub use gfx7::{BlendState, DepthFormat, StencilState};
 mod guest_surface;
@@ -14,6 +16,7 @@ pub use host_import::{
 };
 mod pipeline;
 mod preparation;
+mod reuse;
 pub use preparation::PreparationCacheStats;
 mod texture;
 mod tiling;
@@ -30,6 +33,7 @@ pub use tiling::{SurfaceStats, TiledData, TransferConversion, TransferPlan};
 use ash::vk;
 
 pub struct Vk {
+    preparation_profile: std::sync::Arc<PreparationProfile>,
     _entry: ash::Entry,
     instance: ash::Instance,
     device: ash::Device,
@@ -40,6 +44,8 @@ pub struct Vk {
     limits: vk::PhysicalDeviceLimits,
     submission: std::sync::Mutex<()>,
     heap_cache: std::sync::Mutex<Option<CachedBuffer>>,
+    buffer_pool: std::sync::Arc<Mutex<reuse::Pool<reuse::BufferKey, CachedBuffer>>>,
+    descriptor_pool: std::sync::Arc<Mutex<reuse::Pool<u32, vk::DescriptorPool>>>,
     target_cache: std::sync::Mutex<Option<CachedTarget>>,
     pipelines: Mutex<PipelineStore>,
     depth_renderpasses:
@@ -120,6 +126,26 @@ fn load() -> Result<ash::Entry, String> {
 }
 
 impl Vk {
+    fn destroy_resource_pools(&self) {
+        // All queued/image/surface owners must be released before this drain.
+        // Use the same teardown in host lifetime tests and whole-device Drop.
+        let buffers: Vec<_> = self.buffer_pool.lock().unwrap().drain().collect();
+        let pools: Vec<_> = self.descriptor_pool.lock().unwrap().drain().collect();
+        unsafe {
+            for buffer in buffers {
+                buffer.destroy(&self.device);
+            }
+            for pool in pools {
+                self.device.destroy_descriptor_pool(pool, None);
+            }
+        }
+    }
+    pub fn set_preparation_profile(&mut self, profile: std::sync::Arc<PreparationProfile>) {
+        self.preparation_profile = profile;
+    }
+    pub fn preparation_profile(&self) -> &PreparationProfile {
+        &self.preparation_profile
+    }
     pub fn supports_anisotropy(&self, ratio: u32) -> bool {
         ratio == 0
             || (self.sampler_anisotropy && ratio as f32 <= self.limits.max_sampler_anisotropy)
@@ -143,6 +169,16 @@ impl Vk {
             .lock()
             .expect("texture cache poisoned")
             .evict_idle();
+        let buffers = self.buffer_pool.lock().unwrap().end_submit();
+        let descriptors = self.descriptor_pool.lock().unwrap().end_submit();
+        unsafe {
+            for buffer in buffers {
+                buffer.destroy(&self.device);
+            }
+            for pool in descriptors {
+                self.device.destroy_descriptor_pool(pool, None);
+            }
+        }
     }
 
     pub fn pipeline_key_histogram(&self) -> PipelineKeyStats {
@@ -403,6 +439,11 @@ impl Vk {
                 timestamp_bits,
                 submission: std::sync::Mutex::new(()),
                 heap_cache: Default::default(),
+                buffer_pool: std::sync::Arc::new(Mutex::new(reuse::Pool::new(
+                    128 * 1024 * 1024,
+                    128,
+                ))),
+                descriptor_pool: std::sync::Arc::new(Mutex::new(reuse::Pool::new(0, 128))),
                 target_cache: Default::default(),
                 textures: Mutex::new(texture::Textures::default()),
                 compute: Default::default(),
@@ -411,6 +452,7 @@ impl Vk {
                 pipelines: Mutex::new(pipelines),
                 depth_renderpasses: Mutex::default(),
                 batch: Mutex::new(Batch::default()),
+                preparation_profile: Default::default(),
                 buffer_allocs: Default::default(),
                 buffer_alloc_us: Default::default(),
                 bda,
@@ -457,6 +499,7 @@ impl Vk {
         shader_owners: Option<&[std::sync::Arc<[u32]>]>,
         prepass: Option<(&[u32], usize)>,
     ) -> Result<Prepared, String> {
+        let mut prep = self.preparation_profile.mark();
         let d = &self.device;
         // SAFETY: draw-local create infos and cache-owned handles remain live.
         unsafe {
@@ -472,6 +515,9 @@ impl Vk {
             } else {
                 [pipelines.shader(d, info.vs)?, pipelines.shader(d, info.ps)?]
             };
+            self.preparation_profile
+                .finish(prep, PrepPhase::ShaderModule, 0);
+            prep = self.preparation_profile.mark();
             let stages = [
                 vk::PipelineShaderStageCreateInfo::default()
                     .stage(vk::ShaderStageFlags::VERTEX)
@@ -549,6 +595,10 @@ impl Vk {
             let counts = info.textures.map(|s| s.len() as u32);
             let (layout, set_layouts) = pipelines.texture_layout(d, counts)?;
             let mut push: [u8; 96] = info.push.try_into().map_err(|_| "draw ABI extent")?;
+            self.preparation_profile
+                .finish(prep, PrepPhase::PipelineKey, 0);
+            prep = self.preparation_profile.mark();
+            let compile_before = pipelines.stats.compile_us;
             let vertex_prepass = if let Some((words, stride)) = prepass {
                 let groups = info.count.div_ceil(64);
                 if groups == 0
@@ -563,11 +613,12 @@ impl Vk {
                 let size = (info.count as usize)
                     .checked_mul(stride)
                     .ok_or("vertex output extent")?;
-                let mut output = Buffer::new(
+                let mut output = Buffer::scratch_preparation_site(
                     self,
                     size,
                     vk::BufferUsageFlags::STORAGE_BUFFER
                         | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+                    PrepCounter::VertexBufferAllocs,
                 )?;
                 let pipeline =
                     pipelines.vertex_compute_pipeline(d, words, layout, info.pipeline_fallback)?;
@@ -581,6 +632,7 @@ impl Vk {
                         size,
                         address: output.address,
                         generation: 0,
+                        allocation: output.allocation.take(),
                     },
                     pipeline,
                     layout,
@@ -589,6 +641,12 @@ impl Vk {
             } else {
                 None
             };
+            self.preparation_profile.finish(
+                prep,
+                PrepPhase::VertexPrepass,
+                pipelines.stats.compile_us - compile_before,
+            );
+            prep = self.preparation_profile.mark();
             let mut key = PipelineKey::new(
                 &stages,
                 &vertex,
@@ -615,13 +673,23 @@ impl Vk {
                 .layout(layout)
                 .render_pass(renderpass)
                 .subpass(0)];
-            let pipeline = pipelines.pipeline_with_fallback(
+            self.preparation_profile
+                .finish(prep, PrepPhase::PipelineKey, 0);
+            prep = self.preparation_profile.mark();
+            let compile_before = pipelines.stats.compile_us;
+            let pipeline_result = pipelines.pipeline_with_fallback(
                 d,
                 key,
                 &pci,
                 [info.vs, info.ps],
                 info.pipeline_fallback,
-            )?;
+            );
+            self.preparation_profile.finish(
+                prep,
+                PrepPhase::PipelineLookup,
+                pipelines.stats.compile_us - compile_before,
+            );
+            let pipeline = pipeline_result?;
             drop(pipelines);
             let textures = self.texture_descriptors(info.textures, set_layouts)?;
             Ok(Prepared {
@@ -645,6 +713,7 @@ impl Vk {
     /// A per-submit device-address heap; ownership keeps every address alive until
     /// the synchronous draw completes. The allocation's usable base is 16 KiB aligned.
     pub fn heap(&self, size: usize) -> Result<Buffer<'_>, String> {
+        let prep = self.preparation_profile.mark();
         let cached = self
             .heap_cache
             .lock()
@@ -660,6 +729,8 @@ impl Vk {
             if reusable && raw.size >= size + 16384 {
                 self.batch.lock().map_err(|_| "batch poisoned")?.heap =
                     Some((raw.buffer, raw.address, raw.size));
+                self.preparation_profile.count(PrepCounter::HeapHits, 1);
+                self.preparation_profile.finish(prep, PrepPhase::Heap, 0);
                 return Ok(Buffer {
                     vk: self,
                     buffer: raw.buffer,
@@ -668,6 +739,7 @@ impl Vk {
                     address: raw.address,
                     generation: raw.generation,
                     recycle: true,
+                    allocation: raw.allocation,
                 });
             }
             // SAFETY: retain queued users until the batch fence completes.
@@ -675,7 +747,7 @@ impl Vk {
                 self.retire_buffer(raw);
             }
         }
-        let mut heap = Buffer::new(
+        let mut heap = Buffer::new_preparation(
             self,
             size + 16384,
             vk::BufferUsageFlags::STORAGE_BUFFER
@@ -683,6 +755,8 @@ impl Vk {
                 | vk::BufferUsageFlags::TRANSFER_DST
                 | vk::BufferUsageFlags::TRANSFER_SRC,
         )?;
+        self.preparation_profile.count(PrepCounter::HeapAllocs, 1);
+        self.preparation_profile.finish(prep, PrepPhase::Heap, 0);
         heap.recycle = true;
         self.batch.lock().map_err(|_| "batch poisoned")?.heap =
             Some((heap.buffer, heap.address, heap.size));
@@ -732,6 +806,7 @@ impl Vk {
         launch: Option<LaunchSnapshot>,
         shader_owners: Option<&[std::sync::Arc<[u32]>]>,
     ) -> Result<Option<Vec<u8>>, String> {
+        let validation = self.preparation_profile.mark();
         if let Some(words) = shader_owners {
             if words.len() != 2
                 || !std::ptr::eq(words[0].as_ref(), info.vs)
@@ -791,7 +866,10 @@ impl Vk {
         if (target.width, target.height) != (info.width, info.height) {
             return Err("resident target extent".into());
         }
+        self.preparation_profile
+            .finish(validation, PrepPhase::DrawValidation, 0);
         if self.deferred() {
+            let prep = self.preparation_profile.mark();
             let mut batch = self.batch.lock().map_err(|_| "batch poisoned")?;
             let (renderpass, framebuffer, depth_image) = if let Some(depth) = info.depth_buffer {
                 if depth.compare > 7
@@ -853,7 +931,10 @@ impl Vk {
             };
             // Release the batch mutex while the pipeline cache compiles.
             drop(batch);
+            self.preparation_profile
+                .finish(prep, PrepPhase::DrawAttachment, 0);
             let mut prepared = self.prepare(info, renderpass, shader_owners, prepass)?;
+            let enqueue = self.preparation_profile.mark();
             prepared.launch = launch;
             let mut batch = self.batch.lock().map_err(|_| "batch poisoned")?;
             let (buffer, address, size) = batch.heap.ok_or("batch heap missing")?;
@@ -874,8 +955,11 @@ impl Vk {
                 status: (buffer, offset),
             });
             batch.stats.queued_draws += 1;
+            self.preparation_profile
+                .finish(enqueue, PrepPhase::DrawEnqueue, 0);
             return Ok(None);
         }
+        let immediate_attachment = self.preparation_profile.mark();
         let mut objects = if info.depth_buffer.is_some() {
             self.image_objects(
                 info.width,
@@ -894,7 +978,7 @@ impl Vk {
             {
                 return Err("depth attachment extent or comparison".into());
             }
-            let mut transfer = Buffer::new(
+            let mut transfer = Buffer::scratch(
                 self,
                 depth.pixels.len(),
                 vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
@@ -926,7 +1010,13 @@ impl Vk {
             } else {
                 (target.scratch.renderpass, target.scratch.framebuffer)
             };
+            self.preparation_profile.finish(
+                immediate_attachment,
+                PrepPhase::ImmediateAttachment,
+                0,
+            );
             let prepared = self.prepare(info, renderpass, shader_owners, prepass)?;
+            let immediate_record = self.preparation_profile.mark();
             self.batch.lock().unwrap().stats.command_buffers += 1;
             objects.pool = d
                 .create_command_pool(
@@ -1121,6 +1211,8 @@ impl Vk {
                 .map_err(err("draw fence"))?;
             let cmds = [cmd];
             let submit = [vk::SubmitInfo::default().command_buffers(&cmds)];
+            self.preparation_profile
+                .finish(immediate_record, PrepPhase::ImmediateRecord, 0);
             // Device loss at queue_submit can also leave execution uncertain.
             // Treat submission and its completion as one ownership boundary.
             objects.in_flight = true;
@@ -1130,11 +1222,16 @@ impl Vk {
                 self.submit_and_wait(&submit, objects.fence)
             });
             objects.in_flight = false;
+            let immediate_release = self.preparation_profile.mark();
             if let Some(textures) = &prepared.textures {
                 textures.completed();
             }
+            drop((objects, prepared));
+            self.preparation_profile
+                .finish(immediate_release, PrepPhase::ImmediateRelease, 0);
         }
-        if let Some(depth) = info
+        let immediate_readback = self.preparation_profile.mark();
+        let result = if let Some(depth) = info
             .depth_buffer
             .filter(|depth| depth.write || depth.stencil.enabled)
         {
@@ -1143,7 +1240,10 @@ impl Vk {
             Ok(Some(pixels))
         } else {
             Ok(None)
-        }
+        };
+        self.preparation_profile
+            .finish(immediate_readback, PrepPhase::ImmediateReadback, 0);
+        result
     }
     /// Synchronous target upload. Call only on first use or after a CPU-visible
     /// boundary; the committed image is otherwise retained between draws.
@@ -1255,7 +1355,7 @@ impl Vk {
             target.initialized = true;
             return Ok(());
         }
-        let mut upload = Buffer::new(self, pixels.len(), vk::BufferUsageFlags::TRANSFER_SRC)?;
+        let mut upload = Buffer::scratch(self, pixels.len(), vk::BufferUsageFlags::TRANSFER_SRC)?;
         upload.write(0, pixels)?;
         self.commands(|d, cmd| unsafe {
             let old = if target.initialized {
@@ -1323,7 +1423,7 @@ impl Vk {
         if pixels.len() as u64 != u64::from(target.width) * u64::from(target.height) * 4 {
             return Err("target readback extent".into());
         }
-        let mut readback = Buffer::new(self, pixels.len(), vk::BufferUsageFlags::TRANSFER_DST)?;
+        let mut readback = Buffer::scratch(self, pixels.len(), vk::BufferUsageFlags::TRANSFER_DST)?;
         self.commands(|d, cmd| unsafe {
             image_barrier(
                 d,
@@ -1590,9 +1690,96 @@ pub struct Buffer<'a> {
     address: u64,
     generation: u64,
     recycle: bool,
+    allocation: Option<BufferAllocation>,
 }
 impl<'a> Buffer<'a> {
+    // Only preparation callers use this clock. Buffer allocations inside the
+    // existing staging/readback clocks must not be attributed to other_us.
+    fn new_preparation(
+        gpu: &'a Vk,
+        size: usize,
+        usage: vk::BufferUsageFlags,
+    ) -> Result<Self, String> {
+        let prep = gpu.preparation_profile.mark();
+        let result = Self::new(gpu, size, usage);
+        gpu.preparation_profile.finish(prep, PrepPhase::Alloc, 0);
+        result
+    }
+
+    fn scratch_preparation(
+        gpu: &'a Vk,
+        size: usize,
+        usage: vk::BufferUsageFlags,
+    ) -> Result<Self, String> {
+        let mark = gpu.preparation_profile.mark();
+        let result = Self::scratch(gpu, size, usage);
+        gpu.preparation_profile.finish(mark, PrepPhase::Alloc, 0);
+        result
+    }
+
+    fn scratch_preparation_site(
+        gpu: &'a Vk,
+        size: usize,
+        usage: vk::BufferUsageFlags,
+        site: PrepCounter,
+    ) -> Result<Self, String> {
+        let before = gpu
+            .preparation_profile
+            .enabled()
+            .then(|| gpu.buffer_allocs.load(std::sync::atomic::Ordering::Relaxed));
+        let result = Self::scratch_preparation(gpu, size, usage);
+        if let Some(before) = before {
+            gpu.preparation_profile.count(
+                site,
+                gpu.buffer_allocs.load(std::sync::atomic::Ordering::Relaxed) - before,
+            );
+        }
+        result
+    }
+
+    /// Private scratch only. Contents are unspecified, exactly as for new Vulkan
+    /// memory: callers must establish every consumed byte before its first read.
+    /// No CPU clearing, no queue operation and no implicit freshness assertion.
+    fn scratch(gpu: &'a Vk, size: usize, usage: vk::BufferUsageFlags) -> Result<Self, String> {
+        let capacity = if size as u64 <= reuse::MAX_BUFFER_BYTES {
+            Some(reuse::capacity(size).ok_or("scratch capacity overflow")?)
+        } else {
+            None
+        };
+        let raw = capacity.and_then(|capacity| {
+            gpu.buffer_pool
+                .lock()
+                .unwrap()
+                .take_matching(|key| key.usage == usage.as_raw() && key.capacity == capacity)
+        });
+        if let Some(raw) = raw {
+            gpu.preparation_profile
+                .count(PrepCounter::BufferPoolHits, 1);
+            return Ok(Self {
+                vk: gpu,
+                buffer: raw.buffer,
+                memory: raw.memory,
+                size,
+                address: raw.address,
+                generation: NEXT_BUFFER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                recycle: false,
+                allocation: raw.allocation,
+            });
+        }
+        gpu.preparation_profile
+            .count(PrepCounter::BufferPoolMisses, 1);
+        Self::allocate(gpu, size, usage, capacity)
+    }
+
     fn new(gpu: &'a Vk, size: usize, usage: vk::BufferUsageFlags) -> Result<Self, String> {
+        Self::allocate(gpu, size, usage, None)
+    }
+    fn allocate(
+        gpu: &'a Vk,
+        size: usize,
+        usage: vk::BufferUsageFlags,
+        capacity: Option<usize>,
+    ) -> Result<Self, String> {
         let started = std::time::Instant::now();
         let d = &gpu.device;
         // SAFETY: owned handles and requirements obtained from this device.
@@ -1600,7 +1787,7 @@ impl<'a> Buffer<'a> {
             let buffer = d
                 .create_buffer(
                     &vk::BufferCreateInfo::default()
-                        .size(size as u64)
+                        .size(capacity.unwrap_or(size) as u64)
                         .usage(usage)
                         .sharing_mode(vk::SharingMode::EXCLUSIVE),
                     None,
@@ -1654,6 +1841,9 @@ impl<'a> Buffer<'a> {
             } else {
                 0
             };
+            gpu.preparation_profile.count(PrepCounter::BufferAllocs, 1);
+            gpu.preparation_profile
+                .count(PrepCounter::BufferBytes, req.size);
             gpu.buffer_allocs
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             gpu.buffer_alloc_us.fetch_add(
@@ -1668,6 +1858,15 @@ impl<'a> Buffer<'a> {
                 address,
                 generation: NEXT_BUFFER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
                 recycle: false,
+                allocation: capacity.map(|capacity| BufferAllocation {
+                    key: reuse::BufferKey {
+                        usage: usage.as_raw(),
+                        memory_type: ty,
+                        capacity,
+                    },
+                    bytes: req.size,
+                    pool: std::sync::Arc::downgrade(&gpu.buffer_pool),
+                }),
             })
         }
     }
@@ -1800,6 +1999,7 @@ impl Drop for Buffer<'_> {
             size: self.size,
             address: self.address,
             generation: self.generation,
+            allocation: self.allocation.take(),
         };
         if self.recycle {
             if let Ok(mut cache) = self.vk.heap_cache.lock() {
@@ -1853,6 +2053,7 @@ impl Drop for Vk {
                 cache.destroy(&self.device);
             }
             self.depth_renderpasses.get_mut().unwrap().clear();
+            self.destroy_resource_pools();
             self.device.destroy_device(None);
             self.instance.destroy_instance(None);
         }
@@ -1906,14 +2107,40 @@ impl Drop for Objects {
 }
 
 static NEXT_BUFFER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+#[derive(Clone)]
+struct BufferAllocation {
+    key: reuse::BufferKey,
+    bytes: u64,
+    // Weak avoids a cycle from idle allocations back to their own pool.
+    pool: std::sync::Weak<Mutex<reuse::Pool<reuse::BufferKey, CachedBuffer>>>,
+}
+#[derive(Default)]
 struct CachedBuffer {
     buffer: vk::Buffer,
     memory: vk::DeviceMemory,
     size: usize,
     address: u64,
     generation: u64,
+    allocation: Option<BufferAllocation>,
 }
 impl CachedBuffer {
+    /// Called only after the last queued, recovery or retained-snapshot owner
+    /// releases this buffer. Pool exhaustion destroys idle allocations only.
+    unsafe fn release(self, d: &ash::Device) {
+        if let Some((pool, key, bytes)) = self
+            .allocation
+            .as_ref()
+            .and_then(|a| a.pool.upgrade().map(|pool| (pool, a.key, a.bytes)))
+        {
+            let removed = pool.lock().unwrap().put(key, self, bytes);
+            for old in removed {
+                unsafe { old.destroy(d) };
+            }
+        } else {
+            unsafe { self.destroy(d) };
+        }
+    }
+
     unsafe fn destroy(self, d: &ash::Device) {
         unsafe {
             d.destroy_buffer(self.buffer, None);
@@ -2085,6 +2312,7 @@ mod tests {
                 address: 16384,
                 generation: 0,
                 recycle: false,
+                allocation: None,
             };
             let mut objects = Objects::new(&gpu);
             objects.in_flight = true;
@@ -2235,6 +2463,11 @@ mod tests {
                 limits: Default::default(),
                 submission: Default::default(),
                 heap_cache: Default::default(),
+                buffer_pool: std::sync::Arc::new(Mutex::new(reuse::Pool::new(
+                    128 * 1024 * 1024,
+                    128,
+                ))),
+                descriptor_pool: std::sync::Arc::new(Mutex::new(reuse::Pool::new(0, 128))),
                 target_cache: Default::default(),
                 textures: Default::default(),
                 compute: Default::default(),
@@ -2243,6 +2476,7 @@ mod tests {
                 pipelines: Mutex::new(PipelineStore::empty_for_teardown_test()),
                 depth_renderpasses: Mutex::default(),
                 batch: Mutex::new(Batch::default()),
+                preparation_profile: Default::default(),
                 buffer_allocs: Default::default(),
                 buffer_alloc_us: Default::default(),
                 bda,

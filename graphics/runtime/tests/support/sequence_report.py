@@ -210,6 +210,14 @@ def report(prefix):
             print(' other submit=' + submit,
                   ' '.join(k.replace('_us', '_ms') + '=' + format(mean(rows, k) / 1000, '.3') for k in keys),
                   'depth_handoffs=' + format(mean(rows, 'depth_handoffs'), '.1f'))
+        prep = [fields(line) for line in pathlib.Path(path).read_text().splitlines()
+                if line.startswith('sequence_prep ') and fields(line).get('warmup') == 'false']
+        for submit in sorted({r['submit'] for r in prep}, key=int):
+            rows = [r for r in prep if r['submit'] == submit]
+            print(' preparation submit=' + submit,
+                  ' '.join(k.replace('_us', '_ms') + '=' + format(mean(rows, k) / 1000, '.3f')
+                           if k.endswith('_us') else k + '=' + format(mean(rows, k), '.1f')
+                           for k in rows[0] if k.endswith('_us') or k.startswith('prep_')))
         tiled = [fields(line) for line in pathlib.Path(path).read_text().splitlines()
                  if line.startswith('sequence_tiling ') and fields(line).get('warmup') == 'false']
         for submit in sorted({r['submit'] for r in tiled}, key=int):

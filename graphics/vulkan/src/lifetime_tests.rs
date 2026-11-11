@@ -32,6 +32,7 @@ unsafe extern "system" fn free(
     _: *const vk::AllocationCallbacks<'_>,
 ) {
     record(Event::Free(memory.as_raw()));
+    ALLOCATIONS.with(|a| a.borrow_mut().remove(&memory.as_raw()));
 }
 unsafe extern "system" fn map(
     _: vk::Device,
@@ -131,6 +132,9 @@ unsafe extern "system" fn create_descriptor_pool(
     unsafe {
         *out = vk::DescriptorPool::from_raw(next());
     }
+    record(Event::Object("descriptor_create", unsafe {
+        (*out).as_raw()
+    }));
     vk::Result::SUCCESS
 }
 unsafe extern "system" fn allocate_sets(
@@ -138,6 +142,9 @@ unsafe extern "system" fn allocate_sets(
     info: *const vk::DescriptorSetAllocateInfo<'_>,
     out: *mut vk::DescriptorSet,
 ) -> vk::Result {
+    if take_failure("sets") {
+        return vk::Result::ERROR_OUT_OF_POOL_MEMORY;
+    }
     unsafe {
         for slot in 0..(*info).descriptor_set_count as usize {
             *out.add(slot) = vk::DescriptorSet::from_raw(next());
@@ -173,6 +180,32 @@ pub(super) fn gpu() -> ManuallyDrop<Vk> {
     gpu.device = unsafe {
         ash::Device::load_with(
             |name| match name.to_bytes() {
+                b"vkCreateCommandPool" => create_command_pool as *const () as *const _,
+                b"vkAllocateCommandBuffers" => allocate_commands as *const () as *const _,
+                b"vkBeginCommandBuffer" => begin_command as *const () as *const _,
+                b"vkEndCommandBuffer" => end_command as *const () as *const _,
+                b"vkCreateFence" => create_fence as *const () as *const _,
+                b"vkCmdCopyBuffer" => copy_buffer as *const () as *const _,
+                b"vkCmdPipelineBarrier" => pipeline_barrier as *const () as *const _,
+                b"vkCmdCopyBufferToImage" => buffer_to_image as *const () as *const _,
+                b"vkCmdCopyImageToBuffer" => image_to_buffer as *const () as *const _,
+                b"vkCmdBeginRenderPass" => begin_pass as *const () as *const _,
+                b"vkCmdEndRenderPass" => end_pass as *const () as *const _,
+                b"vkCmdBindPipeline" => bind_pipeline as *const () as *const _,
+                b"vkCmdSetViewport" => set_viewport as *const () as *const _,
+                b"vkCmdSetScissor" => set_scissor as *const () as *const _,
+                b"vkCmdSetBlendConstants" => set_blend as *const () as *const _,
+                b"vkCmdSetStencilReference" => set_stencil as *const () as *const _,
+                b"vkCmdSetDepthBias" => set_bias as *const () as *const _,
+                b"vkCmdPushConstants" => push_constants as *const () as *const _,
+                b"vkCmdDraw" => draw as *const () as *const _,
+                b"vkCmdDispatch" => dispatch as *const () as *const _,
+                b"vkCmdBindDescriptorSets" => bind_sets as *const () as *const _,
+                b"vkCreateBuffer" => create_buffer as *const () as *const _,
+                b"vkGetBufferMemoryRequirements" => requirements as *const () as *const _,
+                b"vkAllocateMemory" => allocate_memory as *const () as *const _,
+                b"vkBindBufferMemory" => bind_memory as *const () as *const _,
+                b"vkResetDescriptorPool" => reset_descriptors as *const () as *const _,
                 b"vkDestroyBuffer" => destroy as *const () as *const _,
                 b"vkFreeMemory" => free as *const () as *const _,
                 b"vkMapMemory" => map as *const () as *const _,
@@ -198,7 +231,24 @@ pub(super) fn gpu() -> ManuallyDrop<Vk> {
             vk::Device::null(),
         )
     };
+    // BDA names the same mock allocation as vkMapMemory.
+    let instance = unsafe {
+        ash::Instance::load_with(
+            |name| {
+                if name == c"vkGetDeviceProcAddr" {
+                    recovery_device_proc as *const () as *const _
+                } else {
+                    std::ptr::null()
+                }
+            },
+            vk::Instance::null(),
+        )
+    };
+    gpu.bda = ash::khr::buffer_device_address::Device::new(&instance, &gpu.device);
     gpu.limits.max_image_dimension2_d = 4096;
+    gpu.memory.memory_type_count = 1;
+    gpu.memory.memory_types[0].property_flags =
+        vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
     for format in texture::formats() {
         gpu.sampled_formats.insert(
             format,
@@ -221,6 +271,7 @@ fn buffer<'a>(gpu: &'a Vk, bytes: &mut [u8], id: u64, recycle: bool) -> Buffer<'
         address: 16384,
         generation: id,
         recycle,
+        allocation: None,
     }
 }
 fn assert_events(expected: &[Event]) {
@@ -555,3 +606,548 @@ fn framebuffer_and_renderpass_evictions_retain_owners_through_recovery_fences() 
         9
     );
 }
+
+// Stateful driver callbacks exercise real scratch allocation/checkouts without
+// loading Vulkan. Allocation bytes start dirty so accidental CPU clearing shows.
+thread_local! {
+    static BUFFER_SIZES: RefCell<std::collections::BTreeMap<u64,u64>> = RefCell::new(Default::default());
+    static ALLOCATIONS: RefCell<std::collections::BTreeMap<u64,Box<[u8]>>> = RefCell::new(Default::default());
+    static FAILURE: RefCell<Option<&'static str>> = const { RefCell::new(None) };
+}
+pub(super) fn fail_next(stage: &'static str) {
+    FAILURE.with(|s| *s.borrow_mut() = Some(stage));
+}
+fn take_failure(stage: &str) -> bool {
+    FAILURE.with(|s| {
+        let mut s = s.borrow_mut();
+        if *s == Some(stage) {
+            s.take();
+            true
+        } else {
+            false
+        }
+    })
+}
+unsafe extern "system" fn create_buffer(
+    _: vk::Device,
+    info: *const vk::BufferCreateInfo<'_>,
+    _: *const vk::AllocationCallbacks<'_>,
+    out: *mut vk::Buffer,
+) -> vk::Result {
+    if take_failure("buffer") {
+        return vk::Result::ERROR_OUT_OF_DEVICE_MEMORY;
+    }
+    let id = next();
+    unsafe {
+        *out = vk::Buffer::from_raw(id);
+        BUFFER_SIZES.with(|s| s.borrow_mut().insert(id, (*info).size));
+    }
+    record(Event::Object("buffer_create", id));
+    vk::Result::SUCCESS
+}
+unsafe extern "system" fn requirements(
+    _: vk::Device,
+    buffer: vk::Buffer,
+    out: *mut vk::MemoryRequirements,
+) {
+    unsafe {
+        *out = vk::MemoryRequirements {
+            size: BUFFER_SIZES.with(|s| s.borrow()[&buffer.as_raw()]),
+            alignment: 4,
+            memory_type_bits: 1,
+        };
+    }
+}
+unsafe extern "system" fn allocate_memory(
+    _: vk::Device,
+    info: *const vk::MemoryAllocateInfo<'_>,
+    _: *const vk::AllocationCallbacks<'_>,
+    out: *mut vk::DeviceMemory,
+) -> vk::Result {
+    if take_failure("memory") {
+        return vk::Result::ERROR_OUT_OF_DEVICE_MEMORY;
+    }
+    let mut bytes = vec![0xa5; unsafe { (*info).allocation_size } as usize].into_boxed_slice();
+    let id = bytes.as_mut_ptr() as u64;
+    ALLOCATIONS.with(|a| a.borrow_mut().insert(id, bytes));
+    unsafe {
+        *out = vk::DeviceMemory::from_raw(id);
+    }
+    vk::Result::SUCCESS
+}
+unsafe extern "system" fn bind_memory(
+    _: vk::Device,
+    buffer: vk::Buffer,
+    memory: vk::DeviceMemory,
+    _: u64,
+) -> vk::Result {
+    BINDINGS.with(|b| b.borrow_mut().insert(buffer.as_raw(), memory.as_raw()));
+    if take_failure("bind") {
+        vk::Result::ERROR_OUT_OF_DEVICE_MEMORY
+    } else {
+        vk::Result::SUCCESS
+    }
+}
+unsafe extern "system" fn reset_descriptors(
+    _: vk::Device,
+    pool: vk::DescriptorPool,
+    _: vk::DescriptorPoolResetFlags,
+) -> vk::Result {
+    record(Event::Object("descriptor_reset", pool.as_raw()));
+    if take_failure("reset") {
+        vk::Result::ERROR_DEVICE_LOST
+    } else {
+        vk::Result::SUCCESS
+    }
+}
+fn drain_buffers(gpu: &Vk) {
+    gpu.destroy_resource_pools();
+}
+fn raw(mut buffer: Buffer<'_>) -> CachedBuffer {
+    CachedBuffer {
+        buffer: std::mem::replace(&mut buffer.buffer, vk::Buffer::null()),
+        memory: std::mem::replace(&mut buffer.memory, vk::DeviceMemory::null()),
+        size: buffer.size,
+        address: buffer.address,
+        generation: buffer.generation,
+        allocation: buffer.allocation.take(),
+    }
+}
+#[test]
+fn scratch_checks_out_exclusively_without_clearing_and_preserves_logical_extent() {
+    let gpu = gpu();
+    let usage = vk::BufferUsageFlags::TRANSFER_SRC;
+    let mut a = Buffer::scratch(&gpu, 17, usage).unwrap();
+    let id = a.buffer;
+    let generation = a.generation;
+    assert_eq!(a.allocation.as_ref().unwrap().key.capacity, 32);
+    let mut bytes = [0; 17];
+    a.read(0, &mut bytes).unwrap();
+    assert_eq!(bytes, [0xa5; 17]);
+    a.write(0, &[9; 17]).unwrap();
+    let b = Buffer::scratch(&gpu, 17, usage).unwrap();
+    assert_ne!(id, b.buffer);
+    drop(a);
+    let mut c = Buffer::scratch(&gpu, 18, usage).unwrap();
+    assert_eq!(c.buffer, id);
+    assert_ne!(c.generation, generation);
+    c.read(0, &mut bytes).unwrap();
+    assert_eq!(bytes, [9; 17]);
+    assert!(c.write(18, &[1]).is_err());
+    drop((b, c));
+    drain_buffers(&gpu);
+    assert!(ALLOCATIONS.with(|a| a.borrow().is_empty()));
+}
+#[test]
+fn scratch_retirement_waits_for_both_fences_and_release_of_recovery_owners() {
+    let gpu = gpu();
+    gpu.set_deferred(true);
+    let usage = vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
+    let mut a = Buffer::scratch(&gpu, 16, usage).unwrap();
+    let id = a.buffer;
+    a.clear_ranges(&[(0, 16)]).unwrap();
+    drop(a);
+    assert_eq!(gpu.buffer_pool.lock().unwrap().len(), 0);
+    let owners = {
+        let mut b = gpu.batch.lock().unwrap();
+        (
+            std::mem::take(&mut b.commands),
+            std::mem::take(&mut b.retired),
+        )
+    };
+    let owners = finish_submission(owners, |_| gpu.submit_and_wait(&[], vk::Fence::null()));
+    let a = Buffer::scratch(&gpu, 16, usage).unwrap();
+    assert_ne!(a.buffer, id);
+    drop(a);
+    let (commands, retired) =
+        finish_submission(owners, |_| gpu.submit_and_wait(&[], vk::Fence::null()));
+    drop(commands);
+    // Snapshots/replaced heaps are still checked out even after completion.
+    assert_eq!(gpu.buffer_pool.lock().unwrap().len(), 1);
+    for b in retired {
+        unsafe {
+            b.release(&gpu.device);
+        }
+    }
+    let a = Buffer::scratch(&gpu, 16, usage).unwrap();
+    assert_eq!(a.buffer, id);
+    drop(a);
+    drain_buffers(&gpu);
+    let ev = events();
+    let last_wait = ev.iter().rposition(|e| *e == Event::FenceComplete).unwrap();
+    assert!(
+        ev.iter()
+            .position(|e| *e == Event::Destroy(id.as_raw()))
+            .unwrap()
+            > last_wait
+    );
+}
+#[test]
+fn scratch_cancellation_and_allocation_failures_do_not_poison_idle_pool() {
+    let gpu = gpu();
+    gpu.set_deferred(true);
+    let usage = vk::BufferUsageFlags::TRANSFER_DST;
+    for stage in ["buffer", "memory", "bind"] {
+        fail_next(stage);
+        assert!(Buffer::scratch(&gpu, 16, usage).is_err());
+        assert_eq!(gpu.buffer_pool.lock().unwrap().len(), 0);
+        assert!(ALLOCATIONS.with(|a| a.borrow().is_empty()));
+    }
+    let mut a = Buffer::scratch(&gpu, 16, usage).unwrap();
+    let id = a.buffer;
+    a.clear_ranges(&[(0, 16)]).unwrap();
+    drop(a);
+    gpu.discard_batch();
+    let a = Buffer::scratch(&gpu, 16, usage).unwrap();
+    assert_eq!(a.buffer, id);
+    assert!(!events().contains(&Event::Submit));
+    drop(a);
+    drain_buffers(&gpu);
+}
+#[test]
+fn scratch_pool_bounds_do_not_limit_live_checkouts_and_retained_surfaces_stay_private() {
+    let gpu = gpu();
+    *gpu.buffer_pool.lock().unwrap() = reuse::Pool::new(32, 1);
+    let usage = vk::BufferUsageFlags::TRANSFER_DST;
+    let a = Buffer::scratch(&gpu, 16, usage).unwrap();
+    let aid = a.buffer;
+    let b = Buffer::scratch(&gpu, 16, usage).unwrap();
+    let bid = b.buffer;
+    drop(a);
+    drop(b);
+    assert!(events().contains(&Event::Destroy(aid.as_raw())));
+    assert_eq!(gpu.buffer_pool.lock().unwrap().len(), 1);
+    let c = Buffer::scratch(&gpu, 64, usage).unwrap();
+    let cid = c.buffer;
+    drop(c);
+    assert!(events().contains(&Event::Destroy(cid.as_raw())));
+    assert_eq!(gpu.buffer_pool.lock().unwrap().len(), 1);
+    let mut baseline = Buffer::scratch(&gpu, 16, usage).unwrap();
+    assert_eq!(baseline.buffer, bid);
+    let mut output = Buffer::scratch(&gpu, 16, usage).unwrap();
+    let result = gpu.retain_surface(&mut baseline, &mut output);
+    drop((baseline, output));
+    assert_eq!(gpu.buffer_pool.lock().unwrap().len(), 0);
+    let temporary = Buffer::scratch(&gpu, 16, usage).unwrap();
+    assert_ne!(temporary.buffer, bid);
+    drop(temporary);
+    gpu.discard_surface(result);
+    assert!(gpu
+        .surface_source_len(SurfaceSource::Retained(result))
+        .is_err());
+    drain_buffers(&gpu);
+    assert!(ALLOCATIONS.with(|a| a.borrow().is_empty()));
+}
+#[test]
+fn vertex_owner_returns_scratch_only_when_last_recorded_owner_is_released() {
+    let gpu = gpu();
+    let a = Buffer::scratch(&gpu, 16, vk::BufferUsageFlags::TRANSFER_DST).unwrap();
+    let id = a.buffer;
+    let vertex = VertexPrepass {
+        device: gpu.device.clone(),
+        output: raw(a),
+        pipeline: vk::Pipeline::null(),
+        layout: vk::PipelineLayout::null(),
+        groups: 1,
+    };
+    let vertex = finish_submission(vertex, |_| gpu.submit_and_wait(&[], vk::Fence::null()));
+    let vertex = finish_submission(vertex, |_| gpu.submit_and_wait(&[], vk::Fence::null()));
+    assert_eq!(gpu.buffer_pool.lock().unwrap().len(), 0);
+    drop(vertex);
+    let a = Buffer::scratch(&gpu, 16, vk::BufferUsageFlags::TRANSFER_DST).unwrap();
+    assert_eq!(a.buffer, id);
+    drop(a);
+    drain_buffers(&gpu);
+}
+
+// Typed command callbacks for the production batch recovery regression.
+thread_local! { static BINDINGS: RefCell<std::collections::BTreeMap<u64, u64>> = RefCell::new(Default::default()); }
+unsafe extern "system" fn recovery_device_proc(
+    _: vk::Device,
+    name: *const std::ffi::c_char,
+) -> vk::PFN_vkVoidFunction {
+    if unsafe { std::ffi::CStr::from_ptr(name) } == c"vkGetBufferDeviceAddressKHR" {
+        Some(unsafe {
+            std::mem::transmute::<vk::PFN_vkGetBufferDeviceAddress, unsafe extern "system" fn()>(
+                buffer_address,
+            )
+        })
+    } else {
+        None
+    }
+}
+unsafe extern "system" fn buffer_address(
+    _: vk::Device,
+    info: *const vk::BufferDeviceAddressInfo<'_>,
+) -> u64 {
+    BINDINGS.with(|b| b.borrow()[&unsafe { (*info).buffer.as_raw() }])
+}
+unsafe extern "system" fn create_command_pool(
+    _: vk::Device,
+    _: *const vk::CommandPoolCreateInfo<'_>,
+    _: *const vk::AllocationCallbacks<'_>,
+    out: *mut vk::CommandPool,
+) -> vk::Result {
+    unsafe {
+        *out = vk::CommandPool::from_raw(next());
+    }
+    vk::Result::SUCCESS
+}
+unsafe extern "system" fn allocate_commands(
+    _: vk::Device,
+    _: *const vk::CommandBufferAllocateInfo<'_>,
+    out: *mut vk::CommandBuffer,
+) -> vk::Result {
+    unsafe {
+        *out = vk::CommandBuffer::from_raw(next());
+    }
+    vk::Result::SUCCESS
+}
+unsafe extern "system" fn begin_command(
+    _: vk::CommandBuffer,
+    _: *const vk::CommandBufferBeginInfo<'_>,
+) -> vk::Result {
+    vk::Result::SUCCESS
+}
+unsafe extern "system" fn end_command(_: vk::CommandBuffer) -> vk::Result {
+    vk::Result::SUCCESS
+}
+unsafe extern "system" fn create_fence(
+    _: vk::Device,
+    _: *const vk::FenceCreateInfo<'_>,
+    _: *const vk::AllocationCallbacks<'_>,
+    out: *mut vk::Fence,
+) -> vk::Result {
+    unsafe {
+        *out = vk::Fence::from_raw(next());
+    }
+    vk::Result::SUCCESS
+}
+unsafe extern "system" fn copy_buffer(
+    _: vk::CommandBuffer,
+    src: vk::Buffer,
+    dst: vk::Buffer,
+    count: u32,
+    regions: *const vk::BufferCopy,
+) {
+    // Execute only buffer copies in this host driver. Raster/image commands
+    // below are inert: this test proves ownership, not GPU byte semantics.
+    BINDINGS.with(|bindings| {
+        let bindings = bindings.borrow();
+        for r in unsafe { std::slice::from_raw_parts(regions, count as usize) } {
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    (bindings[&src.as_raw()] + r.src_offset) as *const u8,
+                    (bindings[&dst.as_raw()] + r.dst_offset) as *mut u8,
+                    r.size as usize,
+                );
+            }
+        }
+    });
+}
+unsafe extern "system" fn pipeline_barrier(
+    _: vk::CommandBuffer,
+    _: vk::PipelineStageFlags,
+    _: vk::PipelineStageFlags,
+    _: vk::DependencyFlags,
+    _: u32,
+    _: *const vk::MemoryBarrier<'_>,
+    _: u32,
+    _: *const vk::BufferMemoryBarrier<'_>,
+    _: u32,
+    _: *const vk::ImageMemoryBarrier<'_>,
+) {
+}
+unsafe extern "system" fn buffer_to_image(
+    _: vk::CommandBuffer,
+    _: vk::Buffer,
+    _: vk::Image,
+    _: vk::ImageLayout,
+    _: u32,
+    _: *const vk::BufferImageCopy,
+) {
+}
+unsafe extern "system" fn image_to_buffer(
+    _: vk::CommandBuffer,
+    _: vk::Image,
+    _: vk::ImageLayout,
+    _: vk::Buffer,
+    _: u32,
+    _: *const vk::BufferImageCopy,
+) {
+}
+unsafe extern "system" fn begin_pass(
+    _: vk::CommandBuffer,
+    _: *const vk::RenderPassBeginInfo<'_>,
+    _: vk::SubpassContents,
+) {
+}
+unsafe extern "system" fn end_pass(_: vk::CommandBuffer) {}
+unsafe extern "system" fn bind_pipeline(
+    _: vk::CommandBuffer,
+    _: vk::PipelineBindPoint,
+    _: vk::Pipeline,
+) {
+}
+unsafe extern "system" fn set_viewport(
+    _: vk::CommandBuffer,
+    _: u32,
+    _: u32,
+    _: *const vk::Viewport,
+) {
+}
+unsafe extern "system" fn set_scissor(_: vk::CommandBuffer, _: u32, _: u32, _: *const vk::Rect2D) {}
+unsafe extern "system" fn set_blend(_: vk::CommandBuffer, _: *const [f32; 4]) {}
+unsafe extern "system" fn set_stencil(_: vk::CommandBuffer, _: vk::StencilFaceFlags, _: u32) {}
+unsafe extern "system" fn set_bias(_: vk::CommandBuffer, _: f32, _: f32, _: f32) {}
+unsafe extern "system" fn push_constants(
+    _: vk::CommandBuffer,
+    _: vk::PipelineLayout,
+    _: vk::ShaderStageFlags,
+    _: u32,
+    _: u32,
+    _: *const std::ffi::c_void,
+) {
+}
+unsafe extern "system" fn draw(_: vk::CommandBuffer, _: u32, _: u32, _: u32, _: u32) {
+    record(Event::Object("draw", 1));
+}
+unsafe extern "system" fn dispatch(_: vk::CommandBuffer, _: u32, _: u32, _: u32) {}
+unsafe extern "system" fn bind_sets(
+    _: vk::CommandBuffer,
+    _: vk::PipelineBindPoint,
+    _: vk::PipelineLayout,
+    _: u32,
+    _: u32,
+    _: *const vk::DescriptorSet,
+    _: u32,
+    _: *const u32,
+) {
+}
+
+#[test]
+fn finish_batch_publishing_keeps_prepared_and_retired_owners_through_prefix_replay() {
+    let gpu = gpu();
+    // Zero idle budgets force every attempted return to destroy immediately.
+    // Thus an early return cannot hide in idle storage or be checked out again.
+    *gpu.buffer_pool.lock().unwrap() = reuse::Pool::new(0, 0);
+    *gpu.descriptor_pool.lock().unwrap() = reuse::Pool::new(0, 0);
+    let usage = vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
+    let mut heap = Buffer::scratch(&gpu, 8, usage).unwrap();
+    heap.write(0, &[0, 0, 0, 0, 1, 0, 0, 0]).unwrap();
+    let retired_id = heap.buffer;
+    let mut protected_buffers = vec![retired_id.as_raw()];
+    let mut protected_pools = Vec::new();
+    let mut commands = vec![Command::Load {
+        front: vk::Image::from_raw(10),
+        scratch: vk::Image::from_raw(11),
+        initialized: true,
+        clear: false,
+        width: 1,
+        height: 1,
+        pixels: vec![0; 4],
+        tiling: None,
+    }];
+    for index in 0..2 {
+        let output = Buffer::scratch(&gpu, 16, vk::BufferUsageFlags::TRANSFER_DST).unwrap();
+        protected_buffers.push(output.buffer.as_raw());
+        let textures = texture::tests::prepared_descriptors(&gpu);
+        let pool = events()
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                Event::Object("descriptor_create", id) => Some(*id),
+                _ => None,
+            })
+            .unwrap();
+        protected_pools.push(pool);
+        commands.push(Command::Draw {
+            prepared: Prepared {
+                blend_constants: [0.; 4],
+                stencil_reference: [0; 2],
+                profile_key: 0,
+                guest_key: 0,
+                textures: Some(textures),
+                pipeline: vk::Pipeline::null(),
+                layout: vk::PipelineLayout::null(),
+                viewport: Default::default(),
+                scissor: Default::default(),
+                push: [0; 96],
+                count: 3,
+                instances: 1,
+                vertex_prepass: Some(VertexPrepass {
+                    device: gpu.device.clone(),
+                    output: raw(output),
+                    pipeline: vk::Pipeline::null(),
+                    layout: vk::PipelineLayout::null(),
+                    groups: 1,
+                }),
+                launch: None,
+            },
+            source: vk::Image::from_raw(10),
+            image: vk::Image::from_raw(10),
+            renderpass: vk::RenderPass::null(),
+            framebuffer: vk::Framebuffer::null(),
+            width: 1,
+            height: 1,
+            status: (heap.buffer, index * 4),
+            depth_image: None,
+        });
+    }
+    // Recovery uses the cached front to select the completed-prefix image.
+    *gpu.target_cache.lock().unwrap() = Some(CachedTarget {
+        front: CachedImage::take(&mut Objects::new(&gpu)),
+        scratch: CachedImage::take(&mut Objects::new(&gpu)),
+        width: 1,
+        height: 1,
+        initialized: true,
+    });
+    gpu.set_deferred(true);
+    gpu.batch.lock().unwrap().commands = commands;
+    drop(heap); // production retirement, with no test-held recovery owner
+    assert_eq!(gpu.batch.lock().unwrap().retired.len(), 1);
+    let result = gpu
+        .finish_batch_publishing(&mut [0; 4], [None, None], None)
+        .unwrap();
+    assert_eq!(result.flags, [0, 1]);
+    assert_eq!(result.first_bad, Some(1));
+    assert_eq!(gpu.phase_stats().recovery_waits, 1);
+    assert!(gpu.deferred());
+    let ev = events();
+    let fences: Vec<_> = ev
+        .iter()
+        .enumerate()
+        .filter_map(|(i, e)| (*e == Event::FenceComplete).then_some(i))
+        .collect();
+    assert_eq!(fences.len(), 2);
+    assert_eq!(
+        ev.iter()
+            .filter(|e| **e == Event::Object("draw", 1))
+            .count(),
+        3,
+        "two speculative draws and one real prefix draw"
+    );
+    for id in protected_buffers {
+        assert!(
+            ev.iter().position(|e| *e == Event::Destroy(id)).unwrap() > fences[1],
+            "buffer {id} returned under pressure before prefix completion: {ev:?}"
+        );
+    }
+    for id in protected_pools {
+        assert!(
+            ev.iter()
+                .position(|e| *e == Event::Object("descriptor_reset", id))
+                .unwrap()
+                > fences[1],
+            "Prepared descriptor pool {id} reset before prefix completion: {ev:?}"
+        );
+    }
+    assert!(gpu.buffer_pool.lock().unwrap().stats.trims > 0);
+    assert_eq!(gpu.descriptor_pool.lock().unwrap().stats.trims, 2);
+    assert!(ALLOCATIONS.with(|a| a.borrow().is_empty()));
+    gpu.target_cache.lock().unwrap().take(); // synthetic images own no memory
+    texture::tests::drain_descriptors(&gpu);
+}
+
+#[path = "pooling_gpu_tests.rs"]
+mod pooling_gpu_tests;

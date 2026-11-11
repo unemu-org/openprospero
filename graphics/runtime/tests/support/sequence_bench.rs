@@ -792,6 +792,11 @@ pub fn run() {
                 )
             });
             let mut output = Output::default();
+            let prep_before = runtime
+                .draws
+                .as_ref()
+                .filter(|e| e.profile_sync)
+                .map(|e| (e.prep_stats(), e.mirror_stats));
             let pipeline_before = runtime.draws.as_ref().map(|e| e.pipeline_stats());
             eprintln!("sequence_begin window={window} index={index} submit={id} mode={mode} tracked={} warmup={warmup}",pages.tracked);
             let start = std::time::Instant::now();
@@ -899,6 +904,27 @@ pub fn run() {
                     hh.target_written_bytes-h.target_written_bytes,
                     hh.unchanged_publications-h.unchanged_publications,
                     e.immediate_us-immediate_us, e.immediate_store_us-immediate_store_us);
+                if let Some((before, mirror_pieces)) = prep_before {
+                    // Match live draw_batch other_us, which excludes more clocks
+                    // than the historical sequence_submit other_us above.
+                    let measured = staging + wait + tiling + refresh + writeback + hh.log_us
+                        - h.log_us
+                        + pp.record_us
+                        - p.record_us
+                        + pp.queue_submit_us
+                        - p.queue_submit_us
+                        + pp.readback_us
+                        - p.readback_us
+                        + pipeline.compile_us
+                        - old_pipeline.compile_us;
+                    let other_us = submit_us.saturating_sub(measured);
+                    eprintln!("sequence_prep window={window} submit={id} warmup={warmup} other_us={other_us} {} prep_mirror_checked_pieces={} prep_mirror_compared_pieces={} prep_mirror_generation_reused_pieces={} prep_mirror_imported_pieces={}",
+                        e.prep_stats().fields_since(before, u128::from(other_us)),
+                        e.mirror_stats.checked_pieces - mirror_pieces.checked_pieces,
+                        e.mirror_stats.compared_pieces - mirror_pieces.compared_pieces,
+                        e.mirror_stats.generation_reused_pieces - mirror_pieces.generation_reused_pieces,
+                        e.mirror_stats.imported_checked_pieces - mirror_pieces.imported_checked_pieces);
+                }
                 eprintln!("sequence_tiling window={window} submit={id} warmup={warmup} colour_detile_us={} depth_detile_us={} colour_tile_us={} depth_tile_us={} native_tiling_us={}", hh.colour_detile_us-h.colour_detile_us,hh.depth_detile_us-h.depth_detile_us,hh.colour_tile_us-h.colour_tile_us,hh.depth_tile_us-h.depth_tile_us,hh.native_tiling_us-h.native_tiling_us);
                 assert_eq!(
                     tiling,

@@ -413,6 +413,7 @@ impl<C: Clock> Session<C> {
                 d.executed,
                 d.host_stats(),
                 d.other_stats(),
+                self.profile_sync.then(|| d.prep_stats()),
                 d.host_import_stats(),
                 d.sync_reasons.clone(),
                 [
@@ -530,6 +531,7 @@ impl<C: Clock> Session<C> {
                     old_draws,
                     old_host,
                     old_other,
+                    old_prep,
                     old_import,
                     old_reasons,
                     old_counters,
@@ -651,8 +653,18 @@ impl<C: Clock> Session<C> {
                     host.texture_refresh_us-old_host.texture_refresh_us,
                     host.stencil_read_us-old_host.stencil_read_us,
                 );
+                let preparation = old_prep.map_or_else(String::new, |before| {
+                    format!(
+                        "{} prep_mirror_checked_pieces={} prep_mirror_compared_pieces={} prep_mirror_generation_reused_pieces={} prep_mirror_imported_pieces={}",
+                        d.prep_stats().fields_since(before, other_us),
+                        d.mirror_stats.checked_pieces - old_m.checked_pieces,
+                        d.mirror_stats.compared_pieces - old_m.compared_pieces,
+                        d.mirror_stats.generation_reused_pieces - old_m.generation_reused_pieces,
+                        d.mirror_stats.imported_checked_pieces - old_m.imported_checked_pieces
+                    )
+                });
                 let summary_log_us = summary_log_started.elapsed().as_micros();
-                println!("opgpu: phase=draw_batch ctx={ctx} submit={submit_id} draws={} pipelines_created={} distinct_keys={} pipeline_hits={} compile_us={} fence_waits={} command_buffers={} vertex_prepasses={} render_passes={} merged_draws={} attachment_copies={} sync_points={} resource_drains={} recovery_waits={} mirror_refreshed_bytes={} mirror_uploaded_bytes={} mirror_reused_bytes={} mirror_checked_pieces={} mirror_changed_pieces={} mirror_bounded_draws={} mirror_wide_draws={} mirror_rebuilds={} mirror_metadata_bytes={} mirror_copied_payload_bytes={} mirror_launch_bytes={} mirror_residency_checked_pages={} mirror_residency_entered_pages={} mirror_residency_left_pages={} staging_us={} record_us={} wait_us={} queue_submit_us={} queue_idle_us={} gpu_draw_ns={} gpu_batch_ns={} readback_us={} tiling_us={tiling_us} refresh_us={refresh_us} log_us={log_us} writeback_us={writeback_us} other_us={other_us} execute_us={execute_us} phase_overlap_us={phase_overlap_us} summary_log_us={summary_log_us} target_written_bytes={} unchanged_publications={} {diagnostics}",
+                println!("opgpu: phase=draw_batch ctx={ctx} submit={submit_id} draws={} pipelines_created={} distinct_keys={} pipeline_hits={} compile_us={} fence_waits={} command_buffers={} vertex_prepasses={} render_passes={} merged_draws={} attachment_copies={} sync_points={} resource_drains={} recovery_waits={} mirror_refreshed_bytes={} mirror_uploaded_bytes={} mirror_reused_bytes={} mirror_checked_pieces={} mirror_changed_pieces={} mirror_bounded_draws={} mirror_wide_draws={} mirror_rebuilds={} mirror_metadata_bytes={} mirror_copied_payload_bytes={} mirror_launch_bytes={} mirror_residency_checked_pages={} mirror_residency_entered_pages={} mirror_residency_left_pages={} staging_us={} record_us={} wait_us={} queue_submit_us={} queue_idle_us={} gpu_draw_ns={} gpu_batch_ns={} readback_us={} tiling_us={tiling_us} refresh_us={refresh_us} log_us={log_us} writeback_us={writeback_us} other_us={other_us} execute_us={execute_us} phase_overlap_us={phase_overlap_us} summary_log_us={summary_log_us} target_written_bytes={} unchanged_publications={} {diagnostics} {preparation}",
                     d.executed-old_draws,pipelines.pipelines_created-old_p.pipelines_created,pipelines.distinct_keys,pipelines.pipeline_hits-old_p.pipeline_hits,pipelines.compile_us-old_p.compile_us,
                     phases.fence_waits-old.fence_waits,phases.command_buffers-old.command_buffers,phases.vertex_prepasses-old.vertex_prepasses,phases.render_passes-old.render_passes,phases.merged_draws-old.merged_draws,phases.attachment_copies-old.attachment_copies,d.sync_points-old_sync,d.resource_drains-old_resource,phases.recovery_waits-old.recovery_waits,
                     d.mirror_stats.refreshed_bytes-old_m.refreshed_bytes,d.mirror_uploaded_bytes-old_upload,

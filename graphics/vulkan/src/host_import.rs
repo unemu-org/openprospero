@@ -373,6 +373,7 @@ struct Entry {
     failure: Option<&'static str>,
 }
 struct View {
+    len: usize,
     table: CachedBuffer,
     parts: Vec<ImportedRange>,
     first_offset: usize,
@@ -741,9 +742,11 @@ impl Vk {
                 size: table.size,
                 address: table.address,
                 generation: 0,
+                allocation: None,
             };
             let index = imports.views.len();
             imports.views.push(View {
+                len,
                 table: cached,
                 parts: parts.to_vec(),
                 first_offset,
@@ -778,7 +781,7 @@ impl Vk {
             if range.epoch != imports.view_epoch
                 || range.address != view.table.address | 1
                 || range.offset != view.first_offset as u64
-                || range.len != view.parts.iter().map(|p| p.len).sum::<usize>()
+                || range.len != view.len
             {
                 return Err("import view extent".into());
             }
@@ -955,6 +958,7 @@ impl Vk {
             address: 0,
             generation: 0,
             recycle: false,
+            allocation: None,
         };
         let req = unsafe { self.device.get_buffer_memory_requirements(buffer) };
         if req.size > len as u64 {
@@ -1003,6 +1007,7 @@ impl Vk {
             size: len,
             address: imported.address,
             generation: 0,
+            allocation: None,
         };
         imported.buffer = vk::Buffer::null();
         imported.memory = vk::DeviceMemory::null();
@@ -1252,5 +1257,74 @@ mod window_tests {
         assert_eq!(import_window(&r, 12288), Err("invalid_import_alignment"));
         r.offset = r.region_len;
         assert_eq!(import_window(&r, 16384), Err("import_range_outside_region"));
+    }
+}
+
+#[cfg(test)]
+mod immutable_view_tests {
+    use super::*;
+    #[test]
+    fn cached_view_extent_preserves_every_public_handle_check() {
+        let gpu = crate::lifetime_tests::gpu();
+        let epoch = gpu.imports.lock().unwrap().view_epoch;
+        gpu.imports.lock().unwrap().views.push(View {
+            len: 8192,
+            table: CachedBuffer {
+                address: 4096,
+                ..Default::default()
+            },
+            parts: vec![
+                ImportedRange {
+                    owner: gpu.identity,
+                    index: 0,
+                    offset: 0,
+                    len: 4096,
+                    address: 4096,
+                    fragmented: false,
+                    epoch: 0,
+                },
+                ImportedRange {
+                    owner: gpu.identity,
+                    index: 1,
+                    offset: 0,
+                    len: 4096,
+                    address: 8192,
+                    fragmented: false,
+                    epoch: 0,
+                },
+            ],
+            first_offset: 0,
+        });
+        let range = ImportedRange {
+            owner: gpu.identity,
+            index: 0,
+            offset: 0,
+            len: 8192,
+            address: 4097,
+            fragmented: true,
+            epoch,
+        };
+        assert!(gpu.validate_import(&range).is_ok());
+        for invalid in [
+            ImportedRange {
+                owner: range.owner + 1,
+                ..range
+            },
+            ImportedRange { index: 1, ..range },
+            ImportedRange { offset: 4, ..range },
+            ImportedRange { len: 4096, ..range },
+            ImportedRange {
+                address: 8193,
+                ..range
+            },
+            ImportedRange {
+                epoch: epoch.wrapping_add(1),
+                ..range
+            },
+        ] {
+            assert!(gpu.validate_import(&invalid).is_err());
+        }
+        gpu.imports.lock().unwrap().views.clear();
+        assert!(gpu.validate_import(&range).is_err());
     }
 }

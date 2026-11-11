@@ -316,10 +316,8 @@ struct GpuImage {
 impl Drop for GpuImage {
     fn drop(&mut self) {
         unsafe {
-            self.device.destroy_buffer(self.linear.buffer, None);
-            self.device.free_memory(self.linear.memory, None);
-            self.device.destroy_buffer(self.lookup.buffer, None);
-            self.device.free_memory(self.lookup.memory, None);
+            std::mem::take(&mut self.linear).release(&self.device);
+            std::mem::take(&mut self.lookup).release(&self.device);
         }
     }
 }
@@ -410,10 +408,7 @@ fn changed_rows(data: &TextureData, previous: Option<&[u8]>) -> Vec<vk::BufferIm
 impl Drop for Image {
     fn drop(&mut self) {
         unsafe {
-            self.objects
-                .device
-                .destroy_buffer(self.staging.buffer, None);
-            self.objects.device.free_memory(self.staging.memory, None);
+            std::mem::take(&mut self.staging).release(&self.objects.device);
         }
     }
 }
@@ -431,6 +426,9 @@ impl Drop for Sampler {
 pub(super) struct Descriptors {
     device: ash::Device,
     pool: vk::DescriptorPool,
+    capacity: u32,
+    profile: Arc<PreparationProfile>,
+    cache: std::sync::Weak<Mutex<reuse::Pool<u32, vk::DescriptorPool>>>,
     sets: [vk::DescriptorSet; 2],
     images: Vec<Arc<Image>>,
     _samplers: Vec<Arc<Sampler>>,
@@ -438,6 +436,23 @@ pub(super) struct Descriptors {
 impl Drop for Descriptors {
     fn drop(&mut self) {
         unsafe {
+            // Descriptors are owned by Prepared until completion and recovery,
+            // or dropped before submission on preparation/cancellation failure.
+            if let Some(cache) = self.cache.upgrade() {
+                let mark = self.profile.mark();
+                let reset = self
+                    .device
+                    .reset_descriptor_pool(self.pool, vk::DescriptorPoolResetFlags::empty());
+                self.profile
+                    .finish(mark, crate::PrepPhase::DescriptorReset, 0);
+                if reset.is_ok() {
+                    let removed = cache.lock().unwrap().put(self.capacity, self.pool, 0);
+                    for pool in removed {
+                        self.device.destroy_descriptor_pool(pool, None);
+                    }
+                    return;
+                }
+            }
             self.device.destroy_descriptor_pool(self.pool, None);
         }
     }
@@ -556,6 +571,7 @@ impl Vk {
         bindings: [&[TextureBinding]; 2],
         layouts: [vk::DescriptorSetLayout; 2],
     ) -> Result<Option<Descriptors>, String> {
+        let prep = self.preparation_profile.mark();
         let count = bindings.iter().map(|b| b.len()).sum::<usize>();
         if count == 0 {
             return Ok(None);
@@ -575,9 +591,13 @@ impl Vk {
             cache.used.insert(binding.data.id, used);
             let data = &binding.data;
             let image = if let Some(image) = cache.images.get(&data.id).cloned() {
+                self.preparation_profile
+                    .count(crate::PrepCounter::TextureHits, 1);
                 cache.stats.image_hits += 1;
                 image
             } else {
+                self.preparation_profile
+                    .count(crate::PrepCounter::TextureMisses, 1);
                 cache.stats.image_misses += 1;
                 if !self.supports_texture(
                     data.format,
@@ -631,12 +651,13 @@ impl Vk {
                         vk::ImageAspectFlags::COLOR,
                         vk::ImageUsageFlags::SAMPLED,
                     )?;
-                    let mut upload = Buffer::new(
+                    let mut upload = Buffer::scratch_preparation_site(
                         self,
                         data.pixels.len().max(4).next_multiple_of(4),
                         vk::BufferUsageFlags::TRANSFER_SRC
                             | vk::BufferUsageFlags::STORAGE_BUFFER
                             | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+                        crate::PrepCounter::TextureBufferAllocs,
                     )?;
                     let staging = CachedBuffer {
                         buffer: std::mem::replace(&mut upload.buffer, vk::Buffer::null()),
@@ -644,6 +665,7 @@ impl Vk {
                         size: upload.size,
                         address: upload.address,
                         generation: 0,
+                        allocation: upload.allocation.take(),
                     };
                     cache.stats.images_created += 1;
                     Arc::new(Image {
@@ -674,15 +696,17 @@ impl Vk {
                     if unique.gpu.is_none() {
                         let usage = vk::BufferUsageFlags::STORAGE_BUFFER
                             | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
-                        let mut linear = Buffer::new(
+                        let mut linear = Buffer::scratch_preparation_site(
                             self,
                             tiled.plan.output_bytes().next_multiple_of(4),
                             usage | vk::BufferUsageFlags::TRANSFER_SRC,
+                            crate::PrepCounter::TextureBufferAllocs,
                         )?;
-                        let mut lookup = Buffer::new(
+                        let mut lookup = Buffer::scratch_preparation_site(
                             self,
                             (tiled.lookup.len() * 4).max(4),
                             usage | vk::BufferUsageFlags::TRANSFER_DST,
+                            crate::PrepCounter::TextureBufferAllocs,
                         )?;
                         if !tiled.lookup.is_empty() {
                             lookup.write(
@@ -714,6 +738,7 @@ impl Vk {
                             size: b.size,
                             address: b.address,
                             generation: 0,
+                            allocation: b.allocation.take(),
                         };
                         unique.gpu = Some(GpuImage {
                             device: self.device.clone(),
@@ -866,25 +891,45 @@ impl Vk {
         }
         // Trim once at end_submit, after completed draws release their owners.
         // No destruction or repeated LRU scan in per-draw preparation.
+        self.preparation_profile
+            .finish(prep, crate::PrepPhase::TextureBind, 0);
+        let prep = self.preparation_profile.mark();
         let sizes = [vk::DescriptorPoolSize::default()
             .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
             .descriptor_count(count as u32)];
-        let pool = unsafe {
-            self.device.create_descriptor_pool(
-                &vk::DescriptorPoolCreateInfo::default()
-                    .max_sets(2)
-                    .pool_sizes(&sizes),
-                None,
-            )
-        }
-        .map_err(err("texture descriptor pool"))?;
+        let pool_mark = self.preparation_profile.mark();
+        let cached = self.descriptor_pool.lock().unwrap().take(count as u32);
+        let pool = if let Some(pool) = cached {
+            self.preparation_profile
+                .count(crate::PrepCounter::DescriptorPoolHits, 1);
+            pool
+        } else {
+            let pool = unsafe {
+                self.device.create_descriptor_pool(
+                    &vk::DescriptorPoolCreateInfo::default()
+                        .max_sets(2)
+                        .pool_sizes(&sizes),
+                    None,
+                )
+            }
+            .map_err(err("texture descriptor pool"))?;
+            self.preparation_profile
+                .count(crate::PrepCounter::DescriptorPools, 1);
+            pool
+        };
+        self.preparation_profile
+            .finish(pool_mark, crate::PrepPhase::DescriptorPool, 0);
         let mut owned = Descriptors {
             device: self.device.clone(),
             pool,
+            capacity: count as u32,
+            profile: self.preparation_profile.clone(),
+            cache: std::sync::Arc::downgrade(&self.descriptor_pool),
             sets: [vk::DescriptorSet::null(); 2],
             images,
             _samplers: samplers,
         };
+        let sets_mark = self.preparation_profile.mark();
         let sets = unsafe {
             self.device.allocate_descriptor_sets(
                 &vk::DescriptorSetAllocateInfo::default()
@@ -893,7 +938,11 @@ impl Vk {
             )
         }
         .map_err(err("texture descriptor sets"))?;
+        self.preparation_profile
+            .count(crate::PrepCounter::DescriptorSets, sets.len() as u64);
         owned.sets.copy_from_slice(&sets);
+        self.preparation_profile
+            .finish(sets_mark, crate::PrepPhase::DescriptorSets, 0);
         let mut at = 0;
         for (stage, b) in bindings.into_iter().enumerate() {
             for slot in 0..b.len() {
@@ -909,18 +958,23 @@ impl Vk {
                 unsafe {
                     self.device.update_descriptor_sets(&writes, &[]);
                 }
+                self.preparation_profile
+                    .count(crate::PrepCounter::DescriptorWrites, 1);
                 cache.stats.descriptor_updates += 1;
                 at += 1;
             }
         }
+        self.preparation_profile
+            .finish(prep, crate::PrepPhase::Descriptor, 0);
         cache.stats.descriptor_sets += 2;
         Ok(Some(owned))
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+    use ash::vk::Handle;
     fn image(gpu: &Vk, id: u64, bytes: usize) -> Image {
         Image {
             objects: Objects::new(gpu),
@@ -930,6 +984,7 @@ mod tests {
                 size: 0,
                 address: 0,
                 generation: 0,
+                allocation: None,
             },
             gpu: None,
             uploaded_raw: 0,
@@ -1006,6 +1061,113 @@ mod tests {
             !crate::lifetime_tests::events().contains(&crate::lifetime_tests::Event::FenceComplete)
         );
         *gpu.textures.lock().unwrap() = Textures::default();
+    }
+
+    pub(crate) fn prepared_descriptors(gpu: &Vk) -> Descriptors {
+        let b = binding(1, 1);
+        {
+            let mut cache = gpu.textures.lock().unwrap();
+            cache
+                .images
+                .entry(1)
+                .or_insert_with(|| Arc::new(image(gpu, 1, 4)));
+            cache.samplers.entry(b.sampler).or_insert_with(|| {
+                Arc::new(Sampler {
+                    device: gpu.device.clone(),
+                    handle: vk::Sampler::null(),
+                })
+            });
+        }
+        gpu.texture_descriptors([&[b], &[]], [vk::DescriptorSetLayout::null(); 2])
+            .unwrap()
+            .unwrap()
+    }
+    pub(crate) fn drain_descriptors(gpu: &Vk) {
+        *gpu.textures.lock().unwrap() = Textures::default();
+        gpu.destroy_resource_pools();
+    }
+    #[test]
+    fn descriptor_reuse_keeps_per_draw_sets_and_waits_for_recovery_owners() {
+        use crate::lifetime_tests::{events, Event};
+        let gpu = crate::lifetime_tests::gpu();
+        let first = prepared_descriptors(&gpu);
+        let pool = first.pool;
+        let sets = first.sets;
+        let second = prepared_descriptors(&gpu);
+        assert_ne!(second.pool, pool);
+        let first = finish_submission(first, |_| gpu.submit_and_wait(&[], vk::Fence::null()));
+        let first = finish_submission(first, |_| gpu.submit_and_wait(&[], vk::Fence::null()));
+        assert!(!events()
+            .iter()
+            .any(|e| matches!(e, Event::Object("descriptor_reset", _))));
+        drop(first);
+        let third = prepared_descriptors(&gpu);
+        assert_eq!(third.pool, pool);
+        assert_ne!(third.sets, sets);
+        let ev = events();
+        assert!(
+            ev.iter()
+                .position(|e| *e == Event::Object("descriptor_reset", pool.as_raw()))
+                .unwrap()
+                > ev.iter().rposition(|e| *e == Event::FenceComplete).unwrap()
+        );
+        drop((second, third));
+        drain_descriptors(&gpu);
+    }
+    #[test]
+    fn descriptor_exhaustion_allocation_failure_reset_failure_and_teardown() {
+        use crate::lifetime_tests::{events, fail_next, Event};
+        let gpu = crate::lifetime_tests::gpu();
+        *gpu.descriptor_pool.lock().unwrap() = reuse::Pool::new(0, 1);
+        let first = prepared_descriptors(&gpu);
+        let pool = first.pool;
+        let second = prepared_descriptors(&gpu);
+        drop(first);
+        drop(second);
+        assert!(events().contains(&Event::Object("descriptor_pool", pool.as_raw())));
+        fail_next("sets");
+        let b = binding(1, 1);
+        assert!(gpu
+            .texture_descriptors([&[b], &[]], [vk::DescriptorSetLayout::null(); 2])
+            .is_err());
+        // Failed allocation resets its owned pool; the next draw is admissible.
+        let good = prepared_descriptors(&gpu);
+        let failed = good.pool;
+        fail_next("reset");
+        drop(good);
+        assert!(events().contains(&Event::Object("descriptor_pool", failed.as_raw())));
+        assert_eq!(gpu.descriptor_pool.lock().unwrap().len(), 0);
+        drop(prepared_descriptors(&gpu));
+        drain_descriptors(&gpu);
+        assert_eq!(gpu.descriptor_pool.lock().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn texture_scratch_stays_checked_out_through_last_image_reference() {
+        let gpu = crate::lifetime_tests::gpu();
+        let mut scratch = Buffer::scratch(&gpu, 4, vk::BufferUsageFlags::TRANSFER_SRC).unwrap();
+        let id = scratch.buffer;
+        let mut i = image(&gpu, 1, 4);
+        i.staging = CachedBuffer {
+            buffer: std::mem::replace(&mut scratch.buffer, vk::Buffer::null()),
+            memory: std::mem::replace(&mut scratch.memory, vk::DeviceMemory::null()),
+            size: scratch.size,
+            address: scratch.address,
+            generation: scratch.generation,
+            allocation: scratch.allocation.take(),
+        };
+        drop(scratch);
+        let cache = Arc::new(i);
+        let recovery = cache.clone();
+        drop(cache);
+        let recovery = finish_submission(recovery, |_| gpu.submit_and_wait(&[], vk::Fence::null()));
+        let recovery = finish_submission(recovery, |_| gpu.submit_and_wait(&[], vk::Fence::null()));
+        assert_eq!(gpu.buffer_pool.lock().unwrap().len(), 0);
+        drop(recovery);
+        let scratch = Buffer::scratch(&gpu, 4, vk::BufferUsageFlags::TRANSFER_SRC).unwrap();
+        assert_eq!(scratch.buffer, id);
+        drop(scratch);
+        gpu.destroy_resource_pools();
     }
 
     #[test]
@@ -1152,6 +1314,7 @@ mod tests {
                         size: 0,
                         address: 0,
                         generation: 0,
+                        allocation: None,
                     },
                     gpu: None,
                     uploaded_raw: 0,

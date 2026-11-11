@@ -24,6 +24,7 @@ mod htile;
 mod refusal_summary;
 pub use cache::{KeyHistogramStats, TranslationStats};
 use opgpu_tiling::{RowSize, Tables};
+use opgpu_vulkan::{PrepMark, PrepPhase, PrepStats};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Host-only phases, separate from the Vulkan staging/record/wait/readback clocks.
@@ -72,6 +73,7 @@ pub struct DrawEngine {
     /// Differential control: exercise the vertex pre-pass on small public draws.
     pub force_vertex_prepass: bool,
     other_us: std::cell::Cell<[u64; 8]>,
+    preparation_profile: std::sync::Arc<opgpu_vulkan::PreparationProfile>,
     preparation_before: [opgpu_vulkan::PreparationCacheStats; 3],
     textures_before: opgpu_vulkan::TextureStats,
     imported_textures_before: [u64; 3],
@@ -305,6 +307,46 @@ impl DrawEngine {
             .as_ref()
             .map_or_else(Default::default, |g| g.host_import_stats())
     }
+    pub fn prep_stats(&self) -> PrepStats {
+        self.preparation_profile.stats()
+    }
+    // Exclude exactly the clocks used by draw_batch's old other_us. Do not use
+    // accounted_us(): its legacy CPU buckets are independent diagnostics.
+    fn prep_accounted_us(&self) -> u64 {
+        let h = self.host_stats();
+        let p = self.phase_stats();
+        h.tiling_us
+            + h.refresh_us
+            + h.writeback_us
+            + h.log_us
+            + p.staging_us
+            + p.record_us
+            + p.wait_us
+            + p.queue_submit_us
+            + p.readback_us
+            + self.pipeline_stats().compile_us
+    }
+    fn prep_mark(&self) -> Option<(PrepMark, u64)> {
+        self.preparation_profile
+            .mark()
+            .map(|mark| (mark, self.prep_accounted_us()))
+    }
+    fn prep_finish(&self, mark: Option<(PrepMark, u64)>, phase: PrepPhase) {
+        if let Some((mark, before)) = mark {
+            self.preparation_profile.finish(
+                Some(mark),
+                phase,
+                self.prep_accounted_us().saturating_sub(before),
+            );
+        }
+    }
+    fn create_gpu(&self) -> Result<opgpu_vulkan::Vk, DrawError> {
+        let mark = self.preparation_profile.mark();
+        let mut gpu = opgpu_vulkan::Vk::new().map_err(gpu_fault)?;
+        gpu.set_preparation_profile(self.preparation_profile.clone());
+        self.preparation_profile.finish(mark, PrepPhase::Device, 0);
+        Ok(gpu)
+    }
     pub fn other_stats(&self) -> [u64; 8] {
         self.other_us.get()
     }
@@ -343,6 +385,10 @@ impl DrawEngine {
             .unwrap_or_default()
     }
     pub fn begin_submit(&mut self) {
+        self.preparation_profile.set_enabled(self.profile_sync);
+        self.mirror_stats.profile_comparisons = self.profile_sync;
+        self.native_textures.preparation_profile =
+            self.profile_sync.then(|| self.preparation_profile.clone());
         self.batching = true;
         self.fault_serial = None;
         self.last_dropped_surface = None;
@@ -362,6 +408,7 @@ impl DrawEngine {
         }
     }
     pub fn end_submit(&mut self) {
+        let prep = self.prep_mark();
         let trim_started = self.profile_sync.then(std::time::Instant::now);
         if let Some(gpu) = &self.gpu {
             gpu.end_submit();
@@ -423,6 +470,7 @@ impl DrawEngine {
                 gpu.retire_import_views();
             }
         }
+        self.prep_finish(prep, PrepPhase::Retire);
     }
     pub(crate) fn needs_host_read(&self, va: u64, len: u64) -> bool {
         let overlaps = |aliases: &[(u64, u64)]| {
@@ -540,6 +588,7 @@ impl DrawEngine {
         backing: &mut impl Backing,
         hold_depth: bool,
     ) -> Result<(), Fault> {
+        let prep = self.prep_mark();
         let mark = self.other_mark();
         let before = self.host;
         let sync = self.sync_points;
@@ -564,6 +613,7 @@ impl DrawEngine {
             eprintln!("opgpu: phase=attachment_publication reason={reason} colour={colour:?} depth={depth:?} tiling_us={} writeback_us={} written_bytes={} unchanged={}",self.host.tiling_us-before.tiling_us,self.host.writeback_us-before.writeback_us,self.host.target_written_bytes-before.target_written_bytes,self.host.unchanged_publications-before.unchanged_publications);
         }
         self.finish_other(mark, 6);
+        self.prep_finish(prep, PrepPhase::Publication);
         result
     }
     fn publish_held_depth(
@@ -675,6 +725,7 @@ impl DrawEngine {
             // GPU can publish after checking all draw statuses in the same CB.
             // A failed probe defers to the original post-recovery checks, keeping
             // fault and valid-prefix publication ordering unchanged.
+            let publication_check = self.prep_mark();
             let destinations = (|| -> Result<_, Fault> {
                 let gpu = self.gpu.as_ref().unwrap();
                 let colour = if target.colour && target.imported.is_some() {
@@ -733,12 +784,15 @@ impl DrawEngine {
                 Ok([colour, depth])
             })()
             .unwrap_or([None, None]);
+            self.prep_finish(publication_check, PrepPhase::PublicationCheck);
+            let publication_execute = self.prep_mark();
             let result = self
                 .gpu
                 .as_ref()
                 .unwrap()
                 .finish_batch_publishing(&mut pixels, destinations, held_publication)
                 .map_err(|e| Fault::packet(0, e))?;
+            self.prep_finish(publication_execute, PrepPhase::PublicationExecute);
             assert_eq!(result.flags.len(), pending.len());
             if held_publication.is_some() {
                 self.held_depth = None;
@@ -1054,9 +1108,27 @@ impl DrawEngine {
         packets: &PacketState,
         packet: DrawPacket,
     ) -> Result<&'static str, Fault> {
+        self.preparation_profile.set_enabled(self.profile_sync);
+        self.mirror_stats.profile_comparisons = self.profile_sync;
+        let prep = self.prep_mark();
+        let result = self.execute_inner(maps, backing, ctx, regs, packets, packet);
+        self.prep_finish(prep, PrepPhase::Packet);
+        result
+    }
+    fn execute_inner(
+        &mut self,
+        maps: &Mappings,
+        backing: &mut impl Backing,
+        ctx: u32,
+        regs: &opgpu_pm4::ShadowRegs,
+        packets: &PacketState,
+        packet: DrawPacket,
+    ) -> Result<&'static str, Fault> {
+        let prep = self.prep_mark();
         self.serial += 1;
         let serial = self.serial;
         let d = state::derive(regs, packets, packet);
+        self.prep_finish(prep, PrepPhase::State);
         let kind = match d.draw.kind {
             DrawKind::Auto => "auto",
             DrawKind::Index2 { .. } => "index2",
@@ -1264,9 +1336,11 @@ impl DrawEngine {
         regs: &opgpu_pm4::ShadowRegs,
         d: &DrawState,
     ) -> Result<(), DrawError> {
+        let prep = self.prep_mark();
         let mark = self.other_mark();
         let result = self.run_inner(maps, backing, ctx, regs, d);
         self.finish_other(mark, 7);
+        self.prep_finish(prep, PrepPhase::RunRest);
         result
     }
     fn run_inner(
@@ -1277,6 +1351,7 @@ impl DrawEngine {
         regs: &opgpu_pm4::ShadowRegs,
         d: &DrawState,
     ) -> Result<(), DrawError> {
+        let mut prep = self.prep_mark();
         let mut mark = self.other_mark();
         self.native_textures.gpu_tiling = !self.cpu_tiling && self.batching;
         let started = std::time::Instant::now();
@@ -1323,6 +1398,8 @@ impl DrawEngine {
             self.inventory(maps, backing, ctx, d);
             self.host.log_us += log_started.elapsed().as_micros() as u64;
         }
+        self.prep_finish(prep, PrepPhase::State);
+        prep = self.prep_mark();
         let mut programs = Vec::new();
         for shader in &d.shaders {
             let p = read_program(maps, backing, ctx, shader.addr).map_err(|e| match e {
@@ -1424,6 +1501,8 @@ impl DrawEngine {
             return skip("skipped_no_output_contract");
         }
         self.finish_other(mark, 0);
+        self.prep_finish(prep, PrepPhase::Program);
+        prep = self.prep_mark();
         mark = self.other_mark();
         let t = d.targets.first();
         let depth_surface = resolve_depth(d)?;
@@ -1456,6 +1535,7 @@ impl DrawEngine {
         {
             return skip("skipped_depth_scratch_resource_budget");
         }
+        let alias_prep = self.prep_mark();
         if let (Some(depth), Some(resident)) = (&depth_surface, &self.resident) {
             let read_base = u64::from(d.depth.target.unwrap().z_read_base) << 8;
             let mut aliases = maps.read_aliases(ctx, read_base, depth.bytes as usize)?;
@@ -1477,13 +1557,14 @@ impl DrawEngine {
                 self.flush_for("depth_colour_alias", maps, backing)?;
             }
         }
+        self.prep_finish(alias_prep, PrepPhase::AttachmentAlias);
         // Compile first; unsupported instructions never allocate a device or change pixels.
         let mut shaders = Vec::new();
         let mut shader_shapes = Vec::new();
         let mut runtime_parameters = Vec::new();
         let mut has_images = false;
         if self.gpu.is_none() && backing.shared_regions().is_some() {
-            self.gpu = Some(opgpu_vulkan::Vk::new().map_err(gpu_fault)?);
+            self.gpu = Some(self.create_gpu()?);
         }
         let mut native_bindings = [Vec::new(), Vec::new()];
         let mut vertex_prepass = None;
@@ -1502,6 +1583,7 @@ impl DrawEngine {
                 );
                 DrawError::Skip("skipped_shader_launch")
             })?;
+            let texture_prep = self.prep_mark();
             let image_bindings = if p.insts.iter().any(|(_, i)| i.format == Format::Mimg) {
                 has_images = true;
                 if shader.stage != Stage::Ps {
@@ -1562,6 +1644,8 @@ impl DrawEngine {
             } else {
                 Default::default()
             };
+            self.prep_finish(texture_prep, PrepPhase::TextureDiscovery);
+            let texture_prep = self.prep_mark();
             let (native_routes, textures, native_reasons) = if self.texture_mode
                 == crate::native_textures::TextureMode::Hybrid
                 && !image_bindings.is_empty()
@@ -1592,6 +1676,8 @@ impl DrawEngine {
                 }
                 (Default::default(), Vec::new(), reasons)
             };
+            self.prep_finish(texture_prep, PrepPhase::TextureLookup);
+            let translation_prep = self.prep_mark();
             native_bindings[shaders.len()] = textures;
             let mut abi =
                 crate::shader::GraphicsAbi::new(shader.clone(), launch, d.io.col_format, true)
@@ -1621,7 +1707,12 @@ impl DrawEngine {
             }
             let words = self
                 .translations
-                .compile(p, &subroutines[shaders.len()], &mut abi)
+                .compile_profiled(
+                    p,
+                    &subroutines[shaders.len()],
+                    &mut abi,
+                    &self.preparation_profile,
+                )
                 .map_err(|e| {
                     let n = self.shader_refusals.entry(e.reason()).or_default();
                     *n += 1;
@@ -1643,7 +1734,12 @@ impl DrawEngine {
                 abi = abi.with_vertex_mode(crate::shader::VertexMode::Precompute);
                 let compute = self
                     .translations
-                    .compile(p, &subroutines[shaders.len()], &mut abi)
+                    .compile_profiled(
+                        p,
+                        &subroutines[shaders.len()],
+                        &mut abi,
+                        &self.preparation_profile,
+                    )
                     .map_err(|e| {
                         *self.shader_refusals.entry(e.reason()).or_default() += 1;
                         self.report_class(
@@ -1659,6 +1755,7 @@ impl DrawEngine {
             }
             runtime_parameters.push(abi.runtime_words());
             shaders.push(words);
+            self.prep_finish(translation_prep, PrepPhase::Translation);
         }
         let defer = self.batching && htile_layout.is_none();
         if self.verbose && self.reported_maps.len() < 128 {
@@ -1715,6 +1812,7 @@ impl DrawEngine {
                 });
             self.flush_mode("attachment_switch", maps, backing, hold_depth)?;
         }
+        let colour_check = self.prep_mark();
         if let Some(old) = &self.resident {
             if old.colour
                 && old.imported.is_none()
@@ -1736,6 +1834,8 @@ impl DrawEngine {
                 }
             }
         }
+        self.prep_finish(colour_check, PrepPhase::AttachmentColourCheck);
+        let depth_check = self.prep_mark();
         if defer {
             if let Some(depth) = &depth_surface {
                 let read_base = u64::from(d.depth.target.unwrap().z_read_base) << 8;
@@ -1759,11 +1859,13 @@ impl DrawEngine {
                             } else {
                                 None
                             };
+                    let versions_mark = self.prep_mark();
                     let versions = if changed_layout {
                         Vec::new()
                     } else {
                         target_versions(maps, backing, ctx, read_base, depth.bytes as usize)?
                     };
+                    self.prep_finish(versions_mark, PrepPhase::AttachmentDepthVersions);
                     let mut changed = changed_layout;
                     if !changed_layout
                         && old.frame.source.is_none()
@@ -1780,17 +1882,20 @@ impl DrawEngine {
                     }
                     if !changed {
                         if let Some(stencil) = &old.frame.stencil {
+                            let stencil_check = self.prep_mark();
                             let mut current = vec![0; stencil.tiled.len()];
                             let started = std::time::Instant::now();
                             maps.read(backing, ctx, stencil.read_base, &mut current)?;
                             changed = current != stencil.tiled;
                             self.host.stencil_read_us += started.elapsed().as_micros() as u64;
+                            self.prep_finish(stencil_check, PrepPhase::AttachmentStencilCheck);
                         }
                     }
                     if changed {
                         self.flush_for("depth_switch_or_cpu_change", maps, backing)?;
                     }
                 }
+                let depth_permission = self.prep_mark();
                 if z_write(d) {
                     maps.check_write(backing, ctx, depth.base, depth.bytes as usize)?;
                 }
@@ -1798,7 +1903,9 @@ impl DrawEngine {
                     let stencil = resolve_stencil(d)?;
                     maps.check_write(backing, ctx, stencil.base, stencil.bytes as usize)?;
                 }
+                self.prep_finish(depth_permission, PrepPhase::AttachmentDepthPermission);
                 if self.depth_resident.is_none() {
+                    let depth_load = self.prep_mark();
                     let frame = if let Some((old, pixels)) = &self.held_depth {
                         // The previous GPU result is authoritative for this
                         // read-only depth attachment. Keep the tiled baseline
@@ -1876,10 +1983,14 @@ impl DrawEngine {
                         aliases,
                         dirty: false,
                     });
+                    self.prep_finish(depth_load, PrepPhase::AttachmentDepthLoad);
                 }
             }
         }
+        self.prep_finish(depth_check, PrepPhase::AttachmentDepthCheck);
         self.finish_other(mark, 1);
+        self.prep_finish(prep, PrepPhase::Attachment);
+        prep = self.prep_mark();
         mark = self.other_mark();
         let translated = std::time::Instant::now();
         let vertices = triangle_vertices(maps, backing, ctx, d)?;
@@ -1894,6 +2005,7 @@ impl DrawEngine {
                     .map(|(d, _)| d.aliases.clone())
                     .unwrap_or_default()
             });
+        let read_prep = self.prep_mark();
         let buffer_started = std::time::Instant::now();
         let (reads, discoveries, attachment_bytes) =
             read_set(maps, backing, ctx, d, &programs, &subroutines, &aliases)?;
@@ -1908,8 +2020,9 @@ impl DrawEngine {
                 *self.mirror_wide_reasons.entry(why).or_default() += 1;
             }
         }
+        self.prep_finish(read_prep, PrepPhase::ReadSet);
         if self.gpu.is_none() {
-            self.gpu = Some(opgpu_vulkan::Vk::new().map_err(gpu_fault)?);
+            self.gpu = Some(self.create_gpu()?);
         }
         let import_gpu = self
             .gpu
@@ -1954,14 +2067,17 @@ impl DrawEngine {
         self.mirror_stats.copied_payload_bytes = mirror.copied_bytes as u64;
         self.mirror_stats.launch_bytes = (heap_extent - fault_offset) as u64;
         self.finish_other(mark, 2);
+        self.prep_finish(prep, PrepPhase::Vertex);
+        prep = self.prep_mark();
         mark = self.other_mark();
+        let capabilities = self.prep_mark();
         let mirrored = std::time::Instant::now();
         // A target change has already drained and published the old resident.
         // Allocate/LOAD its replacement before staging this draw's heap writes;
         // those writes must never be mistaken for users of the retired image.
         let cold_device = self.gpu.is_none();
         if self.gpu.is_none() {
-            self.gpu = Some(opgpu_vulkan::Vk::new().map_err(gpu_fault)?);
+            self.gpu = Some(self.create_gpu()?);
         }
         let gpu = self.gpu.as_ref().unwrap();
         if native_bindings
@@ -2011,6 +2127,8 @@ impl DrawEngine {
         if has_images && !gpu.fragment_quads {
             return skip("skipped_images_fragment_quads_unavailable");
         }
+        self.prep_finish(capabilities, PrepPhase::DeviceCapabilities);
+        let device_load = self.prep_mark();
         let level = &surface.levels[0];
         let width = level.pitch;
         let height = level.height;
@@ -2122,7 +2240,10 @@ impl DrawEngine {
                 revision: backing.revision(),
             });
         }
+        self.prep_finish(device_load, PrepPhase::DeviceLoad);
         self.finish_other(mark, 3);
+        self.prep_finish(prep, PrepPhase::Device);
+        prep = self.prep_mark();
         mark = self.other_mark();
         let device_ready = std::time::Instant::now();
         // Fixed capacity covers bounded metadata, all admitted copy slots and
@@ -2248,8 +2369,11 @@ impl DrawEngine {
             push[16 + i * 8..24 + i * 8].copy_from_slice(&(base + off as u64).to_le_bytes());
         }
         self.finish_other(mark, 4);
+        self.prep_finish(prep, PrepPhase::Parameters);
+        prep = self.prep_mark();
         mark = self.other_mark();
         let uploaded = std::time::Instant::now();
+        let draw_state = self.prep_mark();
         let viewport = raster_viewport(regs, d)?;
         let (near, far) = d.viewport.depth_range();
         let scissor = effective_scissor(d);
@@ -2282,6 +2406,8 @@ impl DrawEngine {
         } else {
             depth_frame.as_ref().map(|d| d.pixels.as_slice())
         };
+        self.prep_finish(draw_state, PrepPhase::DrawState);
+        let draw_diagnostic = self.prep_mark();
         // Prefer scalar promotion; retry driver compiler refusals with S21's
         // register array before recording a draw or committing attachments.
         let profile_key = if self.profile_draws {
@@ -2334,6 +2460,8 @@ impl DrawEngine {
                 ..Default::default()
             };
         }
+        self.prep_finish(draw_diagnostic, PrepPhase::DrawDiagnostic);
+        let draw_depth = self.prep_mark();
         let depth_transfer = self
             .depth_resident
             .as_ref()
@@ -2389,6 +2517,8 @@ impl DrawEngine {
                 stencil: stencil_state(d).unwrap_or_else(|_| unreachable!("validated stencil")),
             }),
         };
+        self.prep_finish(draw_depth, PrepPhase::DrawDepthPlan);
+        let draw_call = self.prep_mark();
         self.native_attempts += 1;
         // Scalar counters avoid cloning the compilation history on cache hits.
         let before_compiles = self.profile_draws.then(|| {
@@ -2464,7 +2594,10 @@ impl DrawEngine {
         if flags & crate::shader::NONFINITE_POSITION != 0 {
             return skip("skipped_PA_CL_NANINF_CNTL_nonfinite_position");
         }
+        self.prep_finish(draw_call, PrepPhase::DrawCall);
         self.finish_other(mark, 5);
+        self.prep_finish(prep, PrepPhase::Draw);
+        let draw_commit = self.prep_mark();
         let rendered = std::time::Instant::now();
         if let Some(pixels) = depth_output {
             let store_start = (!defer).then(std::time::Instant::now);
@@ -2503,6 +2636,25 @@ impl DrawEngine {
                 rendered.elapsed().as_micros(), gpu.pipeline_stats(), self.translations.stats);
             self.host.log_us += log_started.elapsed().as_micros() as u64;
         }
+        self.prep_finish(draw_commit, PrepPhase::DrawCommit);
+        let cleanup = self.prep_mark();
+        // Make the major CPU-owned teardown visible instead of hiding it in
+        // run_inner's return. None of these are retained GPU recovery owners.
+        drop((
+            programs,
+            subroutines,
+            native_bindings,
+            vertices,
+            indices,
+            runtime_parameters,
+            feedback,
+            reads,
+            discoveries,
+            aliases,
+            depth_frame,
+            heap,
+        ));
+        self.prep_finish(cleanup, PrepPhase::RunCleanup);
         Ok(())
     }
 }
@@ -4360,16 +4512,36 @@ pub(crate) fn import_range(
     len: usize,
     write: bool,
 ) -> Result<Option<opgpu_vulkan::ImportedRange>, Fault> {
+    let profile = gpu.preparation_profile();
+    let mark = profile.mark();
+    let result = import_range_inner(maps, backing, gpu, ctx, va, len, write);
+    profile.finish(mark, PrepPhase::ImportView, 0);
+    result
+}
+fn import_range_inner(
+    maps: &Mappings,
+    backing: &impl Backing,
+    gpu: &opgpu_vulkan::Vk,
+    ctx: u32,
+    va: u64,
+    len: usize,
+    write: bool,
+) -> Result<Option<opgpu_vulkan::ImportedRange>, Fault> {
+    let profile = gpu.preparation_profile();
+    let mark = profile.mark();
     let segments = if write {
         maps.write_segments(ctx, va, len)?
     } else {
         maps.read_segments(ctx, va, len)?
     };
+    profile.finish(mark, PrepPhase::ImportMapping, 0);
+    let mark = profile.mark();
     for &(id, off, n) in &segments {
         backing
             .check(id, off, n, write)
             .map_err(|e| Fault::address(va, len as u64, e))?;
     }
+    profile.finish(mark, PrepPhase::ImportBacking, 0);
     if write {
         // A scatter compute store must not race another virtual word mapped
         // onto the same physical bytes. Preserve ordered CPU publication for
