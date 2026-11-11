@@ -226,6 +226,43 @@ kind 4 when present). A dump of a real-console capture is produced by a converte
 (`graphics/tools/replay`, `ps4-gnm-scrape` → dump); a dump of an OpenProspero run would be written
 by the kernel driver or a tap on the transport, so both use this one format.
 
+### Streamed context windows (flags 1, version 2; amendment 2026-11-11, op-1y2.15.5)
+
+`opgpu vhost --capture-window START:COUNT@CTX[,START:COUNT@CTX]` records up to two drawing
+contexts under one shared byte budget (`--capture-window-bytes`). For every admitted SUBMIT of a
+selected context from `submit_id` START on, it writes one dump
+`window-c<ctx>-<nnn>-submit-<id>.opgpdump`, and it logs window state, gaps and aborts to
+`capture-window.jsonl`. A window stops on a non-consecutive submit, a pending admission or the
+budget; it never skips a submit silently.
+
+These dumps set `flags` to 1 (streamed) and `version` to 2. Version 2 is valid only with
+flags 1. A version 1 file with flags 1 (S33 spike captures) is still read; it has no label
+history. Files with flags 0 keep the rules above unchanged. In a streamed dump:
+
+```
+kind 1: a message, as above; length 16 … the transport's command limit
+kind 2: a page image, as above; 1 … 16 KiB of bytes
+kind 3: an expected reply, as above
+kind 4: ZERO: u64 backing_id, u64 offset, u64 len   (len 1 … 16 KiB; the range holds zero bytes)
+kind 5: SAME: u64 backing_id, u64 offset, u64 len   (len ≥ 1; the range equals the same range of
+        the previous dump of this window)
+kind 6: an ordered display message (FLIP, REGISTER, UNREGISTER, VIDEOOUT_POLICY) that ran live
+        before this admission; replay runs it in this order with the recorded clock
+kind 7 (version 2 only): label history: u32 ctx, u32 count (0 … 4), then per VideoOut port at most
+        one entry { u32 videoout, u32 label_slots, u64 label_base, u32 published (16-bit mask) }
+```
+
+In a streamed dump kind 4 is ZERO; the flags 0 "expected image" kind 4 is not valid there.
+`backing_id` is a u64 on the wire but must fit the u32 `backing` field of `MAP`. A dump starts
+with its kind 6 records, then `CREATE` and the context's `MAP`s, then pages, ZERO and SAME
+records covering every mapped span in 16 KiB chunks, then the registrations and the kind 7
+record, and ends with the seed and the real SUBMIT. The first dump of a window, and every dump
+whose MAP set differs from the previous one, carries complete page images and no SAME record.
+The reader (`dump::RecordReader`) checks every kind, length, ID and range, and charges the
+encoded bytes plus the expanded ZERO and SAME lengths against a byte budget, so a small file
+cannot make replay allocate an unbounded image. Offline replay maps the captured spans as
+shared, host-importable RAM with a region table, as a live run does.
+
 ## Bulk surface copies, freshness and draw telemetry
 
 Whole-surface tile/detile resolves one base per 8x8 micro-tile plane and copies

@@ -32,6 +32,9 @@ pub struct Capture {
     texture_inventory: BTreeMap<String, bool>,
     texture_files: usize,
     window: Option<Window>,
+    scoped_windows: Vec<ScopedWindow>,
+    window_budget: u64,
+    window_written: u64,
 }
 
 /// Explicit, bounded full-admission capture; no class or texture deduplication.
@@ -54,6 +57,78 @@ impl std::str::FromStr for WindowRange {
         Ok(Self { start, count })
     }
 }
+/// Window selection; plain ranges retain the v1 capture path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WindowSelection {
+    Plain(WindowRange),
+    Contexts(Vec<(u32, WindowRange)>),
+}
+impl From<WindowRange> for WindowSelection {
+    fn from(range: WindowRange) -> Self {
+        Self::Plain(range)
+    }
+}
+impl std::str::FromStr for WindowSelection {
+    type Err = &'static str;
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let parts: Vec<_> = value.split(',').collect();
+        if parts.len() == 1 && !value.contains('@') {
+            return value.parse().map(Self::Plain);
+        }
+        if parts.len() > 2 {
+            return Err("at most two capture windows are allowed");
+        }
+        let mut windows = Vec::new();
+        for part in parts {
+            if part
+                .bytes()
+                .any(|b| !b.is_ascii_digit() && b != b':' && b != b'@')
+            {
+                return Err("capture window requires START:COUNT@CTX");
+            }
+            let (range, ctx) = part.split_once('@').ok_or("each window requires @CTX")?;
+            let ctx = ctx.parse::<u32>().map_err(|_| "invalid window CTX")?;
+            if windows.iter().any(|(other, _)| *other == ctx) {
+                return Err("duplicate window CTX");
+            }
+            windows.push((ctx, range.parse()?));
+        }
+        Ok(Self::Contexts(windows))
+    }
+}
+
+type ChunkHashes = BTreeMap<(u32, u64), [u64; 2]>;
+struct ScopedWindow {
+    ctx: u32,
+    range: WindowRange,
+    saved: u32,
+    previous: Option<u64>,
+    pending: Option<ScopedAdmission>,
+    stopped: bool,
+    maps: Vec<crate::Map>,
+    hashes: ChunkHashes,
+    ordered: Vec<Vec<u8>>,
+}
+struct ScopedAdmission {
+    submit: u64,
+    flip_token: u64,
+    snapshot: Result<PendingSnapshot, &'static str>,
+}
+struct PendingSnapshot {
+    cleanup: Option<PathBuf>,
+    name: String,
+    bytes: u64,
+    maps: Vec<crate::Map>,
+    hashes: ChunkHashes,
+}
+impl Drop for PendingSnapshot {
+    fn drop(&mut self) {
+        // Only our own unretained file is removed, never a previous capture.
+        if let Some(path) = &self.cleanup {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
 struct Window {
     range: WindowRange,
     budget: u64,
@@ -71,6 +146,16 @@ struct WindowAdmission {
 }
 impl Drop for Capture {
     fn drop(&mut self) {
+        for w in &self.scoped_windows {
+            if !w.stopped {
+                let status = if w.saved == 0 {
+                    "incomplete_not_started"
+                } else {
+                    "incomplete_shutdown"
+                };
+                let _ = self.scoped_status(w, w.previous.unwrap_or(w.range.start), status);
+            }
+        }
         if let Some(w) = &self.window {
             if !w.stopped {
                 let (ctx, submit) = w.previous.unwrap_or((0, w.range.start));
@@ -99,6 +184,180 @@ struct FollowingGeneration {
     files: usize,
 }
 impl Capture {
+    fn scoped_status(&self, w: &ScopedWindow, submit: u64, status: &str) -> std::io::Result<()> {
+        let mut log = File::options()
+            .append(true)
+            .create(true)
+            .open(self.directory.join("capture-window.jsonl"))?;
+        writeln!(log, "{{\"ctx\":{},\"window_ctx\":{},\"submit_id\":{submit},\"status\":{status:?},\"saved\":{},\"requested\":{},\"written_bytes\":{},\"byte_budget\":{}}}", w.ctx, w.ctx, w.saved, w.range.count, self.window_written, self.window_budget)?;
+        eprintln!("opgpu: capture_window status={status} window_ctx={} submit={submit} saved={} requested={} written_bytes={} byte_budget={}", w.ctx, w.saved, w.range.count, self.window_written, self.window_budget);
+        Ok(())
+    }
+
+    fn observe_scoped(
+        &mut self,
+        runtime: &Runtime,
+        backing: &impl Backing,
+        submit: &crate::Submit,
+    ) -> std::io::Result<()> {
+        let Some(i) = self.scoped_windows.iter().position(|w| w.ctx == submit.ctx) else {
+            return Ok(());
+        };
+        let pending_bytes: u64 = self
+            .scoped_windows
+            .iter()
+            .filter_map(|w| w.pending.as_ref()?.snapshot.as_ref().ok().map(|s| s.bytes))
+            .sum();
+        let remaining = self
+            .window_budget
+            .saturating_sub(self.window_written)
+            .saturating_sub(pending_bytes);
+        let w = &mut self.scoped_windows[i];
+        if w.stopped || w.previous.is_none() && submit.submit_id < w.range.start {
+            return Ok(());
+        }
+        let error = if w.pending.is_some() {
+            Some("aborted_pending_admission")
+        } else if w
+            .previous
+            .is_some_and(|id| id.checked_add(1) != Some(submit.submit_id))
+        {
+            Some("aborted_nonconsecutive_submit")
+        } else {
+            let name = format!(
+                "window-c{}-{:03}-submit-{}.opgpdump",
+                w.ctx, w.saved, submit.submit_id
+            );
+            // Defer capture errors until execution qualifies this candidate.
+            // Synchronization-only candidates cannot consume an armed window.
+            let snapshot = snapshot_window(
+                runtime,
+                backing,
+                submit,
+                &self.directory,
+                name,
+                remaining,
+                self.window_budget,
+                w,
+            );
+            w.pending = Some(ScopedAdmission {
+                submit: submit.submit_id,
+                flip_token: submit.flip_token,
+                snapshot,
+            });
+            None
+        };
+        if let Some(reason) = error {
+            w.stopped = true;
+            w.pending = None;
+            w.ordered.clear();
+            self.scoped_status(&self.scoped_windows[i], submit.submit_id, reason)?;
+        }
+        Ok(())
+    }
+
+    fn complete_scoped(
+        &mut self,
+        i: usize,
+        submit: u64,
+        draws: u64,
+        success: bool,
+    ) -> std::io::Result<()> {
+        let w = &mut self.scoped_windows[i];
+        let Some(pending) = w.pending.take() else {
+            return Ok(());
+        };
+        if pending.submit != submit {
+            w.stopped = true;
+            w.ordered.clear();
+            return self.scoped_status(
+                &self.scoped_windows[i],
+                submit,
+                "aborted_completion_mismatch",
+            );
+        }
+        if !success {
+            w.stopped = true;
+            w.ordered.clear();
+            return self.scoped_status(&self.scoped_windows[i], submit, "aborted_submit_fault");
+        }
+        if w.saved == 0 && draws == 0 {
+            return Ok(());
+        }
+        w.stopped = true;
+        let mut snapshot = match pending.snapshot {
+            Ok(snapshot) => snapshot,
+            Err(reason) => {
+                w.ordered.clear();
+                return self.scoped_status(&self.scoped_windows[i], submit, reason);
+            }
+        };
+        // Rename only a complete admission whose execution qualified for retention.
+        // The directory is private to this capture; never overwrite an existing capture.
+        let destination = self.directory.join(&snapshot.name);
+        let retained = (|| -> std::io::Result<()> {
+            if destination.try_exists()? {
+                return Err(std::io::Error::other("window capture already exists"));
+            }
+            std::fs::rename(snapshot.cleanup.as_ref().unwrap(), &destination)?;
+            snapshot.cleanup = Some(destination);
+            let mut manifest = File::options()
+                .append(true)
+                .create(true)
+                .open(self.directory.join("dependency-captures.jsonl"))?;
+            writeln!(manifest, "{{\"dependency_capture\":{:?},\"window\":true,\"ctx\":{},\"window_ctx\":{},\"submit_id\":{submit},\"flip_token\":{},\"draws\":{draws},\"bytes\":{}}}", snapshot.name, w.ctx, w.ctx, pending.flip_token, snapshot.bytes)
+        })();
+        if let Err(error) = retained {
+            self.scoped_status(&self.scoped_windows[i], submit, "aborted_io")?;
+            return Err(error);
+        }
+        snapshot.cleanup = None;
+        self.window_written += snapshot.bytes;
+        w.maps = std::mem::take(&mut snapshot.maps);
+        w.hashes = std::mem::take(&mut snapshot.hashes);
+        w.ordered.clear();
+        w.saved += 1;
+        w.previous = Some(submit);
+        w.stopped = w.saved == w.range.count;
+        let status = if w.stopped { "complete" } else { "captured" };
+        self.scoped_status(&self.scoped_windows[i], submit, status)
+    }
+
+    fn observe_display(&mut self, ty: u16, bytes: &[u8]) -> std::io::Result<()> {
+        if !matches!(ty, 0x31 | 0x40 | 0x41 | 0x42) || bytes.len() < 20 {
+            return Ok(());
+        }
+        let ctx = u32::from_le_bytes(bytes[16..20].try_into().unwrap());
+        let Some(i) = self
+            .scoped_windows
+            .iter()
+            .position(|w| w.ctx == ctx && w.saved > 0 && !w.stopped)
+        else {
+            return Ok(());
+        };
+        let w = &mut self.scoped_windows[i];
+        let reason = if bytes.len() > crate::vhost::MAX_COMMAND {
+            Some("aborted_display_message")
+        } else if w.ordered.len() == 64 {
+            Some("aborted_display_overflow")
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            w.stopped = true;
+            w.pending = None;
+            w.ordered.clear();
+            self.scoped_status(
+                &self.scoped_windows[i],
+                self.scoped_windows[i].previous.unwrap(),
+                reason,
+            )?;
+        } else {
+            w.ordered.push(bytes.to_vec());
+        }
+        Ok(())
+    }
+
     pub fn new(directory: PathBuf) -> std::io::Result<Self> {
         std::fs::create_dir_all(&directory)?;
         let manifest = File::options()
@@ -127,6 +386,9 @@ impl Capture {
             texture_inventory: BTreeMap::new(),
             texture_files: 0,
             window: None,
+            scoped_windows: Vec::new(),
+            window_budget: 0,
+            window_written: 0,
         })
     }
     pub fn select_rectangles(mut self) -> Self {
@@ -143,7 +405,19 @@ impl Capture {
         self.after_submit = first;
         self
     }
-    pub fn with_window(mut self, range: WindowRange, budget: u64) -> Self {
+    pub fn with_window(mut self, selection: impl Into<WindowSelection>, budget: u64) -> Self {
+        let range = match selection.into() {
+            WindowSelection::Plain(range) => range,
+            WindowSelection::Contexts(windows) => {
+                self.window_budget = budget;
+                self.scoped_windows = windows.into_iter().map(|(ctx, range)| {
+                    eprintln!("opgpu: capture_window armed window_ctx={ctx} start={} count={} byte_budget={budget}", range.start, range.count);
+                    ScopedWindow { ctx, range, saved: 0, previous: None, pending: None, stopped: false,
+                        maps: Vec::new(), hashes: BTreeMap::new(), ordered: Vec::new() }
+                }).collect();
+                return self;
+            }
+        };
         self.window = Some(Window {
             range,
             budget,
@@ -175,6 +449,7 @@ impl Capture {
         backing: &impl Backing,
         submit: &crate::Submit,
     ) -> std::io::Result<()> {
+        self.observe_scoped(runtime, backing, submit)?;
         let Some(w) = self.window.as_mut() else {
             return Ok(());
         };
@@ -219,6 +494,9 @@ impl Capture {
         executed_draws: u64,
         success: bool,
     ) -> std::io::Result<()> {
+        if let Some(index) = self.scoped_windows.iter().position(|w| w.ctx == ctx) {
+            return self.complete_scoped(index, submit, executed_draws, success);
+        }
         let Some(w) = self.window.as_mut() else {
             return Ok(());
         };
@@ -259,6 +537,21 @@ impl Capture {
         self.window_status(ctx, submit, status)
     }
     pub fn reset_contexts(&mut self) {
+        for i in 0..self.scoped_windows.len() {
+            let w = &mut self.scoped_windows[i];
+            // A device reset before the window's first admission (e.g. the
+            // guest driver attaching) leaves the window armed, as the legacy
+            // window does; only a started window is aborted.
+            let started = w.saved > 0 || w.pending.is_some() || !w.ordered.is_empty();
+            if !w.stopped && started {
+                w.pending = None;
+                w.ordered.clear();
+                w.stopped = true;
+                let submit = w.previous.unwrap_or(w.range.start);
+                let _ =
+                    self.scoped_status(&self.scoped_windows[i], submit, "aborted_context_reset");
+            }
+        }
         if let Some(w) = &mut self.window {
             if w.saved > 0 && !w.stopped {
                 w.pending = None;
@@ -298,6 +591,22 @@ impl Capture {
         let Ok(header) = Header::parse(bytes) else {
             return Ok(());
         };
+        self.observe_display(header.ty, bytes)?;
+        if header.ty == 0x11 && bytes.len() == 20 {
+            let ctx = u32::from_le_bytes(bytes[16..20].try_into().unwrap());
+            if let Some(i) = self.scoped_windows.iter().position(|w| {
+                w.ctx == ctx
+                    && !w.stopped
+                    && (w.saved > 0 || w.pending.is_some() || !w.ordered.is_empty())
+            }) {
+                let w = &mut self.scoped_windows[i];
+                w.pending = None;
+                w.ordered.clear();
+                w.stopped = true;
+                let submit = w.previous.unwrap_or(w.range.start);
+                self.scoped_status(&self.scoped_windows[i], submit, "aborted_context_reset")?;
+            }
+        }
         if header.ty == 0x10 && bytes.len() == 28 {
             self.pids.insert(
                 u32::from_le_bytes(bytes[16..20].try_into().unwrap()),
@@ -843,6 +1152,226 @@ fn rectangle_classes(
     found
 }
 
+// Stream backing payload one chunk at a time; retain MAP metadata,
+// the bounded state seed and 128-bit hash tables. Budget bytes while writing.
+struct WindowWriter {
+    file: std::io::BufWriter<File>,
+    written: u64,
+    remaining: u64,
+    image_budget: u64,
+    expanded: u64,
+    exceeded: bool,
+}
+impl Write for WindowWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if bytes.len() as u64 > self.remaining.saturating_sub(self.written)
+            || bytes.len() as u64
+                > self
+                    .image_budget
+                    .saturating_sub(self.expanded)
+                    .saturating_sub(self.written)
+        {
+            self.exceeded = true;
+            return Err(std::io::Error::other("aborted_byte_budget"));
+        }
+        let n = self.file.write(bytes)?;
+        self.written += n as u64;
+        Ok(n)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
+fn chunk_hash(bytes: &[u8]) -> [u64; 2] {
+    use std::hash::{Hash, Hasher};
+    [0u8, 1u8].map(|prefix| {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        prefix.hash(&mut h);
+        bytes.hash(&mut h);
+        h.finish()
+    })
+}
+fn snapshot_window(
+    runtime: &Runtime,
+    backing: &impl Backing,
+    submit: &crate::Submit,
+    directory: &std::path::Path,
+    name: String,
+    remaining: u64,
+    image_budget: u64,
+    window: &ScopedWindow,
+) -> Result<PendingSnapshot, &'static str> {
+    use crate::dump::{self, WindowRecord as R, WINDOW_PAGE};
+    use std::os::unix::fs::OpenOptionsExt as _;
+    runtime.state(submit.ctx).ok_or("missing_context")?;
+    let maps = runtime
+        .mappings
+        .entries(submit.ctx)
+        .map_err(|_| "missing_maps")?;
+    if maps.len() as u64 > remaining / 60 {
+        return Err("aborted_byte_budget");
+    }
+    let full = window.saved == 0 || maps != window.maps;
+    let partial = directory.join(format!("{name}.partial"));
+    let file = File::options()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&partial)
+        .map_err(|_| "aborted_io")?;
+    let mut snapshot = PendingSnapshot {
+        cleanup: Some(partial),
+        name,
+        bytes: 0,
+        maps: maps.to_vec(),
+        hashes: BTreeMap::new(),
+    };
+    let mut writer = WindowWriter {
+        file: std::io::BufWriter::new(file),
+        written: 0,
+        remaining,
+        image_budget,
+        expanded: 0,
+        exceeded: false,
+    };
+    let result = (|| {
+        writer.write_all(b"OPGPDUMP").map_err(|_| "aborted_io")?;
+        writer
+            .write_all(&2u32.to_le_bytes())
+            .map_err(|_| "aborted_io")?;
+        writer
+            .write_all(&1u32.to_le_bytes())
+            .map_err(|_| "aborted_io")?;
+        let mut emit = |record: &R| {
+            if let R::Zero { len, .. } | R::Same { len, .. } = record {
+                if *len
+                    > writer
+                        .image_budget
+                        .saturating_sub(writer.expanded)
+                        .saturating_sub(writer.written)
+                {
+                    writer.exceeded = true;
+                    return Err("aborted_byte_budget");
+                }
+                writer.expanded += len;
+            }
+            dump::write_window_record(&mut writer, record).map_err(|_| "aborted_io")
+        };
+        for message in &window.ordered {
+            emit(&R::Ordered(message.clone()))?;
+        }
+        emit(&R::Message(dump::create_message(submit.ctx, 0, 1)))?;
+        let mut ranges: BTreeMap<u32, Vec<(u64, u64)>> = BTreeMap::new();
+        for m in maps {
+            emit(&R::Message(dump::map_message(submit.ctx, m, 1)))?;
+            ranges
+                .entry(m.backing)
+                .or_default()
+                .push((m.backing_offset, m.backing_offset + m.size));
+        }
+        let mut same: Option<(u32, u64, u64)> = None;
+        let flush_same =
+            |same: &mut Option<(u32, u64, u64)>,
+             emit: &mut dyn FnMut(&R) -> Result<(), &'static str>| {
+                if let Some((id, offset, len)) = same.take() {
+                    emit(&R::Same { id, offset, len })?;
+                }
+                Ok(())
+            };
+        for (id, mut spans) in ranges {
+            spans.sort_unstable();
+            let mut merged: Vec<(u64, u64)> = Vec::new();
+            for (lo, hi) in spans {
+                if let Some(last) = merged.last_mut().filter(|last| lo <= last.1) {
+                    last.1 = last.1.max(hi);
+                } else {
+                    merged.push((lo, hi));
+                }
+            }
+            for (lo, hi) in merged {
+                let mut offset = lo;
+                while offset < hi {
+                    let len = (hi - offset).min(WINDOW_PAGE as u64 - offset % WINDOW_PAGE as u64);
+                    let mut bytes = vec![0; len as usize];
+                    backing
+                        .check(id, offset, bytes.len(), false)
+                        .map_err(|_| "snapshot_backing")?;
+                    backing
+                        .read(id, offset, &mut bytes)
+                        .map_err(|_| "snapshot_backing")?;
+                    let hash = chunk_hash(&bytes);
+                    snapshot.hashes.insert((id, offset), hash);
+                    if !full && window.hashes.get(&(id, offset)) == Some(&hash) {
+                        if let Some((old_id, old_offset, old_len)) = &mut same {
+                            if *old_id == id && *old_offset + *old_len == offset {
+                                *old_len += len;
+                            } else {
+                                flush_same(&mut same, &mut emit)?;
+                                same = Some((id, offset, len));
+                            }
+                        } else {
+                            same = Some((id, offset, len));
+                        }
+                    } else {
+                        flush_same(&mut same, &mut emit)?;
+                        if bytes.iter().all(|b| *b == 0) {
+                            emit(&R::Zero { id, offset, len })?;
+                        } else {
+                            emit(&R::Page { id, offset, bytes })?;
+                        }
+                    }
+                    offset += len;
+                }
+            }
+        }
+        flush_same(&mut same, &mut emit)?;
+        // The seed MAP is emitted by the helper before REGISTER setup. Seed and
+        // real SUBMIT remain the final two Message records, as replay expects.
+        let mut registered = false;
+        snapshot_seed(runtime, submit, maps, &mut |record| match record {
+            dump::Record::Message(bytes) => {
+                if !registered && bytes[6..8] == 0x30u16.to_le_bytes() {
+                    for registration in runtime.registrations(submit.ctx) {
+                        emit(&R::Message(dump::register_message(
+                            submit.ctx,
+                            &registration,
+                            1,
+                        )))?;
+                    }
+                    emit(&R::LabelHistory {
+                        ctx: submit.ctx,
+                        publications: runtime.label_publications(submit.ctx),
+                    })?;
+                    registered = true;
+                }
+                emit(&R::Message(bytes))
+            }
+            dump::Record::Page { id, offset, bytes } => {
+                for (i, chunk) in bytes.chunks(WINDOW_PAGE).enumerate() {
+                    emit(&R::Page {
+                        id,
+                        offset: offset + (i * WINDOW_PAGE) as u64,
+                        bytes: chunk.to_vec(),
+                    })?;
+                }
+                Ok(())
+            }
+            dump::Record::Expected(_) => unreachable!(),
+        })?;
+        writer.flush().map_err(|_| "aborted_io")?;
+        Ok(())
+    })();
+    result.map_err(|reason| {
+        if writer.exceeded {
+            "aborted_byte_budget"
+        } else {
+            reason
+        }
+    })?;
+    snapshot.bytes = writer.written;
+    Ok(snapshot)
+}
+
 /// Capture the complete bounded MAP snapshot, including buffers addressed by
 /// dynamically loaded descriptors and fetch subroutines. Original permissions,
 /// backing offsets and aliases survive. This deliberately overcaptures reads;
@@ -852,12 +1381,8 @@ fn snapshot_submit(
     backing: &impl Backing,
     submit: &crate::Submit,
 ) -> Result<crate::dump::Dump, &'static str> {
-    use crate::{
-        dump::{self, Dump, Record},
-        Ib, Map, Submit, GPU_READ,
-    };
-    use opgpu_pm4::{header::pkt3, opcode, words::to_bytes, Window};
-    let initial = runtime.state(submit.ctx).ok_or("missing_context")?;
+    use crate::dump::{self, Dump, Record};
+    runtime.state(submit.ctx).ok_or("missing_context")?;
     let maps = runtime
         .mappings
         .entries(submit.ctx)
@@ -901,6 +1426,26 @@ fn snapshot_submit(
             }
         }
     }
+    snapshot_seed(runtime, submit, maps, &mut |record| {
+        records.push(record);
+        Ok(())
+    })?;
+    Ok(Dump { records })
+}
+
+// Shared state seed keeps the legacy v1 record sequence byte-for-byte intact.
+fn snapshot_seed(
+    runtime: &Runtime,
+    submit: &crate::Submit,
+    maps: &[crate::Map],
+    emit: &mut impl FnMut(crate::dump::Record) -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    use crate::{
+        dump::{self, Record},
+        Ib, Map, Submit, GPU_READ,
+    };
+    use opgpu_pm4::{header::pkt3, opcode, words::to_bytes, Window};
+    let initial = runtime.state(submit.ctx).ok_or("missing_context")?;
     let mut seed = Vec::new();
     for window in Window::ALL {
         let (op, base) = match window {
@@ -944,7 +1489,7 @@ fn snapshot_submit(
     let id = (0..=maps.len() as u32)
         .find(|id| maps.iter().all(|m| m.backing != *id))
         .ok_or("seed_backing")?;
-    records.push(Record::Message(dump::map_message(
+    emit(Record::Message(dump::map_message(
         submit.ctx,
         &Map {
             va,
@@ -954,13 +1499,13 @@ fn snapshot_submit(
             backing_offset: 0,
         },
         1,
-    )));
-    records.push(Record::Page {
+    )))?;
+    emit(Record::Page {
         id,
         offset: 0,
         bytes,
-    });
-    records.push(Record::Message(dump::submit_message(
+    })?;
+    emit(Record::Message(dump::submit_message(
         &Submit {
             ctx: submit.ctx,
             queue: submit.queue,
@@ -974,9 +1519,9 @@ fn snapshot_submit(
             }],
         },
         1,
-    )));
-    records.push(Record::Message(dump::submit_message(submit, 2)));
-    Ok(Dump { records })
+    )))?;
+    emit(Record::Message(dump::submit_message(submit, 2)))?;
+    Ok(())
 }
 
 /// A bounded private replay of the first direct draw submit. This deliberately captures
@@ -1106,6 +1651,591 @@ mod tests {
     use crate::{dump, Ib, Map, PageImages, Submit, GPU_READ};
     use std::sync::atomic::{AtomicUsize, Ordering};
     static NEXT: AtomicUsize = AtomicUsize::new(0);
+    struct Ignore;
+    impl crate::Sink for Ignore {
+        fn event(&mut self, _: crate::Event) {}
+        fn log(&mut self, _: crate::Log) {}
+    }
+
+    fn retain(c: &mut Capture, runtime: &Runtime, pages: &PageImages, submit: &Submit, draws: u64) {
+        c.observe(runtime, pages, &dump::submit_message(submit, 1))
+            .unwrap();
+        c.complete_window(submit.ctx, submit.submit_id, draws, true)
+            .unwrap();
+    }
+
+    #[test]
+    fn scoped_window_ignores_interleaved_contexts_including_while_pending() {
+        let (mut c, mut runtime, pages, mut submit) = window_fixture("1200:2@1", 1 << 20);
+        let directory = c.directory.clone();
+        runtime.create(2).unwrap();
+        for id in 1200..1202 {
+            submit.submit_id = id;
+            c.observe(&runtime, &pages, &dump::submit_message(&submit, 1))
+                .unwrap();
+            let mut other = submit.clone();
+            other.ctx = 2;
+            other.submit_id = 9000;
+            c.observe(&runtime, &pages, &dump::submit_message(&other, 2))
+                .unwrap();
+            c.complete_window(2, 9000, 1, false).unwrap();
+            assert!(c.scoped_windows[0].pending.is_some());
+            c.complete_window(1, id, 1, true).unwrap();
+        }
+        assert!(c.scoped_windows[0].stopped);
+        assert_eq!(c.scoped_windows[0].saved, 2);
+        let manifest =
+            std::fs::read_to_string(directory.join("dependency-captures.jsonl")).unwrap();
+        assert_eq!(manifest.lines().count(), 2);
+        assert!(manifest
+            .lines()
+            .all(|line| line.contains("\"window_ctx\":1")));
+        drop(c);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn scoped_window_streams_exact_deltas_and_commits_only_retained_hashes() {
+        use dump::WindowRecord as R;
+        let (mut c, mut runtime, _, mut submit) = window_fixture("1200:3@1", 1 << 20);
+        let directory = c.directory.clone();
+        let len = 4 * dump::WINDOW_PAGE + 7;
+        runtime.mappings.unmap(1, 0x1000, 64).unwrap();
+        runtime
+            .mappings
+            .map(
+                1,
+                Map {
+                    va: 0x1000,
+                    size: len as u64,
+                    attr: GPU_READ,
+                    backing: 9,
+                    backing_offset: 0,
+                },
+            )
+            .unwrap();
+        let mut pages = PageImages::default();
+        pages.insert(9, 0, vec![0x77; len]).unwrap();
+        submit.submit_id = 1200;
+        // A synchronization-only candidate must leave no file or hash baseline.
+        retain(&mut c, &runtime, &pages, &submit, 0);
+        assert!(c.scoped_windows[0].hashes.is_empty());
+        assert!(!directory.read_dir().unwrap().any(|p| p
+            .unwrap()
+            .path()
+            .extension()
+            .is_some_and(|e| e == "partial")));
+        let mut reconstructed = vec![0; len];
+        let mut sizes = Vec::new();
+        for index in 0..3 {
+            submit.submit_id = 1201 + index;
+            if index == 1 {
+                pages.write(9, 0, &[0x11; 8]).unwrap();
+                pages
+                    .write(9, dump::WINDOW_PAGE as u64, &vec![0; dump::WINDOW_PAGE])
+                    .unwrap();
+            } else if index == 2 {
+                pages
+                    .write(9, (2 * dump::WINDOW_PAGE) as u64 + 31, &[0x22; 8])
+                    .unwrap();
+            }
+            let mut expected = vec![0; len];
+            pages.read(9, 0, &mut expected).unwrap();
+            c.observe(&runtime, &pages, &dump::submit_message(&submit, 1))
+                .unwrap();
+            let name = format!("window-c1-{index:03}-submit-{}.opgpdump", submit.submit_id);
+            assert!(directory.join(format!("{name}.partial")).is_file());
+            assert!(!directory.join(&name).exists());
+            // The capture must hold admission bytes, even if execution changes RAM.
+            pages.write(9, 0, &[0xee; 8]).unwrap();
+            c.complete_window(1, submit.submit_id, 1, true).unwrap();
+            pages.write(9, 0, &expected[..8]).unwrap();
+            let mut covered = vec![false; len];
+            let previous = reconstructed.clone();
+            let mut saw_same = false;
+            let mut saw_zero = false;
+            dump::read_window(directory.join(&name), |record| {
+                match record {
+                    R::Page {
+                        id: 9,
+                        offset,
+                        bytes,
+                    } => {
+                        assert!(bytes.len() <= dump::WINDOW_PAGE);
+                        let start = offset as usize;
+                        reconstructed[start..start + bytes.len()].copy_from_slice(&bytes);
+                        covered[start..start + bytes.len()].fill(true);
+                    }
+                    R::Zero { id: 9, offset, len } => {
+                        saw_zero = true;
+                        let range = offset as usize..(offset + len) as usize;
+                        reconstructed[range.clone()].fill(0);
+                        covered[range].fill(true);
+                    }
+                    R::Same { id: 9, offset, len } => {
+                        saw_same = true;
+                        let range = offset as usize..(offset + len) as usize;
+                        reconstructed[range.clone()].copy_from_slice(&previous[range.clone()]);
+                        covered[range].fill(true);
+                    }
+                    _ => (),
+                }
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(reconstructed, expected);
+            assert!(covered.into_iter().all(|b| b));
+            assert_eq!(saw_same, index > 0);
+            assert_eq!(saw_zero, index == 1);
+            sizes.push(std::fs::metadata(directory.join(&name)).unwrap().len());
+        }
+        assert!(sizes[1] < sizes[0] && sizes[2] < sizes[0]);
+        assert_eq!(c.window_written, sizes.iter().sum());
+        drop(c);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn scoped_window_orders_display_messages_and_registration_setup_before_seed() {
+        use dump::WindowRecord as R;
+        let (mut c, mut runtime, pages, mut submit) = window_fixture("1200:2@1", 1 << 20);
+        let directory = c.directory.clone();
+        let r = crate::display::Registration {
+            videoout: 0,
+            index: 1,
+            va: 0x1000,
+            width: 4,
+            height: 4,
+            pitch: 4,
+            format: 0,
+            tiling: 0,
+        };
+        runtime.register(1, r).unwrap();
+        submit.submit_id = 1200;
+        retain(&mut c, &runtime, &pages, &submit, 1);
+        let mut flip = Vec::new();
+        for value in [1u32, 0, 1, 3] {
+            flip.extend(value.to_le_bytes());
+        }
+        flip.extend(42u64.to_le_bytes());
+        flip.extend(1200u64.to_le_bytes());
+        let flip = dump::message(0x31, 10, &flip);
+        let register = dump::register_message(1, &r, 11);
+        let unregister = dump::message(
+            0x41,
+            12,
+            &[1u32, 0, 0]
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect::<Vec<_>>(),
+        );
+        let policy = dump::message(
+            0x42,
+            13,
+            &[1u32, 0, 1, 1, 0]
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect::<Vec<_>>(),
+        );
+        let ordered = vec![flip, register, unregister, policy];
+        for bytes in &ordered {
+            c.observe(&runtime, &pages, bytes).unwrap();
+        }
+        submit.submit_id = 1201;
+        retain(&mut c, &runtime, &pages, &submit, 0);
+        let mut messages = Vec::new();
+        let mut captured_order = Vec::new();
+        dump::read_window(
+            directory.join("window-c1-001-submit-1201.opgpdump"),
+            |record| {
+                match record {
+                    R::Message(b) => messages.push(b),
+                    R::Ordered(b) => captured_order.push(b),
+                    _ => (),
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(captured_order, ordered);
+        let types: Vec<_> = messages
+            .iter()
+            .map(|b| u16::from_le_bytes(b[6..8].try_into().unwrap()))
+            .collect();
+        assert_eq!(&types[types.len() - 3..], &[0x40, 0x30, 0x30]);
+        assert!(types[..types.len() - 3].contains(&0x20));
+        assert_eq!(
+            messages[messages.len() - 3],
+            dump::register_message(1, &r, 1)
+        );
+        let mut replay = Runtime::default();
+        replay.create(1).unwrap();
+        dump::execute_message(
+            &mut replay,
+            &mut PageImages::default(),
+            &messages[messages.len() - 3],
+            &mut crate::clock::HostClock::default(),
+            &mut Ignore,
+        )
+        .unwrap();
+        assert_eq!(replay.registrations(1), vec![r]);
+        drop(c);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn scoped_window_allows_over_65536_aliases_but_legacy_snapshot_refuses() {
+        let (mut c, mut runtime, _, mut submit) = window_fixture("1200:1@1", 16 << 20);
+        let directory = c.directory.clone();
+        runtime.mappings.unmap(1, 0x1000, 64).unwrap();
+        for i in 0..65537u64 {
+            runtime
+                .mappings
+                .map(
+                    1,
+                    Map {
+                        va: 0x10000 + i * 16384,
+                        size: 16384,
+                        attr: GPU_READ,
+                        backing: 9,
+                        backing_offset: 0,
+                    },
+                )
+                .unwrap();
+        }
+        let mut pages = PageImages::default();
+        pages.insert(9, 0, vec![0xa5; 16384]).unwrap();
+        submit.submit_id = 1200;
+        submit.ibs[0].va = 0x10000;
+        assert_eq!(
+            snapshot_submit(&runtime, &pages, &submit).unwrap_err(),
+            "snapshot_budget"
+        );
+        retain(&mut c, &runtime, &pages, &submit, 1);
+        assert_eq!(c.scoped_windows[0].saved, 1);
+        let mut maps = 0;
+        let mut chunks = 0;
+        dump::read_window(
+            directory.join("window-c1-000-submit-1200.opgpdump"),
+            |record| {
+                match record {
+                    dump::WindowRecord::Message(b) if b[6..8] == 0x20u16.to_le_bytes() => maps += 1,
+                    dump::WindowRecord::Page { id: 9, bytes, .. } => {
+                        assert_eq!(bytes, vec![0xa5; 16384]);
+                        chunks += 1;
+                    }
+                    _ => (),
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(maps, 65538); // Includes the independent state-seed MAP.
+        assert_eq!(chunks, 1);
+        drop(c);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn scoped_windows_share_budget_and_report_each_context() {
+        let (mut c, mut runtime, pages, mut submit) = window_fixture("1200:2@1,1200:2@2", 1 << 20);
+        let directory = c.directory.clone();
+        runtime.create(2).unwrap();
+        runtime
+            .mappings
+            .map(
+                2,
+                Map {
+                    va: 0x1000,
+                    size: 64,
+                    attr: GPU_READ,
+                    backing: 9,
+                    backing_offset: 0,
+                },
+            )
+            .unwrap();
+        submit.submit_id = 1200;
+        retain(&mut c, &runtime, &pages, &submit, 1);
+        let first_bytes = c.window_written;
+        c.window_budget = 2 * first_bytes;
+        submit.ctx = 2;
+        retain(&mut c, &runtime, &pages, &submit, 1);
+        assert_eq!(c.window_written, c.window_budget);
+        for ctx in [1, 2] {
+            submit.ctx = ctx;
+            submit.submit_id = 1201;
+            retain(&mut c, &runtime, &pages, &submit, 1);
+        }
+        assert!(c.scoped_windows.iter().all(|w| w.saved == 1 && w.stopped));
+        let manifest =
+            std::fs::read_to_string(directory.join("dependency-captures.jsonl")).unwrap();
+        let status = std::fs::read_to_string(directory.join("capture-window.jsonl")).unwrap();
+        for ctx in [1, 2] {
+            let field = format!("\"window_ctx\":{ctx}");
+            assert!(manifest.lines().any(|line| line.contains(&field)));
+            assert!(status
+                .lines()
+                .any(|line| line.contains(&field) && line.contains("aborted_byte_budget")));
+        }
+        assert_eq!(manifest.lines().count(), 2);
+        drop(c);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn scoped_window_map_change_forces_full_snapshot_and_same_runs_coalesce() {
+        use dump::WindowRecord as R;
+        let (mut c, mut runtime, _, mut submit) = window_fixture("1200:3@1", 1 << 20);
+        let directory = c.directory.clone();
+        runtime.mappings.unmap(1, 0x1000, 64).unwrap();
+        // An unaligned start and tail exercise chunk edges as well as aliases.
+        runtime
+            .mappings
+            .map(
+                1,
+                Map {
+                    va: 0x1000,
+                    size: 32768,
+                    attr: GPU_READ,
+                    backing: 9,
+                    backing_offset: 1,
+                },
+            )
+            .unwrap();
+        let mut pages = PageImages::default();
+        pages.insert(9, 0, vec![0; 32769]).unwrap();
+        submit.submit_id = 1200;
+        retain(&mut c, &runtime, &pages, &submit, 1);
+        submit.submit_id += 1;
+        retain(&mut c, &runtime, &pages, &submit, 1);
+        let mut same = Vec::new();
+        dump::read_window(
+            directory.join("window-c1-001-submit-1201.opgpdump"),
+            |record| {
+                if let R::Same { id: 9, offset, len } = record {
+                    same.push((offset, len));
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(same, vec![(1, 32768)]);
+        runtime
+            .mappings
+            .map(
+                1,
+                Map {
+                    va: 0x10000,
+                    size: 16384,
+                    attr: GPU_READ,
+                    backing: 9,
+                    backing_offset: 0,
+                },
+            )
+            .unwrap();
+        submit.submit_id += 1;
+        retain(&mut c, &runtime, &pages, &submit, 1);
+        let mut zeros = Vec::new();
+        dump::read_window(
+            directory.join("window-c1-002-submit-1202.opgpdump"),
+            |record| {
+                match record {
+                    R::Same { .. } => panic!("MAP change must invalidate the delta baseline"),
+                    R::Zero { id: 9, offset, len } => zeros.push((offset, len)),
+                    _ => (),
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(zeros, vec![(0, 16384), (16384, 16384), (32768, 1)]);
+        drop(c);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn scoped_window_failures_stop_and_remove_unretained_files() {
+        for failure in [
+            "gap", "rewind", "fault", "reset", "destroy", "overflow", "backing", "io",
+        ] {
+            let (mut c, runtime, pages, mut submit) = window_fixture("1200:3@1", 1 << 20);
+            let directory = c.directory.clone();
+            submit.submit_id = 1200;
+            retain(&mut c, &runtime, &pages, &submit, 1);
+            submit.submit_id = match failure {
+                "gap" => 1202,
+                "rewind" => 1199,
+                _ => 1201,
+            };
+            if failure == "overflow" {
+                let message = dump::register_message(
+                    1,
+                    &crate::display::Registration {
+                        videoout: 0,
+                        index: 0,
+                        va: 0x1000,
+                        width: 1,
+                        height: 1,
+                        pitch: 1,
+                        format: 0,
+                        tiling: 0,
+                    },
+                    1,
+                );
+                for _ in 0..64 {
+                    c.observe(&runtime, &pages, &message).unwrap();
+                }
+                assert!(!c.scoped_windows[0].stopped);
+                assert_eq!(c.scoped_windows[0].ordered.len(), 64);
+                c.observe(&runtime, &pages, &message).unwrap();
+            } else if failure == "backing" {
+                c.observe(
+                    &runtime,
+                    &PageImages::default(),
+                    &dump::submit_message(&submit, 1),
+                )
+                .unwrap();
+                c.complete_window(1, submit.submit_id, 1, true).unwrap();
+            } else {
+                c.observe(&runtime, &pages, &dump::submit_message(&submit, 1))
+                    .unwrap();
+                match failure {
+                    "reset" => c.reset_contexts(),
+                    "destroy" => c
+                        .observe(
+                            &runtime,
+                            &pages,
+                            &dump::message(0x11, 1, &1u32.to_le_bytes()),
+                        )
+                        .unwrap(),
+                    "io" => {
+                        // A destination collision must preserve the existing file
+                        // and remove the new partial admission.
+                        let path = directory.join("window-c1-001-submit-1201.opgpdump");
+                        std::fs::write(&path, b"existing capture").unwrap();
+                        assert!(c.complete_window(1, submit.submit_id, 1, true).is_err());
+                        assert_eq!(std::fs::read(path).unwrap(), b"existing capture");
+                    }
+                    _ => c
+                        .complete_window(1, submit.submit_id, 1, failure != "fault")
+                        .unwrap(),
+                }
+            }
+            assert!(c.scoped_windows[0].stopped, "{failure}");
+            assert_eq!(c.scoped_windows[0].saved, 1, "{failure}");
+            assert!(c.scoped_windows[0].pending.is_none(), "{failure}");
+            assert!(
+                !directory.read_dir().unwrap().any(|p| p
+                    .unwrap()
+                    .path()
+                    .extension()
+                    .is_some_and(|e| e == "partial")),
+                "{failure}"
+            );
+            let status = std::fs::read_to_string(directory.join("capture-window.jsonl")).unwrap();
+            let expected = match failure {
+                "gap" | "rewind" => "aborted_nonconsecutive_submit",
+                "fault" => "aborted_submit_fault",
+                "reset" | "destroy" => "aborted_context_reset",
+                "overflow" => "aborted_display_overflow",
+                "backing" => "snapshot_backing",
+                "io" => "aborted_io",
+                _ => unreachable!(),
+            };
+            assert!(status.contains(expected), "{failure}: {status}");
+            drop(c);
+            std::fs::remove_dir_all(directory).unwrap();
+        }
+    }
+
+    #[test]
+    fn scoped_window_empty_candidates_do_not_consume_budget_or_abort() {
+        let (mut c, runtime, pages, mut submit) = window_fixture("1200:2@1", 1);
+        let directory = c.directory.clone();
+        submit.submit_id = 1200;
+        retain(&mut c, &runtime, &pages, &submit, 0);
+        assert!(!c.scoped_windows[0].stopped);
+        assert!(c.scoped_windows[0].pending.is_none());
+        assert_eq!(c.window_written, 0);
+        c.window_budget = 1 << 20;
+        submit.submit_id += 1;
+        retain(&mut c, &runtime, &pages, &submit, 1);
+        assert_eq!(c.scoped_windows[0].saved, 1);
+        drop(c);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn scoped_window_budget_bounds_zero_expansion_and_partial_files_are_private() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (mut c, mut runtime, _, mut submit) = window_fixture("1200:1@1", 1024);
+        let directory = c.directory.clone();
+        runtime.mappings.unmap(1, 0x1000, 64).unwrap();
+        runtime
+            .mappings
+            .map(
+                1,
+                Map {
+                    va: 0x1000,
+                    size: 32768,
+                    attr: GPU_READ,
+                    backing: 9,
+                    backing_offset: 0,
+                },
+            )
+            .unwrap();
+        let mut pages = PageImages::default();
+        pages.insert(9, 0, vec![0; 32768]).unwrap();
+        submit.submit_id = 1200;
+        retain(&mut c, &runtime, &pages, &submit, 1);
+        assert!(c.scoped_windows[0].stopped);
+        assert_eq!(c.scoped_windows[0].saved, 0);
+        drop(c);
+        std::fs::remove_dir_all(directory).unwrap();
+
+        let (mut c, runtime, pages, mut submit) = window_fixture("1200:1@1", 1 << 20);
+        let directory = c.directory.clone();
+        submit.submit_id = 1200;
+        c.observe(&runtime, &pages, &dump::submit_message(&submit, 1))
+            .unwrap();
+        let partial = directory.join("window-c1-000-submit-1200.opgpdump.partial");
+        assert_eq!(
+            std::fs::metadata(&partial).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        c.complete_window(1, 1200, 1, true).unwrap();
+        assert_eq!(
+            std::fs::metadata(directory.join("window-c1-000-submit-1200.opgpdump"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        drop(c);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn scoped_window_parser_enforces_distinct_contexts_and_bounds() {
+        for value in ["200:64@3", "200:64@3,600:30@2", "0:1@0"] {
+            assert!(value.parse::<WindowSelection>().is_ok(), "{value}");
+        }
+        for value in [
+            "200:65@3",
+            "1:1@1,2:2@1",
+            "1:1@1,2:2@2,3:3@3",
+            "1:1,2:2@2",
+            "1:1@1,2:2",
+            "1:1@4294967296",
+            "1:1@-1",
+            "1:1@+1",
+            "1:1@",
+            "18446744073709551615:1@1",
+        ] {
+            assert!(value.parse::<WindowSelection>().is_err(), "{value}");
+        }
+    }
 
     fn window_fixture(range: &str, budget: u64) -> (Capture, Runtime, PageImages, crate::Submit) {
         let directory = std::env::temp_dir().join(format!(
@@ -1115,7 +2245,7 @@ mod tests {
         ));
         let capture = Capture::new(directory)
             .unwrap()
-            .with_window(range.parse().unwrap(), budget);
+            .with_window(range.parse::<WindowSelection>().unwrap(), budget);
         let mut runtime = Runtime::default();
         runtime.create(1).unwrap();
         runtime

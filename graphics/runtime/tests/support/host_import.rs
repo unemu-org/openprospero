@@ -56,9 +56,9 @@ fn regions(dump: &Dump) -> Vec<(u32, u64, Vec<u8>)> {
         .collect()
 }
 fn memory(dump: &Dump) -> Shared {
-    Shared(Rc::new(RefCell::new(shared_ram::SharedRam::new(&regions(
-        dump,
-    )))))
+    Shared(Rc::new(RefCell::new(
+        shared_ram::SharedRam::new(&regions(dump), 4 * 1024 * 1024 * 1024).unwrap(),
+    )))
 }
 fn bytes(pages: &Shared, ranges: &[(u32, u64, Vec<u8>)]) -> Vec<Vec<u8>> {
     ranges

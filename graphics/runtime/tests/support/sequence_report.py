@@ -2,6 +2,7 @@
 """Metadata-only sequence selection and phase/timestamp summaries."""
 import collections
 import json
+import os
 import pathlib
 import re
 import statistics
@@ -12,7 +13,14 @@ def fields(line):
     return dict(re.findall(r"(\w+)=([^ ]+)", line))
 
 
+def expected_draws():
+    return int(os.environ.get('OPGPU_SEQUENCE_EXPECT_DRAWS', '24'))
+
+
 def select(directory, output):
+    expected = expected_draws()
+    context = os.environ.get('OPGPU_SEQUENCE_CTX')
+    context = int(context) if context is not None else None
     root = pathlib.Path(directory)
     frames = {}
     metadata = {}
@@ -22,7 +30,7 @@ def select(directory, output):
     window = False
     for line in manifest.read_text().splitlines():
         row = json.loads(line)
-        if 'dependency_capture' not in row:
+        if 'dependency_capture' not in row or (context is not None and row['ctx'] != context):
             continue
         key = (row['ctx'], row['submit_id'])
         window |= bool(row.get('window'))
@@ -32,7 +40,12 @@ def select(directory, output):
             metadata[key] = (priority, row.get('draws', 0))
     if window or (root / 'capture-window.jsonl').is_file():
         status = root / 'capture-window.jsonl'
-        if not status.is_file() or json.loads(status.read_text().splitlines()[-1])['status'] != 'complete':
+        lines = status.read_text().splitlines() if status.is_file() else []
+        if context is not None:
+            statuses = [row for row in map(json.loads, lines) if row.get('window_ctx') == context]
+        else:
+            statuses = [json.loads(lines[-1])] if lines else []
+        if not statuses or statuses[-1]['status'] != 'complete':
             raise SystemExit('Capture window incomplete/aborted; inspect capture-window.jsonl and opgpu-backend.log before benchmarking.')
     runs = []
     for key, path in sorted(frames.items()):
@@ -43,7 +56,7 @@ def select(directory, output):
     if not runs:
         raise SystemExit('No window with an untimed prefix and two consecutive measured admissions. '
                          'Capture with --opgpu-capture-window 1200:12; sparse class captures cannot replace it.')
-    run = max(runs, key=lambda r: (any(metadata[k][1] == 24 for k, _ in r[1:]),
+    run = max(runs, key=lambda r: (any(metadata[k][1] == expected for k, _ in r[1:]),
                                    max(metadata[k][1] for k, _ in r[1:]), len(r), r[-1][0][1]))
     pathlib.Path(output).write_text(''.join(str(p) + '\n' for _, p in run))
     print('Selected consecutive submit IDs:', ', '.join(str(key[1]) for key, _ in run))
@@ -51,16 +64,17 @@ def select(directory, output):
 
 
 def verify_window(log):
+    expected = expected_draws()
     rows = [fields(line) for line in pathlib.Path(log).read_text().splitlines()
             if line.startswith('sequence_inventory ')]
     counts = [int(r['draws']) for r in rows[1:]]
     if len(counts) < 2 or any(int(r['state_mismatches']) for r in rows):
         raise SystemExit('Need a prefix and two state-verified measured admissions.')
-    if 24 not in counts:
-        raise SystemExit('No measured 24-draw UI submit in the verified window; capture a longer steady-state window.')
+    if expected not in counts:
+        raise SystemExit(f'No measured {expected}-draw UI submit in the verified window; capture a longer steady-state window.')
     print('Verified measured draw counts:', counts, '; largest:', max(counts))
-    if max(counts) == 24:
-        print('No submit larger than 24 draws in this window; a separate large-submit comparison is unavailable.')
+    if max(counts) == expected:
+        print(f'No submit larger than {expected} draws in this window; a separate large-submit comparison is unavailable.')
 
 
 def parse(path):
@@ -81,6 +95,67 @@ def parse(path):
 
 def mean(rows, key):
     return statistics.mean(float(r[key]) for r in rows)
+
+
+# Display commands are recorded in the next admission,
+# so join by window and the FLIP's submit, never by the admission's index.
+def frame_sum(rows, flips=()):
+    if not rows:
+        return 0
+    last = rows[-1]
+    return sum(int(row['submit_us']) for row in rows) + sum(
+        int(flip['flip_us']) for flip in flips
+        if (flip['window'], flip['submit']) == (last['window'], last.get('submit')))
+
+
+def frame_samples(submits, flips=()):
+    windows = collections.defaultdict(list)
+    for row in submits:
+        if row['warmup'] == 'false':
+            windows[row['window']].append(row)
+    for rows in windows.values():
+        pending = []
+        index = 0
+        for row in rows:
+            pending.append(row)
+            if int(row.get('flip_token', '0')) != 0:
+                joined = [flip for flip in flips if (flip['window'], flip['submit']) ==
+                          (row['window'], row.get('submit'))]
+                yield dict(window=row['window'], index=index, submit=row.get('submit', 'unknown'),
+                           submit_us=sum(int(r['submit_us']) for r in pending),
+                           flip_us=sum(int(flip['flip_us']) for flip in joined),
+                           total_us=frame_sum(pending, joined), has_flip=bool(joined))
+                pending = []
+                index += 1
+        # A suffix without a flip is incomplete and has no per-frame sample.
+
+
+def frame_medians(submits, flips=()):
+    indices = collections.defaultdict(list)
+    for sample in frame_samples(submits, flips):
+        if sample['has_flip']:
+            indices[sample['index']].append(sample['total_us'])
+    return {index: statistics.median(values) for index, values in indices.items()}
+
+
+def report_frames(submits, flips=()):
+    for sample in frame_samples(submits, flips):
+        if not sample['has_flip']:
+            print(' submit_sample ' + ' '.join(f'{key}={sample[key]}' for key in
+                  ['window', 'index', 'submit', 'submit_us']))
+            print(f" missing flip row window={sample['window']} submit={sample['submit']}; excluded from frame statistics")
+            continue
+        print(' frame_sample ' + ' '.join(f'{key}={sample[key]}' for key in
+              ['window', 'index', 'submit', 'submit_us', 'flip_us', 'total_us']))
+    medians = frame_medians(submits, flips)
+    for index, value in sorted(medians.items()):
+        print(f' frame index={index} median_ms={value / 1000:.3f}')
+    if medians:
+        values = list(medians.values())
+        # Inclusive quartiles interpolate within the observed frame-index range.
+        q1, _, q3 = statistics.quantiles(values, method='inclusive') if len(values) > 1 else values * 3
+        print(f' frames n={len(values)} median_ms={statistics.median(values) / 1000:.3f}'
+              f' iqr_ms={(q3 - q1) / 1000:.3f}')
 
 
 def publications(path):
@@ -107,6 +182,7 @@ def publications(path):
 
 
 def report(prefix):
+    expected = expected_draws()
     records = {}
     for mode in ['normal', 'timestamps', 'trivial_fs', 'discard']:
         path = prefix + '-' + mode + '.log'
@@ -116,6 +192,9 @@ def report(prefix):
         records[mode] = parse(path)
         submits, admissions, draws = records[mode]
         print('\n' + mode + ':')
+        flips = [fields(line) for line in pathlib.Path(path).read_text().splitlines()
+                 if line.startswith('sequence_flip ')]
+        report_frames(submits, flips)
         for submit in sorted({r['submit'] for r in submits}, key=int):
             rows = [r for r in submits if r['submit'] == submit]
             keys = ['submit_us', 'staging_us', 'wait_us', 'tiling_us', 'refresh_us', 'writeback_us', 'other_us']
@@ -146,16 +225,20 @@ def report(prefix):
                   '/'.join(format(mean(boundary, k) / 1e6, '.2f') for k in ['compared_bytes', 'matching_bytes', 'written_bytes']))
     phases = ['staging_us', 'wait_us', 'tiling_us', 'refresh_us', 'writeback_us', 'other_us']
     reference = [11, 221, 58, 50, 14, 35]
-    rows = [r for r in records['normal'][0] if int(r['draws']) == 24]
-    print('\nLive r24b 24-draw reference (ms):', dict(zip(phases, reference)))
+    rows = [r for r in records['normal'][0] if int(r['draws']) == expected]
+    if expected == 24:
+        print('\nLive r24b 24-draw reference (ms):', dict(zip(phases, reference)))
     if rows:
         observed = [mean(rows, k) / 1000 for k in phases]
-        print('Ordered replay 24-draw means (ms):', dict(zip(phases, map(lambda x: round(x, 2), observed))))
-        agrees = all(abs(v - ref) <= .25 * ref for v, ref in zip(observed, reference))
-        print('Phase agreement within 25% for EVERY phase:', agrees)
-        print('Historical r24b is revision 0ad5057; current exact sampler differs. This comparison reports disagreement, never adjusts timings to fit.')
+        print(f'Ordered replay {expected}-draw means (ms):', dict(zip(phases, map(lambda x: round(x, 2), observed))))
+        if expected == 24:
+            agrees = all(abs(v - ref) <= .25 * ref for v, ref in zip(observed, reference))
+            print('Phase agreement within 25% for EVERY phase:', agrees)
+            print('Historical r24b is revision 0ad5057; current exact sampler differs. This comparison reports disagreement, never adjusts timings to fit.')
+        else:
+            print(f'No live phase reference for {expected}-draw submits; fidelity comparison unavailable.')
     else:
-        print('FIDELITY UNCONFIRMED: no measured 24-draw submit in this capture window.')
+        print(f'FIDELITY UNCONFIRMED: no measured {expected}-draw submit in this capture window.')
     print('Admission snapshots contain no CPU-write provenance: boundary patches may also correct divergent GPU output. No exact live-fidelity claim follows from chronological IDs alone.')
     groups = {}
     for mode in ['timestamps', 'trivial_fs', 'discard']:

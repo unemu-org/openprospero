@@ -117,6 +117,31 @@ class MiniSyscoreLaunch(unittest.TestCase):
                     self.assertEqual(command[command.index("--capture-window") + 1], "1200:12")
                     self.assertEqual(command[command.index("--capture-window-bytes") + 1], "4294967296")
 
+    def test_scoped_capture_window_grammar_and_forwarding(self):
+        for window in ["200:64@3", "200:64@3,600:30@2"]:
+            with self.subTest(window=window), tempfile.TemporaryDirectory() as tmp:
+                directory = Path(tmp)
+                module = directory / "iso/opgpu.ko"
+                module.parent.mkdir()
+                module.write_bytes(b"authored module fixture")
+                backend = directory / "opgpu"
+                backend.write_text("authored backend fixture")
+                backend.chmod(0o700)
+                args = self.args(opgpu_draws=True, opgpu_capture_window=window,
+                                 opgpu_module=module, opgpu_backend=backend)
+                self.assertTrue(s24.nodraw_config(args))
+                with patch.object(s24.subprocess, "Popen") as popen:
+                    popen.return_value.poll.return_value = None
+                    with s24.NoDrawBackend(directory, backend, "4G", draws=True,
+                                           capture_window=window):
+                        command = popen.call_args.args[0]
+                        self.assertEqual(command[command.index("--capture-window") + 1], window)
+        for window in ["200:64@3,600:30@3", "1:1@1,2:2@2,3:3@3",
+                       "200:65@3", "200:64@3,600:30", "200:64,600:30@2",
+                       "200:64@4294967296", "200:64@-1"]:
+            with self.subTest(window=window), self.assertRaisesRegex(ValueError, "START:COUNT"):
+                s24.nodraw_config(self.args(opgpu_draws=True, opgpu_capture_window=window))
+
     def test_direct_comparison_retains_prelaunch_and_custom_program(self):
         self.assertEqual(s24.launch_config(self.args(launch="direct", pre=["/SceSysAvControl.elf:3"])),
                          ("direct", "/system/sys/SceSysCore.elf", ("/SceSysAvControl.elf",)))

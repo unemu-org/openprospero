@@ -100,6 +100,9 @@ pub struct DrawEngine {
     pub sync_reasons: BTreeMap<&'static str, u64>,
     pub clean_drops: u64,
     pub immediate_draws: u64,
+    // Launch/fault-read and plane-store timers overlap the corresponding host phases.
+    pub immediate_us: u64,
+    pub immediate_store_us: u64,
     pub reloads_same_surface: u64,
     last_dropped_surface: Option<(u32, opgpu_surface::resolve::Resolved, u32)>,
     pub read_set_bytes: u64,
@@ -2392,6 +2395,7 @@ impl DrawEngine {
             let stats = gpu.pipeline_stats();
             stats.pipelines_created + stats.pipeline_failures
         });
+        let immediate_start = (!defer).then(std::time::Instant::now);
         let draw_result = gpu.draw_resident_launch_owned(
             &info,
             vertex_prepass
@@ -2439,6 +2443,7 @@ impl DrawEngine {
         if !defer {
             heap.read(aligned + fault_offset, &mut fault)
                 .map_err(gpu_fault)?;
+            self.immediate_us += immediate_start.unwrap().elapsed().as_micros() as u64;
         }
         let flags = u32::from_le_bytes(fault);
         if flags & crate::shader::RESIDENT_FEEDBACK != 0 {
@@ -2462,6 +2467,7 @@ impl DrawEngine {
         self.finish_other(mark, 5);
         let rendered = std::time::Instant::now();
         if let Some(pixels) = depth_output {
+            let store_start = (!defer).then(std::time::Instant::now);
             depth_frame.as_mut().unwrap().store(
                 maps,
                 backing,
@@ -2470,6 +2476,9 @@ impl DrawEngine {
                 &mut self.host,
                 Some(gpu),
             )?;
+            if let Some(start) = store_start {
+                self.immediate_store_us += start.elapsed().as_micros() as u64;
+            }
         }
         gpu.commit_target().map_err(gpu_fault)?;
         self.last_textured = has_images;

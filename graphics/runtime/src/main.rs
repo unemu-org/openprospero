@@ -94,7 +94,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         };
         let selector = option("--capture-draw-class")?;
         let capture_window = option("--capture-window")?
-            .map(|s| s.parse::<opgpu_runtime::capture::WindowRange>())
+            .map(|s| s.parse::<opgpu_runtime::capture::WindowSelection>())
             .transpose()?;
         let capture_budget = option("--capture-window-bytes")?
             .map(|s| s.parse::<u64>())
@@ -166,7 +166,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             || !(args.len() == 4 || (args.len() == 5 && args[4] == "--poll"))
         {
             return Err(
-                "usage: opgpu vhost (--no-draw | --draws) (--socket PATH | --fd FD) [--poll] [--verbose] [--capture DIR] [--capture-draw-class rectangles|textures] [--capture-after-submit N] [--capture-window START:COUNT] [--capture-window-bytes N] [--frames DIR] [--frame-interval-ms N] [--window]"
+                "usage: opgpu vhost (--no-draw | --draws) (--socket PATH | --fd FD) [--poll] [--verbose] [--capture DIR] [--capture-draw-class rectangles|textures] [--capture-after-submit N] [--capture-window START:COUNT[@CTX][,START:COUNT@CTX]] [--capture-window-bytes N] [--frames DIR] [--frame-interval-ms N] [--window]"
                     .into(),
             );
         }

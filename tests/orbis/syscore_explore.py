@@ -850,9 +850,23 @@ def nodraw_config(a):
         raise ValueError("--opgpu-capture-after-submit must be nonnegative")
     capture_window = getattr(a, "opgpu_capture_window", None)
     if capture_window is not None:
-        match = re.fullmatch(r"([0-9]+):([0-9]+)", capture_window)
-        if not match or not 1 <= int(match[2]) <= 64 or int(match[1]) + int(match[2]) >= 2**64:
-            raise ValueError("--opgpu-capture-window requires START:COUNT, COUNT 1..64, without ID overflow")
+        windows = capture_window.split(",")
+        contexts = set()
+        valid = 1 <= len(windows) <= 2
+        for window in windows:
+            match = re.fullmatch(r"([0-9]+):([0-9]+)(?:@([0-9]+))?", window)
+            if (not match or not 1 <= int(match[2]) <= 64
+                    or int(match[1]) + int(match[2]) >= 2**64
+                    or len(windows) > 1 and match[3] is None):
+                valid = False
+                continue
+            if match[3] is not None:
+                ctx = int(match[3])
+                if ctx >= 2**32 or ctx in contexts:
+                    valid = False
+                contexts.add(ctx)
+        if not valid:
+            raise ValueError("--opgpu-capture-window requires START:COUNT[@CTX], at most two distinct contexts, COUNT 1..64, without ID overflow")
         if not draws:
             raise ValueError("--opgpu-capture-window requires --opgpu-draws")
     budget = getattr(a, "opgpu_capture_window_bytes", None)

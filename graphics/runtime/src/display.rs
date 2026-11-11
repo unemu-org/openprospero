@@ -23,6 +23,28 @@ pub struct LabelBinding {
     pub base: u64,
     pub slots: u32,
 }
+/// Initial publication history for offline replay, independent of label bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LabelPublication {
+    pub videoout: u32,
+    pub binding: LabelBinding,
+    pub published: u16,
+}
+impl LabelPublication {
+    pub(crate) fn validate(&self) -> Result<(), Fault> {
+        let b = self.binding;
+        if self.videoout > 3
+            || b.base == 0
+            || b.base & 7 != 0
+            || !(1..=16).contains(&b.slots)
+            || b.base.checked_add(u64::from(b.slots) * 8).is_none()
+            || u32::from(self.published) >> b.slots != 0
+        {
+            return Err(Fault::BadMessage("capture label publication".into()));
+        }
+        Ok(())
+    }
+}
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct LabelStats {
     pub released: u64,
@@ -146,6 +168,13 @@ impl Runtime {
     pub fn registration(&self, ctx: u32, videoout: u32, index: u32) -> Option<Registration> {
         self.display.surfaces.get(&(ctx, videoout, index)).copied()
     }
+    pub fn registrations(&self, ctx: u32) -> Vec<Registration> {
+        self.display
+            .surfaces
+            .range((ctx, 0, 0)..=(ctx, u32::MAX, u32::MAX))
+            .map(|(_, registration)| *registration)
+            .collect()
+    }
     pub fn register(&mut self, ctx: u32, r: Registration) -> Result<(), Fault> {
         if self.state(ctx).is_none() {
             return Err(Fault::NoContext(ctx));
@@ -158,6 +187,48 @@ impl Runtime {
             ));
         }
         self.display.surfaces.insert((ctx, r.videoout, r.index), r);
+        Ok(())
+    }
+    pub fn label_publications(&self, ctx: u32) -> Vec<LabelPublication> {
+        self.display
+            .labels
+            .range((ctx, 0)..=(ctx, u32::MAX))
+            .filter_map(|((_, videoout), labels)| {
+                Some(LabelPublication {
+                    videoout: *videoout,
+                    binding: labels.binding?,
+                    published: labels.published,
+                })
+            })
+            .collect()
+    }
+    /// Restore snapshot history once, before the first replayed admission.
+    /// Subsequent snapshots are continuity checks, never per-frame reseeding.
+    pub fn restore_label_publications(
+        &mut self,
+        ctx: u32,
+        history: &[LabelPublication],
+    ) -> Result<(), Fault> {
+        if self.state(ctx).is_none() {
+            return Err(Fault::NoContext(ctx));
+        }
+        let mut ports = std::collections::BTreeSet::new();
+        for entry in history {
+            entry.validate()?;
+            if !ports.insert(entry.videoout) {
+                return Err(Fault::BadMessage("duplicate capture label port".into()));
+            }
+        }
+        self.display.labels.retain(|key, _| key.0 != ctx);
+        for entry in history {
+            self.display.labels.insert(
+                (ctx, entry.videoout),
+                PortLabels {
+                    binding: Some(entry.binding),
+                    published: entry.published,
+                },
+            );
+        }
         Ok(())
     }
     pub fn flip_label_stats(&self) -> LabelStats {
