@@ -1,7 +1,7 @@
 # ADR-019 — GPU-resident, asynchronous rendering on unified memory
 
-Status: proposed 2026-11-10. The policy is an owner decision ("we are aiming for 60 fps, not
-full correctness", 2026-11-10); the text awaits the owner's acceptance.
+Status: accepted 2026-11-11. The policy is an owner decision ("we are aiming for 60 fps, not
+full correctness", 2026-11-10); the owner accepted the text, including decision 4, on 2026-11-11.
 
 ## Context
 
