@@ -38,3 +38,13 @@ in6-oaliasreq.patch (all hosts; upstream fix, op-ddb.3)
     request that sys_ioctl copied onto its stack, and the kernel panicked on
     the stack-protector canary when SceShellCore issued the command (S24
     r36/r38). Remove this patch once the MFC reaches the pinned stable/15.
+
+membarrier-empty-cpuset.patch (all hosts; upstream fix, op-ddb.4, owner decision 2026-11-11)
+    sys/kern/kern_membarrier.c passes the CPU set of the expedited commands
+    to smp_rendezvous_cpus() unchecked. The set is sampled without pinning
+    the caller (on arm64 by the naive pmap_active_cpus() in sys/vm/vm_kern.c),
+    so it is empty when the calling thread migrates during the walk, and
+    smp_rendezvous_cpus() panics with "ncpus is 0 with non-zero map". The
+    S32 arm64 guest hit it under x86jit's source-publication barriers. The
+    patch skips the rendezvous for an empty set; the fences stay. Not
+    reported upstream yet: under embargo until the owner sends the report.

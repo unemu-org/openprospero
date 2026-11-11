@@ -19,6 +19,8 @@ Changes to the FreeBSD tree outside `sys/compat` are allowed only as named hooks
 | Optional sysentvec callbacks `sv_trapsignal` and `sv_sigpost` (S32 M3t, op-xe1.26.6.1) | `sys/sys/sysent.h`; `sys/kern/kern_sig.c` (beginning of `trapsignal`; right after each `postsig_done`) | A translated Sony process (ADR-018) must take a synchronous host trap from JIT code before FreeBSD applies signal policy, so the guest gets exact state even when the signal is masked or ignored; and the translator must learn of a guest signal only after the guest mask/reset bookkeeping has committed. NULL for every other ABI: behaviour unchanged. Design: private S32 M3t-1 slice and its packet-Q ledger | accepted by the owner 2026-11-06 for the S32 prototype; target code with review at M4 |
 | Optional sysentvec callback `sv_sigadmit` (S32 M3t-3, op-xe1.26.6) | `sys/sys/sysent.h`; `sys/kern/kern_sig.c` (signal selection before the pending signal is dequeued) | A translated Sony process that is forking must defer caught guest signals while keeping them pending in the native queue, so masks, counters and order stay native; fatal, stop and debugger signals keep native progress. NULL for every other ABI: behaviour unchanged. Design: private S32 M3t-3 slice and its packet-Q ledger | accepted by the owner 2026-11-07 for the S32 prototype; target code with review at M4 |
 
+| Upstream fix: empty CPU set in expedited `membarrier` (op-ddb.4) | `sys/kern/kern_membarrier.c`; `tools/build/patches/membarrier-empty-cpuset.patch` (+12/−2) | `do_membarrier_ipi` skips `smp_rendezvous_cpus` when the sampled CPU set is empty. On arm64 the set can be empty when the caller migrates during the unpinned walk, and the rendezvous then panics (S32 arm64 guest under x86jit source barriers, 2026-11-11); not a hook | accepted 2026-11-11 (owner); not reported upstream yet (embargo); removed once FreeBSD fixes it |
+
 ## Consequences
 
 The 16 KiB page does not need a hook (S07). Candidate: memory types in `vm` (S02).
@@ -76,6 +78,16 @@ With every new hook and with every rebase onto a subsequent 15.x release.
   continues so fatal, default-stop and debugger work still progresses. Queueing, counting, masks and
   actions stay native. NULL for every other ABI. The patch joins `sysentvec-signal-hooks.patch` and
   is reviewed like the other register entries.
+
+- **2026-11-11 (owner decision, op-ddb.4): upstream fix for expedited `membarrier`.** x86jit
+  `979ba53` registers `MEMBARRIER_CMD_PRIVATE_EXPEDITED` for its source-publication barriers. In 1 of
+  8 S32 arm64 boots the guest panicked with "ncpus is 0 with non-zero map" in
+  `kern_membarrier` → `smp_rendezvous_cpus` (MEASURED). arm64 uses the naive `pmap_active_cpus` in
+  `sys/vm/vm_kern.c`, which walks each CPU's current thread without pinning the caller, so the set
+  is empty when the caller migrates during the walk (READ; the migration is ASSUMED). FreeBSD main
+  has the same code. The patch skips the rendezvous for an empty set and keeps both fences. A CPU
+  that the walk missed already has this exposure today, and a context switch orders it. Any
+  unprivileged process can reach the panic, so the bug stays under embargo until the owner reports it.
 
 ## Sources
 

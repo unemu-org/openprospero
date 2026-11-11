@@ -1,0 +1,25 @@
+diff --git a/sys/kern/kern_membarrier.c b/sys/kern/kern_membarrier.c
+index 0c8f4b8..6b6f146 100644
+--- a/sys/kern/kern_membarrier.c
++++ b/sys/kern/kern_membarrier.c
+@@ -71,8 +71,18 @@ static void
+ do_membarrier_ipi(cpuset_t *csp, void (*func)(void *))
+ {
+ 	atomic_thread_fence_seq_cst();
+-	smp_rendezvous_cpus(*csp, smp_no_rendezvous_barrier, func,
+-	    smp_no_rendezvous_barrier, NULL);
++	/*
++	 * The CPU set is sampled without pinning the caller, so it can be
++	 * empty when the calling thread migrates during the walk (the naive
++	 * pmap_active_cpus() used on arm64 and others).  smp_rendezvous_cpus()
++	 * panics on an empty map.  A thread that runs on a CPU missed by the
++	 * walk has switched in after the sample, and a context switch already
++	 * orders it after the fence above, as for any CPU missed in a
++	 * non-empty set.
++	 */
++	if (!CPU_EMPTY(csp))
++		smp_rendezvous_cpus(*csp, smp_no_rendezvous_barrier, func,
++		    smp_no_rendezvous_barrier, NULL);
+ 	atomic_thread_fence_seq_cst();
+ }
+ 
