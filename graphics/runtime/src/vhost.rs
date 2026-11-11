@@ -12,6 +12,7 @@ use opgpu_vhost::{
     virtq::{Buf, Queue},
     Backend,
 };
+use opgpu_vulkan::trace::{self, Connection, Request, Scope};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{
@@ -123,10 +124,13 @@ impl Backing for RamBacking<'_> {
         if at != data.len() {
             return Err("completion mapping size mismatch".into());
         }
-        self.0.write_release(base, data)
+        self.0.write_release(base, data)?;
+        trace::mark("scalar_publication", "");
+        Ok(())
     }
     fn publish(&mut self) -> Result<(), String> {
         fence(Ordering::Release);
+        trace::mark("publication", "");
         Ok(())
     }
 }
@@ -226,7 +230,10 @@ pub struct Session<C = HostClock> {
     history: VecDeque<Executed>,
     pending: VecDeque<Vec<u8>>,
     receives: VecDeque<(u16, Vec<Buf>)>,
-    commands: VecDeque<(u16, Vec<u8>)>,
+    commands: VecDeque<(u16, Vec<u8>, Option<Request>)>,
+    pending_head: Option<u16>,
+    lifecycle: Option<std::sync::Arc<Connection>>,
+    pending_trace: Option<Request>,
 }
 impl<C: Clock> Session<C> {
     pub fn new(clock: C) -> Self {
@@ -256,6 +263,9 @@ impl<C: Clock> Session<C> {
             pending: VecDeque::new(),
             receives: VecDeque::new(),
             commands: VecDeque::new(),
+            lifecycle: Connection::new(std::env::var_os("OPGPU_PROFILE_LIFECYCLE").is_some()),
+            pending_trace: None,
+            pending_head: None,
         }
     }
     pub fn pending_events(&self) -> usize {
@@ -270,6 +280,19 @@ impl<C: Clock> Session<C> {
     /// Reserve/remember before execution. Synchronous core execution under the
     /// session lock is its in-flight state: duplicates cannot enter it twice.
     pub fn command(&mut self, ram: &GuestRam, bytes: &[u8]) -> Vec<Vec<u8>> {
+        let request = self.lifecycle.as_ref().and_then(|c| c.request(bytes));
+        if let Some(r) = &request {
+            r.emit("ingress", "");
+        }
+        self.command_traced(ram, bytes, request)
+    }
+    fn command_traced(
+        &mut self,
+        ram: &GuestRam,
+        bytes: &[u8],
+        request: Option<Request>,
+    ) -> Vec<Vec<u8>> {
+        let _scope = request.clone().map(Scope::enter);
         let mut completion = Some((0, false)); // Rejections perform no execution.
         let frames = self.command_frames(ram, bytes, &mut completion);
         if self.profile_sync && !self.profiled.contains(bytes) {
@@ -303,6 +326,21 @@ impl<C: Clock> Session<C> {
                 }
             }
         }
+        if completion.is_none() {
+            trace::mark("replay", "");
+        }
+        if request.is_some() {
+            for frame in &frames {
+                if let Ok(h) = Header::parse(frame) {
+                    trace::fields("event_ready", || {
+                        format!("event_seq={} event_type={:#x}", h.seq, h.ty)
+                    });
+                }
+            }
+        }
+        trace::fields("request_end", || {
+            format!("events={} replay={}", frames.len(), completion.is_none())
+        });
         frames
     }
     fn command_frames(
@@ -439,6 +477,7 @@ impl<C: Clock> Session<C> {
         });
         let execute_start = std::time::Instant::now();
         let labels_before = self.runtime.flip_label_stats();
+        trace::mark("execution_start", "");
         let result = if matches!(
             h.ty,
             0x10 | 0x11 | 0x20 | 0x21 | 0x22 | 0x30 | 0x31 | 0x40 | 0x41 | 0x42
@@ -453,6 +492,14 @@ impl<C: Clock> Session<C> {
         } else {
             Err(Fault::BadMessage("unsupported live command".into()))
         };
+        trace::mark(
+            "execution_end",
+            if result.is_ok() {
+                "result=ok"
+            } else {
+                "result=error"
+            },
+        );
         if self.profile_sync {
             *completion = Some((execute_start.elapsed().as_micros(), result.is_ok()));
         }
@@ -844,8 +891,26 @@ impl<C: Clock> Session<C> {
             }
             fence(Ordering::Release);
             q.push(head, frame.len() as u32);
+            if let Some(r) = &self.pending_trace {
+                if let Ok(h) = Header::parse(frame) {
+                    r.emit(
+                        "event_delivery",
+                        &format!("event_seq={} event_type={:#x}", h.seq, h.ty),
+                    );
+                }
+            }
             self.pending.pop_front();
             completed += 1;
+        }
+        if self.pending.is_empty() {
+            if let Some(head) = self.pending_head.take() {
+                // Returning a control head is its terminal acknowledgement.
+                // Every ERROR/output must precede it in the used ring, even
+                // when an earlier context exhausted the posted RX capacity.
+                q.push(head, 0);
+                completed += 1;
+            }
+            self.pending_trace = None;
         }
         completed
     }
@@ -856,7 +921,9 @@ impl<C: Clock + Send> Backend for Session<C> {
         // One valid split ring can own at most num outstanding heads. Consuming
         // RX even behind commands prevents command traffic starving completions.
         for _ in 0..q.num {
-            if self.receives.len() + self.commands.len() >= q.num as usize {
+            if self.receives.len() + self.commands.len() + usize::from(self.pending_head.is_some())
+                >= q.num as usize
+            {
                 break;
             }
             let Some(chain) = q.pop() else { break };
@@ -871,8 +938,9 @@ impl<C: Clock + Send> Backend for Session<C> {
             };
             // A stopped ring may be replayed from used. An RX/command head we
             // still own must not be queued twice on that resume.
-            if self.receives.iter().any(|(h, _)| *h == head)
-                || self.commands.iter().any(|(h, _)| *h == head)
+            if self.pending_head == Some(head)
+                || self.receives.iter().any(|(h, _)| *h == head)
+                || self.commands.iter().any(|(h, _, _)| *h == head)
             {
                 continue;
             }
@@ -901,7 +969,11 @@ impl<C: Clock + Send> Backend for Session<C> {
                     at += n;
                 }
                 if valid {
-                    self.commands.push_back((head, bytes));
+                    let request = self.lifecycle.as_ref().and_then(|c| c.request(&bytes));
+                    if let Some(r) = &request {
+                        r.emit("ingress", "");
+                    }
+                    self.commands.push_back((head, bytes, request));
                 } else {
                     q.push(head, 0);
                     completed += 1;
@@ -911,14 +983,13 @@ impl<C: Clock + Send> Backend for Session<C> {
         self.diagnostics.queue_high = self.diagnostics.queue_high.max(self.commands.len());
         completed += self.deliver(ram, q);
         while self.pending.is_empty() {
-            let Some((head, bytes)) = self.commands.pop_front() else {
+            let Some((head, bytes, request)) = self.commands.pop_front() else {
                 break;
             };
-            self.pending = self.command(ram, &bytes).into();
+            self.pending_head = Some(head);
+            self.pending_trace = request.clone();
+            self.pending = self.command_traced(ram, &bytes, request).into();
             completed += self.deliver(ram, q);
-            // Consumed means transport acceptance, never a synthesized success ACK.
-            q.push(head, 0);
-            completed += 1;
         }
         completed
     }
@@ -945,6 +1016,9 @@ impl<C: Clock + Send> Backend for Session<C> {
         self.pending.clear();
         self.receives.clear();
         self.commands.clear();
+        self.pending_trace = None;
+        self.pending_head = None;
+        self.lifecycle = Connection::new(std::env::var_os("OPGPU_PROFILE_LIFECYCLE").is_some());
     }
     fn stopped(&mut self) {
         if let Some(presenter) = &mut self.presenter {
@@ -991,7 +1065,7 @@ impl<C: Clock + Send> Backend for Session<C> {
             println!("opgpu: draw inventory uncatalogued={}", draws.uncatalogued);
         }
         // GPAs and heads remain valid on an ordinary stop/resume. Keep pending
-        // events even when the command has already reached used. Only reset
+        // events and their command head until delivery. Only reset
         // (a fresh ring/connection epoch) can discard them.
     }
     fn memory_changed(&mut self) {
@@ -1004,6 +1078,149 @@ impl<C: Clock + Send> Backend for Session<C> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lifecycle_correlates_ingress_publication_delivery_flip_and_reset() {
+        const CHILD: &str = "OPGPU_TEST_LIFECYCLE_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let (ram, mut s, submit) = prepared();
+            assert_eq!(
+                s.lifecycle.is_some(),
+                std::env::var_os("OPGPU_PROFILE_LIFECYCLE").is_some()
+            );
+            let mut q = queue(&ram);
+            let seq = Header::parse(&submit).unwrap().seq;
+            let ctx = u32::from_le_bytes(submit[16..20].try_into().unwrap());
+            let id = u64::from_le_bytes(submit[24..32].try_into().unwrap());
+            ram.write(0x20000, &submit).unwrap();
+            post(&ram, 0, 0x20000, submit.len() as u32, false);
+            s.process(&ram, &mut q);
+            assert_eq!(s.pending_events(), 7);
+            // Short receives cannot create delivery timestamps.
+            post(&ram, 1, 0x30000, 1, true);
+            s.process(&ram, &mut q);
+            for _ in 0..7 {
+                post(&ram, 1, 0x30000, 44, true);
+                s.process(&ram, &mut q);
+            }
+            assert_eq!(s.pending_events(), 0);
+            // Cache replay retains event sequences and performs no execution/stores.
+            assert_eq!(s.command(&ram, &submit).len(), 7);
+            let mut body = Vec::new();
+            for value in [ctx, 0, u32::MAX, 3] {
+                body.extend(value.to_le_bytes());
+            }
+            body.extend(99u64.to_le_bytes());
+            body.extend(id.to_le_bytes());
+            let flip = dump::message(0x31, seq + 1, &body);
+            assert_eq!(s.command(&ram, &flip).len(), 1);
+            s.reset();
+            assert!(s.command(&ram, &dump::create_message(ctx, 1, 1)).is_empty());
+            println!("lifecycle_fixture seq={seq} ctx={ctx} submit={id}");
+            return;
+        }
+        for enabled in [false, true] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args(["--exact", "vhost::tests::lifecycle_correlates_ingress_publication_delivery_flip_and_reset", "--nocapture"])
+                .env(CHILD, "1").env_remove("OPGPU_PROFILE_LIFECYCLE");
+            if enabled {
+                child.env("OPGPU_PROFILE_LIFECYCLE", "1");
+            }
+            let output = child.output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            let lines: Vec<_> = stdout
+                .lines()
+                .filter(|l| l.starts_with("opgpu: lifecycle="))
+                .collect();
+            if !enabled {
+                assert!(lines.is_empty(), "{stdout}");
+                continue;
+            }
+            let field = |line: &str, name: &str| -> u128 {
+                line.split_whitespace()
+                    .find_map(|v| v.strip_prefix(name))
+                    .unwrap()
+                    .parse()
+                    .unwrap()
+            };
+            let fixture = stdout
+                .lines()
+                .find(|l| l.starts_with("lifecycle_fixture "))
+                .unwrap();
+            let seq = field(fixture, "seq=");
+            let ctx = field(fixture, "ctx=");
+            let id = field(fixture, "submit=");
+            let epoch = field(lines[0], "epoch=");
+            let request: Vec<_> = lines
+                .iter()
+                .copied()
+                .filter(|l| field(l, "request_seq=") == seq)
+                .collect();
+            assert!(request.iter().all(|l| field(l, "epoch=") == epoch
+                && field(l, "ctx=") == ctx
+                && field(l, "submit=") == id));
+            let phase = |name: &str| -> Vec<&str> {
+                request
+                    .iter()
+                    .copied()
+                    .filter(|l| l.contains(&format!("lifecycle={name} ")))
+                    .collect()
+            };
+            assert_eq!(phase("ingress").len(), 2); // execution + replay
+            assert_eq!(phase("execution_start").len(), 1);
+            assert_eq!(phase("execution_end").len(), 1);
+            assert_eq!(phase("replay").len(), 1);
+            assert_eq!(phase("scalar_publication").len(), 6);
+            let start = field(phase("execution_start")[0], "t_ns=");
+            let end = field(phase("execution_end")[0], "t_ns=");
+            let ingress = field(phase("ingress")[0], "t_ns=");
+            assert!(ingress <= start && start <= end);
+            for publication in phase("scalar_publication") {
+                assert!((start..=end).contains(&field(publication, "t_ns=")));
+            }
+            let delivery = phase("event_delivery");
+            assert_eq!(delivery.len(), 7);
+            for (i, line) in delivery.iter().enumerate() {
+                assert_eq!(field(line, "event_seq="), i as u128 + 1);
+                assert!(field(line, "t_ns=") >= end);
+                assert!(line.contains(if i == 6 {
+                    "event_type=0x51"
+                } else {
+                    "event_type=0x50"
+                }));
+            }
+            // Queue delay + execution + delivery delay account for the interval.
+            let retired = field(delivery[6], "t_ns=");
+            assert_eq!(
+                (start - ingress) + (end - start) + (retired - end),
+                retired - ingress
+            );
+            let flip: Vec<_> = lines
+                .iter()
+                .copied()
+                .filter(|l| field(l, "request_seq=") == seq + 1)
+                .collect();
+            let position = |phase: &str| {
+                flip.iter()
+                    .position(|l| l.contains(&format!("lifecycle={phase} ")))
+                    .unwrap()
+            };
+            assert!(position("execution_start") < position("flip_ready"));
+            assert!(position("flip_ready") < position("flip_deadline"));
+            assert!(position("flip_deadline") < position("flip_completion"));
+            assert!(position("flip_completion") < position("execution_end"));
+            assert!(flip.iter().all(|l| field(l, "submit=") == id));
+            assert_ne!(field(lines.last().unwrap(), "epoch="), epoch);
+            for pair in lines
+                .windows(2)
+                .filter(|p| field(p[0], "epoch=") == field(p[1], "epoch="))
+            {
+                assert!(field(pair[0], "t_ns=") <= field(pair[1], "t_ns="));
+                assert_eq!(field(pair[0], "ordinal=") + 1, field(pair[1], "ordinal="));
+            }
+        }
+    }
 
     #[test]
     fn submit_profile_formats_ids_zero_token_and_both_results() {
@@ -1031,6 +1248,39 @@ mod tests {
             submit_profile_line(&dump::submit_message(&submit, 124), 20001, 0, false).unwrap(),
             "opgpu: phase=submit ctx=7 submit=4294967301 flip_token=18446744073709551615 t_us=20001 execute_us=0 result=error"
         );
+    }
+
+    #[test]
+    fn immediate_flip_only_reads_clock_when_lifecycle_is_enabled() {
+        struct ReadClock(usize);
+        impl Clock for ReadClock {
+            fn elapsed_ns(&mut self) -> u128 {
+                self.0 += 1;
+                1_000_000
+            }
+            fn wait_until_ns(&mut self, _: u128) -> Result<(), Fault> {
+                Ok(())
+            }
+        }
+        for enabled in [false, true] {
+            let ram = ram();
+            let mut s = Session::new(ReadClock(0));
+            s.lifecycle = Connection::new(enabled);
+            s.profile_sync = false;
+            assert!(s.command(&ram, &dump::create_message(1, 1, 1)).is_empty());
+            for (seq, mode) in [(2, 3), (3, 1)] {
+                let mut body = Vec::new();
+                for value in [1u32, 0, u32::MAX, mode] {
+                    body.extend(value.to_le_bytes());
+                }
+                body.extend(0u64.to_le_bytes());
+                body.extend(0u64.to_le_bytes());
+                let before = s.clock.0;
+                let events = s.command(&ram, &dump::message(0x31, seq, &body));
+                assert_eq!(Header::parse(&events[0]).unwrap().ty, 0x52);
+                assert_eq!(s.clock.0 - before, usize::from(enabled || mode != 3));
+            }
+        }
     }
 
     #[test]
@@ -2010,7 +2260,7 @@ mod tests {
         let mut q = queue(&r);
         r.write(0x20000, &submit).unwrap();
         post(&r, 0, 0x20000, submit.len() as u32, false);
-        assert_eq!(s.process(&r, &mut q), 1);
+        assert_eq!(s.process(&r, &mut q), 0);
         assert_eq!(s.pending_events(), 7);
         // A command behind a blocked submit cannot destroy its context early.
         let destroy = dump::message(0x11, 6, &1u32.to_le_bytes());
@@ -2020,7 +2270,7 @@ mod tests {
         s.process(&r, &mut q);
         assert_eq!(s.pending_events(), 7);
         assert!(s.runtime.state(1).is_some());
-        assert_eq!(u32at(&r, 0x3004 + 8 + 4), 0, "short RX returned empty");
+        assert_eq!(u32at(&r, 0x3004 + 4), 0, "short RX returned empty");
         for _ in 0..7 {
             post(&r, 2, 0x30000, 44, true);
             s.process(&r, &mut q);
@@ -2028,6 +2278,48 @@ mod tests {
         assert_eq!(s.pending_events(), 0);
         assert!(s.runtime.state(1).is_none());
         assert_eq!(s.event_sequence(), 7);
+    }
+
+    #[test]
+    fn rejected_control_keeps_its_head_until_error_delivery_after_rx_exhaustion() {
+        let (r, mut s, submit) = prepared();
+        let mut q = queue(&r);
+        let seq = Header::parse(&submit).unwrap().seq + 1;
+        // Another context's submit consumes every posted RX just before this
+        // nonexistent context's DESTROY is rejected.
+        let rejected = dump::message(0x11, seq, &99u32.to_le_bytes());
+        r.write(0x20000, &submit).unwrap();
+        r.write(0x21000, &rejected).unwrap();
+        post(&r, 0, 0x20000, submit.len() as u32, false);
+        post(&r, 1, 0x30000, 44, true);
+        post(&r, 2, 0x21000, rejected.len() as u32, false);
+        assert_eq!(s.process(&r, &mut q), 1);
+        for _ in 1..7 {
+            post(&r, 1, 0x30000, 44, true);
+            s.process(&r, &mut q);
+        }
+        assert_eq!(u16at(&r, 0x3002), 8); // seven events, then SUBMIT head
+        assert_eq!(u32at(&r, 0x3004 + 7 * 8), 0);
+        assert_eq!(s.pending_head, Some(2));
+        assert_eq!(s.pending_events(), 1);
+        // Stop/resume cannot return or duplicate the retained head either.
+        s.stopped();
+        post(&r, 2, 0x21000, rejected.len() as u32, false);
+        assert_eq!(s.process(&r, &mut q), 0);
+        post(&r, 1, 0x30000, 1, true);
+        assert_eq!(s.process(&r, &mut q), 1);
+        assert_eq!(s.pending_head, Some(2));
+        post(&r, 1, 0x30000, 44, true);
+        assert_eq!(s.process(&r, &mut q), 2);
+        assert_eq!(u16at(&r, 0x3002), 11);
+        let mut error = [0; 32];
+        r.read(0x30000, &mut error).unwrap();
+        assert_eq!(Header::parse(&error).unwrap().ty, 0x5f);
+        assert_eq!(Header::parse(&error).unwrap().seq, seq);
+        assert_eq!(u32at(&r, 0x3004 + 1 * 8), 1); // ERROR RX first
+        assert_eq!(u32at(&r, 0x3004 + 2 * 8), 2); // control head last
+        assert!(s.pending_head.is_none());
+        assert_eq!(s.pending_events(), 0);
     }
 
     #[test]

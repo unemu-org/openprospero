@@ -104,7 +104,7 @@ static uint32_t orbis_dce_label_map(struct sce_proc *sp,uint64_t va,uint64_t siz
 #define free(p,t) free(p)
 /* PIN */
 struct opgpu_header { uint32_t magic; uint16_t version,type; uint32_t len,seq; };
-struct opgpu_transfer { void *frame; size_t size; uint64_t epoch; uint32_t ctx,count; };
+struct opgpu_transfer { void *frame; size_t size; uint64_t epoch; uint32_t ctx,count; bool published; };
 static int opgpu_transfer(struct opgpu_transfer *x) {
     /* All physical spans must be within the requested surface, never the heap. */
     assert(x->size==52 && x->count<=OPGPU_MAP_BATCH);
@@ -119,6 +119,7 @@ static int opgpu_transfer(struct opgpu_transfer *x) {
         assert((attr&0x10)&&!(attr&0x20)&&offset==pages[(va/PAGE_SIZE)%16].pa);
         wire_maps++;
     }
+    x->published=true;
     return 0;
 }
 /* PUBLISH */

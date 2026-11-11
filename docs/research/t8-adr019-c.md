@@ -67,3 +67,30 @@ known yet (op-1y2.14).
 
 C1 is kept because a later slice gives each context its own execution lane, and a lane needs its
 own heap.
+
+## C0: concurrent synchronous transfers (op-1y2.5.2)
+
+C0 ports the reviewed concurrency steps 1–2 (lifecycle tracing and concurrent synchronous
+transfers in the guest driver) onto the step (a)/(b)/C1 backend. Host execution stays serial, so
+C0 is not expected to raise the frame rate. It removes the guest-side serialization that later
+slices need.
+
+Live trace (run r58, arm64 guest with the C0 `opgpu.ko`/`orbis.ko`, `OPGPU_PROFILE_LIFECYCLE=1`,
+MEASURED): Celeste ran for 9 minutes with 633,816 lifecycle events. At most 16 requests from
+2 contexts were outstanding in the backend at once. No two executions overlapped, and every flip
+that reached the backend completed. Tracing itself lowered the frame rate (2.54 fps), so this run
+is not used for comparison.
+
+Paired live runs without tracing (A = integration image without C0 and backend C1, B = image with
+the C0 driver and backend C0; both x86jit `979ba53` with the membarrier patch, 16 GiB, profile on):
+
+| Pair | A fps | B fps | B/A |
+|---|---|---|---|
+| r61 / r62 | 2.30 | 1.73 | 0.75 |
+| r64 / r63 | 2.67 | 3.11 | 1.16 |
+| r65 / r66 | 2.35 | 2.55 | 1.09 |
+
+The median ratio is about 1. The spread comes from the compositor's two modes, which give 74 to
+166 ms of ctx 2 work per title frame in these runs. The title's own work was 119–146 ms per frame
+in both arms. Runs r61 and r62 overlapped light host test jobs. C0 shows no regression beyond this
+noise. The full gate passed.

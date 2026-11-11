@@ -8,6 +8,7 @@ mod context_heaps;
 mod cpu_profile;
 pub use cpu_profile::{PrepCounter, PrepMark, PrepPhase, PrepStats, PreparationProfile};
 mod gfx7;
+pub mod trace;
 pub use gfx7::{BlendState, DepthFormat, StencilState};
 mod guest_surface;
 pub use guest_surface::{SurfaceResult, SurfaceSource};
@@ -1590,15 +1591,19 @@ impl Vk {
                 batch.stats.queue_idle_us += started.duration_since(completed).as_micros() as u64;
             }
         }
+        trace::mark("gpu_enqueue", "");
         unsafe {
             self.device.queue_submit(self.queue, submit, fence)?;
         }
         let waiting = std::time::Instant::now();
         let submit_us = waiting.duration_since(started).as_micros() as u64;
         unsafe {
+            // No diagnostics on failure: finish_submission must reach _exit(70)
+            // without allocating, blocking on stdio, or unwinding GPU owners.
             self.device.wait_for_fences(&[fence], true, 5_000_000_000)?;
         }
         let completed = std::time::Instant::now();
+        trace::mark("gpu_completion", "");
         let mut batch = self.batch.lock().unwrap();
         batch.stats.fence_waits += 1;
         batch.stats.wait_us += completed.duration_since(waiting).as_micros() as u64;

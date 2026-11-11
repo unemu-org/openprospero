@@ -577,6 +577,23 @@ Strategy: S10 (`op-5ry.14`).
   its GPU authority, removes its heap, also while the context is inactive. A removed heap is
   released only after every queued batch and valid-prefix recovery that uses it has finished.
   Execution stays synchronous and serial.
+- **Amendment 2026-11-11 (ADR-019 step (c) slice C0, op-1y2.5.2, `docs/research/t8-adr019-c.md`):
+  the guest driver keeps several synchronous transfers outstanding.**
+  - `opgpu.c` now keeps up to 16 request records, separate from the 16 command buffers, so contexts
+    no longer wait for each other's transfers.
+  - Admission across contexts is FIFO by capacity. A waiting full MAP batch cannot be bypassed by
+    younger small requests.
+  - Each context has at most one executing request; the ioctl that issued it still waits for its
+    terminal event.
+  - COMPLETE, ERROR, LABEL and FLIP_DONE are routed by exact request, context and submit identity.
+  - A control command keeps its descriptor head until all its output, including ERROR, is on the
+    used ring.
+  - An unpublished MAP failure rolls back only the unsent batch.
+  - Reset, detach and timeout drain the ring and start a new epoch.
+  - The host still executes requests one at a time. The wire format is unchanged, so
+    `graphics/protocol/SPEC.md` does not change.
+  - `OPGPU_PROFILE_LIFECYCLE=1` traces each request through ingress, execution, GPU enqueue and
+    completion, publication and event delivery. When it is off, it costs nothing.
 
 ## Elements
 

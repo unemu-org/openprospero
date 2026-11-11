@@ -20,6 +20,10 @@ struct opgpu_header {
 /* Optional-device KPI: no linker dependency from the Sony personality on the
  * transport module. Deregistration drains calls before device memory is freed.
  * A NULL frame probes attachment; epoch rejects a replaced/reset device.
+ * Calls from different contexts may be outstanding together. Admission remains
+ * ordered within a context, with one executing request (and one port FIFO head).
+ * Waiting capacity admission is FIFO across contexts. Capacity is bounded;
+ * EBUSY before publication does not kill the transport.
  * The callback runs synchronously during this call, never after it returns. */
 struct opgpu_transfer {
 	void *frame;
@@ -37,6 +41,10 @@ struct opgpu_transfer {
 	void *arg;
 	int error;
 	bool present;
+	/* Output: at least one command descriptor was published and may execute.
+	 * False permits rollback of unsent exports; true includes uncertain/partial
+	 * publication and requires confirmed revocation before releasing pages. */
+	bool published;
 };
 typedef void (*opgpu_transport_fn)(void *, struct opgpu_transfer *);
 EVENTHANDLER_DECLARE(opgpu_transport, opgpu_transport_fn);
@@ -46,6 +54,7 @@ opgpu_transfer(struct opgpu_transfer *x)
 {
 	x->error = ENXIO;
 	x->present = false;
+	x->published = false;
 	EVENTHANDLER_INVOKE(opgpu_transport, x);
 	return (x->error);
 }

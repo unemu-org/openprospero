@@ -23,6 +23,8 @@ def program():
     header = (REPO / 'kernel/sys/dev/virtio/opgpu/opgpu.h').read_text()
     wire = header[header.index('struct opgpu_header {'):header.index('/* Optional-device')]
     transfer = header[header.index('struct opgpu_transfer {'):header.index('typedef void')]
+    driver = (REPO / 'kernel/sys/dev/virtio/opgpu/opgpu.c').read_text()
+    records = driver[driver.index('#define OPGPU_NRX'):driver.index('struct opgpu_softc {')]
     rx = function(REPO / 'kernel/sys/dev/virtio/opgpu/opgpu.c', 'opgpu_receive(',
                   '/* Take every reply')
     callback = function(REPO / 'kernel/sys/compat/orbis/dev/gc/gc_exec.c', 'gc_event(', 'static int\ngc_send(')
@@ -61,10 +63,10 @@ static void microuptime(struct timeval *tv){tv->tv_sec=123;tv->tv_usec=456;}
 static int sce_event_post(struct proc *p,int filter,uint64_t ident,int64_t data){
  assert(filter==-14);posted=p;posted_ident=ident;posted_data=data;posts++;return 1;
 }
-''' + (REPO / 'graphics/protocol/errors.h').read_text() + wire + transfer + r'''
+''' + (REPO / 'graphics/protocol/errors.h').read_text() + wire + transfer + records + r'''
 struct opgpu_softc {
- struct opgpu_transfer *active;uint64_t epoch,stale;
- bool completed,event_seen;uint32_t event_seq,active_seq;
+ struct opgpu_outstanding outstanding[OPGPU_NLIVE];uint64_t epoch,stale;
+ bool event_seen,dead,detaching,resetting;uint32_t event_seq;
 };
 ''' + target + result + callback + rx + r'''
 static int opgpu_transfer(struct opgpu_transfer *x);
@@ -96,18 +98,18 @@ static int opgpu_transfer(struct opgpu_transfer *x) {
  uint32_t port,index;uint64_t argument;
  memcpy(&port,body+4,4);memcpy(&index,body+8,4);memcpy(&argument,body+16,8);
  assert(x->videoout==port&&x->buffer_index==index&&x->flip_arg==argument);
- struct opgpu_softc sc={.active=x,.epoch=5};
+ struct opgpu_softc sc={.outstanding={{.transfer=x,.published=true}},.epoch=5};
  int before=flips;
  if(drop_flip_done) return ETIMEDOUT;
  unsigned char b[44];frame(b,0x52,1,17,0);
  struct opgpu_header *reply=(void *)b;reply->length=20;
  memcpy(b+20,&port,4);memcpy(b+24,&index,4);memcpy(b+28,&argument,8);
- opgpu_receive(&sc,b,35);assert(!sc.completed&&flips==before);
+ opgpu_receive(&sc,b,35);assert(!sc.outstanding[0].completed&&flips==before);
  /* An unrelated buffer cannot satisfy the retained waiter. */
  uint32_t other=index^1;memcpy(b+24,&other,4);
- opgpu_receive(&sc,b,36);assert(!sc.completed&&flips==before);
+ opgpu_receive(&sc,b,36);assert(!sc.outstanding[0].completed&&flips==before);
  reply->seq++;memcpy(b+24,&index,4);
- opgpu_receive(&sc,b,36);assert(sc.completed&&flips==before+1);
+ opgpu_receive(&sc,b,36);assert(sc.outstanding[0].completed&&flips==before+1);
  opgpu_receive(&sc,b,36);assert(flips==before+1);
  x->present=true;
  return 0;
@@ -136,7 +138,7 @@ int main(void){
  struct sce_proc a={1},replacement={2};struct proc owner={sce_exec_sysvec,&a};
  struct gc_target target={.process=&owner,.state=&a,.eop_ident=0x41};
  struct opgpu_transfer x={.ctx=17,.submit_id=91,.epoch=5,.receive=gc_event,.arg=&target};
- struct opgpu_softc sc={.active=&x,.epoch=5,.active_seq=50};unsigned char b[44];
+ struct opgpu_softc sc={.outstanding={{.transfer=&x,.first_seq=50,.published=true}},.epoch=5};unsigned char b[44];
  frame(b,0x50,1,17,0);opgpu_receive(&sc,b,43);assert(posts==0);
  opgpu_receive(&sc,b,44);assert(posts==1&&posted==&owner);
  assert(posted_ident==0x41 && posted_data==((123000456ULL<<16)|0x41));
@@ -148,88 +150,138 @@ int main(void){
  opgpu_receive(&sc,b,44);assert(posts==1); /* exec changed image */
  owner.p_emuldata=&a;sc.epoch=6;frame(b,0x50,5,17,0);
  opgpu_receive(&sc,b,44);assert(posts==1); /* old connection */
- sc.epoch=5;sc.active=NULL;frame(b,0x50,6,17,0);
+ sc.epoch=5;sc.outstanding[0].transfer=NULL;frame(b,0x50,6,17,0);
  opgpu_receive(&sc,b,44);assert(posts==1); /* retired/exit */
- sc.active=&x;frame(b,0x51,7,17,90);opgpu_receive(&sc,b,28);assert(!sc.completed);
- frame(b,0x51,8,17,91);opgpu_receive(&sc,b,28);assert(sc.completed&&posts==1);
- sc.completed=false;frame(b,0x5f,49,17,91);uint32_t code=OPGPU_E_BAD_ADDRESS;memcpy(b+28,&code,4);
- opgpu_receive(&sc,b,32);assert(!sc.completed); /* old request error */
+ sc.outstanding[0].transfer=&x;frame(b,0x51,7,17,90);opgpu_receive(&sc,b,28);assert(!sc.outstanding[0].completed);
+ frame(b,0x51,8,17,91);opgpu_receive(&sc,b,28);assert(sc.outstanding[0].completed&&posts==1);
+ sc.outstanding[0].completed=false;frame(b,0x5f,49,17,91);uint32_t code=OPGPU_E_BAD_ADDRESS;memcpy(b+28,&code,4);
+ opgpu_receive(&sc,b,32);assert(!sc.outstanding[0].completed); /* old request error */
  frame(b,0x5f,50,17,91);memcpy(b+28,&code,4);opgpu_receive(&sc,b,32);
- assert(sc.completed&&x.error==EFAULT&&posts==1&&target.execution_fault==OPGPU_E_BAD_ADDRESS);
+ assert(sc.outstanding[0].completed&&x.error==EFAULT&&posts==1&&target.execution_fault==OPGPU_E_BAD_ADDRESS);
  assert(gc_submit_result(x.error,target.execution_fault)==EFAULT);
  target.execution_fault=0;opgpu_receive(&sc,b,32);
  assert(target.execution_fault==0); /* terminal error is delivered once */
  /* A packet execution fault is admission success, without an EOP/kevent.
   * Later work on the same context completes normally. */
- x.error=0;sc.completed=false;code=OPGPU_E_BAD_PACKET;memcpy(b+28,&code,4);
+ x.error=0;sc.outstanding[0].completed=false;code=OPGPU_E_BAD_PACKET;memcpy(b+28,&code,4);
  opgpu_receive(&sc,b,32);
- assert(sc.completed&&x.error==EINVAL&&target.execution_fault==OPGPU_E_BAD_PACKET&&posts==1);
+ assert(sc.outstanding[0].completed&&x.error==EINVAL&&target.execution_fault==OPGPU_E_BAD_PACKET&&posts==1);
  assert(gc_submit_result(x.error,target.execution_fault)==0);
  assert(gc_submit_result(ETIMEDOUT,OPGPU_E_BAD_PACKET)==ETIMEDOUT);
  assert(gc_submit_result(EIO,OPGPU_E_BAD_PACKET)==EIO);
  assert(gc_submit_result(EFAULT,0)==EFAULT);
  assert(gc_submit_result(EINVAL,0)==EINVAL);
  assert(gc_submit_result(EINVAL,OPGPU_E_BAD_MESSAGE)==EINVAL);
- target.execution_fault=0;x.error=0;sc.completed=false;
+ target.execution_fault=0;x.error=0;sc.outstanding[0].completed=false;
  frame(b,0x5f,50,17,90);memcpy(b+28,&code,4);opgpu_receive(&sc,b,32);
- assert(!sc.completed&&target.execution_fault==0); /* different submit */
+ assert(!sc.outstanding[0].completed&&target.execution_fault==0); /* different submit */
  frame(b,0x5f,50,17,0);memcpy(b+28,&code,4);opgpu_receive(&sc,b,32);
- assert(sc.completed&&target.execution_fault==0&&gc_submit_result(x.error,0)==EINVAL);
- sc.completed=false;frame(b,0x5f,50,17,91);code=OPGPU_E_BAD_MESSAGE;memcpy(b+28,&code,4);
- opgpu_receive(&sc,b,32);assert(sc.completed&&target.execution_fault==0&&x.error==EIO);
- owner.p_emuldata=&replacement;sc.completed=false;code=OPGPU_E_BAD_PACKET;memcpy(b+28,&code,4);
- opgpu_receive(&sc,b,32);assert(sc.completed&&target.execution_fault==0);
+ assert(sc.outstanding[0].completed&&target.execution_fault==0&&gc_submit_result(x.error,0)==EINVAL);
+ sc.outstanding[0].completed=false;frame(b,0x5f,50,17,91);code=OPGPU_E_BAD_MESSAGE;memcpy(b+28,&code,4);
+ opgpu_receive(&sc,b,32);assert(sc.outstanding[0].completed&&target.execution_fault==0&&x.error==EIO);
+ owner.p_emuldata=&replacement;sc.outstanding[0].completed=false;code=OPGPU_E_BAD_PACKET;memcpy(b+28,&code,4);
+ opgpu_receive(&sc,b,32);assert(sc.outstanding[0].completed&&target.execution_fault==0);
  owner.p_emuldata=&a;
- target.execution_fault=0;x.error=0;x.submit_id=92;sc.completed=false;
+ target.execution_fault=0;x.error=0;x.submit_id=92;sc.outstanding[0].completed=false;
  frame(b,0x51,9,17,92);opgpu_receive(&sc,b,28);
- assert(sc.completed&&x.error==0&&target.execution_fault==0&&posts==1);
+ assert(sc.outstanding[0].completed&&x.error==0&&target.execution_fault==0&&posts==1);
  x.submit_id=91;code=OPGPU_E_BAD_ADDRESS;
  /* Every MAP error in a batch belongs to the caller, including seq wrap. */
- x.count=16;x.submit_id=0;sc.active_seq=UINT32_MAX-7;
+ x.count=16;x.submit_id=0;sc.outstanding[0].first_seq=UINT32_MAX-7;
  for(unsigned i=0;i<16;i++) {
-  x.error=0;sc.completed=false;frame(b,0x5f,sc.active_seq+i,17,0);
+  x.error=0;sc.outstanding[0].completed=false;frame(b,0x5f,sc.outstanding[0].first_seq+i,17,0);
   memcpy(b+28,&code,4);opgpu_receive(&sc,b,32);
-  assert(sc.completed&&x.error==EFAULT);
+  assert(sc.outstanding[0].completed&&x.error==EFAULT);
   assert(target.execution_fault==0); /* MAP failures never become admitted submits */
  }
- x.error=0;sc.completed=false;frame(b,0x5f,sc.active_seq+16,17,0);
- memcpy(b+28,&code,4);opgpu_receive(&sc,b,32);assert(!sc.completed&&x.error==0);
+ x.error=0;sc.outstanding[0].completed=false;frame(b,0x5f,sc.outstanding[0].first_seq+16,17,0);
+ memcpy(b+28,&code,4);opgpu_receive(&sc,b,32);assert(!sc.outstanding[0].completed&&x.error==0);
  x.count=0;x.submit_id=91;
- sc.completed=false;sc.event_seen=true;sc.event_seq=UINT32_MAX;
+ sc.outstanding[0].completed=false;sc.event_seen=true;sc.event_seq=UINT32_MAX;
  frame(b,0x50,0,17,0);opgpu_receive(&sc,b,44);assert(posts==2);
  frame(b,0x50,UINT32_MAX,17,0);opgpu_receive(&sc,b,44);assert(posts==2);
  /* FLIP_DONE is exactly 36 bytes; match tuple and complete once. */
  x.submit_id=0;x.wait_flip=true;x.videoout=1;x.buffer_index=UINT32_MAX;x.flip_arg=UINT64_MAX;
- x.receive=flip_callback;sc.completed=false;sc.event_seen=false;
+ x.receive=flip_callback;sc.outstanding[0].completed=false;sc.event_seen=false;
  frame(b,0x52,10,17,0);struct opgpu_header *h=(void *)b;h->length=20;
  uint32_t port=2,index=UINT32_MAX;uint64_t argument=UINT64_MAX;
  memcpy(b+20,&port,4);memcpy(b+24,&index,4);memcpy(b+28,&argument,8);
- opgpu_receive(&sc,b,35);assert(!sc.completed&&flips==0);
- opgpu_receive(&sc,b,36);assert(!sc.completed&&flips==0); /* other port */
+ opgpu_receive(&sc,b,35);assert(!sc.outstanding[0].completed&&flips==0);
+ opgpu_receive(&sc,b,36);assert(!sc.outstanding[0].completed&&flips==0); /* other port */
  h->seq=11;port=1;memcpy(b+20,&port,4);argument=0;memcpy(b+28,&argument,8);
- opgpu_receive(&sc,b,36);assert(!sc.completed&&flips==0); /* wrong argument */
+ opgpu_receive(&sc,b,36);assert(!sc.outstanding[0].completed&&flips==0); /* wrong argument */
  h->seq=12;argument=UINT64_MAX;memcpy(b+28,&argument,8);
- opgpu_receive(&sc,b,36);assert(sc.completed&&flips==1);
+ opgpu_receive(&sc,b,36);assert(sc.outstanding[0].completed&&flips==1);
  opgpu_receive(&sc,b,36);assert(flips==1);h->seq=13;opgpu_receive(&sc,b,36);assert(flips==1);
  /* All six EOP frames reach the production GC callback, but only the last
   * selector 2 posts the owning process's 0x41 kevent, before completion. */
  x.submit_id=91;x.wait_flip=false;x.receive=gc_event;x.arg=&target;
- sc.completed=false;sc.event_seen=false;int before=posts;
+ sc.outstanding[0].completed=false;sc.event_seen=false;int before=posts;
  for(unsigned i=0;i<6;i++) {
   frame(b,0x50,100+i,17,0);uint32_t selector=i==5?2:0;
   memcpy(b+40,&selector,4);opgpu_receive(&sc,b,44);
-  assert(!sc.completed&&posts==before+(i==5));
+  assert(!sc.outstanding[0].completed&&posts==before+(i==5));
  }
  frame(b,0x51,106,17,91);opgpu_receive(&sc,b,28);
- assert(sc.completed&&posts==before+1&&posted==&owner);
+ assert(sc.outstanding[0].completed&&posts==before+1&&posted==&owner);
  /* The title queue's EOP must reach 0x40, never the compositor's 0x41.
   * Keep the same owner and transport context to exclude PID/profile heuristics. */
- target.eop_ident=0x40;sc.completed=false;sc.event_seen=false;before=posts;
+ target.eop_ident=0x40;sc.outstanding[0].completed=false;sc.event_seen=false;before=posts;
  frame(b,0x50,107,17,0);opgpu_receive(&sc,b,44);
  assert(posts==before+1 && posted==&owner && posted_ident==0x40 &&
-  posted_data==((123000456ULL<<16)|0x40) && !sc.completed);
+  posted_data==((123000456ULL<<16)|0x40) && !sc.outstanding[0].completed);
  opgpu_receive(&sc,b,44);assert(posts==before+1); /* duplicate stays silent */
- frame(b,0x51,108,17,91);opgpu_receive(&sc,b,28);assert(sc.completed);
+ frame(b,0x51,108,17,91);opgpu_receive(&sc,b,28);assert(sc.outstanding[0].completed);
+ /* Two live contexts retire independently; fresh-sequence terminal duplicates
+  * and labels after retirement cannot reach the previous callback. */
+ memset(&sc,0,sizeof(sc));sc.epoch=5;
+ x.submit_id=91;x.wait_flip=false;x.error=0;
+ struct gc_target target2=target;target2.eop_ident=0x41;
+ struct opgpu_transfer y=x;y.ctx=18;y.submit_id=92;y.arg=&target2;
+ sc.outstanding[0]=(struct opgpu_outstanding){.transfer=&x,.first_seq=70,.published=true};
+ sc.outstanding[1]=(struct opgpu_outstanding){.transfer=&y,.first_seq=71,.published=true};
+ before=posts;
+ frame(b,0x50,1,18,0);opgpu_receive(&sc,b,44);
+ assert(posts==before+1&&posted_ident==0x41);
+ frame(b,0x51,2,18,91);opgpu_receive(&sc,b,28);
+ assert(!sc.outstanding[0].completed&&!sc.outstanding[1].completed);
+ frame(b,0x51,3,18,92);opgpu_receive(&sc,b,28);
+ assert(!sc.outstanding[0].completed&&sc.outstanding[1].completed);
+ frame(b,0x50,4,18,0);opgpu_receive(&sc,b,44);assert(posts==before+1);
+ frame(b,0x50,5,17,0);opgpu_receive(&sc,b,44);assert(posts==before+2);
+ frame(b,0x5f,71,17,91);memcpy(b+28,&code,4);opgpu_receive(&sc,b,32);
+ assert(!sc.outstanding[0].completed); /* request sequence from other context */
+ frame(b,0x5f,70,17,92);memcpy(b+28,&code,4);opgpu_receive(&sc,b,32);
+ assert(!sc.outstanding[0].completed); /* wrong submit */
+ frame(b,0x51,6,17,91);opgpu_receive(&sc,b,28);assert(sc.outstanding[0].completed);
+ /* FLIP_DONE routes by context and exact port/index/argument, even when
+  * different contexts have identical ports and buffer tuples. Waiting FIFO
+  * entries are not executable and cannot consume the published head's event. */
+ struct opgpu_transfer flip_a={.ctx=17,.epoch=5,.wait_flip=true,
+  .videoout=1,.buffer_index=3,.flip_arg=UINT64_MAX,.receive=flip_callback};
+ struct opgpu_transfer flip_b=flip_a;flip_b.ctx=18;
+ sc.outstanding[2]=(struct opgpu_outstanding){.transfer=&flip_a,.published=true};
+ sc.outstanding[3]=(struct opgpu_outstanding){.transfer=&flip_b,.published=true};
+ struct opgpu_transfer queued=flip_a;
+ sc.outstanding[4]=(struct opgpu_outstanding){.transfer=&queued};
+ int old_flips=flips;
+ frame(b,0x52,7,18,0);((struct opgpu_header *)b)->length=20;
+ uint32_t fp=1,fi=3;uint64_t fa=UINT64_MAX;
+ memcpy(b+20,&fp,4);memcpy(b+24,&fi,4);memcpy(b+28,&fa,8);
+ opgpu_receive(&sc,b,36);
+ assert(flips==old_flips+1&&sc.outstanding[3].completed&&!sc.outstanding[2].completed);
+ ((struct opgpu_header *)b)->seq=8;opgpu_receive(&sc,b,36);assert(flips==old_flips+1);
+ ((struct opgpu_header *)b)->seq=9;uint32_t fc=17;memcpy(b+16,&fc,4);fi=4;memcpy(b+24,&fi,4);
+ opgpu_receive(&sc,b,36);assert(flips==old_flips+1&&!sc.outstanding[2].completed);
+ ((struct opgpu_header *)b)->seq=10;fi=3;memcpy(b+24,&fi,4);opgpu_receive(&sc,b,36);
+ assert(flips==old_flips+2&&sc.outstanding[2].completed&&!sc.outstanding[4].completed);
+ /* Old connection identity, detach/reset/timeout poison all event routes. */
+ for(unsigned state=0;state<4;state++) {
+  sc.outstanding[0].completed=false;sc.event_seen=false;
+  sc.epoch=state==0?6:5;sc.detaching=state==1;sc.resetting=state==2;sc.dead=state==3;
+  frame(b,0x50,7,17,0);opgpu_receive(&sc,b,44);assert(posts==before+2);
+  frame(b,0x51,8,17,91);opgpu_receive(&sc,b,28);assert(!sc.outstanding[0].completed);
+ }
  check_flip_send_layouts();
  puts("opgpu FLIP send legacy/labeled RX completion PASS");
  puts("opgpu RX duplicate late epoch context callback PASS");return 0;

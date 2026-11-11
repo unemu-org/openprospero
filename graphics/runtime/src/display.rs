@@ -277,8 +277,18 @@ impl Runtime {
                 "FLIP dependency has not completed".into(),
             ));
         }
+        // Timed flips need this read for scheduling. Immediate flips only
+        // sample the clock inside the enabled trace closure.
+        let mut ready = (f.mode != 3).then(|| clock.elapsed_ns());
+        opgpu_vulkan::trace::fields("flip_ready", || {
+            let ready = *ready.get_or_insert_with(|| clock.elapsed_ns());
+            format!(
+                "clock_ns={ready} port={} index={} argument={}",
+                f.videoout, f.index, f.argument
+            )
+        });
         if f.mode != 3 {
-            let now = clock.elapsed_ns();
+            let now = ready.unwrap();
             let tick = now
                 .checked_mul(TICK_DEN)
                 .map(|n| n / TICK_NUM + 1)
@@ -289,8 +299,16 @@ impl Runtime {
                 .checked_mul(TICK_NUM)
                 .map(|n| n.div_ceil(TICK_DEN))
                 .ok_or_else(|| Fault::BadMessage("display clock overflow".into()))?;
+            opgpu_vulkan::trace::fields("flip_deadline", || {
+                format!("clock_ns={now} deadline_ns={deadline}")
+            });
             clock.wait_until_ns(deadline)?;
             *last = tick;
+        } else {
+            opgpu_vulkan::trace::fields("flip_deadline", || {
+                let ready = ready.unwrap();
+                format!("clock_ns={ready} deadline_ns={ready}")
+            });
         }
         // ASSUMED (op-q8o.28; proper path op-q8o.29): a completed flip
         // supersedes every other slot published by this port's earlier flips.
@@ -326,6 +344,7 @@ impl Runtime {
                 }
             }
         }
+        opgpu_vulkan::trace::mark("flip_completion", "");
         sink.event(Event::FlipDone {
             ctx,
             videoout: f.videoout,

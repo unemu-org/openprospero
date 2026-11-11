@@ -11,13 +11,12 @@
 #define atomic_thread_fence_acq() ((void)0)
 /* WIRE */
 struct sglist { int unused; };
-struct opgpu_live_slot {void *buffer;struct sglist *sg;bool busy;};
 struct opgpu_softc {
- int mtx,run,dead,detaching,timeout_ms,submit_timeout_ms;uint64_t epoch,stale;
- void *vq;unsigned nrx;uint32_t seq,active_seq;
+ int mtx,run,dead,detaching,resetting,timeout_ms,submit_timeout_ms;uint64_t epoch,stale;
+ void *vq;unsigned nrx;uint32_t seq;
  struct opgpu_live_slot command[OPGPU_MAP_BATCH];
- struct opgpu_transfer *active;bool completed,event_seen;uint32_t event_seq;
- uint64_t live_commands,live_batches,live_max_batch;
+ struct opgpu_outstanding outstanding[OPGPU_NLIVE];bool event_seen;uint32_t event_seq;
+ uint64_t live_commands,live_batches,live_max_batch,next_order,next_published;
 };
 static unsigned char buffers[OPGPU_MAP_BATCH][OPGPU_FRAME_MAX];
 static struct sglist lists[OPGPU_MAP_BATCH];
@@ -28,7 +27,7 @@ static unsigned labels,interrupts,completed_after_labels;
 /* RX */
 static void label_callback(void *arg,const void *buffer,size_t size){
  struct opgpu_softc *s=arg;uint64_t va;uint32_t sel;
- assert(size==44&&!s->completed);memcpy(&va,(const char *)buffer+20,8);
+ assert(size==44&&!s->outstanding[15].completed);memcpy(&va,(const char *)buffer+20,8);
  memcpy(&sel,(const char *)buffer+40,4);
  assert(va==0x9000+labels*8&&sel==(labels==5?2u:0u));
  labels++;interrupts+=sel==2;
@@ -44,15 +43,16 @@ static void gpu_events(struct opgpu_softc *s){
   } else memcpy(b+20,&id,8);
   opgpu_receive(s,b,i==6?28:44);
  }
- if(s->completed)completed_after_labels=labels;
+ if(s->outstanding[15].completed)completed_after_labels=labels;
 }
+static void wakeup(void *p){(void)p;}
 static void mtx_lock(int *p){(void)p;}static void mtx_unlock(int *p){(void)p;}
-static int sx_xlock_sig(int *p){(void)p;return 0;}static void sx_xunlock(int *p){(void)p;}
+static int sx_slock_sig(int *p){(void)p;return 0;}static void sx_sunlock(int *p){(void)p;}
 static unsigned virtqueue_size(void *p){(void)p;return 64;}
 static void sglist_reset(struct sglist *p){(void)p;}
 static int sglist_append(struct sglist *p,void *b,size_t n){(void)p;(void)b;(void)n;return 0;}
 static void opgpu_set_dead(struct opgpu_softc *s,const char *why){(void)why;s->dead=1;}
-static int opgpu_live_prepare(struct opgpu_softc *s){
+static int opgpu_live_post(struct opgpu_softc *s){
  for(unsigned i=0;i<OPGPU_MAP_BATCH;i++) {s->command[i].buffer=buffers[i];s->command[i].sg=&lists[i];}
  return 0;
 }
@@ -64,14 +64,16 @@ static int virtqueue_enqueue(void *vq,struct opgpu_live_slot *slot,struct sglist
 static void virtqueue_notify(void *vq){(void)vq;if(!notifications)first_publication=enqueued;notifications++;}
 static void *opgpu_reap(struct opgpu_softc *s,void *want){
  (void)want;
- if(!s->active||!notifications||stall)return NULL;
+ if(!s->outstanding[15].transfer||!notifications||stall)return NULL;
  if(finish_at&&ticks<finish_at)return NULL;
- if(s->active->submit_id)gpu_events(s);
+ if(s->outstanding[15].transfer->submit_id)gpu_events(s);
  /* Model an early error and one used head per pass: an error must not
   * release the remaining published descriptors or the caller's ownership. */
- if(inject_error)s->active->error=EFAULT;
+ if(inject_error)s->outstanding[15].transfer->error=EFAULT;
  for(unsigned i=0;i<OPGPU_MAP_BATCH;i++)if(s->command[i].busy){
-  s->command[i].busy=false;retired++;break;
+  s->command[i].busy=false;
+  if(s->command[i].owner){s->command[i].owner->pending--;s->command[i].owner=NULL;}
+  retired++;break;
  }
  return NULL;
 }
@@ -97,20 +99,34 @@ int main(void){
  }
  struct opgpu_transfer x={.frame=frames,.size=52,.count=16,.ctx=8,.epoch=7};
  reset(&s);s.seq=UINT32_MAX-7;opgpu_transport_call(&s,&x);
- assert(x.error==0&&first_publication==16&&retired==16&&s.active==NULL);
+ assert(x.error==0&&first_publication==16&&retired==16&&s.outstanding[15].transfer==NULL);
+ assert(x.published);
  assert(s.live_max_batch==16&&s.live_batches==1&&s.live_commands==16);
  assert(((struct opgpu_header *)buffers[15])->seq==8);
  reset(&s);inject_error=1;opgpu_transport_call(&s,&x);
  assert(x.error==EFAULT&&retired==16&&!s.dead); /* drain all on error */
  reset(&s);((struct opgpu_header *)frames[15])->type=0x30;
  opgpu_transport_call(&s,&x);assert(x.error==EINVAL&&enqueued==0);
+ assert(!x.published);
  ((struct opgpu_header *)frames[15])->type=0x20;
  reset(&s);s.epoch++;opgpu_transport_call(&s,&x);assert(x.error==ENXIO&&enqueued==0);
  reset(&s);fail_at=5;opgpu_transport_call(&s,&x);
  assert(x.error==ENOSPC&&s.dead&&s.command[0].busy); /* retain backing */
+ assert(x.published);
+ reset(&s);fail_at=0;opgpu_transport_call(&s,&x);
+ assert(x.error==ENOSPC&&!x.published&&!s.dead&&enqueued==0);
  reset(&s);stall=1;opgpu_transport_call(&s,&x);
  assert(x.error==ETIMEDOUT&&s.dead&&retired==0&&s.command[15].busy);
+ assert(x.published);
  reset(&s);x.count=17;opgpu_transport_call(&s,&x);assert(x.error==EINVAL&&enqueued==0);
+ /* Bounded records fail before publication without poisoning the ring. */
+ reset(&s);x.count=1;
+ for(unsigned i=0;i<OPGPU_NLIVE;i++)s.outstanding[i].transfer=&x;
+ opgpu_transport_call(&s,&x);assert(x.error==EBUSY&&!s.dead&&enqueued==0);
+ assert(!x.published);
+ s.dead=1;opgpu_transport_call(&s,&x);assert(x.error==ENXIO&&enqueued==0);
+
+
  /* The measured cold draw took 1.733653 s. Production transport/RX must
   * retain the caller, deliver all six labels in order (only the last IRQ),
   * then accept SUBMIT_COMPLETE. A consumed command alone is not completion. */
@@ -122,13 +138,13 @@ int main(void){
   .submit_id=91,.receive=label_callback,.arg=&s};
  reset(&s);s.timeout_ms=OPGPU_CONTROL_TIMEOUT_DEFAULT_MS;finish_at=1733653;
  opgpu_transport_call(&s,&draw);
- assert(ticks>1000000&&draw.error==0&&!s.dead&&retired==1&&s.active==NULL);
+ assert(ticks>1000000&&draw.error==0&&!s.dead&&retired==1&&s.outstanding[15].transfer==NULL);
  assert(labels==6&&interrupts==1&&completed_after_labels==6);
  /* Reproduce the old budget: the active receiver dies before the same work
   * finishes, and the late labels/interrupt are discarded as stale. */
  reset(&s);s.submit_timeout_ms=OPGPU_CONTROL_TIMEOUT_DEFAULT_MS;finish_at=1733653;
  opgpu_transport_call(&s,&draw);
- assert(draw.error==ETIMEDOUT&&s.dead&&s.active==NULL&&labels==0);
+ assert(draw.error==ETIMEDOUT&&s.dead&&s.outstanding[15].transfer==NULL&&labels==0);
  gpu_events(&s);assert(labels==0&&interrupts==0&&s.stale==7);
  /* Real hangs remain bounded and leave the published command busy. */
  reset(&s);finish_at=61000000;opgpu_transport_call(&s,&draw);

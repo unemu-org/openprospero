@@ -514,7 +514,7 @@ static int
 gc_publish(struct sce_proc *sp)
 {
 	struct sce_aspace *sa = sp->aspace;
-	struct gc_export *r;
+	struct gc_export *r, *owners[OPGPU_MAP_BATCH];
 	struct gc_map_frame {
 		struct opgpu_header h;
 		uint32_t ctx; uint64_t va, size; uint32_t attr, backing; uint64_t offset;
@@ -537,6 +537,7 @@ gc_publish(struct sce_proc *sp)
 				maps = malloc(sizeof(*maps) * OPGPU_MAP_BATCH, M_GC_EXEC, M_WAITOK | M_ZERO);
 				batch.frame = maps;
 			}
+			owners[nmaps] = r;
 			m = &maps[nmaps++]; m->h.type = 0x20;
 			m->ctx = r->ctx; m->va = r->va + (uint64_t)i * PAGE_SIZE;
 			m->size = (uint64_t)(j-i) * PAGE_SIZE; m->attr = r->attr;
@@ -545,13 +546,18 @@ gc_publish(struct sce_proc *sp)
 			r->exported += m->size;
 			SDT_PROBE3(sce, , , gpu__wire, m->ctx, 0x20, 0);
 			if (nmaps == OPGPU_MAP_BATCH) {
-				batch.count = nmaps; error = opgpu_transfer(&batch); nmaps = 0;
+				batch.count = nmaps; error = opgpu_transfer(&batch);
 				if (error != 0) goto mapped;
+				nmaps = 0;
 			}
 		}
 	}
 	if (nmaps != 0) { batch.count = nmaps; error = opgpu_transfer(&batch); }
 mapped:
+	/* No descriptor reached the ring: undo only this unsent batch. Earlier
+	 * confirmed batches and uncertain/partial publication still need UNMAP. */
+	if (error != 0 && !batch.published)
+		for (i = 0; i < nmaps; i++) owners[i]->exported -= maps[i].size;
 	free(maps, M_GC_EXEC);
 	return (error);
 }
