@@ -170,12 +170,16 @@ impl CopySlots {
 
 type Span = (u64, u64, usize, Option<u64>);
 /// Host mirrors for the two most recent drawing contexts, oldest first.
-/// READ (draw.rs:2065): switches still upload into the single shared device heap.
+/// Device heaps follow these exact retention slots (draw.rs).
 #[derive(Default)]
 pub(crate) struct Cache {
     entries: Vec<(u32, Option<Mirror>)>,
 }
 impl Cache {
+    pub fn contexts(&self) -> Vec<u32> {
+        self.entries.iter().map(|e| e.0).collect()
+    }
+
     pub fn refresh_cached(
         &mut self,
         maps: &Mappings,

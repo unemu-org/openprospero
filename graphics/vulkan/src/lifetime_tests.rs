@@ -271,6 +271,7 @@ fn buffer<'a>(gpu: &'a Vk, bytes: &mut [u8], id: u64, recycle: bool) -> Buffer<'
         address: 16384,
         generation: id,
         recycle,
+        context_slot: None,
         allocation: None,
     }
 }
@@ -281,6 +282,108 @@ fn destroy_retired(gpu: &Vk, retired: Vec<CachedBuffer>) {
     for raw in retired {
         unsafe { raw.destroy(&gpu.device) };
     }
+}
+
+#[test]
+fn context_heap_eviction_waits_for_submission_and_prefix_recovery() {
+    let gpu = gpu();
+    gpu.retain_context_heaps(&[3, 2]);
+    gpu.set_deferred(true);
+    let mut bytes = [0u8; 32768];
+    let memory = bytes.as_mut_ptr() as u64;
+    let mut heap = buffer(&gpu, &mut bytes, 61, true);
+    heap.context_slot = Some((2, gpu.context_heaps.lock().unwrap().take(2).unwrap().0));
+    heap.write(0, &[1, 2, 3, 4]).unwrap();
+    drop(heap);
+    assert_eq!(gpu.retain_context_heaps(&[3, 4]), 1); // host LRU evicts context 2
+    assert_events(&[]);
+    let (commands, retired) = {
+        let mut batch = gpu.batch.lock().unwrap();
+        assert_eq!(batch.retired.len(), 1);
+        (
+            std::mem::take(&mut batch.commands),
+            std::mem::take(&mut batch.retired),
+        )
+    };
+    let owners = finish_submission((commands, retired), |_| {
+        gpu.submit_and_wait(&[], vk::Fence::null())
+    });
+    assert_events(&[Event::Submit, Event::FenceComplete]);
+    let (commands, retired) =
+        finish_submission(owners, |_| gpu.submit_and_wait(&[], vk::Fence::null()));
+    drop(commands);
+    destroy_retired(&gpu, retired);
+    assert_events(&[
+        Event::Submit,
+        Event::FenceComplete,
+        Event::Submit,
+        Event::FenceComplete,
+        Event::Destroy(61),
+        Event::Free(memory),
+    ]);
+    gpu.retain_context_heaps(&[]);
+}
+
+#[test]
+fn context_heaps_retain_identity_and_revocation_cannot_return_an_old_owner() {
+    let gpu = gpu();
+    gpu.retain_context_heaps(&[3, 2]);
+    let mut a = [0u8; 32768];
+    let mut b = [0u8; 32768];
+    for (ctx, id, bytes) in [(3, 62, &mut a[..]), (2, 63, &mut b[..])] {
+        let mut heap = buffer(&gpu, bytes, id, true);
+        heap.context_slot = Some((ctx, gpu.context_heaps.lock().unwrap().take(ctx).unwrap().0));
+        drop(heap);
+    }
+    for ctx in [3, 2, 3, 2] {
+        let heap = gpu.context_heap(ctx, 16).unwrap();
+        assert_eq!(heap.generation(), if ctx == 3 { 62 } else { 63 });
+    }
+    assert_events(&[]);
+    let old = gpu.context_heap(2, 16).unwrap();
+    gpu.retain_context_heaps(&[3]); // destroy/UNMAP/ATTR
+    gpu.retain_context_heaps(&[3, 2]); // numeric context ID reused
+    drop(old);
+    assert_events(&[Event::Destroy(63), Event::Free(b.as_mut_ptr() as u64)]);
+    assert!(gpu
+        .context_heaps
+        .lock()
+        .unwrap()
+        .take(2)
+        .unwrap()
+        .1
+        .is_none());
+    gpu.retain_context_heaps(&[]);
+    assert_events(&[
+        Event::Destroy(63),
+        Event::Free(b.as_mut_ptr() as u64),
+        Event::Destroy(62),
+        Event::Free(a.as_mut_ptr() as u64),
+    ]);
+}
+
+#[test]
+fn cancelled_upload_invalidation_survives_selection_of_another_context() {
+    let gpu = gpu();
+    gpu.retain_context_heaps(&[3, 2]);
+    gpu.set_deferred(true);
+    let mut a = [0u8; 32768];
+    let mut b = [0u8; 32768];
+    for (ctx, id, bytes) in [(3, 64, &mut a[..]), (2, 65, &mut b[..])] {
+        let mut heap = buffer(&gpu, bytes, id, true);
+        heap.context_slot = Some((ctx, gpu.context_heaps.lock().unwrap().take(ctx).unwrap().0));
+        heap.write(8, &[4; 4]).unwrap();
+        drop(heap);
+        gpu.discard_batch();
+    }
+    let heap = gpu.context_heap(2, 16).unwrap();
+    assert_eq!(gpu.take_invalidated_uploads(&heap), [(8, 4)]);
+    drop(heap);
+    let heap = gpu.context_heap(3, 16).unwrap();
+    assert_eq!(gpu.take_invalidated_uploads(&heap), [(8, 4)]);
+    assert!(gpu.take_invalidated_uploads(&heap).is_empty());
+    drop(heap);
+    gpu.retain_context_heaps(&[]);
 }
 
 #[test]
@@ -1027,6 +1130,15 @@ unsafe extern "system" fn bind_sets(
 
 #[test]
 fn finish_batch_publishing_keeps_prepared_and_retired_owners_through_prefix_replay() {
+    recovery_ownership(false);
+}
+
+#[test]
+fn evicted_context_heap_survives_real_finish_batch_prefix_recovery() {
+    recovery_ownership(true);
+}
+
+fn recovery_ownership(context_eviction: bool) {
     let gpu = gpu();
     // Zero idle budgets force every attempted return to destroy immediately.
     // Thus an early return cannot hide in idle storage or be checked out again.
@@ -1104,7 +1216,15 @@ fn finish_batch_publishing_keeps_prepared_and_retired_owners_through_prefix_repl
     });
     gpu.set_deferred(true);
     gpu.batch.lock().unwrap().commands = commands;
+    if context_eviction {
+        gpu.retain_context_heaps(&[3, 2]);
+        heap.recycle = true;
+        heap.context_slot = Some((2, gpu.context_heaps.lock().unwrap().take(2).unwrap().0));
+    }
     drop(heap); // production retirement, with no test-held recovery owner
+    if context_eviction {
+        gpu.retain_context_heaps(&[3, 4]);
+    }
     assert_eq!(gpu.batch.lock().unwrap().retired.len(), 1);
     let result = gpu
         .finish_batch_publishing(&mut [0; 4], [None, None], None)

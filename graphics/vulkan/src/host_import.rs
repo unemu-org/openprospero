@@ -958,6 +958,7 @@ impl Vk {
             address: 0,
             generation: 0,
             recycle: false,
+            context_slot: None,
             allocation: None,
         };
         let req = unsafe { self.device.get_buffer_memory_requirements(buffer) };

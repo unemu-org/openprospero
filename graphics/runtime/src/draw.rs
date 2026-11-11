@@ -61,6 +61,31 @@ pub enum DrawDiagnostic {
     TrivialFragment,
     RasterDiscard,
 }
+/// Cumulative device-heap counters; draw_batch reports exact submit deltas.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HeapStats {
+    pub forced_switch_full_uploads: u64,
+    /// Staged bytes and zero-filled bytes are separate, as in mirror counters.
+    pub switch_upload_bytes: u64,
+    pub switch_clear_bytes: u64,
+    /// CPU time selecting upload ranges and recording/staging copies and fills.
+    /// Deferred GPU transfer service is included in the existing batch clocks.
+    pub switch_upload_us: u64,
+    pub context_hits: u64,
+    /// Capacity evictions, excluding explicit destruction/authority revocation.
+    pub evictions: u64,
+}
+impl HeapStats {
+    pub fn fields_since(self, before: Self) -> String {
+        format!("forced_switch_full_uploads={} switch_upload_bytes={} switch_clear_bytes={} switch_upload_us={} heap_context_hits={} heap_context_evictions={}",
+            self.forced_switch_full_uploads - before.forced_switch_full_uploads,
+            self.switch_upload_bytes - before.switch_upload_bytes,
+            self.switch_clear_bytes - before.switch_clear_bytes,
+            self.switch_upload_us - before.switch_upload_us,
+            self.context_hits - before.context_hits,
+            self.evictions - before.evictions)
+    }
+}
 #[derive(Default)]
 pub struct DrawEngine {
     /// Expensive draw/MAP inventories and detail logs. Counters stay enabled.
@@ -81,6 +106,9 @@ pub struct DrawEngine {
     pub disable_host_import: bool,
     /// Differential control: exercise the vertex pre-pass on small public draws.
     pub force_vertex_prepass: bool,
+    /// Differential benchmark control: use the pre-C1 shared device heap.
+    pub single_device_heap: bool,
+    pub heap_stats: HeapStats,
     other_us: std::cell::Cell<[u64; 8]>,
     preparation_profile: std::sync::Arc<opgpu_vulkan::PreparationProfile>,
     preparation_before: [opgpu_vulkan::PreparationCacheStats; 3],
@@ -127,7 +155,8 @@ pub struct DrawEngine {
     refusal_summary: refusal_summary::Summaries,
     pub shader_refusals: BTreeMap<&'static str, u64>,
     resident: Option<Resident>,
-    uploaded: Option<(u32, u64)>,
+    uploaded: BTreeMap<u32, u64>,
+    last_heap_context: Option<u32>,
     mirrors: crate::mirror::Cache,
     pub mirror_stats: crate::mirror::MirrorStats,
     pub mirror_wide_reasons: BTreeMap<&'static str, u64>,
@@ -250,8 +279,9 @@ impl Resident {
 impl DrawEngine {
     pub(crate) fn forget_context(&mut self, ctx: u32) {
         self.mirrors.remove(ctx);
-        if self.uploaded.is_some_and(|(id, _)| id == ctx) {
-            self.uploaded = None;
+        self.uploaded.remove(&ctx);
+        if let Some(gpu) = &self.gpu {
+            gpu.retain_context_heaps(&self.mirrors.contexts());
         }
     }
 
@@ -2103,6 +2133,11 @@ impl DrawEngine {
                 return Err(error);
             }
         };
+        // Admission has succeeded. Use the host cache's exact LRU decision;
+        // failed admission never evicts another context's device owner.
+        let retained = self.mirrors.contexts();
+        self.uploaded.retain(|id, _| retained.contains(id));
+        self.heap_stats.evictions += self.gpu.as_ref().unwrap().retain_context_heaps(&retained);
         let mut mirror = self.mirrors.entry(ctx).take().unwrap();
         let elapsed = refresh_started.elapsed().as_micros() as u64;
         self.host.refresh_us += elapsed;
@@ -2299,10 +2334,18 @@ impl DrawEngine {
         // Fixed capacity covers bounded metadata, all admitted copy slots and
         // launch storage, so new residency high-water marks never move BDAs.
         let heap_bytes = crate::mirror::heap_size(heap_extent, launch_bytes, defer)?;
-        let mut heap = gpu.heap(heap_bytes).map_err(gpu_fault)?;
+        let mut heap = if self.single_device_heap {
+            gpu.heap(heap_bytes)
+        } else {
+            gpu.context_heap(ctx, heap_bytes)
+        }
+        .map_err(gpu_fault)?;
         let aligned = heap.aligned_offset();
         let base = heap.address() + aligned as u64;
-        if self.uploaded != Some((ctx, heap.generation())) {
+        let switch = self.last_heap_context.is_some_and(|old| old != ctx);
+        let hit = self.uploaded.get(&ctx) == Some(&heap.generation())
+            && !(self.single_device_heap && switch);
+        if !hit {
             changed = vec![(0, mirror.bytes.len())];
         }
         changed.extend(mirror.relocate(base));
@@ -2325,6 +2368,7 @@ impl DrawEngine {
         }
         self.buffer_stats.host_us += buffer_started.elapsed().as_micros() as u64;
 
+        let switch_upload_started = switch.then(std::time::Instant::now);
         for (off, len) in gpu.take_invalidated_uploads(&heap) {
             // Indices and SGPR/status uploads are regenerated separately. Only
             // invalidate the portion covered by the current mirror.
@@ -2357,9 +2401,19 @@ impl DrawEngine {
             .map(|&(off, len)| (aligned + off, &mirror.bytes[off..off + len]))
             .collect();
         heap.write_ranges(&ranges).map_err(gpu_fault)?;
-        self.mirror_uploaded_bytes += uploads.iter().map(|(_, n)| *n as u64).sum::<u64>();
-        self.mirror_cleared_bytes += clears.iter().map(|(_, n)| *n as u64).sum::<u64>();
-        self.uploaded = Some((ctx, heap.generation()));
+        let uploaded_bytes = uploads.iter().map(|(_, n)| *n as u64).sum::<u64>();
+        let cleared_bytes = clears.iter().map(|(_, n)| *n as u64).sum::<u64>();
+        self.mirror_uploaded_bytes += uploaded_bytes;
+        self.mirror_cleared_bytes += cleared_bytes;
+        self.heap_stats.context_hits += u64::from(hit);
+        self.heap_stats.forced_switch_full_uploads += u64::from(switch && !hit);
+        if let Some(started) = switch_upload_started {
+            self.heap_stats.switch_upload_bytes += uploaded_bytes;
+            self.heap_stats.switch_clear_bytes += cleared_bytes;
+            self.heap_stats.switch_upload_us += started.elapsed().as_micros() as u64;
+        }
+        self.uploaded.insert(ctx, heap.generation());
+        self.last_heap_context = Some(ctx);
         *self.mirrors.entry(ctx) = Some(mirror);
         let mut launch = defer.then(|| opgpu_vulkan::LaunchSnapshot {
             bytes: vec![0; heap_extent - fault_offset],

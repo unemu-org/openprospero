@@ -478,6 +478,7 @@ impl Vk {
             // and any prefix replay. Cancellation releases unsubmitted users.
             batch.retired.push(heap);
         } else {
+            batch.invalid_uploads.retain(|r| r.0 != heap.buffer);
             unsafe {
                 heap.release(&self.device);
             }
@@ -548,14 +549,17 @@ impl Vk {
     }
 
     pub fn take_invalidated_uploads(&self, heap: &Buffer<'_>) -> Vec<(usize, usize)> {
-        self.batch
-            .lock()
-            .expect("batch poisoned")
-            .invalid_uploads
-            .drain(..)
-            .filter(|(buffer, _, _)| *buffer == heap.buffer)
-            .map(|(_, offset, len)| (offset as usize, len))
-            .collect()
+        let mut batch = self.batch.lock().expect("batch poisoned");
+        let mut invalid = Vec::new();
+        batch.invalid_uploads.retain(|&(buffer, offset, len)| {
+            if buffer == heap.buffer {
+                invalid.push((offset as usize, len));
+                false
+            } else {
+                true
+            }
+        });
+        invalid
     }
 
     pub fn deferred(&self) -> bool {
@@ -587,7 +591,9 @@ impl Vk {
                 target.destroy(&self.device);
             }
         }
-        for heap in b.retired.drain(..) {
+        let retired = std::mem::take(&mut b.retired);
+        for heap in retired {
+            b.invalid_uploads.retain(|r| r.0 != heap.buffer);
             unsafe {
                 heap.release(&self.device);
             }
@@ -800,6 +806,11 @@ impl Vk {
             }
         }
         for heap in retired {
+            self.batch
+                .lock()
+                .unwrap()
+                .invalid_uploads
+                .retain(|r| r.0 != heap.buffer);
             unsafe {
                 heap.release(&self.device);
             }

@@ -4,6 +4,7 @@
 use std::{ffi::CStr, sync::Mutex};
 
 mod batch;
+mod context_heaps;
 mod cpu_profile;
 pub use cpu_profile::{PrepCounter, PrepMark, PrepPhase, PrepStats, PreparationProfile};
 mod gfx7;
@@ -44,6 +45,7 @@ pub struct Vk {
     limits: vk::PhysicalDeviceLimits,
     submission: std::sync::Mutex<()>,
     heap_cache: std::sync::Mutex<Option<CachedBuffer>>,
+    context_heaps: Mutex<context_heaps::ContextHeaps<CachedBuffer>>,
     buffer_pool: std::sync::Arc<Mutex<reuse::Pool<reuse::BufferKey, CachedBuffer>>>,
     descriptor_pool: std::sync::Arc<Mutex<reuse::Pool<u32, vk::DescriptorPool>>>,
     target_cache: std::sync::Mutex<Option<CachedTarget>>,
@@ -439,6 +441,7 @@ impl Vk {
                 timestamp_bits,
                 submission: std::sync::Mutex::new(()),
                 heap_cache: Default::default(),
+                context_heaps: Default::default(),
                 buffer_pool: std::sync::Arc::new(Mutex::new(reuse::Pool::new(
                     128 * 1024 * 1024,
                     128,
@@ -710,15 +713,52 @@ impl Vk {
             })
         }
     }
-    /// A per-submit device-address heap; ownership keeps every address alive until
-    /// the synchronous draw completes. The allocation's usable base is 16 KiB aligned.
+    /// Single-heap differential control and low-level callers.
     pub fn heap(&self, size: usize) -> Result<Buffer<'_>, String> {
-        let prep = self.preparation_profile.mark();
-        let cached = self
-            .heap_cache
+        self.heap_selected(size, None)
+    }
+
+    /// Retain exactly the host-mirror context set. Removed owners remain alive
+    /// through queued commands, completion and valid-prefix recovery.
+    pub fn retain_context_heaps(&self, contexts: &[u32]) -> u64 {
+        let removed = self
+            .context_heaps
             .lock()
-            .map_err(|_| "heap cache poisoned")?
-            .take();
+            .expect("context heaps poisoned")
+            .retain(contexts);
+        let count = removed.len() as u64;
+        for raw in removed {
+            // SAFETY: retirement retains every queued user through recovery.
+            unsafe { self.retire_buffer(raw) };
+        }
+        count
+    }
+
+    /// The runtime selects heaps only at drained context boundaries. Within a
+    /// context, deferred uploads remain ordered with queued draws.
+    pub fn context_heap(&self, ctx: u32, size: usize) -> Result<Buffer<'_>, String> {
+        self.heap_selected(size, Some(ctx))
+    }
+
+    fn heap_selected(&self, size: usize, ctx: Option<u32>) -> Result<Buffer<'_>, String> {
+        let prep = self.preparation_profile.mark();
+        let (slot, cached) = if let Some(ctx) = ctx {
+            let (generation, cached) = self
+                .context_heaps
+                .lock()
+                .map_err(|_| "context heaps poisoned")?
+                .take(ctx)
+                .ok_or("context heap without retained mirror")?;
+            (Some((ctx, generation)), cached)
+        } else {
+            (
+                None,
+                self.heap_cache
+                    .lock()
+                    .map_err(|_| "heap cache poisoned")?
+                    .take(),
+            )
+        };
         if let Some(raw) = cached {
             let batch = self.batch.lock().map_err(|_| "batch poisoned")?;
             // Queued draws may share a heap only through ordered GPU writes.
@@ -739,6 +779,7 @@ impl Vk {
                     address: raw.address,
                     generation: raw.generation,
                     recycle: true,
+                    context_slot: slot,
                     allocation: raw.allocation,
                 });
             }
@@ -758,6 +799,7 @@ impl Vk {
         self.preparation_profile.count(PrepCounter::HeapAllocs, 1);
         self.preparation_profile.finish(prep, PrepPhase::Heap, 0);
         heap.recycle = true;
+        heap.context_slot = slot;
         self.batch.lock().map_err(|_| "batch poisoned")?.heap =
             Some((heap.buffer, heap.address, heap.size));
         Ok(heap)
@@ -1770,6 +1812,7 @@ pub struct Buffer<'a> {
     address: u64,
     generation: u64,
     recycle: bool,
+    context_slot: Option<(u32, u64)>,
     allocation: Option<BufferAllocation>,
 }
 impl<'a> Buffer<'a> {
@@ -1843,6 +1886,7 @@ impl<'a> Buffer<'a> {
                 address: raw.address,
                 generation: NEXT_BUFFER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
                 recycle: false,
+                context_slot: None,
                 allocation: raw.allocation,
             });
         }
@@ -1938,6 +1982,7 @@ impl<'a> Buffer<'a> {
                 address,
                 generation: NEXT_BUFFER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
                 recycle: false,
+                context_slot: None,
                 allocation: capacity.map(|capacity| BufferAllocation {
                     key: reuse::BufferKey {
                         usage: usage.as_raw(),
@@ -2082,6 +2127,19 @@ impl Drop for Buffer<'_> {
             allocation: self.allocation.take(),
         };
         if self.recycle {
+            if let Some((ctx, generation)) = self.context_slot {
+                let old = self
+                    .vk
+                    .context_heaps
+                    .lock()
+                    .expect("context heaps poisoned")
+                    .put(ctx, generation, raw);
+                if let Some(old) = old {
+                    // SAFETY: revoked or displaced owners follow batch retirement.
+                    unsafe { self.vk.retire_buffer(old) };
+                }
+                return;
+            }
             if let Ok(mut cache) = self.vk.heap_cache.lock() {
                 if let Some(old) = cache.replace(raw) {
                     unsafe {
@@ -2116,6 +2174,9 @@ impl Drop for Vk {
                 for heap in batch.retired.drain(..) {
                     heap.destroy(&self.device);
                 }
+            }
+            for heap in self.context_heaps.get_mut().unwrap().retain(&[]) {
+                heap.destroy(&self.device);
             }
             if let Some(heap) = self.heap_cache.get_mut().ok().and_then(Option::take) {
                 heap.destroy(&self.device);
@@ -2392,6 +2453,7 @@ mod tests {
                 address: 16384,
                 generation: 0,
                 recycle: false,
+                context_slot: None,
                 allocation: None,
             };
             let mut objects = Objects::new(&gpu);
@@ -2543,6 +2605,7 @@ mod tests {
                 limits: Default::default(),
                 submission: Default::default(),
                 heap_cache: Default::default(),
+                context_heaps: Default::default(),
                 buffer_pool: std::sync::Arc::new(Mutex::new(reuse::Pool::new(
                     128 * 1024 * 1024,
                     128,

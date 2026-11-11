@@ -567,6 +567,16 @@ Strategy: S10 (`op-5ry.14`).
   340 ms to about 130 ms. The frame rate went from 1.3–1.7 to 2.0–3.0 fps with profiling on. The
   GnmCompositor's ctx 2 work, which still runs in series with the title, is now the larger
   share (op-1y2.14, step (c)).
+- **Amendment 2026-11-11 (ADR-019 step (c) slice C1, op-1y2.5.1, `docs/research/t8-adr019-c.md`):
+  each retained drawing context has its own device heap.** This is step 3b of the op-xe1.28.5
+  amendment. The device keeps one deferred heap, up to 336 MiB, for each of the two retained
+  contexts, and follows the host mirror's LRU. A switch back to a retained context selects its
+  heap and uploads only the pieces that the freshness rules mark as changed. Uploaded identity is
+  the context ID plus the allocation generation, so a recreated context ID always gets a fresh
+  heap and full initialization. Destroying a context, or a confirmed UNMAP or ATTR that removes
+  its GPU authority, removes its heap, also while the context is inactive. A removed heap is
+  released only after every queued batch and valid-prefix recovery that uses it has finished.
+  Execution stays synchronous and serial.
 
 ## Elements
 

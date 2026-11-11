@@ -17,18 +17,20 @@ fn mirror_word(mirror: &Mirror, va: u64) -> [u8; 4] {
 }
 
 #[test]
-fn destroy_and_read_revocation_drop_only_the_retired_context_mirror() {
+fn destroy_and_authority_revocation_drop_only_the_retired_context_mirror() {
     struct Sink;
     impl crate::Sink for Sink {
         fn event(&mut self, _: crate::Event) {}
         fn log(&mut self, _: crate::Log) {}
     }
-    for (ty, size) in [
-        (0x11, 0),
-        (0x21, 8192),
-        (0x22, 8192),
-        (0x21, 4096),
-        (0x22, 4096),
+    for (ty, size, remaining_attr) in [
+        (0x11, 0, 0),
+        (0x21, 8192, 0),
+        (0x22, 8192, crate::GPU_WRITE),
+        (0x22, 8192, crate::GPU_READ),
+        (0x21, 4096, 0),
+        (0x22, 4096, crate::GPU_WRITE),
+        (0x22, 4096, crate::GPU_READ),
     ] {
         let mut runtime = crate::Runtime::default();
         let mut pages = PageImages::default();
@@ -62,11 +64,14 @@ fn destroy_and_read_revocation_drop_only_the_retired_context_mirror() {
             )
             .unwrap_or_else(|_| panic!("prime mirror"));
         }
-        engine.uploaded = Some((if size == 4096 { 2 } else { 1 }, 7));
+        engine.uploaded.insert(if size == 4096 { 2 } else { 1 }, 7);
         runtime.draws = Some(engine);
-        // A failed mutation and an ATTR that preserves readable authority must
+        // A failed mutation and an ATTR that preserves GPU authority must
         // retain the coherent mirror. Only confirmed revocation invalidates it.
-        for (change, len, attr) in [(0x21, 8193u64, None), (0x22, 4096, Some(crate::GPU_READ))] {
+        for (change, len, attr) in [
+            (0x21, 8193u64, None),
+            (0x22, 4096, Some(crate::GPU_READ | crate::GPU_WRITE)),
+        ] {
             let mut body = 1u32.to_le_bytes().to_vec();
             body.extend(0x4000u64.to_le_bytes());
             body.extend(len.to_le_bytes());
@@ -89,7 +94,7 @@ fn destroy_and_read_revocation_drop_only_the_retired_context_mirror() {
             body.extend((size as u64).to_le_bytes());
         }
         if ty == 0x22 {
-            body.extend(crate::GPU_WRITE.to_le_bytes());
+            body.extend(remaining_attr.to_le_bytes());
         }
         crate::dump::execute_message(
             &mut runtime,
@@ -104,7 +109,11 @@ fn destroy_and_read_revocation_drop_only_the_retired_context_mirror() {
         assert!(engine.mirrors.entry(2).is_some());
         assert_eq!(
             engine.uploaded,
-            if size == 4096 { Some((2, 7)) } else { None }
+            if size == 4096 {
+                BTreeMap::from([(2, 7)])
+            } else {
+                BTreeMap::new()
+            }
         );
         if size == 4096 {
             assert!(runtime
@@ -128,10 +137,49 @@ fn destroy_and_read_revocation_drop_only_the_retired_context_mirror() {
         }
         if ty == 0x11 {
             runtime.create(1).unwrap();
+            let engine = runtime.draws.as_mut().unwrap();
             assert!(
-                runtime.draws.as_mut().unwrap().mirrors.entry(1).is_none(),
+                engine.mirrors.entry(1).is_none(),
                 "recycled context ID must be cold"
             );
+            assert!(!engine.uploaded.contains_key(&1));
+            // Match the GPU lifecycle fixture: destroy/create keeps physical
+            // backing alive. Reset it in place and restore the new context's
+            // mappings before its first mirror admission, without reinserting
+            // overlapping page images.
+            pages.write(1, 0, &vec![0x91; 8192]).unwrap();
+            for off in [0, 4096] {
+                runtime
+                    .mappings
+                    .map(
+                        1,
+                        crate::Map {
+                            va: 0x4000 + off,
+                            size: 4096,
+                            attr: crate::GPU_READ | crate::GPU_WRITE,
+                            backing: 1,
+                            backing_offset: off,
+                        },
+                    )
+                    .unwrap();
+            }
+            let rebuilds = engine.mirror_stats.rebuild_missing;
+            let changed = engine
+                .mirrors
+                .refresh_cached(
+                    &runtime.mappings,
+                    &pages,
+                    1,
+                    None,
+                    &mut engine.mirror_stats,
+                    None,
+                )
+                .unwrap_or_else(|_| panic!("recreated context admission"));
+            let mirror = engine.mirrors.entry(1).as_ref().unwrap();
+            assert_eq!(changed, [(0, mirror.bytes.len())]);
+            assert_eq!(mirror_word(mirror, 0x4000), [0x91; 4]);
+            assert_eq!(engine.mirror_stats.rebuild_missing, rebuilds + 1);
+            assert!(engine.mirrors.entry(2).is_some());
         }
     }
 }

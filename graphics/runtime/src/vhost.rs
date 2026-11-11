@@ -411,6 +411,7 @@ impl<C: Clock> Session<C> {
         let draw_before = self.runtime.draws.as_ref().map(|d| {
             (
                 d.phase_stats(),
+                d.heap_stats,
                 d.pipeline_stats(),
                 d.mirror_stats,
                 d.sync_points,
@@ -531,6 +532,7 @@ impl<C: Clock> Session<C> {
             if let (
                 Some((
                     old,
+                    old_heaps,
                     old_p,
                     old_m,
                     old_sync,
@@ -687,8 +689,9 @@ impl<C: Clock> Session<C> {
                         d.mirror_stats.imported_checked_pieces - old_m.imported_checked_pieces
                     )
                 });
+                let heaps = d.heap_stats.fields_since(old_heaps);
                 let summary_log_us = summary_log_started.elapsed().as_micros();
-                println!("opgpu: phase=draw_batch ctx={ctx} submit={submit_id} draws={} pipelines_created={} distinct_keys={} pipeline_hits={} compile_us={} fence_waits={} command_buffers={} vertex_prepasses={} render_passes={} merged_draws={} attachment_copies={} sync_points={} resource_drains={} recovery_waits={} mirror_refreshed_bytes={} mirror_uploaded_bytes={} mirror_reused_bytes={} mirror_checked_pieces={} mirror_changed_pieces={} mirror_bounded_draws={} mirror_wide_draws={} mirror_rebuilds={} mirror_metadata_bytes={} mirror_copied_payload_bytes={} mirror_launch_bytes={} mirror_residency_checked_pages={} mirror_residency_entered_pages={} mirror_residency_left_pages={} staging_us={} record_us={} wait_us={} queue_submit_us={} queue_idle_us={} gpu_draw_ns={} gpu_batch_ns={} readback_us={} tiling_us={tiling_us} refresh_us={refresh_us} log_us={log_us} writeback_us={writeback_us} other_us={other_us} execute_us={execute_us} phase_overlap_us={phase_overlap_us} summary_log_us={summary_log_us} target_written_bytes={} unchanged_publications={} {diagnostics} {preparation}",
+                println!("opgpu: phase=draw_batch ctx={ctx} submit={submit_id} draws={} pipelines_created={} distinct_keys={} pipeline_hits={} compile_us={} fence_waits={} command_buffers={} vertex_prepasses={} render_passes={} merged_draws={} attachment_copies={} sync_points={} resource_drains={} recovery_waits={} mirror_refreshed_bytes={} mirror_uploaded_bytes={} mirror_reused_bytes={} mirror_checked_pieces={} mirror_changed_pieces={} mirror_bounded_draws={} mirror_wide_draws={} mirror_rebuilds={} mirror_metadata_bytes={} mirror_copied_payload_bytes={} mirror_launch_bytes={} mirror_residency_checked_pages={} mirror_residency_entered_pages={} mirror_residency_left_pages={} staging_us={} record_us={} wait_us={} queue_submit_us={} queue_idle_us={} gpu_draw_ns={} gpu_batch_ns={} readback_us={} tiling_us={tiling_us} refresh_us={refresh_us} log_us={log_us} writeback_us={writeback_us} other_us={other_us} execute_us={execute_us} phase_overlap_us={phase_overlap_us} summary_log_us={summary_log_us} target_written_bytes={} unchanged_publications={} {heaps} {diagnostics} {preparation}",
                     d.executed-old_draws,pipelines.pipelines_created-old_p.pipelines_created,pipelines.distinct_keys,pipelines.pipeline_hits-old_p.pipeline_hits,pipelines.compile_us-old_p.compile_us,
                     phases.fence_waits-old.fence_waits,phases.command_buffers-old.command_buffers,phases.vertex_prepasses-old.vertex_prepasses,phases.render_passes-old.render_passes,phases.merged_draws-old.merged_draws,phases.attachment_copies-old.attachment_copies,d.sync_points-old_sync,d.resource_drains-old_resource,phases.recovery_waits-old.recovery_waits,
                     d.mirror_stats.refreshed_bytes-old_m.refreshed_bytes,d.mirror_uploaded_bytes-old_upload,

@@ -263,6 +263,7 @@ impl Vk {
             address: buffer.address,
             generation: 0,
             recycle: false,
+            context_slot: None,
             allocation: None,
         };
         let mut out = vec![0; size];
