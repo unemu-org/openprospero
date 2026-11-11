@@ -148,8 +148,15 @@ pub enum PrepCounter {
     BufferPoolHits,
     BufferPoolMisses,
     DescriptorPoolHits,
+    BufferPoolMissOversize,
+    BufferPoolMissNoKey,
+    BufferPoolTrimBytes,
+    BufferPoolTrimCount,
+    BufferPoolTrimAge,
+    BufferPoolRejectBytes,
+    BufferPoolRejectCount,
 }
-const COUNTERS: [&str; 20] = [
+const COUNTERS: [&str; 27] = [
     "descriptor_pools",
     "descriptor_sets",
     "descriptor_writes",
@@ -170,17 +177,24 @@ const COUNTERS: [&str; 20] = [
     "buffer_pool_hits",
     "buffer_pool_misses",
     "descriptor_pool_hits",
+    "buffer_pool_miss_oversize",
+    "buffer_pool_miss_no_key",
+    "buffer_pool_trim_bytes",
+    "buffer_pool_trim_count",
+    "buffer_pool_trim_age",
+    "buffer_pool_reject_bytes",
+    "buffer_pool_reject_count",
 ];
 #[derive(Clone, Copy)]
 pub struct PrepStats {
     ns: [u128; N],
-    counters: [u64; 20],
+    counters: [u64; COUNTERS.len()],
 }
 impl Default for PrepStats {
     fn default() -> Self {
         Self {
             ns: [0; N],
-            counters: [0; 20],
+            counters: [0; COUNTERS.len()],
         }
     }
 }
@@ -235,6 +249,42 @@ impl PreparationProfile {
                 .counters[counter as usize] += value;
         }
     }
+    pub(super) fn count_buffer_pool_trims(
+        &self,
+        before: super::reuse::Stats,
+        after: super::reuse::Stats,
+    ) {
+        if !self.enabled() || after.trims == before.trims {
+            // The warm path returns buffers without any eviction or lock in
+            // the preparation profiler.
+            return;
+        }
+        let mut stats = self.stats.lock().expect("preparation profile poisoned");
+        for (counter, delta) in [
+            (
+                PrepCounter::BufferPoolTrimBytes,
+                after.trim_bytes - before.trim_bytes,
+            ),
+            (
+                PrepCounter::BufferPoolTrimCount,
+                after.trim_count - before.trim_count,
+            ),
+            (
+                PrepCounter::BufferPoolTrimAge,
+                after.trim_age - before.trim_age,
+            ),
+            (
+                PrepCounter::BufferPoolRejectBytes,
+                after.reject_bytes - before.reject_bytes,
+            ),
+            (
+                PrepCounter::BufferPoolRejectCount,
+                after.reject_count - before.reject_count,
+            ),
+        ] {
+            stats.counters[counter as usize] += delta;
+        }
+    }
 }
 impl PrepStats {
     /// The budget is the unchanged legacy other_us. Independent microsecond
@@ -270,11 +320,47 @@ impl PrepStats {
 mod tests {
     use super::*;
     #[test]
+    fn pool_trim_deltas_are_opt_in_and_keep_each_primary_cause() {
+        let p = PreparationProfile::default();
+        let before = super::super::reuse::Stats {
+            trim_bytes: 4,
+            trim_count: 6,
+            trim_age: 8,
+            reject_bytes: 10,
+            reject_count: 12,
+            ..Default::default()
+        };
+        let after = super::super::reuse::Stats {
+            trims: 15,
+            trim_bytes: 5,
+            trim_count: 8,
+            trim_age: 11,
+            reject_bytes: 14,
+            reject_count: 17,
+            ..Default::default()
+        };
+        p.count_buffer_pool_trims(before, after);
+        assert_eq!(p.stats().counters, [0; COUNTERS.len()]);
+        p.set_enabled(true);
+        let baseline = p.stats();
+        p.count_buffer_pool_trims(before, after);
+        let fields = p.stats().fields_since(baseline, 0);
+        for field in [
+            "prep_buffer_pool_trim_bytes=1",
+            "prep_buffer_pool_trim_count=2",
+            "prep_buffer_pool_trim_age=3",
+            "prep_buffer_pool_reject_bytes=4",
+            "prep_buffer_pool_reject_count=5",
+        ] {
+            assert!(fields.split_whitespace().any(|f| f == field), "{fields}");
+        }
+    }
+    #[test]
     fn disabled_and_nested_accounting_and_budget() {
         let p = PreparationProfile::default();
         assert!(p.mark().is_none());
         p.count(PrepCounter::DescriptorSets, 2);
-        assert_eq!(p.stats().counters, [0; 20]);
+        assert_eq!(p.stats().counters, [0; COUNTERS.len()]);
         p.set_enabled(true);
         p.finish_ns(0, 4000, PrepPhase::Descriptor, 0);
         // A 10 us outer scope includes 4 us of children and 2 us of old phases.

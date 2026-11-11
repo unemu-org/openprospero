@@ -138,7 +138,7 @@ fn seed(gpu: &Vk, request: usize, usage: vk::BufferUsageFlags, poison: u8) -> u6
     id
 }
 
-fn run(recovery: bool, poison: Option<u8>) -> (Vec<u8>, Vec<u32>, Option<usize>) {
+fn run(recovery: bool, poison: Option<u8>, large: bool) -> (Vec<u8>, Vec<u32>, Option<usize>) {
     let gpu = Vk::new().unwrap();
     gpu.preparation_profile().set_enabled(true);
     let plan = plan();
@@ -150,7 +150,10 @@ fn run(recovery: bool, poison: Option<u8>) -> (Vec<u8>, Vec<u32>, Option<usize>)
         vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
     let src = vk::BufferUsageFlags::TRANSFER_SRC;
     let dst = vk::BufferUsageFlags::TRANSFER_DST;
-    let staging_size = plan.tiled_bytes() + 3 * 16;
+    // A large first launch forces both full execution and prefix recovery into
+    // the newly eligible 128 MiB class, with no change to shader-visible data.
+    let launch_sizes = [if large { 64 * 1024 * 1024 } else { 16 }, 16, 16];
+    let staging_size = plan.tiled_bytes() + launch_sizes.iter().sum::<usize>();
     let linear_size = plan.linear_bytes().next_multiple_of(4);
     let requests = [
         // Production consumers: launch/payload, per-draw status, tiled output,
@@ -173,8 +176,11 @@ fn run(recovery: bool, poison: Option<u8>) -> (Vec<u8>, Vec<u32>, Option<usize>)
         // Freeze idle age: time spent compiling a pipeline must not make this
         // deterministic reuse test dependent on a slow machine or validation.
         let now = std::time::Instant::now();
-        *gpu.buffer_pool.lock().unwrap() =
-            reuse::Pool::with_clock(128 * 1024 * 1024, 128, move || now);
+        *gpu.buffer_pool.lock().unwrap() = reuse::Pool::with_clock(
+            reuse::MAX_IDLE_BUFFER_BYTES,
+            reuse::MAX_IDLE_BUFFERS,
+            move || now,
+        );
         for (index, &(consumer, previous, usage)) in requests.iter().enumerate() {
             assert_ne!(consumer, previous);
             assert_eq!(reuse::capacity(consumer), reuse::capacity(previous));
@@ -227,7 +233,7 @@ fn run(recovery: bool, poison: Option<u8>) -> (Vec<u8>, Vec<u32>, Option<usize>)
             &info,
             None,
             Some(LaunchSnapshot {
-                bytes: vec![0; 16],
+                bytes: vec![0; launch_sizes[draw as usize]],
                 address: heap.address(),
                 fixups: vec![],
             }),
@@ -259,8 +265,8 @@ fn run(recovery: bool, poison: Option<u8>) -> (Vec<u8>, Vec<u32>, Option<usize>)
         .unwrap();
     if poison.is_some() {
         // The full batch consumes all five seeds. Prefix recovery reuses four
-        // of them: staging shrinks from 1072 to 1040 bytes but stays in the
-        // 2048-byte class; only status moves from the 16-byte to 4-byte class.
+        // of them: staging shrinks but stays in the same class (2048 bytes or
+        // 128 MiB); only status moves from the 16-byte to 4-byte class.
         let expected_hits = requests.len() as u64 + 4 * u64::from(recovery);
         assert_eq!(
             hits, expected_hits,
@@ -302,17 +308,28 @@ fn run(recovery: bool, poison: Option<u8>) -> (Vec<u8>, Vec<u32>, Option<usize>)
 #[test]
 #[ignore = "requires Vulkan; poisoned pooled launch/status/detile/readback consumers versus fresh allocations"]
 fn dirty_pool_consumers_match_fresh_allocations() {
-    let fresh = run(false, None);
+    let fresh = run(false, None, false);
     for poison in [0x59, 0xe3] {
-        assert_eq!(run(false, Some(poison)), fresh);
+        assert_eq!(run(false, Some(poison), false), fresh);
     }
 }
 #[test]
 #[ignore = "requires Vulkan; poisoned pooled consumers preserve valid-prefix bytes, padding and fault flags"]
 fn dirty_pool_consumers_match_fresh_allocations_through_prefix_recovery() {
-    let fresh = run(true, None);
+    let fresh = run(true, None, false);
     for poison in [0x59, 0xe3] {
-        assert_eq!(run(true, Some(poison)), fresh);
+        assert_eq!(run(true, Some(poison), false), fresh);
+    }
+}
+
+#[test]
+#[ignore = "requires Vulkan; poisoned 128 MiB staging class through completion and valid-prefix recovery"]
+fn dirty_large_pool_consumers_match_fresh_allocations() {
+    for recovery in [false, true] {
+        let fresh = run(recovery, None, true);
+        for poison in [0x59, 0xe3] {
+            assert_eq!(run(recovery, Some(poison), true), fresh);
+        }
     }
 }
 
@@ -324,4 +341,12 @@ fn dirty_pool_consumer_fixture_has_padding_and_same_capacity_requests() {
         assert_ne!(a, b);
         assert_eq!(reuse::capacity(a), reuse::capacity(b));
     }
+    let full = p.tiled_bytes() + 64 * 1024 * 1024 + 32;
+    let prefix = p.tiled_bytes() + 64 * 1024 * 1024;
+    assert_eq!(reuse::buffer_capacity(full), Some(128 * 1024 * 1024));
+    assert_eq!(reuse::buffer_capacity(prefix), reuse::buffer_capacity(full));
+    assert_eq!(
+        reuse::buffer_capacity(full + 8),
+        reuse::buffer_capacity(full)
+    );
 }

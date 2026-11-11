@@ -172,10 +172,25 @@ impl Vk {
             .lock()
             .expect("texture cache poisoned")
             .evict_idle();
-        let buffers = self.buffer_pool.lock().unwrap().end_submit();
+        let (buffers, before, after, idle_count) = {
+            let mut pool = self.buffer_pool.lock().unwrap();
+            let before = pool.stats;
+            let buffers = pool.end_submit();
+            (buffers, before, pool.stats, pool.len())
+        };
+        self.preparation_profile
+            .count_buffer_pool_trims(before, after);
+        if self.preparation_profile.enabled() {
+            // Trimming happens after draw_batch's profile window. Report the
+            // cumulative causes here too, so age losses cannot go unseen.
+            eprintln!("opgpu: phase=buffer_pool_storage idle_bytes={} idle_count={idle_count} trim_bytes_total={} trim_count_total={} trim_age_total={} reject_bytes_total={} reject_count_total={}",
+                after.bytes, after.trim_bytes, after.trim_count, after.trim_age,
+                after.reject_bytes, after.reject_count);
+        }
         let descriptors = self.descriptor_pool.lock().unwrap().end_submit();
         unsafe {
             for buffer in buffers {
+                buffer.trace_pool(&self.preparation_profile, "age");
                 buffer.destroy(&self.device);
             }
             for pool in descriptors {
@@ -444,8 +459,8 @@ impl Vk {
                 heap_cache: Default::default(),
                 context_heaps: Default::default(),
                 buffer_pool: std::sync::Arc::new(Mutex::new(reuse::Pool::new(
-                    128 * 1024 * 1024,
-                    128,
+                    reuse::MAX_IDLE_BUFFER_BYTES,
+                    reuse::MAX_IDLE_BUFFERS,
                 ))),
                 descriptor_pool: std::sync::Arc::new(Mutex::new(reuse::Pool::new(0, 128))),
                 target_cache: Default::default(),
@@ -1869,12 +1884,11 @@ impl<'a> Buffer<'a> {
     /// memory: callers must establish every consumed byte before its first read.
     /// No CPU clearing, no queue operation and no implicit freshness assertion.
     fn scratch(gpu: &'a Vk, size: usize, usage: vk::BufferUsageFlags) -> Result<Self, String> {
-        let capacity = if size as u64 <= reuse::MAX_BUFFER_BYTES {
-            Some(reuse::capacity(size).ok_or("scratch capacity overflow")?)
-        } else {
-            None
-        };
+        let capacity = reuse::buffer_capacity(size);
         let raw = capacity.and_then(|capacity| {
+            // Whole native buffers are reused without rebinding memory. Every
+            // entry already owns a compatible HOST_VISIBLE|HOST_COHERENT type
+            // selected from this buffer's requirements; no new type is needed.
             gpu.buffer_pool
                 .lock()
                 .unwrap()
@@ -1897,6 +1911,20 @@ impl<'a> Buffer<'a> {
         }
         gpu.preparation_profile
             .count(PrepCounter::BufferPoolMisses, 1);
+        gpu.preparation_profile.count(
+            if capacity.is_some() {
+                PrepCounter::BufferPoolMissNoKey
+            } else {
+                PrepCounter::BufferPoolMissOversize
+            },
+            1,
+        );
+        if gpu.preparation_profile.enabled() && trace_buffer_pool() {
+            let pool = gpu.buffer_pool.lock().unwrap();
+            eprintln!("opgpu: phase=buffer_pool_miss reason={} request_bytes={size} capacity={} usage={:#x} idle_bytes={} idle_count={}",
+                if capacity.is_some() { "no_key" } else { "oversize" },
+                capacity.unwrap_or(0), usage.as_raw(), pool.stats.bytes, pool.len());
+        }
         Self::allocate(gpu, size, usage, capacity)
     }
 
@@ -1973,6 +2001,10 @@ impl<'a> Buffer<'a> {
             gpu.preparation_profile.count(PrepCounter::BufferAllocs, 1);
             gpu.preparation_profile
                 .count(PrepCounter::BufferBytes, req.size);
+            if gpu.preparation_profile.enabled() && trace_buffer_pool() {
+                eprintln!("opgpu: phase=buffer_allocation request_bytes={size} capacity={} usage={:#x} memory_type={ty} allocation_bytes={} pool_eligible={}",
+                    capacity.unwrap_or(0), usage.as_raw(), req.size, capacity.is_some());
+            }
             gpu.buffer_allocs
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             gpu.buffer_alloc_us.fetch_add(
@@ -1996,6 +2028,7 @@ impl<'a> Buffer<'a> {
                     },
                     bytes: req.size,
                     pool: std::sync::Arc::downgrade(&gpu.buffer_pool),
+                    profile: std::sync::Arc::downgrade(&gpu.preparation_profile),
                 }),
             })
         }
@@ -2253,12 +2286,19 @@ impl Drop for Objects {
 }
 
 static NEXT_BUFFER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+// Detailed keys are deliberately separate from normal per-batch counters: a
+// diagnostic run may log each miss/eviction, steady profiling need not do I/O.
+fn trace_buffer_pool() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("OPGPU_PROFILE_BUFFER_POOL").as_deref() == Ok("1"))
+}
 #[derive(Clone)]
 struct BufferAllocation {
     key: reuse::BufferKey,
     bytes: u64,
     // Weak avoids a cycle from idle allocations back to their own pool.
     pool: std::sync::Weak<Mutex<reuse::Pool<reuse::BufferKey, CachedBuffer>>>,
+    profile: std::sync::Weak<PreparationProfile>,
 }
 #[derive(Default)]
 struct CachedBuffer {
@@ -2270,6 +2310,14 @@ struct CachedBuffer {
     allocation: Option<BufferAllocation>,
 }
 impl CachedBuffer {
+    fn trace_pool(&self, profile: &PreparationProfile, reason: &str) {
+        if profile.enabled() && trace_buffer_pool() {
+            if let Some(a) = &self.allocation {
+                eprintln!("opgpu: phase=buffer_pool_trim reason={reason} capacity={} usage={:#x} memory_type={} allocation_bytes={}",
+                    a.key.capacity, a.key.usage, a.key.memory_type, a.bytes);
+            }
+        }
+    }
     /// Called only after the last queued, recovery or retained-snapshot owner
     /// releases this buffer. Pool exhaustion destroys idle allocations only.
     unsafe fn release(self, d: &ash::Device) {
@@ -2278,8 +2326,31 @@ impl CachedBuffer {
             .as_ref()
             .and_then(|a| a.pool.upgrade().map(|pool| (pool, a.key, a.bytes)))
         {
-            let removed = pool.lock().unwrap().put(key, self, bytes);
-            for old in removed {
+            let profile = self.allocation.as_ref().and_then(|a| a.profile.upgrade());
+            let (removed, before, after) = {
+                let mut pool = pool.lock().unwrap();
+                let before = pool.stats;
+                let removed = pool.put(key, self, bytes);
+                (removed, before, pool.stats)
+            };
+            if let Some(profile) = &profile {
+                profile.count_buffer_pool_trims(before, after);
+            }
+            for (index, old) in removed.into_iter().enumerate() {
+                if let Some(profile) = &profile {
+                    // put() resolves byte pressure first, then count pressure;
+                    // a rejection returns only the incoming buffer.
+                    let reason = if after.reject_bytes != before.reject_bytes {
+                        "reject_bytes"
+                    } else if after.reject_count != before.reject_count {
+                        "reject_count"
+                    } else if (index as u64) < after.trim_bytes - before.trim_bytes {
+                        "bytes"
+                    } else {
+                        "count"
+                    };
+                    old.trace_pool(profile, reason);
+                }
                 unsafe { old.destroy(d) };
             }
         } else {
@@ -2612,8 +2683,8 @@ mod tests {
                 heap_cache: Default::default(),
                 context_heaps: Default::default(),
                 buffer_pool: std::sync::Arc::new(Mutex::new(reuse::Pool::new(
-                    128 * 1024 * 1024,
-                    128,
+                    reuse::MAX_IDLE_BUFFER_BYTES,
+                    reuse::MAX_IDLE_BUFFERS,
                 ))),
                 descriptor_pool: std::sync::Arc::new(Mutex::new(reuse::Pool::new(0, 128))),
                 target_cache: Default::default(),

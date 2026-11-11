@@ -817,6 +817,41 @@ fn raw(mut buffer: Buffer<'_>) -> CachedBuffer {
     }
 }
 #[test]
+fn scratch_profile_separates_checkout_misses_from_idle_eviction_causes() {
+    let gpu = gpu();
+    gpu.preparation_profile.set_enabled(true);
+    let now = std::sync::Arc::new(std::sync::Mutex::new(std::time::Instant::now()));
+    let clock = now.clone();
+    *gpu.buffer_pool.lock().unwrap() =
+        reuse::Pool::with_clock(32, 1, move || *clock.lock().unwrap());
+    let before = gpu.preparation_profile.stats();
+    let usage = vk::BufferUsageFlags::TRANSFER_SRC;
+    let a = Buffer::scratch(&gpu, 16, usage).unwrap();
+    let b = Buffer::scratch(&gpu, 16, usage).unwrap();
+    drop(a);
+    drop(b); // count cap evicts the older allocation
+    let c = Buffer::scratch(&gpu, 64, usage).unwrap();
+    drop(c); // allocation cannot fit the idle byte cap
+    fail_next("buffer");
+    assert!(Buffer::scratch(&gpu, reuse::MAX_BUFFER_BYTES as usize + 1, usage).is_err());
+    *now.lock().unwrap() += std::time::Duration::from_secs(3);
+    gpu.end_submit(); // the one remaining idle buffer expires
+    let fields = gpu.preparation_profile.stats().fields_since(before, 0);
+    for field in [
+        "prep_buffer_pool_misses=4",
+        "prep_buffer_pool_miss_no_key=3",
+        "prep_buffer_pool_miss_oversize=1",
+        "prep_buffer_pool_trim_count=1",
+        "prep_buffer_pool_reject_bytes=1",
+        "prep_buffer_pool_trim_age=1",
+    ] {
+        assert!(fields.split_whitespace().any(|f| f == field), "{fields}");
+    }
+    assert_eq!(gpu.buffer_pool.lock().unwrap().len(), 0);
+    assert!(ALLOCATIONS.with(|a| a.borrow().is_empty()));
+}
+
+#[test]
 fn scratch_checks_out_exclusively_without_clearing_and_preserves_logical_extent() {
     let gpu = gpu();
     let usage = vk::BufferUsageFlags::TRANSFER_SRC;

@@ -96,3 +96,35 @@ Steps (a) and (b) together cut the title's backend execute time per frame from a
 340 ms to about 130 ms. The best run reached 3.02 fps with profiling on. The next limits are
 the compositor's work and the serial execution of the two contexts (ADR-019 step (c)), then the
 remaining fence waits (step (d)).
+
+## Follow-up 2026-11-11: scratch pool sized for the title
+
+Profile of a steady title batch (22 draws) on main after C0: 40 pool misses per batch, ~432 MB of
+fresh scratch allocations, 10.9 ms `buffer_alloc_us` plus 5.9 ms `prep_alloc_us`. The step (a)
+pool kept at most 128 MiB / 128 idle buffers of up to 64 MiB. The pool now keeps up to 1 GiB /
+256 idle buffers of up to 256 MiB (896 MiB more retention at most), with the same reuse rules.
+
+Live pairs (image with the C0 driver, x86jit `979ba53` + membarrier patch, 16 GiB, profile on;
+A = main backend, B = larger pool), MEASURED:
+
+| Pair | A fps | B fps | B/A |
+|---|---|---|---|
+| r73 / r74 | 3.31 | 3.53 | 1.07 |
+| r76 / r75 | 3.02 | 3.78 | 1.25 |
+| r77 / r78 | 3.25 | 3.58 | 1.10 |
+
+In B the title batch has 0 pool misses and ~0.03 ms of allocation. Batch execute fell from 113 to
+100 ms, and the title's work per frame from 111–117 to 96–102 ms. Median gain is about 10%.
+
+## Ceiling without draws (2026-11-11)
+
+Run r80 used the same image with `--opgpu-no-draw`, so the backend skipped draws. The translated
+guest (x86jit `979ba53`, arm64 under HVF) flipped Celeste at **30.96 fps**: 32.3 ms per frame, of
+which 9.6 ms is the flip's display wait (MEASURED). The Legion KVM guest without translation
+reached about 50 flips/s in the same mode (S33 `cnd1`).
+
+The guest, translator, kernel and transport therefore allow about 31 fps on the Mac today. With
+draws the title runs at 3.5–3.8 fps. The whole remaining gap is in the GPU draw path: the
+title's ~100 ms, the compositor's ~60–100 ms, and the serial waits between them. Per title batch,
+18 fence waits take ~50–74 ms, and checking 127k mirror pieces takes ~16 ms (ADR-019 steps
+(c), (d) and (f)). Translator speed and background services are not the limit at this frame rate.
