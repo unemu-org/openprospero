@@ -84,6 +84,12 @@ host memory, so a 32 GiB guest pushed macOS into memory pressure. After the fixe
 16 GiB guest runs ShellUI and Celeste; QEMU's RSS peaks at 10-11.5 GiB. The target is native
 size (8 GiB on amd64).
 
+2026-11-11, integration `e349390b` (x86jit `73ed5d6`): an **8 GiB guest**, the native size, boots
+to ShellUI and runs the Celeste title for 540 s (`m9a-int8g-r29`). QEMU's RSS stays at 8.8 GiB,
+the host keeps 73 % free memory, and the title runs at 1.57 fps, the same as with 12 GiB
+(`m9a-pin73-r28`, 1.53 fps). Translator memory at the last samples, summed over 105 processes:
+0.74 GiB code-map metadata, 0.66 GiB compiled code, 0.32 GiB interpreter IR.
+
 ## Speed
 
 Boot to the home menu fell from 215-275 s to 103-155 s. Celeste's title frame rate stays
