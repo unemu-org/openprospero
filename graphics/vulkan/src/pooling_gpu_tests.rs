@@ -156,7 +156,9 @@ fn run(recovery: bool, poison: Option<u8>) -> (Vec<u8>, Vec<u32>, Option<usize>)
         // Production consumers: launch/payload, per-draw status, tiled output,
         // LOAD detile output, final linear image readback. Distinct logical
         // requests share the same capacity, usage and memory type as consumers.
-        (staging_size, staging_size + 8, src | compute),
+        // Shared staging also receives GPU depth clears, even though this
+        // colour-only batch does not issue one (execute_batch in batch.rs).
+        (staging_size, staging_size + 8, src | dst | compute),
         (12, 16, dst | compute),
         (
             plan.tiled_bytes(),
@@ -256,9 +258,13 @@ fn run(recovery: bool, poison: Option<u8>) -> (Vec<u8>, Vec<u32>, Option<usize>)
         .parse()
         .unwrap();
     if poison.is_some() {
-        assert!(
-            hits >= requests.len() as u64,
-            "consumers must hit all five seeded classes: {fields}"
+        // The full batch consumes all five seeds. Prefix recovery reuses four
+        // of them: staging shrinks from 1072 to 1040 bytes but stays in the
+        // 2048-byte class; only status moves from the 16-byte to 4-byte class.
+        let expected_hits = requests.len() as u64 + 4 * u64::from(recovery);
+        assert_eq!(
+            hits, expected_hits,
+            "consumers must hit all five seeded classes, then reuse them in recovery: {fields}"
         );
         // Only backup (and the smaller prefix's status class) may be new. This
         // rules out incidental hits masking failure to consume seeded buffers.
