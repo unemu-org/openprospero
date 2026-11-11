@@ -952,6 +952,218 @@ fn d32s8(control: u32) -> Dump {
     dump
 }
 
+pub(super) fn d32_only_fixture(control: u32) -> Dump {
+    let mut dump = d32s8(control);
+    inject_setup_context(
+        &mut dump,
+        &[(reg::DB_STENCIL_INFO, 0), (reg::CB_TARGET_MASK, 0)],
+    );
+    dump
+}
+
+/// Separate prefix-only, successful-suffix and faulting-suffix executions.
+pub(super) fn depth_fault_prefix_fixtures(stencil: bool) -> [Dump; 3] {
+    let prefix = if stencil {
+        d32s8(0x00700777) // ALWAYS, Z write, stencil REPLACE with 42
+    } else {
+        d32_only_fixture(0x76)
+    };
+    fault_prefix_from(prefix)
+}
+
+fn fault_prefix_from(mut prefix: Dump) -> [Dump; 3] {
+    use opgpu_pm4::{header::pkt3, opcode, words::to_bytes};
+    // The suffix uses early Z/S tests and exports MRT0 BEFORE its checked buffer
+    // read. Its intact VS rasterizes the same triangle, writing Z=.75 / S=99
+    // before the PS can fault. The export stays live through the fault epilogue
+    // too. An invalid position or discarded fragment cannot hide stale output.
+    let ps = [
+        0x7e0002f0, 0x7e0202f2, 0x7e040280, 0x7e0602f2, 0xf800180f, 0x03020100, 0xe0300000,
+        0x80000400, // buffer_load_dword v4, off, s[0:3], 0
+        0xbf8c0f70, 0xbf810000,
+    ];
+    page_mut(&mut prefix, 0)[768..768 + ps.len() * 4].copy_from_slice(&to_bytes(&ps));
+    let suffix = |fault| {
+        let mut dump = prefix.clone();
+        edit_fixture_ib(&mut dump, |words| {
+            let at = words
+                .iter()
+                .position(|&w| w == pkt3(opcode::DRAW_INDEX_AUTO, 1, false))
+                .unwrap();
+            let mut extra = words[at..at + 3].to_vec();
+            for (r, value) in [
+                (reg::DB_SHADER_CONTROL, 1 << 12), // DEPTH_BEFORE_SHADER
+                (reg::PA_CL_VPORT_ZSCALE, 0.25f32.to_bits()),
+                (reg::PA_CL_VPORT_ZOFFSET, 0.75f32.to_bits()),
+                (reg::DB_STENCILREFMASK, 0x01ff_ff63),
+                (reg::DB_STENCILREFMASK_BF, 0x01ff_ff63),
+            ] {
+                extra.extend([pkt3(opcode::SET_CONTEXT_REG, 1, false), r - 0xa000, value]);
+            }
+            for (r, value) in [
+                (reg::SPI_SHADER_PGM_LO_PS, (0x1_0000_4300u64 >> 8) as u32),
+                (reg::SPI_SHADER_PGM_RSRC1_PS, 0x002c0001), // v4 is used
+                (reg::SPI_SHADER_PGM_RSRC2_PS, 8),          // four user SGPRs
+                (
+                    reg::SPI_SHADER_USER_DATA_PS_0,
+                    if fault { 0xdead0000 } else { 0x4200 },
+                ),
+                (reg::SPI_SHADER_USER_DATA_PS_0 + 1, 1),
+                (reg::SPI_SHADER_USER_DATA_PS_0 + 2, 4),
+                // DATA_FORMAT=32. INVALID (zero) is an unbound V# even for
+                // buffer_load_dword: it returns zero without translating VA.
+                (reg::SPI_SHADER_USER_DATA_PS_0 + 3, 0x20000000 | (4 << 15)),
+            ] {
+                extra.extend([pkt3(opcode::SET_SH_REG, 1, false), r - 0x2c00, value]);
+            }
+            extra.extend_from_slice(&words[at..at + 3]);
+            words.splice(at..at + 3, extra);
+        });
+        dump
+    };
+    let completed = suffix(false);
+    let faulting = suffix(true);
+    [prefix, completed, faulting]
+}
+
+pub(super) fn depth_fixture_outputs<'a>(dump: &Dump, memory: &'a [Vec<u8>]) -> Vec<&'a [u8]> {
+    dump.records
+        .iter()
+        .filter_map(|r| match r {
+            Record::Page { id, .. } => Some(*id),
+            _ => None,
+        })
+        .zip(memory)
+        .filter(|(id, _)| matches!(id, 2 | 4 | 5))
+        .map(|(_, bytes)| bytes.as_slice())
+        .collect()
+}
+
+pub(super) fn assert_depth_fixture_samples(
+    dump: &Dump,
+    memory: &[Vec<u8>],
+    z: f32,
+    stencil: Option<u8>,
+) {
+    let (_, _, states) = rectangle_capture_states(dump);
+    let target = states[0].depth.target.unwrap();
+    let tables = opgpu_tiling::Tables::liverpool(opgpu_tiling::RowSize::Kib2);
+    let page = |id| {
+        dump.records
+            .iter()
+            .filter_map(|r| match r {
+                Record::Page { id, .. } => Some(*id),
+                _ => None,
+            })
+            .zip(memory)
+            .find(|(i, _)| *i == id)
+            .unwrap()
+            .1
+    };
+    let depth = opgpu_surface::resolve::depth_plane(&tables, &target).unwrap();
+    for (x, y, expected) in [(8, 55, z), (55, 8, 0.25)] {
+        let at = depth.levels[0].layout.offset(x, y, 0) as usize;
+        assert_eq!(&page(4)[at..at + 4], &expected.to_le_bytes());
+    }
+    if let Some(s) = stencil {
+        let surface = opgpu_surface::resolve::stencil_plane(&tables, &target).unwrap();
+        for (x, y, expected) in [(8, 55, s), (55, 8, 7)] {
+            assert_eq!(
+                page(5)[surface.levels[0].layout.offset(x, y, 0) as usize],
+                expected
+            );
+        }
+    }
+}
+
+#[test]
+fn depth_fault_suffix_fixtures_admit_and_compile() {
+    for stencil in [false, true] {
+        for (index, dump) in depth_fault_prefix_fixtures(stencil).into_iter().enumerate() {
+            for (regs, packets, draw) in rectangle_capture_snapshots(&dump).2 {
+                assert_eq!(
+                    opgpu_runtime::draw::DrawEngine::state_refusal(&regs, &packets, draw),
+                    None
+                );
+            }
+            assert_fault_suffix_access(&dump, index == 2);
+            compile_frame(dump);
+        }
+        let mut unbound = depth_fault_prefix_fixtures(stencil)[2].clone();
+        edit_fixture_ib(&mut unbound, |words| {
+            let at = words
+                .iter()
+                .rposition(|&w| w == reg::SPI_SHADER_USER_DATA_PS_0 + 3 - 0x2c00)
+                .unwrap();
+            assert_eq!(words[at + 1], 0x20000000 | (4 << 15));
+            words[at + 1] = 0x20000000; // The original broken fixture.
+        });
+        assert_fault_suffix_access(&unbound, false);
+    }
+}
+
+// Execute the actual authored VS/PS and descriptor through the independent CPU
+// interpreter. Admission/compilation alone cannot prove a fixture ever accesses
+// the bad address (an unbound or out-of-range V# legally suppresses the load).
+fn assert_fault_suffix_access(dump: &Dump, fault: bool) {
+    use opgpu_drawstate::Stage;
+    use opgpu_gcn::interp::{self, Env, MemFault, Memory, Wave};
+    struct Mem<'a>(&'a opgpu_runtime::Mappings, &'a PageImages);
+    impl Memory for Mem<'_> {
+        fn read(&mut self, va: u64, out: &mut [u8]) -> Result<(), MemFault> {
+            self.0.read(self.1, 2, va, out).map_err(|_| MemFault)
+        }
+        fn write(&mut self, _: u64, _: &[u8]) -> Result<(), MemFault> {
+            Err(MemFault)
+        }
+    }
+    let (runtime, pages, states) = rectangle_capture_states(dump);
+    let d = states.last().unwrap();
+    draw_probe::vertex_memory(&runtime.mappings, &pages, d);
+    let ps = d.shader(Stage::Ps).unwrap();
+    let launch = d.launch(Stage::Ps).unwrap();
+    let program = opgpu_runtime::draw::read_program(&runtime.mappings, &pages, 2, ps.addr).unwrap();
+    let mut wave = Wave {
+        exec: 1,
+        sgprs: launch.rsrc1.sgprs as usize,
+        vgprs: launch.rsrc1.vgprs as usize,
+        mode: u32::from(launch.rsrc1.float_mode)
+            | u32::from(launch.rsrc1.dx10_clamp) << 8
+            | u32::from(launch.rsrc1.ieee_mode) << 9,
+        ..Default::default()
+    };
+    let n = launch.user_sgprs as usize;
+    wave.sgpr[..n].copy_from_slice(&ps.user_data[..n]);
+    let result = interp::run(
+        &mut wave,
+        &program,
+        &mut Env {
+            code_va: ps.addr,
+            subroutines: &Default::default(),
+            memory: &mut Mem(&runtime.mappings, &pages),
+            images: None,
+            max_instructions: 100,
+            memtime: 0,
+        },
+    );
+    if fault {
+        assert!(
+            matches!(
+                result,
+                Err(opgpu_gcn::interp::InterpError::Memory {
+                    va: 0x1_dead_0000,
+                    len: 4,
+                    ..
+                })
+            ),
+            "faulting suffix must access its unmapped buffer, got {:?}",
+            result.err()
+        );
+    } else {
+        assert!(result.is_ok(), "valid suffix: {:?}", result.err());
+    }
+}
+
 const HTILE_VA: u64 = 0x1_000a_0000;
 const HTILE_EXPANDED: u32 = 0xfffc_000f;
 
@@ -2434,3 +2646,124 @@ fn gpu_stencil_backface_references() {
     results.sort_unstable();
     assert_eq!(results, [42, 99]);
 }
+
+#[test]
+#[ignore = "requires Vulkan; CPU/GPU D32/S8 guest bytes, labels, HTILE words and valid-prefix recovery"]
+fn gpu_depth_stencil_publication_matches_cpu_including_htile_and_fault_prefix() {
+    use opgpu_runtime::Backing;
+    fn run(
+        dump: &Dump,
+        cpu: bool,
+    ) -> (
+        Option<opgpu_runtime::Fault>,
+        opgpu_runtime::Summary,
+        Vec<Vec<u8>>,
+        Vec<Event>,
+        opgpu_vulkan::SurfaceStats,
+        opgpu_vulkan::PhaseStats,
+    ) {
+        let mut runtime = Runtime::default();
+        let mut engine = opgpu_runtime::draw::DrawEngine::default();
+        engine.cpu_depth_stencil_tiling = cpu;
+        engine.disable_host_import = true;
+        runtime.draws = Some(engine);
+        let mut pages = PageImages::default();
+        let mut output = Output::default();
+        let error = dump
+            .replay(&mut runtime, &mut pages, &mut Time, &mut output)
+            .err();
+        let memory = dump
+            .records
+            .iter()
+            .filter_map(|r| {
+                if let Record::Page { id, offset, bytes } = r {
+                    let mut out = vec![0; bytes.len()];
+                    pages.read(*id, *offset, &mut out).unwrap();
+                    Some(out)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let engine = runtime.draws.as_ref().unwrap();
+        (
+            error,
+            runtime.last_summary,
+            memory,
+            output.events,
+            engine.surface_stats(),
+            engine.phase_stats(),
+        )
+    }
+    let mut fixtures = vec![d32s8(0x00700777)];
+    for clear_tag in [false, true] {
+        for clear_draw in [false, true] {
+            fixtures.push(htile_fixture(clear_tag, clear_draw));
+        }
+    }
+    for htile in [false, true] {
+        for depth_only in [false, true] {
+            fixtures.push(depth_clear_then_colour_fixture(htile, depth_only));
+        }
+    }
+    for read_only_view in [false, true] {
+        fixtures.push(separate_nonwriting_depth_fixture(true, read_only_view));
+    }
+    let [prefix, completed, faulting] = depth_fault_prefix_fixtures(true);
+    fixtures.push(completed.clone());
+    fixtures.push(faulting);
+    for (index, dump) in fixtures.iter().enumerate() {
+        let cpu = run(dump, true);
+        let gpu = run(dump, false);
+        assert_eq!(gpu.0, cpu.0, "fixture {index}: fault");
+        assert_eq!(gpu.1, cpu.1, "fixture {index}: summary");
+        assert_eq!(
+            gpu.2, cpu.2,
+            "fixture {index}: all guest bytes including HTILE and padding"
+        );
+        assert_eq!(gpu.3, cpu.3, "fixture {index}: labels and interrupts");
+        assert!(
+            gpu.5.fence_waits <= cpu.5.fence_waits,
+            "fixture {index}: no added waits"
+        );
+        assert!(gpu.4.depth_detile_bytes > 0, "fixture {index}: GPU LOAD");
+        assert_eq!(cpu.4.depth_detile_bytes, 0);
+        assert_eq!(cpu.4.stencil_detile_bytes, 0);
+        if index == fixtures.len() - 1 {
+            for (cpu_tiling, recovered) in [(true, &cpu), (false, &gpu)] {
+                let reference = run(&prefix, cpu_tiling);
+                let suffix = run(&completed, cpu_tiling);
+                assert_eq!(reference.0, None);
+                assert_eq!(suffix.0, None);
+                assert_depth_fixture_samples(&prefix, &reference.2, 0.5, Some(42));
+                assert_depth_fixture_samples(&completed, &suffix.2, 0.75, Some(99));
+                assert_ne!(
+                    depth_fixture_outputs(&prefix, &reference.2),
+                    depth_fixture_outputs(&completed, &suffix.2)
+                );
+                assert!(
+                    matches!(&recovered.0, Some(opgpu_runtime::Fault::BadPacket { reason, .. }) if reason.contains("Memory")),
+                    "expected GPU shader memory fault: {:?}",
+                    recovered.0
+                );
+                assert_eq!(recovered.5.recovery_waits, 1);
+                assert_eq!(recovered.1.executed_draws, 1);
+                assert_eq!(recovered.1.skipped_draws, 0);
+                assert!(
+                    matches!(recovered.3.as_slice(), [Event::Error { .. }]),
+                    "fault must withhold EOP and submit completion"
+                );
+                // Shader and IB bytes differ between fixtures; compare every
+                // output byte, including all untouched plane/padding bytes.
+                assert_eq!(
+                    depth_fixture_outputs(dump, &recovered.2),
+                    depth_fixture_outputs(&prefix, &reference.2),
+                    "cpu_tiling={cpu_tiling}: speculative suffix survived recovery"
+                );
+            }
+        }
+    }
+}
+
+#[path = "htile_deferred.rs"]
+mod htile_deferred;

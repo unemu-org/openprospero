@@ -217,6 +217,8 @@ pub struct Session<C = HostClock> {
     diagnostics: Diagnostics,
     clock: C,
     profile_sync: bool,
+    cpu_depth_stencil_tiling: bool,
+    immediate_htile: bool,
     profiled: BTreeSet<Vec<u8>>,
     profiled_order: VecDeque<Vec<u8>>,
     event_seq: u32,
@@ -244,6 +246,8 @@ impl<C: Clock> Session<C> {
             diagnostics: Diagnostics::default(),
             clock,
             profile_sync: std::env::var_os("OPGPU_PROFILE_SYNC").is_some(),
+            cpu_depth_stencil_tiling: std::env::var_os("OPGPU_CPU_DEPTH_STENCIL_TILING").is_some(),
+            immediate_htile: std::env::var_os("OPGPU_IMMEDIATE_HTILE").is_some(),
             profiled: BTreeSet::new(),
             profiled_order: VecDeque::new(),
             event_seq: 0,
@@ -401,6 +405,8 @@ impl<C: Clock> Session<C> {
             d.verbose = self.verbose;
             d.profile_other = true;
             d.profile_sync = self.profile_sync;
+            d.cpu_depth_stencil_tiling = self.cpu_depth_stencil_tiling;
+            d.immediate_htile = self.immediate_htile;
         }
         let draw_before = self.runtime.draws.as_ref().map(|d| {
             (
@@ -416,6 +422,7 @@ impl<C: Clock> Session<C> {
                 self.profile_sync.then(|| d.prep_stats()),
                 d.host_import_stats(),
                 d.sync_reasons.clone(),
+                d.surface_stats(),
                 [
                     d.clean_drops,
                     d.immediate_draws,
@@ -425,6 +432,7 @@ impl<C: Clock> Session<C> {
                     d.target_readbacks,
                     d.read_set_bytes,
                     d.read_set_attachment_bytes,
+                    d.deferred_htile_draws,
                 ],
             )
         });
@@ -534,6 +542,7 @@ impl<C: Clock> Session<C> {
                     old_prep,
                     old_import,
                     old_reasons,
+                    old_surface,
                     old_counters,
                 )),
                 Some(d),
@@ -619,7 +628,14 @@ impl<C: Clock> Session<C> {
                     }
                     _ => Default::default(),
                 };
-                let diagnostics = format!("sync_reasons={} clean_drops={} immediate_draws={} reloads_same_surface={} feedback_retries={} target_loads={} target_readbacks={} read_set_bytes={} read_set_attachment_bytes={} dma_read_tags={} dma_memory={} dma_fill={} dma_zero={} labels={} batches={} queued_draws={} staged_bytes={} cleared_bytes={} buffer_allocs={} buffer_alloc_us={} mirror_rebuild_missing={} mirror_rebuild_ctx={} mirror_rebuild_maps={} mirror_rebuild_layout={} mirror_changed_entering={} mirror_changed_revalidated={} mirror_refresh_us={} target_check_us={} target_load_read_us={} publication_read_us={} texture_refresh_us={} stencil_read_us={}",
+                let htile_fallbacks = d
+                    .htile_fallbacks
+                    .iter()
+                    .map(|(why, n)| format!("{why}:{n}"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let diagnostics = format!("deferred_htile_draws={} htile_fallbacks_cumulative={} sync_reasons={} clean_drops={} immediate_draws={} reloads_same_surface={} feedback_retries={} target_loads={} target_readbacks={} read_set_bytes={} read_set_attachment_bytes={} dma_read_tags={} dma_memory={} dma_fill={} dma_zero={} labels={} batches={} queued_draws={} staged_bytes={} cleared_bytes={} buffer_allocs={} buffer_alloc_us={} mirror_rebuild_missing={} mirror_rebuild_ctx={} mirror_rebuild_maps={} mirror_rebuild_layout={} mirror_changed_entering={} mirror_changed_revalidated={} mirror_refresh_us={} target_check_us={} target_load_read_us={} publication_read_us={} texture_refresh_us={} stencil_read_us={}",
+                    d.deferred_htile_draws-old_counters[8], htile_fallbacks,
                     sync_reasons,
                     d.clean_drops-old_counters[0],
                     d.immediate_draws-old_counters[1],
@@ -653,6 +669,14 @@ impl<C: Clock> Session<C> {
                     host.texture_refresh_us-old_host.texture_refresh_us,
                     host.stencil_read_us-old_host.stencil_read_us,
                 );
+                let surface = d.surface_stats();
+                let diagnostics = format!("{diagnostics} gpu_depth_detile_bytes={} gpu_depth_tile_bytes={} gpu_stencil_detile_bytes={} gpu_stencil_tile_bytes={} cpu_depth_tiling_control={} cpu_depth_tiling_plan={}",
+                    surface.depth_detile_bytes-old_surface.depth_detile_bytes,
+                    surface.depth_tile_bytes-old_surface.depth_tile_bytes,
+                    surface.stencil_detile_bytes-old_surface.stencil_detile_bytes,
+                    surface.stencil_tile_bytes-old_surface.stencil_tile_bytes,
+                    host.cpu_depth_tiling_control-old_host.cpu_depth_tiling_control,
+                    host.cpu_depth_tiling_plan-old_host.cpu_depth_tiling_plan);
                 let preparation = old_prep.map_or_else(String::new, |before| {
                     format!(
                         "{} prep_mirror_checked_pieces={} prep_mirror_compared_pieces={} prep_mirror_generation_reused_pieces={} prep_mirror_imported_pieces={}",

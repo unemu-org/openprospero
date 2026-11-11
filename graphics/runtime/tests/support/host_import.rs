@@ -120,6 +120,321 @@ fn run(dump: &Dump, disabled: bool, software: bool) -> (Runtime, Vec<Vec<u8>>, O
     let data = bytes(&pages, &observer.ranges);
     (runtime, data, observer, fault)
 }
+
+// Permit the initial writable depth view, then refuse destination import at
+// publication. Reads remain importable and CPU writes remain permitted. This
+// exercises readback of an already imported D32 result, rather than making its
+// initial LOAD silently use the private-copy path.
+struct DepthDestinationFallback {
+    pages: Shared,
+    refuse: bool,
+    admitted_bytes: std::cell::Cell<usize>,
+}
+impl Backing for DepthDestinationFallback {
+    fn shared_regions(&self) -> Option<Vec<(u32, u64, opgpu_vulkan::SharedRegion)>> {
+        self.pages.shared_regions()
+    }
+    fn shared_region(&self, id: u32, off: u64, len: usize) -> Option<opgpu_vulkan::SharedRegion> {
+        self.pages.shared_region(id, off, len)
+    }
+    fn shared_write_region(
+        &self,
+        id: u32,
+        off: u64,
+        len: usize,
+    ) -> Result<opgpu_vulkan::SharedRegion, &'static str> {
+        if self.refuse && id == 4 {
+            let admitted = self.admitted_bytes.get();
+            if admitted + len > 16384 {
+                return Err("test_depth_destination_unavailable");
+            }
+            self.admitted_bytes.set(admitted + len);
+        }
+        self.pages.shared_write_region(id, off, len)
+    }
+    fn check(&self, id: u32, off: u64, len: usize, w: bool) -> Result<(), String> {
+        self.pages.check(id, off, len, w)
+    }
+    fn read(&self, id: u32, off: u64, out: &mut [u8]) -> Result<(), String> {
+        self.pages.read(id, off, out)
+    }
+    fn read_changed(&self, id: u32, off: u64, out: &mut [u8]) -> Result<bool, String> {
+        self.pages.read_changed(id, off, out)
+    }
+    fn write(&mut self, id: u32, off: u64, data: &[u8]) -> Result<(), String> {
+        self.pages.write(id, off, data)
+    }
+    fn write_release(&mut self, spans: &[(u32, u64, usize)], data: &[u8]) -> Result<(), String> {
+        self.pages.write_release(spans, data)
+    }
+    fn publish(&mut self) -> Result<(), String> {
+        self.pages.publish()
+    }
+}
+
+fn run_d32(
+    dump: &Dump,
+    cpu: bool,
+    destination_fallback: bool,
+) -> (Runtime, Vec<Vec<u8>>, Observer, Option<Fault>) {
+    let shared = memory(dump);
+    let mut pages = DepthDestinationFallback {
+        pages: shared.clone(),
+        refuse: destination_fallback,
+        admitted_bytes: Default::default(),
+    };
+    let mut runtime = Runtime::default();
+    let mut engine = opgpu_runtime::draw::DrawEngine::default();
+    engine.cpu_depth_stencil_tiling = cpu;
+    runtime.draws = Some(engine);
+    let mut observer = Observer {
+        pages: shared,
+        ranges: regions(dump),
+        labels: Vec::new(),
+        events: Vec::new(),
+    };
+    let mut fault = None;
+    for record in &dump.records {
+        if let Record::Message(command) = record {
+            if let Err(e) =
+                dump::execute_message(&mut runtime, &mut pages, command, &mut Time, &mut observer)
+            {
+                fault = Some(e);
+                break;
+            }
+        }
+    }
+    selection_report(
+        &runtime,
+        if cpu {
+            "D32 CPU tiling"
+        } else {
+            "D32 imported"
+        },
+    );
+    let data = bytes(&observer.pages, &observer.ranges);
+    (runtime, data, observer, fault)
+}
+
+#[test]
+#[ignore = "requires Vulkan host import; D32-only bytes at labels, unchanged/read-only planes and destination fallback"]
+fn gpu_imported_d32_publication_matches_cpu_at_labels() {
+    if !capability() {
+        return;
+    }
+    use super::draw_coverage::{assert_depth_fixture_samples, d32_only_fixture};
+    for (control, read_only, expected_z) in
+        [(0x76, false, 0.5), (0x36, false, 0.25), (0x76, true, 0.25)]
+    {
+        let mut fixture = d32_only_fixture(control);
+        if read_only {
+            inject_setup_context(
+                &mut fixture,
+                &[(
+                    opgpu_drawstate::regs::reg::DB_DEPTH_VIEW,
+                    opgpu_drawstate::regs::fields::db_depth_view::Z_READ_ONLY.mask(),
+                )],
+            );
+        }
+        // Two EOP boundaries exercise the first LOAD/publication and a repeated
+        // draw against already published depth. Observers read shared RAM at
+        // the label itself, before submit completion can hide ordering bugs.
+        edit_fixture_ib(&mut fixture, |words| {
+            use opgpu_pm4::{header::pkt3, opcode};
+            let at = words
+                .iter()
+                .position(|&w| w == pkt3(opcode::DRAW_INDEX_AUTO, 1, false))
+                .unwrap();
+            let tail = words[at..].to_vec();
+            words.extend(tail);
+        });
+        let (cpu, expected, a, error) = run_d32(&fixture, true, false);
+        assert_eq!(error, None);
+        assert_eq!(a.labels.len(), 2);
+        assert_eq!(
+            cpu.draws
+                .as_ref()
+                .unwrap()
+                .host_import_stats()
+                .attachment_bytes,
+            0,
+            "CPU D32 control must not import depth"
+        );
+        for fallback in [false, true] {
+            let (runtime, actual, b, error) = run_d32(&fixture, false, fallback);
+            assert_eq!(error, None);
+            assert_eq!(runtime.last_summary, cpu.last_summary);
+            assert_eq!(runtime.last_summary.executed_draws, 2);
+            assert_eq!(runtime.last_summary.skipped_draws, 0);
+            assert_eq!(b.events, a.events);
+            assert_eq!(b.labels.len(), 2);
+            assert_eq!(
+                b.labels, a.labels,
+                "D32 label bytes control={control:x} read_only={read_only} fallback={fallback}"
+            );
+            assert_eq!(actual, expected, "all backing bytes, including padding");
+            for label in &b.labels {
+                assert_depth_fixture_samples(&fixture, label, expected_z, None);
+            }
+            let engine = runtime.draws.as_ref().unwrap();
+            let imports = engine.host_import_stats();
+            // Colour writes are disabled, so this counter proves D32 imports.
+            assert!(
+                imports.attachment_bytes >= 16384,
+                "D32 LOAD fell back: {imports:?}"
+            );
+            assert!(engine.surface_stats().depth_detile_bytes > 0);
+            assert_eq!(engine.surface_stats().stencil_detile_bytes, 0);
+            if read_only {
+                assert_eq!(imports.published_bytes, 0);
+            } else if fallback {
+                assert!(engine
+                    .host_import_fallbacks()
+                    .contains_key("test_depth_destination_unavailable"));
+                assert_eq!(imports.published_bytes, 0);
+                if control == 0x76 {
+                    assert!(
+                        engine.host_stats().target_written_bytes > 0,
+                        "imported result did not use CPU destination fallback"
+                    );
+                }
+            } else {
+                assert!(
+                    imports.published_bytes > 0,
+                    "D32 did not publish through import"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires Vulkan host import; distinguishable D32 fault suffix restores separate prefix-only execution"]
+fn gpu_imported_d32_fault_suffix_restores_prefix() {
+    if !capability() {
+        return;
+    }
+    use super::draw_coverage::{
+        assert_depth_fixture_samples, depth_fault_prefix_fixtures, depth_fixture_outputs,
+    };
+    // After the fault, submit only the existing trailing EOP. No draw can
+    // overwrite an incorrectly recovered plane before the label observes it.
+    fn recovery_label(dump: &Dump, runtime: &mut Runtime, observer: &mut Observer) {
+        let Record::Message(message) = dump.records.last().unwrap() else {
+            panic!("submit");
+        };
+        let (
+            _,
+            opgpu_vhost::proto::Message::Submit {
+                ctx,
+                queue,
+                packets,
+                ..
+            },
+        ) = opgpu_vhost::proto::Message::parse(message)
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("submit");
+        };
+        let ib = &packets[0];
+        let command = dump::submit_message(
+            &opgpu_runtime::Submit {
+                ctx,
+                queue,
+                submit_id: 2,
+                flip_token: 0,
+                flags: 0,
+                ibs: vec![opgpu_runtime::Ib {
+                    va: ib.va + u64::from(ib.dwords - 6) * 4,
+                    dwords: 6,
+                    kind: ib.kind,
+                }],
+            },
+            4,
+        );
+        dump::execute_message(
+            runtime,
+            &mut observer.pages.clone(),
+            &command,
+            &mut Time,
+            observer,
+        )
+        .unwrap();
+        assert_eq!(observer.labels.len(), 1);
+        assert_eq!(runtime.last_summary.executed_draws, 0);
+    }
+    let [prefix, completed, faulting] = depth_fault_prefix_fixtures(false);
+    let (mut cpu, expected, mut a, error) = run_d32(&faulting, true, false);
+    assert!(
+        matches!(&error, Some(Fault::BadPacket { reason, .. }) if reason.contains("Memory")),
+        "expected shader memory fault: {error:?}"
+    );
+    let cpu_summary = cpu.last_summary;
+    assert!(
+        matches!(a.events.as_slice(), [Event::Error { .. }]),
+        "fault must withhold EOP and submit completion"
+    );
+    recovery_label(&faulting, &mut cpu, &mut a);
+    for fallback in [false, true] {
+        let (reference, prefix_bytes, prefix_labels, error) = run_d32(&prefix, false, fallback);
+        assert_eq!(error, None);
+        assert_eq!(prefix_labels.labels.len(), 1);
+        assert_eq!(reference.last_summary.executed_draws, 1);
+        assert_depth_fixture_samples(&prefix, &prefix_bytes, 0.5, None);
+        let (_, suffix_bytes, _, error) = run_d32(&completed, false, fallback);
+        assert_eq!(error, None);
+        assert_depth_fixture_samples(&completed, &suffix_bytes, 0.75, None);
+        assert_ne!(
+            depth_fixture_outputs(&prefix, &prefix_bytes),
+            depth_fixture_outputs(&completed, &suffix_bytes)
+        );
+        let (mut runtime, actual, mut b, error) = run_d32(&faulting, false, fallback);
+        assert!(
+            matches!(&error, Some(Fault::BadPacket { reason, .. }) if reason.contains("Memory")),
+            "expected shader memory fault: {error:?}"
+        );
+        assert_eq!(runtime.last_summary, cpu_summary);
+        assert_eq!(runtime.last_summary.executed_draws, 1);
+        assert_eq!(runtime.last_summary.skipped_draws, 0);
+        assert_eq!(actual, expected, "CPU/imported GPU D32 recovery");
+        assert!(
+            matches!(b.events.as_slice(), [Event::Error { .. }]),
+            "fault must withhold EOP and submit completion"
+        );
+        assert_eq!(
+            depth_fixture_outputs(&faulting, &actual),
+            depth_fixture_outputs(&prefix, &prefix_bytes),
+            "speculative Z=.75 survived recovery, fallback={fallback}"
+        );
+        let engine = runtime.draws.as_ref().unwrap();
+        assert_eq!(engine.phase_stats().recovery_waits, 1);
+        assert!(
+            engine.host_import_stats().attachment_bytes >= 16384,
+            "D32 recovery never imported depth"
+        );
+        if fallback {
+            assert!(engine
+                .host_import_fallbacks()
+                .contains_key("test_depth_destination_unavailable"));
+            assert_eq!(engine.host_import_stats().published_bytes, 0);
+            assert!(engine.host_stats().target_written_bytes > 0);
+        } else {
+            assert!(engine.host_import_stats().published_bytes > 0);
+        }
+        recovery_label(&faulting, &mut runtime, &mut b);
+        assert_eq!(b.events, a.events);
+        assert_eq!(
+            b.labels, a.labels,
+            "CPU/imported D32 bytes at recovery label"
+        );
+        assert_eq!(
+            depth_fixture_outputs(&faulting, &b.labels[0]),
+            depth_fixture_outputs(&prefix, &prefix_labels.labels[0]),
+            "recovery label did not observe the prefix-only output"
+        );
+    }
+}
 #[test]
 #[ignore = "requires Vulkan host import; differential colour/depth/feedback/VS and exact sampler bits at every label"]
 fn private_host_import_differential_public_fixtures() {

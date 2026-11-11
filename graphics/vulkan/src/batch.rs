@@ -902,7 +902,7 @@ impl Vk {
         let mut staging = Buffer::scratch(
             self,
             (launch_start + launch_size).max(8),
-            vk::BufferUsageFlags::TRANSFER_SRC | compute_usage,
+            vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST | compute_usage,
         )?;
         let mut pushes = vec![[0; 96]; commands.len()];
         let mut launch_bytes = Vec::with_capacity(launch_size);
@@ -1148,7 +1148,7 @@ impl Vk {
         };
         let queries = timing.as_ref().map_or(vk::QueryPool::null(), |t| t.pool);
         let mut surface_timer = if timed {
-            Some(self.surface_timer((commands.len() * 2 + count * 32 + 8) as u32)?)
+            Some(self.surface_timer((commands.len() * 4 + count * 32 + 8) as u32)?)
         } else {
             None
         };
@@ -1216,6 +1216,7 @@ impl Vk {
                 .src_access_mask(vk::AccessFlags::HOST_WRITE | vk::AccessFlags::SHADER_WRITE)
                 .dst_access_mask(
                     vk::AccessFlags::TRANSFER_READ
+                        | vk::AccessFlags::TRANSFER_WRITE
                         | vk::AccessFlags::SHADER_READ
                         | vk::AccessFlags::SHADER_WRITE,
                 )];
@@ -1380,11 +1381,15 @@ impl Vk {
                                 }
                                 let b = [vk::MemoryBarrier::default()
                                     .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                                    .dst_access_mask(vk::AccessFlags::SHADER_READ)];
+                                    .dst_access_mask(
+                                        vk::AccessFlags::SHADER_READ
+                                            | vk::AccessFlags::TRANSFER_READ,
+                                    )];
                                 d.cmd_pipeline_barrier(
                                     cmd,
                                     vk::PipelineStageFlags::TRANSFER,
-                                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                                    vk::PipelineStageFlags::COMPUTE_SHADER
+                                        | vk::PipelineStageFlags::TRANSFER,
                                     vk::DependencyFlags::empty(),
                                     &b,
                                     &[],
@@ -1448,13 +1453,45 @@ impl Vk {
                                 );
                             }
                         }
-                        let mut regions = format.regions(*width, *height, offsets[i] as u64);
+                        // The private staging allocation is recreated for prefix
+                        // recovery. Fill the complete padded D32 baseline before
+                        // detiling, including pixels outside the cropped draw.
+                        if let Some((_, plan)) = depth_output {
+                            if let Some(clear) = plan.depth_clear {
+                                d.cmd_fill_buffer(
+                                    cmd,
+                                    staging.buffer,
+                                    offsets[i] as u64,
+                                    plan.layout.size_bytes(1),
+                                    clear,
+                                );
+                                let barrier = [vk::MemoryBarrier::default()
+                                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                                    .dst_access_mask(vk::AccessFlags::SHADER_READ)];
+                                d.cmd_pipeline_barrier(
+                                    cmd,
+                                    vk::PipelineStageFlags::TRANSFER,
+                                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                                    vk::DependencyFlags::empty(),
+                                    &barrier,
+                                    &[],
+                                    &[],
+                                );
+                            }
+                        }
+                        let regions = format.regions(
+                            *width,
+                            *height,
+                            if load_dispatch[i].is_some() {
+                                0
+                            } else {
+                                offsets[i] as u64
+                            },
+                        );
                         let source = if let Some(dispatch) = &load_dispatch[i] {
                             dispatch.record_timed(d, cmd, surface_timer.as_mut());
-                            regions[0].buffer_offset = 0;
                             load_linear[i].as_ref().unwrap().buffer
                         } else {
-                            regions[0].buffer_offset = offsets[i] as u64;
                             staging.buffer
                         };
                         d.cmd_copy_buffer_to_image(
@@ -1750,9 +1787,21 @@ impl Vk {
                                 offsets[i] as u64
                             },
                             dst_offset: 0,
-                            size: plan.tiled_bytes().next_multiple_of(4) as u64,
+                            size: (plan.tiled_bytes() - plan.htile_bytes).next_multiple_of(4)
+                                as u64,
                         }],
                     );
+                    if plan.htile_bytes != 0 {
+                        // Private output only: faults cannot expose speculative
+                        // expansion. CPU publication follows recovered statuses.
+                        d.cmd_fill_buffer(
+                            cmd,
+                            buffer.buffer,
+                            (plan.tiled_bytes() - plan.htile_bytes) as u64,
+                            plan.htile_bytes as u64,
+                            0xfffc_000f,
+                        );
+                    }
                     let b = [vk::MemoryBarrier::default()
                         .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
                         .dst_access_mask(

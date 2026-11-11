@@ -655,6 +655,8 @@ pub fn run() {
     engine.profile_other = true;
     engine.disable_host_import = std::env::var_os("OPGPU_DISABLE_HOST_IMPORT").is_some();
     engine.cpu_tiling = std::env::var_os("OPGPU_CPU_TILING").is_some();
+    engine.cpu_depth_stencil_tiling = std::env::var_os("OPGPU_CPU_DEPTH_STENCIL_TILING").is_some();
+    engine.immediate_htile = std::env::var_os("OPGPU_IMMEDIATE_HTILE").is_some();
     engine.eager_depth_publication = std::env::var_os("OPGPU_EAGER_DEPTH_PUBLICATION").is_some();
     engine.profile_sync = std::env::var_os("OPGPU_PROFILE_SYNC").is_some();
     engine.profile_draws = std::env::var_os("OPGPU_GPU_TIMESTAMPS").is_some();
@@ -787,6 +789,7 @@ pub fn run() {
                         e.feedback_retries,
                         e.read_set_bytes,
                         e.read_set_attachment_bytes,
+                        e.deferred_htile_draws,
                     ),
                     e.mirror_stats,
                 )
@@ -837,6 +840,7 @@ pub fn run() {
                     feedback_retries,
                     read_set_bytes,
                     read_set_attachment_bytes,
+                    deferred_htile_draws,
                 ),
                 mirror,
             )) = before
@@ -887,6 +891,7 @@ pub fn run() {
                         .collect::<Vec<_>>()
                         .join(",")
                 );
+                eprintln!("sequence_htile window={window} index={index} submit={id} deferred_htile_draws={} fallbacks_cumulative={:?}", e.deferred_htile_draws-deferred_htile_draws, e.htile_fallbacks);
                 eprintln!("sequence_counters window={window} index={index} submit={id} warmup={warmup} sync_reasons={sync_reasons} clean_drops={} immediate_draws={} reloads_same_surface={} feedback_retries={} read_set_bytes={} read_set_attachment_bytes={} batches={} queued_draws={} mirror_rebuild_missing={} mirror_rebuild_ctx={} mirror_rebuild_maps={} mirror_rebuild_layout={} mirror_changed_entering={} mirror_changed_revalidated={} fence_waits={} command_buffers={} sync_points={} mirror_checked_pieces={} mirror_changed_pieces={} queue_idle_us={} target_written_bytes={} unchanged_publications={} immediate_us={} immediate_store_us={}",
                     e.clean_drops-clean_drops, e.immediate_draws-immediate_draws,
                     e.reloads_same_surface-reloads_same_surface, e.feedback_retries-feedback_retries,
@@ -945,6 +950,13 @@ pub fn run() {
                 eprintln!("sequence_copy window={window} submit={id} warmup={warmup} staged_bytes={} mirror_uploaded_bytes={} mirror_refreshed_bytes={} native_checked_bytes={} cpu_target_written_bytes={} mirror_cleared_bytes={} gpu_cleared_bytes={}",pp.staged_bytes-p.staged_bytes,e.mirror_uploaded_bytes-copies.0,e.mirror_stats.refreshed_bytes-copies.1,e.native_texture_stats().checked_bytes-copies.2,hh.target_written_bytes-h.target_written_bytes,e.mirror_cleared_bytes-copies.4,pp.cleared_bytes-p.cleared_bytes);
                 let ss = e.surface_stats();
                 eprintln!("sequence_surface window={window} submit={id} warmup={warmup} detile_dispatches={} tile_dispatches={} expansion_dispatches={} gpu_surface_ns={}",ss.detiles-surfaces.detiles,ss.tiles-surfaces.tiles,ss.expansions-surfaces.expansions,ss.gpu_ns-surfaces.gpu_ns);
+                eprintln!("sequence_depth_transfer window={window} submit={id} warmup={warmup} gpu_depth_detile_bytes={} gpu_depth_tile_bytes={} gpu_stencil_detile_bytes={} gpu_stencil_tile_bytes={} cpu_depth_tiling_control={} cpu_depth_tiling_plan={}",
+                    ss.depth_detile_bytes-surfaces.depth_detile_bytes,
+                    ss.depth_tile_bytes-surfaces.depth_tile_bytes,
+                    ss.stencil_detile_bytes-surfaces.stencil_detile_bytes,
+                    ss.stencil_tile_bytes-surfaces.stencil_tile_bytes,
+                    hh.cpu_depth_tiling_control-h.cpu_depth_tiling_control,
+                    hh.cpu_depth_tiling_plan-h.cpu_depth_tiling_plan);
                 let names = [
                     "program_decode",
                     "native_compile_attachments",

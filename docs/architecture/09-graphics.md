@@ -534,6 +534,39 @@ Strategy: S10 (`op-5ry.14`).
   64 MiB metadata, 1,048,576 catalogue pages) apply per retained mirror, so the copy capacity is
   512 MiB in total. The device keeps one shared 336 MiB deferred heap, and a switch still uploads
   the selected mirror into it; a heap per retained context is step 3b (owner decision).
+- **Amendment 2026-11-11 (ADR-019 steps (a) and (b), op-1y2.15.1, op-1y2.15.2,
+  `docs/research/t8-adr019-ab.md`): the backend pools scratch objects and keeps depth, stencil
+  and HTILE work on the GPU.** Transport and submission stay synchronous.
+  - (a) Scratch buffers and descriptor pools go back to bounded pools once the batch that used
+    them has completed, or after valid-prefix recovery, and later batches reuse them. A reused
+    object never brings earlier bytes into a draw. Draw preparation is profiled in `prep_*`
+    buckets of the `draw_batch` line.
+  - (b1) D32 depth and S8 stencil planes are tiled and detiled by compute on the GPU, for
+    batched and immediate draws. The CPU tiler stays as oracle and fallback
+    (`OPGPU_CPU_DEPTH_STENCIL_TILING=1`).
+  - (b2) HTILE draws in the states the runtime accepts (Z-only HTILE, uniformly cleared or
+    expanded) join the batch instead of running alone. Clears and expansions are GPU fills in
+    the command stream. The CPU tracks the cleared or expanded state and the clear value in
+    order, so planning of later draws stays exact.
+  - (b2) Depth, stencil and expanded HTILE metadata reach guest RAM, byte-identical to the
+    per-draw path, before every consumer. The consumers are: a label write, EOP, interrupt or
+    flip; a CP read, copy, DMA or READ_TAGS over those ranges or a physical alias of them; a
+    later draw that reads them as a texture or buffer; a surface, layout or clear-value switch
+    that needs a flush; and submit end.
+  - (b2) Between two such points, a CPU read without synchronization can see older bytes. ADR-019
+    accepts this under "What is given up".
+  - (b2) Valid-prefix recovery publishes exactly what the per-draw path would have published up
+    to the faulting draw. A speculative suffix publishes nothing.
+  - (b2) A state outside the accepted set keeps the immediate path with a named reason
+    (`htile_*` in `htile_fallbacks`). `OPGPU_IMMEDIATE_HTILE=1` forces that path for
+    differential tests.
+  - An immediate DB/HTILE publication is also a dependency on retained colour output: READ_TAGS
+    over a metadata alias first publishes pending colour.
+
+  Measured on the Mac with the Celeste title: the title's execute time per frame fell from about
+  340 ms to about 130 ms. The frame rate went from 1.3–1.7 to 2.0–3.0 fps with profiling on. The
+  GnmCompositor's ctx 2 work, which still runs in series with the title, is now the larger
+  share (op-1y2.14, step (c)).
 
 ## Elements
 

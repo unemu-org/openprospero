@@ -35,6 +35,9 @@ pub struct HostStats {
     pub depth_detile_us: u64,
     pub colour_tile_us: u64,
     pub depth_tile_us: u64,
+    /// Named CPU fallback reasons, counted once per attachment LOAD.
+    pub cpu_depth_tiling_control: u64,
+    pub cpu_depth_tiling_plan: u64,
     pub native_tiling_us: u64,
     pub refresh_us: u64,
     pub mirror_refresh_us: u64,
@@ -69,6 +72,12 @@ pub struct DrawEngine {
     pub profile_other: bool,
     /// Differential control; normal batched submits use GPU surface transforms.
     pub cpu_tiling: bool,
+    /// Differential control for b1: retain GPU colour and D16 transfers.
+    pub cpu_depth_stencil_tiling: bool,
+    /// Generic A/B control: retain the per-draw HTILE path.
+    pub immediate_htile: bool,
+    pub deferred_htile_draws: u64,
+    pub htile_fallbacks: BTreeMap<&'static str, u64>,
     pub disable_host_import: bool,
     /// Differential control: exercise the vertex pre-pass on small public draws.
     pub force_vertex_prepass: bool,
@@ -1180,6 +1189,9 @@ impl DrawEngine {
                 Ok("draw_executed")
             }
             Err(DrawError::Skip(reason)) => {
+                if reason.starts_with("skipped_htile_") {
+                    *self.htile_fallbacks.entry(reason).or_default() += 1;
+                }
                 let count = self.refusals.entry(reason).or_default();
                 *count += 1;
                 self.refusal_summary.record_refusal(ctx, reason);
@@ -1507,13 +1519,6 @@ impl DrawEngine {
         let t = d.targets.first();
         let depth_surface = resolve_depth(d)?;
         let htile_layout = htile::Layout::resolve(regs, d)?;
-        if htile_layout.is_some() {
-            // Metadata is guest-visible. Complete prior work before decoding it,
-            // and publish planes plus expanded metadata at this draw boundary.
-            // Keeping this path immediate also avoids stale clear-register or
-            // CPU/DMA metadata changes in retained depth-frame identities.
-            self.flush_for("htile_visibility", maps, backing)?;
-        }
         let surface = if let Some(t) = t {
             opgpu_surface::resolve::color_target(&Tables::liverpool(RowSize::Kib2), t)
                 .map_err(|_| DrawError::Skip("skipped_target_layout"))?
@@ -1546,6 +1551,9 @@ impl DrawEngine {
                     u64::from(d.depth.target.unwrap().stencil_read_base) << 8,
                     stencil.bytes as usize,
                 )?);
+            }
+            if let Some(h) = htile_layout {
+                aliases.extend(maps.read_aliases(ctx, h.base, h.bytes)?);
             }
             if resident.dirty
                 && aliases.iter().any(|&(a, b)| {
@@ -1757,7 +1765,24 @@ impl DrawEngine {
             shaders.push(words);
             self.prep_finish(translation_prep, PrepPhase::Translation);
         }
-        let defer = self.batching && htile_layout.is_none();
+        let htile_fallback = if htile_layout.is_some() && self.batching {
+            htile::defer_fallback(
+                self.immediate_htile,
+                self.cpu_tiling || self.cpu_depth_stencil_tiling,
+                maps,
+                ctx,
+                d,
+                depth_surface.as_ref().unwrap(),
+                &surface,
+            )?
+        } else {
+            None
+        };
+        if let Some(reason) = htile_fallback {
+            *self.htile_fallbacks.entry(reason).or_default() += 1;
+            self.flush_for("htile_immediate_fallback", maps, backing)?;
+        }
+        let defer = self.batching && htile_fallback.is_none();
         if self.verbose && self.reported_maps.len() < 128 {
             let log_started = std::time::Instant::now();
             for m in maps.entries(ctx)? {
@@ -1846,6 +1871,10 @@ impl DrawEngine {
                         || old.frame.surface != *depth
                         || old.frame.width != level.pitch
                         || old.frame.height != level.height
+                        || match &old.frame.htile {
+                            Some(h) => !h.reusable(htile_layout),
+                            None => htile_layout.is_some(),
+                        }
                         || old
                             .frame
                             .stencil
@@ -1891,6 +1920,15 @@ impl DrawEngine {
                             self.prep_finish(stencil_check, PrepPhase::AttachmentStencilCheck);
                         }
                     }
+                    if !changed {
+                        if let Some(h) = &old.frame.htile {
+                            let started = std::time::Instant::now();
+                            changed = !h.unchanged(maps, backing, ctx)?;
+                            let elapsed = started.elapsed().as_micros() as u64;
+                            self.host.refresh_us += elapsed;
+                            self.host.target_check_us += elapsed;
+                        }
+                    }
                     if changed {
                         self.flush_for("depth_switch_or_cpu_change", maps, backing)?;
                     }
@@ -1904,9 +1942,12 @@ impl DrawEngine {
                     maps.check_write(backing, ctx, stencil.base, stencil.bytes as usize)?;
                 }
                 self.prep_finish(depth_permission, PrepPhase::AttachmentDepthPermission);
+                if let Some(h) = htile_layout.filter(|_| z_test(d) && z_write(d)) {
+                    maps.check_write(backing, ctx, h.base, h.bytes)?;
+                }
                 if self.depth_resident.is_none() {
                     let depth_load = self.prep_mark();
-                    let frame = if let Some((old, pixels)) = &self.held_depth {
+                    let mut frame = if let Some((old, pixels)) = &self.held_depth {
                         // The previous GPU result is authoritative for this
                         // read-only depth attachment. Keep the tiled baseline
                         // for CPU-change detection; preserve the full original
@@ -1958,12 +1999,18 @@ impl DrawEngine {
                             level.pitch,
                             level.height,
                             &mut self.host,
-                            !self.cpu_tiling && defer,
+                            !self.cpu_tiling
+                                && defer
+                                && (!self.cpu_depth_stencil_tiling
+                                    || depth_format(d) == opgpu_vulkan::DepthFormat::D16),
                             self.gpu
                                 .as_ref()
                                 .filter(|_| !self.disable_host_import && !self.cpu_tiling),
                         )?
                     };
+                    if let Some(h) = &frame.htile {
+                        frame.pixels.extend_from_slice(&h.baseline);
+                    }
                     let versions =
                         target_versions(maps, backing, ctx, read_base, depth.bytes as usize)?;
                     let mut aliases = maps.read_aliases(ctx, read_base, depth.bytes as usize)?;
@@ -1973,6 +2020,9 @@ impl DrawEngine {
                             stencil.read_base,
                             stencil.surface.bytes as usize,
                         )?);
+                    }
+                    if let Some(h) = &frame.htile {
+                        aliases.extend(maps.read_aliases(ctx, h.layout.base, h.layout.bytes)?);
                     }
                     self.depth_resident = Some(ResidentDepth {
                         frame,
@@ -2393,7 +2443,9 @@ impl DrawEngine {
                         width,
                         height,
                         &mut self.host,
-                        false,
+                        !self.cpu_tiling
+                            && (!self.cpu_depth_stencil_tiling
+                                || depth_format(d) == opgpu_vulkan::DepthFormat::D16),
                         None,
                     )
                 })
@@ -2465,15 +2517,21 @@ impl DrawEngine {
         let depth_transfer = self
             .depth_resident
             .as_ref()
-            .filter(|r| r.frame.gpu_tiled)
-            .map(|r| {
-                let mut plan = opgpu_vulkan::TransferPlan::new(
-                    r.frame.surface.levels[0].layout,
+            .map(|r| &r.frame)
+            .or(depth_frame.as_ref())
+            .filter(|f| f.gpu_tiled)
+            .map(|f| {
+                let mut plan = opgpu_vulkan::TransferPlan::depth_planes(
+                    f.surface.levels[0].layout,
+                    f.stencil.as_ref().map(|s| s.surface.levels[0].layout),
                     width,
                     height,
-                    1,
                 )?;
-                plan.source = r.frame.source;
+                plan.source = f.source;
+                plan.depth_clear = f.htile.as_ref().and_then(|h| h.clear);
+                if defer {
+                    plan.htile_bytes = f.htile.as_ref().map_or(0, |h| h.layout.bytes);
+                }
                 Ok::<_, String>(plan)
             })
             .transpose()
@@ -2568,6 +2626,8 @@ impl DrawEngine {
         let depth_output = draw_result.map_err(gpu_fault)?;
         if !defer {
             self.immediate_draws += 1;
+        } else if htile_layout.is_some() {
+            self.deferred_htile_draws += 1;
         }
         let mut fault = [0; 4];
         if !defer {
@@ -2599,16 +2659,16 @@ impl DrawEngine {
         self.prep_finish(prep, PrepPhase::Draw);
         let draw_commit = self.prep_mark();
         let rendered = std::time::Instant::now();
+        let mut immediate_depth_aliases = Vec::new();
         if let Some(pixels) = depth_output {
             let store_start = (!defer).then(std::time::Instant::now);
-            depth_frame.as_mut().unwrap().store(
-                maps,
-                backing,
-                ctx,
-                &pixels,
-                &mut self.host,
-                Some(gpu),
-            )?;
+            let frame = depth_frame.as_mut().unwrap();
+            frame.store(maps, backing, ctx, &pixels, &mut self.host, Some(gpu))?;
+            // DB/HTILE is already stored, but colour remains retained until a
+            // dependency. Match deferred draws' attachment dependency tracking:
+            // a CP reader of any written plane must also drain retained colour.
+            // In particular READ_TAGS through an HTILE alias is such a reader.
+            immediate_depth_aliases = frame.publication_aliases(maps, ctx)?;
             if let Some(start) = store_start {
                 self.immediate_store_us += start.elapsed().as_micros() as u64;
             }
@@ -2618,12 +2678,18 @@ impl DrawEngine {
         self.textured_executed += u64::from(has_images);
         if let Some(resident) = &mut self.resident {
             resident.dirty = true;
+            resident.aliases.extend(immediate_depth_aliases);
             if defer && db_writes(d) {
                 if let Some(depth) = &mut self.depth_resident {
                     if !depth.dirty {
                         resident.aliases.extend_from_slice(&depth.aliases);
                     }
                     depth.dirty = true;
+                    if z_test(d) && z_write(d) {
+                        if let Some(h) = &mut depth.frame.htile {
+                            h.expanded = true;
+                        }
+                    }
                 }
             }
         }
@@ -3634,6 +3700,24 @@ struct DepthFrame {
     height: u32,
 }
 impl DepthFrame {
+    fn publication_aliases(&self, maps: &Mappings, ctx: u32) -> Result<Vec<(u64, u64)>, Fault> {
+        let mut aliases = Vec::new();
+        if self.write_depth {
+            aliases.extend(maps.read_aliases(
+                ctx,
+                self.surface.base,
+                self.surface.bytes as usize,
+            )?);
+            if let Some(h) = &self.htile {
+                aliases.extend(maps.read_aliases(ctx, h.layout.base, h.layout.bytes)?);
+            }
+        }
+        if let Some(s) = self.stencil.as_ref().filter(|_| self.write_stencil) {
+            aliases.extend(maps.read_aliases(ctx, s.surface.base, s.surface.bytes as usize)?);
+        }
+        Ok(aliases)
+    }
+
     fn load(
         maps: &Mappings,
         backing: &impl Backing,
@@ -3650,14 +3734,38 @@ impl DepthFrame {
         let htile = htile_layout
             .map(|layout| htile::Frame::load(layout, maps, backing, ctx, d, &surface))
             .transpose()?;
-        let gpu_tiled = gpu_tiled && depth_format(d) == opgpu_vulkan::DepthFormat::D16;
+        let stencil_surface = if stencil_used(d) {
+            Some(resolve_stencil(d)?)
+        } else {
+            None
+        };
+        let gpu_tiled = if !gpu_tiled {
+            host.cpu_depth_tiling_control += 1;
+            false
+        } else if opgpu_vulkan::TransferPlan::depth_planes(
+            surface.levels[0].layout,
+            stencil_surface.as_ref().map(|s| s.levels[0].layout),
+            width,
+            height,
+        )
+        .is_err()
+        {
+            host.cpu_depth_tiling_plan += 1;
+            false
+        } else {
+            true
+        };
         let level = &surface.levels[0];
         if width > level.pitch || height > level.height {
             return skip("skipped_depth_target_extent");
         }
         let read_base = u64::from(d.depth.target.unwrap().z_read_base) << 8;
         let size = surface.bytes as usize;
-        let source = if gpu_tiled && size.is_multiple_of(4) {
+        let source = if gpu_tiled
+            && stencil_surface.is_none()
+            && htile.is_none()
+            && size.is_multiple_of(4)
+        {
             if let Some(gpu) = gpu {
                 let read = import_range(maps, backing, gpu, ctx, read_base, size, false)?;
                 let writable = !z_write(d)
@@ -3681,7 +3789,7 @@ impl DepthFrame {
         if z_write(d) {
             maps.check_write(backing, ctx, surface.base, size)?;
         }
-        if let Some(clear) = htile.as_ref().and_then(|h| h.clear) {
+        if let Some(clear) = htile.as_ref().filter(|_| !gpu_tiled).and_then(|h| h.clear) {
             for word in tiled.chunks_exact_mut(4) {
                 word.copy_from_slice(&clear.to_le_bytes());
             }
@@ -3708,8 +3816,7 @@ impl DepthFrame {
         // READ: Mesa ac_descriptors.c, ac_init_ds_surface, GFX6-8 DB bases;
         // depth and S8 are independent tiled planes, not interleaved pixels.
         // https://github.com/chaotic-cx/mesa-mirror/blob/main/src/amd/common/ac_descriptors.c
-        let stencil = if stencil_used(d) {
-            let surface = resolve_stencil(d)?;
+        let stencil = if let Some(surface) = stencil_surface {
             let read_base = u64::from(d.depth.target.unwrap().stencil_read_base) << 8;
             let mut tiled = vec![0; surface.bytes as usize];
             let started = std::time::Instant::now();
@@ -3718,12 +3825,20 @@ impl DepthFrame {
             if stencil_writes(d) {
                 maps.check_write(backing, ctx, surface.base, tiled.len())?;
             }
-            let mut linear = vec![0; width as usize * height as usize];
-            surface.levels[0]
-                .layout
-                .detile(&tiled, width, height, 1, &mut linear)
-                .map_err(|_| DrawError::Skip("skipped_stencil_target_detile"))?;
-            pixels.extend_from_slice(&linear);
+            if gpu_tiled {
+                pixels.extend_from_slice(&tiled);
+            } else {
+                let started = std::time::Instant::now();
+                let mut linear = vec![0; width as usize * height as usize];
+                surface.levels[0]
+                    .layout
+                    .detile(&tiled, width, height, 1, &mut linear)
+                    .map_err(|_| DrawError::Skip("skipped_stencil_target_detile"))?;
+                let elapsed = started.elapsed().as_micros() as u64;
+                host.tiling_us += elapsed;
+                host.depth_detile_us += elapsed;
+                pixels.extend_from_slice(&linear);
+            }
             Some(StencilFrame {
                 surface,
                 read_base,
@@ -3785,6 +3900,79 @@ impl DepthFrame {
             gpu.discard_surface(result);
             return published;
         }
+        if self.gpu_tiled {
+            let depth_bytes = self.tiled.len();
+            let stencil_bytes = self.stencil.as_ref().map_or(0, |s| s.tiled.len());
+            let plane_bytes = depth_bytes + stencil_bytes;
+            let metadata = self
+                .htile
+                .as_ref()
+                .filter(|h| pixels.len() == plane_bytes + h.layout.bytes);
+            if pixels.len() != plane_bytes && metadata.is_none() {
+                return Err(gpu_fault("tiled depth/stencil output extent".into()));
+            }
+            // Validate all outputs before the first guest write, preserving the
+            // CPU path's depth, stencil, metadata publication order.
+            if self.write_depth {
+                maps.check_write(backing, ctx, self.surface.base, depth_bytes)?;
+            }
+            if let Some(s) = self.stencil.as_ref().filter(|_| self.write_stencil) {
+                maps.check_write(backing, ctx, s.surface.base, stencil_bytes)?;
+            }
+            if let Some(h) = self.htile.as_ref().filter(|_| self.write_depth) {
+                maps.check_write(backing, ctx, h.layout.base, h.layout.bytes)?;
+            }
+            let metadata_started = std::time::Instant::now();
+            let metadata_output = metadata
+                .map(|h| {
+                    let mut current = vec![0; h.layout.bytes];
+                    maps.read(backing, ctx, h.layout.base, &mut current)?;
+                    // A CPU metadata update supersedes the old interpretation as a
+                    // whole word. Preserve it when draining before the next LOAD.
+                    let mut output = pixels[plane_bytes..].to_vec();
+                    for ((out, now), old) in output
+                        .chunks_exact_mut(4)
+                        .zip(current.chunks_exact(4))
+                        .zip(h.baseline.chunks_exact(4))
+                    {
+                        if now != old {
+                            out.copy_from_slice(now);
+                        }
+                    }
+                    Ok::<_, DrawError>(output)
+                })
+                .transpose()?;
+            if metadata_output.is_some() {
+                let elapsed = metadata_started.elapsed().as_micros() as u64;
+                host.refresh_us += elapsed;
+                host.publication_read_us += elapsed;
+            }
+            let started = std::time::Instant::now();
+            if self.write_depth && (self.htile.is_some() || pixels[..depth_bytes] != self.tiled) {
+                self.tiled.copy_from_slice(&pixels[..depth_bytes]);
+                maps.write(backing, ctx, self.surface.base, &self.tiled)?;
+                host.target_written_bytes += depth_bytes as u64;
+            } else if self.write_depth {
+                host.unchanged_publications += 1;
+            }
+            if let Some(s) = self.stencil.as_mut().filter(|_| self.write_stencil) {
+                if pixels[depth_bytes..plane_bytes] != s.tiled {
+                    s.tiled.copy_from_slice(&pixels[depth_bytes..plane_bytes]);
+                    maps.write(backing, ctx, s.surface.base, &s.tiled)?;
+                    host.target_written_bytes += stencil_bytes as u64;
+                }
+            }
+            if let Some(h) = self.htile.as_ref().filter(|_| self.write_depth) {
+                if let Some(output) = &metadata_output {
+                    maps.write(backing, ctx, h.layout.base, output)?;
+                    host.target_written_bytes += h.layout.bytes as u64;
+                } else {
+                    h.store(maps, backing, ctx, host)?;
+                }
+            }
+            host.writeback_us += started.elapsed().as_micros() as u64;
+            return Ok(());
+        }
         if self.stencil.is_some() || self.surface.format.data_format == 3 {
             let depth_bytes = self.width as usize * self.height as usize * 4;
             if pixels.len()
@@ -3811,6 +3999,7 @@ impl DepthFrame {
             if self.write_depth
                 && (self.htile.is_some() || pixels[..depth_bytes] != self.pixels[..depth_bytes])
             {
+                let started = std::time::Instant::now();
                 self.surface.levels[0]
                     .layout
                     .tile(
@@ -3821,11 +4010,15 @@ impl DepthFrame {
                         &mut self.tiled,
                     )
                     .map_err(|_| DrawError::Skip("skipped_depth_target_tile"))?;
+                let elapsed = started.elapsed().as_micros() as u64;
+                host.tiling_us += elapsed;
+                host.depth_tile_us += elapsed;
                 maps.write(backing, ctx, self.surface.base, &self.tiled)?;
                 host.target_written_bytes += self.tiled.len() as u64;
             }
             if let Some(stencil) = self.stencil.as_mut().filter(|_| self.write_stencil) {
                 if pixels[depth_bytes..] != self.pixels[depth_bytes..] {
+                    let started = std::time::Instant::now();
                     stencil.surface.levels[0]
                         .layout
                         .tile(
@@ -3836,6 +4029,9 @@ impl DepthFrame {
                             &mut stencil.tiled,
                         )
                         .map_err(|_| DrawError::Skip("skipped_stencil_target_tile"))?;
+                    let elapsed = started.elapsed().as_micros() as u64;
+                    host.tiling_us += elapsed;
+                    host.depth_tile_us += elapsed;
                     maps.write(backing, ctx, stencil.surface.base, &stencil.tiled)?;
                     host.target_written_bytes += stencil.tiled.len() as u64;
                 }
@@ -3852,21 +4048,14 @@ impl DepthFrame {
             host.unchanged_publications += 1;
             return Ok(());
         }
-        if self.gpu_tiled {
-            if pixels.len() != self.tiled.len() {
-                return Err(gpu_fault("tiled depth output extent".into()));
-            }
-            self.tiled.copy_from_slice(pixels);
-        } else {
-            let started = std::time::Instant::now();
-            self.surface.levels[0]
-                .layout
-                .tile(pixels, self.width, self.height, 1, &mut self.tiled)
-                .map_err(|_| DrawError::Skip("skipped_depth_target_tile"))?;
-            let elapsed = started.elapsed().as_micros() as u64;
-            host.tiling_us += elapsed;
-            host.depth_tile_us += elapsed;
-        }
+        let started = std::time::Instant::now();
+        self.surface.levels[0]
+            .layout
+            .tile(pixels, self.width, self.height, 1, &mut self.tiled)
+            .map_err(|_| DrawError::Skip("skipped_depth_target_tile"))?;
+        let elapsed = started.elapsed().as_micros() as u64;
+        host.tiling_us += elapsed;
+        host.depth_tile_us += elapsed;
         let started = std::time::Instant::now();
         maps.write(backing, ctx, self.surface.base, &self.tiled)?;
         host.target_written_bytes += self.tiled.len() as u64;

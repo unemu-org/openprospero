@@ -28,7 +28,7 @@ pub use texture::{
     texture_format, TextureBinding, TextureData, TextureSampler, TextureStats,
     MAX_NATIVE_TEXTURE_BYTES,
 };
-pub use tiling::{SurfaceStats, TiledData, TransferConversion, TransferPlan};
+pub use tiling::{SurfaceStats, TiledData, TransferConversion, TransferPlan, TransferRole};
 
 use ash::vk;
 
@@ -858,6 +858,11 @@ impl Vk {
         if info.push.len() != 96 {
             return Err("draw ABI extent".into());
         }
+        if let Some(depth) = info.depth_buffer {
+            if let Some(p) = depth.tiling {
+                p.validate_depth(depth.format, info.width, info.height)?;
+            }
+        }
         let target_guard = self
             .target_cache
             .lock()
@@ -885,17 +890,6 @@ impl Vk {
                         )
                 {
                     return Err("depth attachment extent or comparison".into());
-                }
-                if let Some(p) = depth.tiling {
-                    p.key(0)?;
-                    if p.width != info.width
-                        || p.height != info.height
-                        || p.slices != 1
-                        || (p.layout.surface().element_bytes as usize) != depth.format.bytes()
-                        || p.conversion.is_some()
-                    {
-                        return Err("depth transfer plan".into());
-                    }
                 }
                 if batch.depth.is_none() {
                     let objects = self.image_objects(
@@ -973,21 +967,63 @@ impl Vk {
         };
         let mut depth_transfer = if let Some(depth) = info.depth_buffer {
             if depth.compare > 7
-                || depth.pixels.len() as u64
-                    != u64::from(info.width) * u64::from(info.height) * depth.format.bytes() as u64
+                || depth.pixels.len()
+                    != depth.tiling.map_or(
+                        info.width as usize * info.height as usize * depth.format.bytes(),
+                        |p| p.tiled_bytes(),
+                    )
             {
                 return Err("depth attachment extent or comparison".into());
             }
             let mut transfer = Buffer::scratch(
                 self,
-                depth.pixels.len(),
-                vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
+                depth.pixels.len().next_multiple_of(4),
+                vk::BufferUsageFlags::TRANSFER_SRC
+                    | vk::BufferUsageFlags::TRANSFER_DST
+                    | vk::BufferUsageFlags::STORAGE_BUFFER
+                    | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
             )?;
             transfer.write(0, depth.pixels)?;
             Some(transfer)
         } else {
             None
         };
+        // Keep LOAD's baseline separate from readback so crop/padding bytes survive.
+        let depth_plan = info.depth_buffer.and_then(|d| d.tiling);
+        let depth_linear = depth_plan
+            .map(|p| {
+                Buffer::scratch(
+                    self,
+                    p.linear_bytes().next_multiple_of(4),
+                    vk::BufferUsageFlags::TRANSFER_SRC
+                        | vk::BufferUsageFlags::TRANSFER_DST
+                        | vk::BufferUsageFlags::STORAGE_BUFFER
+                        | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+                )
+            })
+            .transpose()?;
+        let depth_detile = depth_plan
+            .map(|p| {
+                self.surface_dispatch(
+                    p,
+                    0,
+                    depth_transfer.as_ref().unwrap().address(),
+                    depth_linear.as_ref().unwrap().address(),
+                    0,
+                )
+            })
+            .transpose()?;
+        let depth_tile = depth_plan
+            .map(|p| {
+                self.surface_dispatch(
+                    p,
+                    1,
+                    depth_linear.as_ref().unwrap().address(),
+                    depth_transfer.as_ref().unwrap().address(),
+                    0,
+                )
+            })
+            .transpose()?;
         // SAFETY: all create infos refer to live local data; Objects owns handles in
         // reverse dependency order. Commands complete before any resource is retired.
         unsafe {
@@ -1121,7 +1157,9 @@ impl Vk {
                 // barrier above; order them for the transfer stage as well.
                 let host = [vk::MemoryBarrier::default()
                     .src_access_mask(vk::AccessFlags::HOST_WRITE)
-                    .dst_access_mask(vk::AccessFlags::TRANSFER_READ)];
+                    .dst_access_mask(
+                        vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE,
+                    )];
                 d.cmd_pipeline_barrier(
                     cmd,
                     vk::PipelineStageFlags::HOST,
@@ -1131,9 +1169,33 @@ impl Vk {
                     &[],
                     &[],
                 );
+                if let Some(clear) = depth_plan.and_then(|p| p.depth_clear) {
+                    d.cmd_fill_buffer(
+                        cmd,
+                        transfer.buffer,
+                        0,
+                        depth_plan.unwrap().layout.size_bytes(1),
+                        clear,
+                    );
+                    let barrier = [vk::MemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                        .dst_access_mask(vk::AccessFlags::SHADER_READ)];
+                    d.cmd_pipeline_barrier(
+                        cmd,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::DependencyFlags::empty(),
+                        &barrier,
+                        &[],
+                        &[],
+                    );
+                }
+                if let Some(dispatch) = &depth_detile {
+                    dispatch.record(d, cmd);
+                }
                 d.cmd_copy_buffer_to_image(
                     cmd,
-                    transfer.buffer,
+                    depth_linear.as_ref().map_or(transfer.buffer, |b| b.buffer),
                     objects.image,
                     vk::ImageLayout::GENERAL,
                     &regions,
@@ -1189,9 +1251,26 @@ impl Vk {
                     cmd,
                     objects.image,
                     vk::ImageLayout::GENERAL,
-                    transfer.buffer,
+                    depth_linear.as_ref().map_or(transfer.buffer, |b| b.buffer),
                     &regions,
                 );
+                if let Some(dispatch) = &depth_tile {
+                    let barriers = [vk::MemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                        .dst_access_mask(
+                            vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE,
+                        )];
+                    d.cmd_pipeline_barrier(
+                        cmd,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::DependencyFlags::empty(),
+                        &barriers,
+                        &[],
+                        &[],
+                    );
+                    dispatch.record(d, cmd);
+                }
             }
             let host = [vk::MemoryBarrier::default()
                 .src_access_mask(vk::AccessFlags::TRANSFER_WRITE | vk::AccessFlags::SHADER_WRITE)
@@ -1642,7 +1721,8 @@ impl Vk {
 
 #[derive(Clone, Copy)]
 pub struct DepthBuffer<'a> {
-    /// Linear depth plane followed by S8 for D32S8. Guest tiling stays in runtime.
+    /// Linear depth followed by S8, or guest tiled planes when `tiling` is set.
+    /// A combined transfer concatenates depth and stencil allocations, with padding.
     pub pixels: &'a [u8],
     pub tiling: Option<&'a TransferPlan>,
     /// GFX7 CompareFrag and Vulkan CompareOp have the same 0..7 order.

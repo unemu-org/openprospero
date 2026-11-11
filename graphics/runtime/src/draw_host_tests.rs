@@ -574,118 +574,132 @@ fn rectangle_precompute_cached_and_direct_exports_validate_for_position_and_flat
 
 #[test]
 fn d32_s8_cropped_roundtrip_preserves_padding_and_checks_both_writes_first() {
-    let (runtime, mut pages, states) =
-        crate::capture_states::rectangle_capture_states(&fixture::fixture());
-    let mut maps = runtime.mappings;
-    let mut d = states[0].clone();
-    d.depth.depth_control = 0x777;
-    d.depth.stencil_control = 3 << 4;
-    d.depth.stencil_ref_mask = 0x01ff_ff2a;
-    d.depth.target = Some(state::DepthTarget {
-        z_info: 3 | (5 << 20),
-        stencil_info: 1 | (5 << 20),
-        depth_info: 0xc20,
-        z_read_base: 0x600,
-        z_write_base: 0x600,
-        stencil_read_base: 0x800,
-        stencil_write_base: 0x800,
-        size: 15 | (7 << 11),
-        slice: 127,
-        view: 0,
-        htile_base: 0,
-    });
-    let depth = resolve_depth(&d)
-        .unwrap_or_else(|_| panic!("depth"))
-        .unwrap();
-    let stencil = resolve_stencil(&d).unwrap_or_else(|_| panic!("stencil"));
-    let zbytes: Vec<_> = (0..depth.bytes).map(|n| (n ^ (n >> 8)) as u8).collect();
-    let sbytes: Vec<_> = (0..stencil.bytes).map(|n| (n ^ (n >> 5)) as u8).collect();
-    for (id, base, bytes) in [
-        (100, depth.base, zbytes.clone()),
-        (101, stencil.base, sbytes.clone()),
-    ] {
-        maps.map(
+    for gpu_tiled in [false, true] {
+        let (runtime, mut pages, states) =
+            crate::capture_states::rectangle_capture_states(&fixture::fixture());
+        let mut maps = runtime.mappings;
+        let mut d = states[0].clone();
+        d.depth.depth_control = 0x777;
+        d.depth.stencil_control = 3 << 4;
+        d.depth.stencil_ref_mask = 0x01ff_ff2a;
+        d.depth.target = Some(state::DepthTarget {
+            z_info: 3 | (5 << 20),
+            stencil_info: 1 | (5 << 20),
+            depth_info: 0xc20,
+            z_read_base: 0x600,
+            z_write_base: 0x600,
+            stencil_read_base: 0x800,
+            stencil_write_base: 0x800,
+            size: 15 | (7 << 11),
+            slice: 127,
+            view: 0,
+            htile_base: 0,
+        });
+        let depth = resolve_depth(&d)
+            .unwrap_or_else(|_| panic!("depth"))
+            .unwrap();
+        let stencil = resolve_stencil(&d).unwrap_or_else(|_| panic!("stencil"));
+        let zbytes: Vec<_> = (0..depth.bytes).map(|n| (n ^ (n >> 8)) as u8).collect();
+        let sbytes: Vec<_> = (0..stencil.bytes).map(|n| (n ^ (n >> 5)) as u8).collect();
+        for (id, base, bytes) in [
+            (100, depth.base, zbytes.clone()),
+            (101, stencil.base, sbytes.clone()),
+        ] {
+            maps.map(
+                fixture::CTX,
+                crate::Map {
+                    va: base,
+                    size: bytes.len() as u64,
+                    attr: crate::GPU_READ | crate::GPU_WRITE,
+                    backing: id,
+                    backing_offset: 0,
+                },
+            )
+            .unwrap();
+            pages.insert(id, 0, bytes).unwrap();
+        }
+        let mut host = HostStats::default();
+        let mut frame = DepthFrame::load(
+            &maps,
+            &pages,
             fixture::CTX,
-            crate::Map {
-                va: base,
-                size: bytes.len() as u64,
-                attr: crate::GPU_READ | crate::GPU_WRITE,
-                backing: id,
-                backing_offset: 0,
-            },
+            &d,
+            depth.clone(),
+            None,
+            64,
+            32,
+            &mut host,
+            gpu_tiled,
+            None,
+        )
+        .unwrap_or_else(|_| panic!("load"));
+        assert_eq!(frame.gpu_tiled, gpu_tiled);
+        assert_eq!(host.cpu_depth_tiling_control, u64::from(!gpu_tiled));
+        assert_eq!(host.cpu_depth_tiling_plan, 0);
+        assert_eq!(
+            frame.pixels.len(),
+            if gpu_tiled {
+                (depth.bytes + stencil.bytes) as usize
+            } else {
+                64 * 32 * 5
+            }
+        );
+        let (x, y) = (11, 17);
+        let z_at = depth.levels[0].layout.offset(x, y, 0) as usize;
+        let s_at = stencil.levels[0].layout.offset(x, y, 0) as usize;
+        let linear = if gpu_tiled {
+            z_at
+        } else {
+            (y as usize * 64 + x as usize) * 4
+        };
+        let stencil_at = if gpu_tiled {
+            depth.bytes as usize + s_at
+        } else {
+            64 * 32 * 4 + y as usize * 64 + x as usize
+        };
+        assert_eq!(&frame.pixels[linear..linear + 4], &zbytes[z_at..z_at + 4]);
+        assert_eq!(frame.pixels[stencil_at], sbytes[s_at]);
+        let mut result = frame.pixels.clone();
+        result[linear..linear + 4].copy_from_slice(&0.75f32.to_le_bytes());
+        result[stencil_at] = 93;
+        maps.attr(fixture::CTX, stencil.base, stencil.bytes, crate::GPU_READ)
+            .unwrap();
+        assert!(frame
+            .store(&maps, &mut pages, fixture::CTX, &result, &mut host, None)
+            .is_err());
+        let mut actual = vec![0; zbytes.len()];
+        maps.read(&pages, fixture::CTX, depth.base, &mut actual)
+            .unwrap();
+        assert_eq!(
+            actual, zbytes,
+            "stencil permission failure cannot partially publish depth"
+        );
+        maps.attr(
+            fixture::CTX,
+            stencil.base,
+            stencil.bytes,
+            crate::GPU_READ | crate::GPU_WRITE,
         )
         .unwrap();
-        pages.insert(id, 0, bytes).unwrap();
+        frame
+            .store(&maps, &mut pages, fixture::CTX, &result, &mut host, None)
+            .unwrap_or_else(|_| panic!("store"));
+        let mut want = zbytes;
+        want[z_at..z_at + 4].copy_from_slice(&0.75f32.to_le_bytes());
+        maps.read(&pages, fixture::CTX, depth.base, &mut actual)
+            .unwrap();
+        assert_eq!(actual, want);
+        let mut actual = vec![0; sbytes.len()];
+        let mut want = sbytes;
+        want[s_at] = 93;
+        maps.read(&pages, fixture::CTX, stencil.base, &mut actual)
+            .unwrap();
+        assert_eq!(actual, want);
+        assert_eq!(host.target_written_bytes, depth.bytes + stencil.bytes);
+        d.depth.target.as_mut().unwrap().z_info |= 1 << 2;
+        assert!(resolve_depth(&d).is_err());
+        assert!(resolve_stencil(&d).is_err());
     }
-    let mut host = HostStats::default();
-    let mut frame = DepthFrame::load(
-        &maps,
-        &pages,
-        fixture::CTX,
-        &d,
-        depth.clone(),
-        None,
-        64,
-        32,
-        &mut host,
-        true,
-        None,
-    )
-    .unwrap_or_else(|_| panic!("load"));
-    assert!(
-        !frame.gpu_tiled,
-        "D32/S8 must not enter the D16 GPU transfer path"
-    );
-    assert_eq!(frame.pixels.len(), 64 * 32 * 5);
-    let (x, y) = (11, 17);
-    let z_at = depth.levels[0].layout.offset(x, y, 0) as usize;
-    let s_at = stencil.levels[0].layout.offset(x, y, 0) as usize;
-    let linear = (y as usize * 64 + x as usize) * 4;
-    assert_eq!(&frame.pixels[linear..linear + 4], &zbytes[z_at..z_at + 4]);
-    assert_eq!(
-        frame.pixels[64 * 32 * 4 + y as usize * 64 + x as usize],
-        sbytes[s_at]
-    );
-    let mut result = frame.pixels.clone();
-    result[linear..linear + 4].copy_from_slice(&0.75f32.to_le_bytes());
-    result[64 * 32 * 4 + y as usize * 64 + x as usize] = 93;
-    maps.attr(fixture::CTX, stencil.base, stencil.bytes, crate::GPU_READ)
-        .unwrap();
-    assert!(frame
-        .store(&maps, &mut pages, fixture::CTX, &result, &mut host, None)
-        .is_err());
-    let mut actual = vec![0; zbytes.len()];
-    maps.read(&pages, fixture::CTX, depth.base, &mut actual)
-        .unwrap();
-    assert_eq!(
-        actual, zbytes,
-        "stencil permission failure cannot partially publish depth"
-    );
-    maps.attr(
-        fixture::CTX,
-        stencil.base,
-        stencil.bytes,
-        crate::GPU_READ | crate::GPU_WRITE,
-    )
-    .unwrap();
-    frame
-        .store(&maps, &mut pages, fixture::CTX, &result, &mut host, None)
-        .unwrap_or_else(|_| panic!("store"));
-    let mut want = zbytes;
-    want[z_at..z_at + 4].copy_from_slice(&0.75f32.to_le_bytes());
-    maps.read(&pages, fixture::CTX, depth.base, &mut actual)
-        .unwrap();
-    assert_eq!(actual, want);
-    let mut actual = vec![0; sbytes.len()];
-    let mut want = sbytes;
-    want[s_at] = 93;
-    maps.read(&pages, fixture::CTX, stencil.base, &mut actual)
-        .unwrap();
-    assert_eq!(actual, want);
-    assert_eq!(host.target_written_bytes, depth.bytes + stencil.bytes);
-    d.depth.target.as_mut().unwrap().z_info |= 1 << 2;
-    assert!(resolve_depth(&d).is_err());
-    assert!(resolve_stencil(&d).is_err());
 }
 
 #[path = "../tests/support/draw_fixture.rs"]

@@ -904,7 +904,13 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
         }
         // READ_TAGS only prefetches into a register sink; it publishes no memory.
         // Source faults still resolve queued draws in the packet-fault path.
-        if !read_tags || n == 0 {
+        // An attachment source is an actual CP reader even for READ_TAGS;
+        // include retained HTILE aliases in the ordinary dependency test.
+        let attachment_read = self
+            .draws
+            .as_ref()
+            .is_some_and(|draws| draws.needs_host_read(d.src(), n as u64));
+        if !read_tags || n == 0 || attachment_read {
             self.flush_draws("dma_data")?;
         }
         if n == 0 {

@@ -71,6 +71,10 @@ impl Layout {
 pub(super) struct Frame {
     pub layout: Layout,
     pub clear: Option<u32>,
+    /// Guest snapshot remains unchanged until publication; planned state advances
+    /// in draw order even though queued GPU stores have not executed yet.
+    pub baseline: Vec<u8>,
+    pub expanded: bool,
 }
 
 // Uniform semantic states do not require a coordinate-to-HTILE address codec:
@@ -153,7 +157,31 @@ impl Frame {
         if z_test(d) && z_write(d) {
             maps.check_write(backing, ctx, layout.base, layout.bytes)?;
         }
-        Ok(Self { layout, clear })
+        Ok(Self {
+            layout,
+            clear,
+            baseline: bytes,
+            expanded: clear.is_none(),
+        })
+    }
+
+    pub fn reusable(&self, next: Option<Layout>) -> bool {
+        next.is_some_and(|next| {
+            self.layout.base == next.base
+                && self.layout.bytes == next.bytes
+                && (self.expanded || self.layout.clear_value == next.clear_value)
+        })
+    }
+
+    pub fn unchanged(
+        &self,
+        maps: &Mappings,
+        backing: &impl Backing,
+        ctx: u32,
+    ) -> Result<bool, DrawError> {
+        let mut current = vec![0; self.layout.bytes];
+        maps.read(backing, ctx, self.layout.base, &mut current)?;
+        Ok(current == self.baseline)
     }
 
     pub fn store(
@@ -185,7 +213,7 @@ mod tests {
     use super::*;
     use crate::{Map, PageImages, GPU_READ, GPU_WRITE};
 
-    fn setup(
+    pub(super) fn setup(
         write_metadata: bool,
     ) -> (
         Mappings,
@@ -450,5 +478,390 @@ mod tests {
             ),
             Err(DrawError::Skip("skipped_htile_mixed_clear_expanded"))
         ));
+    }
+}
+
+#[cfg(test)]
+mod gpu_plan_host_tests {
+    use super::*;
+
+    #[test]
+    fn cleared_htile_gpu_plan_stages_full_baseline_and_keeps_metadata_boundary() {
+        // Reuse the public-source HTILE fixture; no Vulkan device is constructed.
+        let (maps, mut pages, d, surface, metadata) = super::tests::setup(true);
+        let mut host = HostStats::default();
+        let mut frame = DepthFrame::load(
+            &maps,
+            &pages,
+            fixture::CTX,
+            &d,
+            surface.clone(),
+            Some(metadata),
+            32,
+            16,
+            &mut host,
+            true,
+            None,
+        )
+        .unwrap_or_else(|_| panic!("GPU transfer planning"));
+        assert!(frame.gpu_tiled);
+        assert!(frame.source.is_none());
+        assert_eq!(frame.pixels.len(), surface.bytes as usize);
+        // GPU LOAD performs the fill; retain physical RAM for CPU-change checks.
+        assert!(frame.pixels.iter().all(|&b| b == 0xa5));
+        assert_eq!(frame.htile.as_ref().unwrap().clear, Some(0.75f32.to_bits()));
+        assert_eq!(host.cpu_depth_tiling_control, 0);
+        assert_eq!(host.cpu_depth_tiling_plan, 0);
+        // Planning must not publish metadata or physical depth before the draw.
+        let mut before = vec![0; metadata.bytes];
+        maps.read(&pages, fixture::CTX, metadata.base, &mut before)
+            .unwrap();
+        assert_eq!(uniform_clear(&before).ok(), Some(true));
+        let mut output = 0.75f32.to_le_bytes().repeat(surface.bytes as usize / 4);
+        let at = surface.levels[0].layout.offset(1, 1, 0) as usize;
+        output[at..at + 4].copy_from_slice(&0.5f32.to_le_bytes());
+        frame
+            .store(&maps, &mut pages, fixture::CTX, &output, &mut host, None)
+            .unwrap_or_else(|_| panic!("tiled GPU result publication"));
+        let mut actual = vec![0; output.len()];
+        maps.read(&pages, fixture::CTX, surface.base, &mut actual)
+            .unwrap();
+        assert_eq!(actual, output);
+        maps.read(&pages, fixture::CTX, metadata.base, &mut before)
+            .unwrap();
+        assert_eq!(before, EXPANDED.to_le_bytes().repeat(metadata.bytes / 4));
+        let mut cpu_host = HostStats::default();
+        let cpu = DepthFrame::load(
+            &maps,
+            &pages,
+            fixture::CTX,
+            &d,
+            surface,
+            Some(metadata),
+            32,
+            16,
+            &mut cpu_host,
+            false,
+            None,
+        )
+        .unwrap_or_else(|_| panic!("CPU control"));
+        assert!(!cpu.gpu_tiled);
+        assert_eq!(cpu_host.cpu_depth_tiling_control, 1);
+        assert_eq!(cpu_host.cpu_depth_tiling_plan, 0);
+    }
+
+    #[test]
+    fn gpu_plan_checks_htile_write_permission_before_staging_or_publication() {
+        let (maps, pages, d, surface, metadata) = super::tests::setup(false);
+        let mut host = HostStats::default();
+        assert!(matches!(
+            DepthFrame::load(
+                &maps,
+                &pages,
+                fixture::CTX,
+                &d,
+                surface.clone(),
+                Some(metadata),
+                32,
+                16,
+                &mut host,
+                true,
+                None,
+            ),
+            Err(DrawError::Fault(_))
+        ));
+        let mut bytes = vec![0; surface.bytes as usize];
+        maps.read(&pages, fixture::CTX, surface.base, &mut bytes)
+            .unwrap();
+        assert!(bytes.iter().all(|&b| b == 0xa5));
+    }
+}
+
+/// Keep the original immediate path whenever deferred attachment identity or
+/// independent-plane ordering cannot be proved. This never changes admission.
+pub(super) fn defer_fallback(
+    immediate_control: bool,
+    cpu_control: bool,
+    maps: &Mappings,
+    ctx: u32,
+    d: &DrawState,
+    depth: &opgpu_surface::resolve::Resolved,
+    target: &opgpu_surface::resolve::Resolved,
+) -> Result<Option<&'static str>, DrawError> {
+    if immediate_control {
+        return Ok(Some("htile_immediate_control"));
+    }
+    if cpu_control {
+        return Ok(Some("htile_cpu_tiling_control"));
+    }
+    let t = d.depth.target.unwrap();
+    if (z_write(d) && t.z_read_base != t.z_write_base)
+        || (stencil_writes(d) && t.stencil_read_base != t.stencil_write_base)
+    {
+        return Ok(Some("htile_separate_read_write_bases"));
+    }
+    let stencil = if stencil_used(d) {
+        Some(resolve_stencil(d)?)
+    } else {
+        None
+    };
+    if opgpu_vulkan::TransferPlan::depth_planes(
+        depth.levels[0].layout,
+        stencil.as_ref().map(|s| s.levels[0].layout),
+        target.levels[0].pitch,
+        target.levels[0].height,
+    )
+    .is_err()
+    {
+        return Ok(Some("htile_gpu_transfer_plan"));
+    }
+    // A failed alias proof is a scheduling fallback, not a new MAP check.
+    // Let the original immediate LOAD retain its metadata-first fault order.
+    let Ok(planes) = (|| -> Result<_, Fault> {
+        let mut planes =
+            vec![maps.read_aliases(ctx, u64::from(t.z_read_base) << 8, depth.bytes as usize)?];
+        if let Some(s) = stencil {
+            planes.push(maps.read_aliases(
+                ctx,
+                u64::from(t.stencil_read_base) << 8,
+                s.bytes as usize,
+            )?);
+        }
+        if !d.targets.is_empty() {
+            planes.push(maps.read_aliases(ctx, target.base, target.bytes as usize)?);
+        }
+        Ok(planes)
+    })() else {
+        return Ok(Some("htile_alias_unproven"));
+    };
+    for (i, a) in planes.iter().enumerate() {
+        if planes[i + 1..].iter().any(|b| {
+            a.iter()
+                .any(|&(lo, hi)| b.iter().any(|&(x, y)| lo < y && x < hi))
+        }) {
+            return Ok(Some("htile_attachment_alias"));
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(test)]
+mod deferred_host_tests {
+    use super::*;
+
+    #[test]
+    fn ordered_metadata_identity_tracks_clear_register_until_planned_expansion() {
+        let (maps, pages, d, surface, layout) = super::tests::setup(true);
+        let mut h = Frame::load(layout, &maps, &pages, fixture::CTX, &d, &surface)
+            .unwrap_or_else(|_| panic!("metadata LOAD"));
+        let mut next = layout;
+        next.clear_value = Some(0.125f32.to_bits());
+        assert!(h.reusable(Some(layout)));
+        assert!(!h.reusable(Some(next)));
+        h.expanded = true; // A queued, writing draw plans expansion in order.
+        assert!(h.reusable(Some(next)));
+        assert!(!h.reusable(None));
+        next.base += 0x800;
+        assert!(!h.reusable(Some(next)));
+        next = layout;
+        next.bytes += 4;
+        assert!(!h.reusable(Some(next)));
+    }
+
+    #[test]
+    fn metadata_cpu_changes_are_detected_and_survive_pending_expansion() {
+        let (maps, mut pages, d, surface, layout) = super::tests::setup(true);
+        let mut host = HostStats::default();
+        let mut frame = DepthFrame::load(
+            &maps,
+            &pages,
+            fixture::CTX,
+            &d,
+            surface.clone(),
+            Some(layout),
+            32,
+            16,
+            &mut host,
+            true,
+            None,
+        )
+        .unwrap_or_else(|_| panic!("LOAD"));
+        let h = frame.htile.as_ref().unwrap();
+        assert!(h.unchanged(&maps, &pages, fixture::CTX).unwrap_or(false));
+        // An unsynchronized CPU re-clear has no visibility-time contract, but
+        // the observed change must invalidate planning and survive that drain.
+        let clear = 0x1111_1110u32.to_le_bytes().repeat(layout.bytes / 4);
+        maps.write(&mut pages, fixture::CTX, layout.base, &clear)
+            .unwrap();
+        assert!(!frame
+            .htile
+            .as_ref()
+            .unwrap()
+            .unchanged(&maps, &pages, fixture::CTX)
+            .unwrap_or(true));
+        let mut output = 0.75f32.to_le_bytes().repeat(surface.bytes as usize / 4);
+        output.extend_from_slice(&EXPANDED.to_le_bytes().repeat(layout.bytes / 4));
+        frame
+            .store(&maps, &mut pages, fixture::CTX, &output, &mut host, None)
+            .unwrap_or_else(|_| panic!("deferred publication"));
+        let mut actual = vec![0; layout.bytes];
+        maps.read(&pages, fixture::CTX, layout.base, &mut actual)
+            .unwrap();
+        assert!(actual == clear);
+    }
+
+    #[test]
+    fn immediate_publication_keeps_htile_alias_as_retained_colour_dependency() {
+        let (mut maps, pages, d, surface, layout) = super::tests::setup(true);
+        let alias = 0x1_0041_0000;
+        maps.map(
+            fixture::CTX,
+            crate::Map {
+                va: alias,
+                size: layout.bytes as u64,
+                attr: crate::GPU_READ,
+                backing: 101,
+                backing_offset: 0,
+            },
+        )
+        .unwrap();
+        let mut frame = DepthFrame::load(
+            &maps,
+            &pages,
+            fixture::CTX,
+            &d,
+            surface.clone(),
+            Some(layout),
+            32,
+            16,
+            &mut HostStats::default(),
+            false,
+            None,
+        )
+        .unwrap_or_else(|_| panic!("immediate LOAD"));
+        let colour = fixture::TARGET;
+        let mut aliases = vec![(colour, colour + 16384)];
+        aliases.extend(frame.publication_aliases(&maps, fixture::CTX).unwrap());
+        let mut engine = DrawEngine::default();
+        engine.resident = Some(Resident {
+            imported: None,
+            result: None,
+            colour: true,
+            deferred: false,
+            gpu_tiled: false,
+            ctx: fixture::CTX,
+            surface,
+            comp_swap: 1,
+            baseline: Vec::new(),
+            baseline_pixels: Vec::new(),
+            aliases,
+            colour_alias_count: 1,
+            dirty: true,
+            versions: Vec::new(),
+            revision: None,
+        });
+        // The real READ_TAGS decision must drain colour for both VAs even
+        // though the immediate DB store has already completed. Unrelated
+        // prefetches must keep their existing non-draining behavior.
+        assert!(engine.needs_host_read(layout.base, 92));
+        assert!(engine.needs_host_read(alias, 92));
+        assert!(!engine.needs_host_read(alias + layout.bytes as u64, 92));
+        engine.resident.as_mut().unwrap().dirty = false;
+        assert!(!engine.needs_host_read(alias, 92));
+        frame.write_depth = false;
+        assert!(frame
+            .publication_aliases(&maps, fixture::CTX)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn recovered_nonwriting_prefix_does_not_publish_speculative_depth_or_metadata() {
+        let (maps, mut pages, d, surface, layout) = super::tests::setup(true);
+        let mut host = HostStats::default();
+        let mut frame = DepthFrame::load(
+            &maps,
+            &pages,
+            fixture::CTX,
+            &d,
+            surface.clone(),
+            Some(layout),
+            32,
+            16,
+            &mut host,
+            true,
+            None,
+        )
+        .unwrap_or_else(|_| panic!("LOAD"));
+        let mut output = 0.5f32.to_le_bytes().repeat(surface.bytes as usize / 4);
+        output.extend_from_slice(&EXPANDED.to_le_bytes().repeat(layout.bytes / 4));
+        frame.write_depth = false; // restored from valid-prefix write enables
+        frame
+            .store(&maps, &mut pages, fixture::CTX, &output, &mut host, None)
+            .unwrap_or_else(|_| panic!("nonwriting prefix"));
+        let mut actual = vec![0; layout.bytes];
+        maps.read(&pages, fixture::CTX, layout.base, &mut actual)
+            .unwrap();
+        assert!(uniform_clear(&actual).unwrap_or(false));
+        let mut depth = [0; 4];
+        maps.read(&pages, fixture::CTX, surface.base, &mut depth)
+            .unwrap();
+        assert_eq!(depth, [0xa5; 4]);
+        assert_eq!(host.target_written_bytes, 0);
+    }
+
+    #[test]
+    fn deferred_fallbacks_preserve_controls_and_uncertain_attachment_identity() {
+        let (mut maps, _, mut d, surface, _) = super::tests::setup(true);
+        // This setup has a large colour surface not mapped in this test; a
+        // depth-only pass isolates each named fallback without creating Vulkan.
+        d.targets.clear();
+        let reason = |control, cpu, maps: &Mappings, d: &DrawState| {
+            defer_fallback(control, cpu, maps, fixture::CTX, d, &surface, &surface)
+                .unwrap_or_else(|_| panic!("fallback planning"))
+        };
+        assert_eq!(
+            reason(true, false, &maps, &d),
+            Some("htile_immediate_control")
+        );
+        assert_eq!(
+            reason(false, true, &maps, &d),
+            Some("htile_cpu_tiling_control")
+        );
+        assert_eq!(reason(false, false, &maps, &d), None);
+        d.depth.target.as_mut().unwrap().z_write_base += 8;
+        assert_eq!(
+            reason(false, false, &maps, &d),
+            Some("htile_separate_read_write_bases")
+        );
+        d.depth.target.as_mut().unwrap().z_write_base -= 8;
+        let mut unmapped = d.clone();
+        unmapped.depth.target.as_mut().unwrap().z_read_base = 0xdead0000;
+        unmapped.depth.target.as_mut().unwrap().z_write_base = 0xdead0000;
+        assert_eq!(
+            reason(false, false, &maps, &unmapped),
+            Some("htile_alias_unproven")
+        );
+        // An independent VA for S8 can alias the D32 backing. Do not batch it.
+        let t = d.depth.target.as_mut().unwrap();
+        t.stencil_read_base = 0x90000;
+        t.stencil_write_base = t.stencil_read_base;
+        d.depth.depth_control |= 1;
+        let stencil = resolve_stencil(&d).unwrap_or_else(|_| panic!("S8"));
+        maps.map(
+            fixture::CTX,
+            crate::Map {
+                va: u64::from(d.depth.target.unwrap().stencil_read_base) << 8,
+                size: stencil.bytes,
+                attr: crate::GPU_READ | crate::GPU_WRITE,
+                backing: 100,
+                backing_offset: 0,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            reason(false, false, &maps, &d),
+            Some("htile_attachment_alias")
+        );
     }
 }

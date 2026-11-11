@@ -15,6 +15,22 @@ pub struct TransferPlan {
     pub swap_rb: bool,
     /// Native four-component expansion. None means a raw bit permutation.
     pub conversion: Option<TransferConversion>,
+    /// Optional independent S8 guest plane following depth in both buffers.
+    /// Only raw D32/S8 transfers admit this; neither plane is interleaved.
+    pub stencil_layout: Option<Layout>,
+    /// Raw D32 clear of the complete padded LOAD baseline, recorded on the queue.
+    pub depth_clear: Option<u32>,
+    /// Private expanded HTILE words appended after the guest planes on STORE.
+    /// They are published only after the runtime validates the recovered prefix.
+    pub htile_bytes: usize,
+    pub role: TransferRole,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TransferRole {
+    #[default]
+    Other,
+    Depth,
+    Stencil,
 }
 #[derive(Clone, Copy, Debug)]
 pub struct TransferConversion {
@@ -54,16 +70,60 @@ impl TransferPlan {
             slices,
             swap_rb: false,
             conversion: None,
+            stencil_layout: None,
+            depth_clear: None,
+            htile_bytes: 0,
+            role: TransferRole::Other,
         })
     }
+    /// Plan independent guest DB planes without broadening surface admission.
+    pub fn depth_planes(
+        layout: Layout,
+        stencil: Option<Layout>,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, String> {
+        let mut p = Self::new(layout, width, height, 1)?;
+        p.role = TransferRole::Depth;
+        p.stencil_layout = stencil;
+        p.key(0)?;
+        p.key(1)?;
+        Ok(p)
+    }
+    pub fn validate_depth(
+        &self,
+        format: DepthFormat,
+        width: u32,
+        height: u32,
+    ) -> Result<(), String> {
+        self.key(0)?;
+        self.key(1)?;
+        if self.width != width
+            || self.height != height
+            || self.slices != 1
+            || self.conversion.is_some()
+            || self.swap_rb
+            || self.layout.surface().element_bytes as usize
+                != if format == DepthFormat::D16 { 2 } else { 4 }
+            || self.stencil_layout.is_some() != (format == DepthFormat::D32S8)
+        {
+            return Err("depth transfer plan".into());
+        }
+        Ok(())
+    }
     pub fn tiled_bytes(&self) -> usize {
-        self.layout.size_bytes(self.slices) as usize
+        self.htile_bytes
+            + self.layout.size_bytes(self.slices) as usize
+            + self
+                .stencil_layout
+                .map_or(0, |s| s.size_bytes(self.slices) as usize)
     }
     pub fn linear_bytes(&self) -> usize {
         self.width as usize
             * self.height as usize
             * self.slices as usize
-            * self.layout.surface().element_bytes as usize
+            * (self.layout.surface().element_bytes as usize
+                + usize::from(self.stencil_layout.is_some()))
     }
     pub fn output_bytes(&self) -> usize {
         self.conversion.map_or_else(
@@ -80,6 +140,30 @@ impl TransferPlan {
     pub(super) fn key(&self, direction: u32) -> Result<[u32; 19], String> {
         Self::new(self.layout, self.width, self.height, self.slices)?;
         let s = self.layout.surface();
+        if (self.depth_clear.is_some() || self.htile_bytes != 0)
+            && (self.role != TransferRole::Depth
+                || s.element_bytes != 4
+                || self.source.is_some()
+                || self.conversion.is_some()
+                || self.swap_rb
+                || self.slices != 1
+                || !self.htile_bytes.is_multiple_of(4)
+                || self.htile_bytes > 64 * 1024 * 1024)
+        {
+            return Err("compute HTILE transfer profile".into());
+        }
+        if let Some(stencil) = self.stencil_layout {
+            if self.conversion.is_some()
+                || self.swap_rb
+                || self.source.is_some()
+                || s.element_bytes != 4
+                || stencil.surface().element_bytes != 1
+                || self.slices != 1
+            {
+                return Err("compute depth/stencil planes".into());
+            }
+            Self::new(stencil, self.width, self.height, self.slices)?.key(direction)?;
+        }
         if direction > 2 || (direction == 2 && self.conversion.is_none()) {
             return Err("compute transfer direction".into());
         }
@@ -143,13 +227,17 @@ impl TransferPlan {
             return self.width * self.height * self.slices;
         }
         if direction == 0 {
-            return self.linear_bytes().div_ceil(4) as u32;
+            return (self.width as usize
+                * self.height as usize
+                * self.slices as usize
+                * self.layout.surface().element_bytes as usize)
+                .div_ceil(4) as u32;
         }
         if matches!(
             self.layout.tile_mode().array_mode,
             ArrayMode::LinearGeneral | ArrayMode::LinearAligned
         ) {
-            return self.tiled_bytes().div_ceil(4) as u32;
+            return self.layout.size_bytes(self.slices).div_ceil(4) as u32;
         }
         self.width.div_ceil(8)
             * self.height.div_ceil(8)
@@ -240,6 +328,7 @@ impl ComputeStore {
 struct SurfaceCounters {
     calls: [std::sync::atomic::AtomicU64; 3],
     gpu_ns: std::sync::atomic::AtomicU64,
+    plane_bytes: [[std::sync::atomic::AtomicU64; 2]; 2],
 }
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SurfaceStats {
@@ -247,6 +336,10 @@ pub struct SurfaceStats {
     pub tiles: u64,
     pub expansions: u64,
     pub gpu_ns: u64,
+    pub depth_detile_bytes: u64,
+    pub depth_tile_bytes: u64,
+    pub stencil_detile_bytes: u64,
+    pub stencil_tile_bytes: u64,
 }
 pub(super) struct SurfaceTimer {
     device: ash::Device,
@@ -312,6 +405,9 @@ pub(super) struct SurfaceDispatch {
     push: Vec<u8>,
     groups: [u32; 2],
     direction: u32,
+    role: TransferRole,
+    bytes: u64,
+    stencil: Option<Box<SurfaceDispatch>>,
     counters: std::sync::Arc<SurfaceCounters>,
 }
 impl SurfaceDispatch {
@@ -324,6 +420,22 @@ impl SurfaceDispatch {
         cmd: vk::CommandBuffer,
         timer: Option<&mut SurfaceTimer>,
     ) {
+        // Two independent raw permutations, in order, sharing the command buffer.
+        let mut timer = timer;
+        if let Some(stencil) = &self.stencil {
+            stencil.record_timed(d, cmd, timer.as_deref_mut());
+        }
+        if self.direction < 2 {
+            let plane = match self.role {
+                TransferRole::Depth => Some(0),
+                TransferRole::Stencil => Some(1),
+                TransferRole::Other => None,
+            };
+            if let Some(plane) = plane {
+                self.counters.plane_bytes[plane][self.direction as usize]
+                    .fetch_add(self.bytes, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
         let timing = timer.map(|t| t.slot(self.direction));
         self.counters.calls[self.direction as usize]
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -371,6 +483,10 @@ impl Vk {
             tiles: c.calls[1].load(Relaxed),
             expansions: c.calls[2].load(Relaxed),
             gpu_ns: c.gpu_ns.load(Relaxed),
+            depth_detile_bytes: c.plane_bytes[0][0].load(Relaxed),
+            depth_tile_bytes: c.plane_bytes[0][1].load(Relaxed),
+            stencil_detile_bytes: c.plane_bytes[1][0].load(Relaxed),
+            stencil_tile_bytes: c.plane_bytes[1][1].load(Relaxed),
         }
     }
     pub(super) fn surface_timer(&self, count: u32) -> Result<SurfaceTimer, String> {
@@ -402,6 +518,23 @@ impl Vk {
         dst: u64,
         lut: u64,
     ) -> Result<SurfaceDispatch, String> {
+        plan.key(direction)?;
+        let stencil = if let Some(layout) = plan.stencil_layout {
+            let mut child = TransferPlan::new(layout, plan.width, plan.height, plan.slices)?;
+            child.role = TransferRole::Stencil;
+            let tiled = plan.layout.size_bytes(plan.slices);
+            let linear =
+                u64::from(plan.width) * u64::from(plan.height) * u64::from(plan.slices) * 4;
+            Some(Box::new(self.surface_dispatch(
+                &child,
+                direction,
+                src + if direction == 0 { tiled } else { linear },
+                dst + if direction == 0 { linear } else { tiled },
+                0,
+            )?))
+        } else {
+            None
+        };
         let mut store = self
             .compute
             .lock()
@@ -436,6 +569,12 @@ impl Vk {
             push,
             groups: [gx, gy],
             direction,
+            role: plan.role,
+            bytes: u64::from(plan.width)
+                * u64::from(plan.height)
+                * u64::from(plan.slices)
+                * u64::from(plan.layout.surface().element_bytes),
+            stencil,
             counters: store.counters.clone(),
         })
     }
@@ -704,5 +843,194 @@ mod conversion_tests {
         }
         eprintln!("compute exact expansion profiles={count}");
         assert!(count > 100);
+    }
+}
+
+#[cfg(test)]
+mod depth_tests {
+    use super::*;
+    use opgpu_tiling::{RowSize, Surface, Tables};
+
+    fn layout(row: RowSize, slot: u8, bytes: u32, width: u32, height: u32, extra: u32) -> Layout {
+        let tables = Tables::liverpool(row);
+        let probe = Layout::new(
+            &tables,
+            Surface {
+                tile_index: slot,
+                element_bytes: bytes,
+                pitch: 4096,
+                height: 4096,
+            },
+        )
+        .unwrap();
+        Layout::new(
+            &tables,
+            Surface {
+                pitch: width.next_multiple_of(probe.pitch_align()) + extra * probe.pitch_align(),
+                height: height.next_multiple_of(probe.height_align())
+                    + extra * probe.height_align(),
+                ..probe.surface()
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn depth_plan_checks_independent_planes_extents_and_formats() {
+        let z = layout(RowSize::Kib2, 0, 4, 13, 9, 0);
+        let s = layout(RowSize::Kib2, 5, 1, 13, 9, 1);
+        let mut p = TransferPlan::depth_planes(z, Some(s), 13, 9).unwrap();
+        p.validate_depth(DepthFormat::D32S8, 13, 9).unwrap();
+        assert_eq!(p.linear_bytes(), 13 * 9 * 5);
+        assert_eq!(
+            p.tiled_bytes(),
+            (z.size_bytes(1) + s.size_bytes(1)) as usize
+        );
+        assert!(p.validate_depth(DepthFormat::D32, 13, 9).is_err());
+        assert!(p.validate_depth(DepthFormat::D32S8, 12, 9).is_err());
+        p.swap_rb = true;
+        assert!(p.key(0).is_err());
+        p.swap_rb = false;
+        p.stencil_layout = Some(z);
+        assert!(p.key(0).is_err());
+        assert!(TransferPlan::depth_planes(z, Some(s), s.surface().pitch + 1, 9).is_err());
+        assert!(TransferPlan::depth_planes(z, Some(s), 0, 9).is_err());
+        let z16 = layout(RowSize::Kib2, 0, 2, 13, 9, 0);
+        assert!(TransferPlan::depth_planes(z16, Some(s), 13, 9).is_err());
+        TransferPlan::depth_planes(z16, None, 13, 9)
+            .unwrap()
+            .validate_depth(DepthFormat::D16, 13, 9)
+            .unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires Vulkan compute; independent D32/S8 layouts, raw bits, crops, pitches and padding"]
+    fn gpu_depth_stencil_planes_match_cpu() {
+        let gpu = Vk::new().unwrap();
+        let mut count = 0;
+        for row in [RowSize::Kib2, RowSize::Kib4] {
+            for slot in 0..=5 {
+                for stencil_slot in [0, 3, 5] {
+                    for (width, height, extra) in
+                        [(1, 1, 0), (13, 9, 1), (127, 65, 1), (257, 129, 0)]
+                    {
+                        let z = layout(row, slot, 4, width, height, extra);
+                        let s = layout(row, stencil_slot, 1, width, height, extra);
+                        let p = TransferPlan::depth_planes(z, Some(s), width, height).unwrap();
+                        let linear: Vec<_> = (0..p.linear_bytes())
+                            .map(|i| (i.wrapping_mul(79) ^ i >> 8) as u8)
+                            .collect();
+                        let baseline: Vec<_> = (0..p.tiled_bytes())
+                            .map(|i| (i.wrapping_mul(37) ^ i >> 9) as u8)
+                            .collect();
+                        let mut expected = baseline.clone();
+                        let depth_linear = width as usize * height as usize * 4;
+                        let depth_tiled = z.size_bytes(1) as usize;
+                        z.tile(
+                            &linear[..depth_linear],
+                            width,
+                            height,
+                            1,
+                            &mut expected[..depth_tiled],
+                        )
+                        .unwrap();
+                        s.tile(
+                            &linear[depth_linear..],
+                            width,
+                            height,
+                            1,
+                            &mut expected[depth_tiled..],
+                        )
+                        .unwrap();
+                        let tiled = gpu
+                            .transfer_surface(&p, true, &linear, &baseline, &[])
+                            .unwrap();
+                        assert_eq!(
+                            tiled, expected,
+                            "tile {row:?} Z={slot} S={stencil_slot} {width}x{height} extra={extra}"
+                        );
+                        // Detile arbitrary guest bytes too, including NaN payloads;
+                        // the transfer performs no floating-point conversion.
+                        let mut expected_linear = vec![0; linear.len()];
+                        z.detile(
+                            &baseline[..depth_tiled],
+                            width,
+                            height,
+                            1,
+                            &mut expected_linear[..depth_linear],
+                        )
+                        .unwrap();
+                        s.detile(
+                            &baseline[depth_tiled..],
+                            width,
+                            height,
+                            1,
+                            &mut expected_linear[depth_linear..],
+                        )
+                        .unwrap();
+                        assert_eq!(
+                            gpu.transfer_surface(&p, false, &baseline, &[], &[])
+                                .unwrap(),
+                            expected_linear
+                        );
+                        assert_eq!(
+                            gpu.transfer_surface(&p, false, &tiled, &[], &[]).unwrap(),
+                            linear
+                        );
+                        count += 1;
+                    }
+                }
+            }
+        }
+        eprintln!("depth/stencil differential surfaces={count}");
+        assert_eq!(count, 144);
+        let stats = gpu.surface_stats();
+        assert!(stats.depth_detile_bytes > 0 && stats.depth_tile_bytes > 0);
+        assert!(stats.stencil_detile_bytes > 0 && stats.stencil_tile_bytes > 0);
+    }
+}
+
+#[cfg(test)]
+mod htile_plan_tests {
+    use super::*;
+    #[test]
+    fn metadata_tail_is_disjoint_from_planes_and_excluded_from_tiling_dispatches() {
+        let tables = opgpu_tiling::Tables::liverpool(opgpu_tiling::RowSize::Kib2);
+        let layout = |element_bytes| {
+            opgpu_tiling::Layout::new(
+                &tables,
+                opgpu_tiling::Surface {
+                    tile_index: 0,
+                    element_bytes,
+                    pitch: 256,
+                    height: 256,
+                },
+            )
+            .unwrap()
+        };
+        let mut plan = TransferPlan::depth_planes(layout(4), Some(layout(1)), 32, 16).unwrap();
+        let before = (
+            plan.tiled_bytes(),
+            plan.linear_bytes(),
+            plan.invocations(0),
+            plan.invocations(1),
+        );
+        plan.depth_clear = Some(0.75f32.to_bits());
+        plan.htile_bytes = 16384;
+        plan.validate_depth(DepthFormat::D32S8, 32, 16).unwrap();
+        assert_eq!(plan.tiled_bytes(), before.0 + 16384);
+        assert_eq!(
+            (
+                plan.linear_bytes(),
+                plan.invocations(0),
+                plan.invocations(1)
+            ),
+            (before.1, before.2, before.3)
+        );
+        plan.htile_bytes = 3;
+        assert!(plan.validate_depth(DepthFormat::D32S8, 32, 16).is_err());
+        plan.htile_bytes = 16384;
+        plan.role = TransferRole::Other;
+        assert!(plan.key(0).is_err());
     }
 }
