@@ -90,6 +90,14 @@ the host keeps 73 % free memory, and the title runs at 1.57 fps, the same as wit
 (`m9a-pin73-r28`, 1.53 fps). Translator memory at the last samples, summed over 105 processes:
 0.74 GiB code-map metadata, 0.66 GiB compiled code, 0.32 GiB interpreter IR.
 
+**Addendum 2026-11-11 (later the same day): 8 GiB is not enough for every run.** In 3 of 8 Celeste
+runs with an 8 GiB guest, the guest kernel killed Celeste and ShellUI with "failed to reclaim
+memory": `m9a-abb-b2-r46` and `m9a-abb-pool2-r48` (x86jit `00400e9`, the second after 7
+minutes) and `m9a-pin979-r50` (x86jit `979ba53`, after 2.5 minutes). The other five runs were
+clean for 540 s. Both opgpu backends and both x86jit pins are affected, so neither is the
+cause. The single clean run above was not enough evidence. The S32 runner default returns to
+16 GiB; what fills guest RAM at 8 GiB is op-xe1.26.34.
+
 ## Speed
 
 Boot to the home menu fell from 215-275 s to 103-155 s. Celeste's title frame rate stays
