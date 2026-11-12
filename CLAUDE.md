@@ -184,6 +184,9 @@ unemups4 checkout from a merged build; `graphics/third_party/` links are for spi
   - At most one debt batch per area may be open, for example the guest GC/DCE kernel or the
     backend draw path. A merge that touches an area with open debt waits until that debt is
     closed.
+  - Debt that only waits for a reproduction does not block merges (owner decision 2026-11-12).
+    This is an intermittent failure with no known fix to write, kept open with diagnostics
+    armed for the next occurrence. Its bead notes say so.
 - Everything in the repository is English: code, comments, identifiers, commit messages,
   documentation, file names and beads text (owner decision 2026-10-21), whatever language the user
   speaks to the agent.
