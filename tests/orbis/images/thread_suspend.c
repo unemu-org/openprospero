@@ -680,10 +680,23 @@ static int pending_fd, pending_write;
 static char pending_action;
 static volatile i64 pending_gate;
 static int number(const char *p) { int n=0;while (*p>='0' && *p<='9') n=n*10+*p++-'0';return n; }
+/* PT_ATTACH can interrupt sleep admission with EINTR without a signal
+ * handler. Retry only untransferred pipe bytes; never retry syscall 632. */
+static int pending_io(int nr,int fd,void *buf,i64 size)
+{
+    i64 at=0;
+    while(at<size) {
+        i64 n=call(nr,fd,(i64)((char *)buf+at),size-at);
+        if(n==-4)continue; /* EINTR: no bytes transferred. */
+        if(n<=0)return 0;
+        at+=n;
+    }
+    return 1;
+}
 static void pending_actor(void *unused)
 {
     (void)unused;while(!load(&pending_gate))tick();
-    char ch;if(call(3,pending_fd,(i64)&ch,1)!=1)sys_exit(91);
+    char ch;if(!pending_io(3,pending_fd,&ch,1) || ch!='X')sys_exit(91);
     if(pending_action=='i')sys_exit(0);
     char *args[]={"./thread_suspend","exec-done",0};
     call(59,(i64)args[0],(i64)args,(i64)envp);sys_exit(92);
@@ -691,15 +704,18 @@ static void pending_actor(void *unused)
 static int pending_child(char **argv)
 {
     pending_fd=number(argv[2]);pending_write=number(argv[3]);pending_action=argv[4][2];
-    if(!spawn() || call(4,pending_write,(i64)&tid,8)!=8)return 93;
+    if(!spawn())return 93;
+    i64 target=load(&tid);
+    if(!pending_io(4,pending_write,&target,sizeof target))return 93;
     pending_gate=0;
     struct thr_param p={.entry=pending_actor,.stack=owner_stack,.stack_size=sizeof owner_stack,
         .ctid=&owner_tid,.ptid=&owner_tid};
     if(call(455,(i64)&p,sizeof p,0))return 94;
-    char ch;if(call(3,pending_fd,(i64)&ch,1)!=1)return 95;
-    store(&pending_gate,1);ch='S';call(4,pending_write,(i64)&ch,1);
+    char ch;if(!pending_io(3,pending_fd,&ch,1) || ch!='G')return 95;
+    store(&pending_gate,1);ch='S';
+    if(!pending_io(4,pending_write,&ch,1))return 95;
     call(632,tid,0,0);
-    ch='F';call(4,pending_write,(i64)&ch,1);return 96;
+    ch='F';pending_io(4,pending_write,&ch,1);return 96;
 }
 static void pending_lifecycle_tests(void)
 {

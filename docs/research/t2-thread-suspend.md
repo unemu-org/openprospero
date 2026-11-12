@@ -785,6 +785,27 @@ failures mean the full-image loop is **not** an unqualified pass.
 The retail oracle `tests/experiments/t2_thread_suspend.expected`, syscall
 contracts and kernel implementation are unchanged.
 
+## 2026-11-12: op-mol.85 debugger fixture race (closed)
+
+The separate remaining finding above was a test-fixture race, not a kernel bug.
+The child published its target TID before it entered the pipe read. The native
+`PT_ATTACH` SIGSTOP can catch that read at sleep admission (`kern_sig.c`
+`sig_suspend_threads` to `sig_ast_checksusp`) and return a legal `EINTR`. The
+old child treated any read that did not transfer exactly one byte as a failure
+(status 95) before its 632 call. The debugger only polled `POLLIN` and did not
+service wait events, so it reported the stale initial-SIGSTOP status 4479.
+
+The fix is test-only:
+- exact pipe transfers retry `EINTR`;
+- the native helper classifies stops with `PT_LWPINFO` and services `waitpid`
+  while it waits;
+- the helper prints phase diagnostics;
+- host regressions run under ASan/UBSan.
+
+**MEASURED**: four focused `thread_suspend` stress iterations PASS (1092 s), then
+the full Mac gate PASS (752 s). The kernel, syscall contracts and retail oracle
+are unchanged.
+
 ## FreeBSD source references (READ)
 
 Pinned stable/15 `03d26200a599`: `sys/kern/subr_trap.c` (AST registration,
