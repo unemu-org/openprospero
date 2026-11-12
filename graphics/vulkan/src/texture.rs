@@ -88,7 +88,10 @@ impl TextureBinding {
         if let Some(t) = &d.tiled {
             t.plan
                 .key(if t.plan.conversion.is_some() { 2 } else { 0 })?;
-            if t.imported.map_or(t.bytes.len(), |r| r.len()) != t.plan.tiled_bytes()
+            if t.retained.map_or_else(
+                || t.imported.map_or(t.bytes.len(), |r| r.len()),
+                |_| t.plan.tiled_bytes(),
+            ) != t.plan.tiled_bytes()
                 || t.plan.width != d.width
                 || t.plan.height != d.height
                 || t.plan.slices != 1
@@ -308,6 +311,7 @@ struct Image {
     bytes: usize,
 }
 struct GpuImage {
+    retained: Option<SurfaceResult>,
     device: ash::Device,
     linear: CachedBuffer,
     lookup: CachedBuffer,
@@ -458,6 +462,11 @@ impl Drop for Descriptors {
     }
 }
 impl Descriptors {
+    pub(super) fn retained_sources(&self) -> impl Iterator<Item = SurfaceResult> + '_ {
+        self.images
+            .iter()
+            .filter_map(|image| image.gpu.as_ref().and_then(|g| g.retained))
+    }
     pub fn pending_bytes(&self, seen: &mut HashSet<u64>) -> usize {
         self.images
             .iter()
@@ -741,6 +750,7 @@ impl Vk {
                             allocation: b.allocation.take(),
                         };
                         unique.gpu = Some(GpuImage {
+                            retained: tiled.retained.map(|(s, _)| s),
                             device: self.device.clone(),
                             linear: take(&mut linear),
                             lookup: take(&mut lookup),
@@ -763,9 +773,32 @@ impl Vk {
                             g.lookup.address,
                         )?;
                     }
+                    if let Some((result, offset)) = tiled.retained {
+                        let size = self.surface_source_len(SurfaceSource::Retained(result))?;
+                        if offset
+                            .checked_add(tiled.plan.tiled_bytes())
+                            .is_none_or(|end| end > size)
+                        {
+                            return Err("resident texture extent".into());
+                        }
+                        let source = self.surface_address_locked(result)? + offset as u64;
+                        let g = unique.gpu.as_mut().unwrap();
+                        g.retained = Some(result);
+                        g.dispatch = self.surface_dispatch(
+                            &tiled.plan,
+                            if tiled.plan.conversion.is_some() {
+                                2
+                            } else {
+                                0
+                            },
+                            source,
+                            g.linear.address,
+                            g.lookup.address,
+                        )?;
+                    }
                     unique.regions = copy_region(data.width, data.height).to_vec();
                     unique.uploaded_raw = 0;
-                    if tiled.imported.is_none() {
+                    if tiled.imported.is_none() && tiled.retained.is_none() {
                         unsafe {
                             let ptr = self
                                 .device
@@ -1021,6 +1054,133 @@ pub(super) mod tests {
                 integer: true,
             },
         }
+    }
+
+    #[test]
+    fn retained_texture_draw_prepares_converts_executes_and_completes() {
+        use crate::lifetime_tests::{events, Event};
+        let gpu = crate::lifetime_tests::gpu();
+        let layout = opgpu_tiling::Layout::new(
+            &opgpu_tiling::Tables::liverpool(opgpu_tiling::RowSize::Kib2),
+            opgpu_tiling::Surface {
+                tile_index: 13,
+                element_bytes: 4,
+                pitch: 8,
+                height: 8,
+            },
+        )
+        .unwrap();
+        let plan = TransferPlan::new(layout, 1, 1, 1).unwrap();
+        let usage = vk::BufferUsageFlags::TRANSFER_SRC
+            | vk::BufferUsageFlags::TRANSFER_DST
+            | vk::BufferUsageFlags::STORAGE_BUFFER
+            | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
+        let mut baseline = Buffer::scratch(&gpu, plan.tiled_bytes(), usage).unwrap();
+        baseline.write(0, &vec![17; plan.tiled_bytes()]).unwrap();
+        let result =
+            gpu.retain_native_surface(&mut baseline, Objects::new(&gpu), plan.clone(), None);
+        drop(baseline);
+        let mut binding = binding(2, 1);
+        let data = Arc::get_mut(&mut binding.data).unwrap();
+        data.pixels = Arc::from([]);
+        data.tiled = Some(TiledData {
+            plan: plan.clone(),
+            bytes: data.pixels.clone(),
+            lookup: Arc::from([]),
+            imported: None,
+            retained: Some((result, 0)),
+        });
+        // Supply an idle sampled image, so this exercises the production reuse
+        // and retained-source branch without asking the host double to rasterize.
+        let mut idle = image(&gpu, 1, plan.output_bytes());
+        let take = |mut b: Buffer<'_>| CachedBuffer {
+            buffer: std::mem::replace(&mut b.buffer, vk::Buffer::null()),
+            memory: std::mem::replace(&mut b.memory, vk::DeviceMemory::null()),
+            size: b.size,
+            address: b.address,
+            generation: b.generation,
+            allocation: b.allocation.take(),
+        };
+        let linear = take(Buffer::scratch(&gpu, 4, usage).unwrap());
+        let lookup = take(Buffer::scratch(&gpu, 4, usage).unwrap());
+        idle.gpu = Some(GpuImage {
+            device: gpu.device.clone(),
+            retained: None,
+            dispatch: gpu
+                .surface_dispatch(&plan, 0, 0, linear.address, lookup.address)
+                .unwrap(),
+            linear,
+            lookup,
+        });
+        {
+            let mut cache = gpu.textures.lock().unwrap();
+            cache.images.insert(1, Arc::new(idle));
+            cache.samplers.insert(
+                binding.sampler,
+                Arc::new(Sampler {
+                    device: gpu.device.clone(),
+                    handle: vk::Sampler::null(),
+                }),
+            );
+        }
+        *gpu.target_cache.lock().unwrap() = Some(CachedTarget {
+            front: CachedImage::take(&mut Objects::new(&gpu)),
+            scratch: CachedImage::take(&mut Objects::new(&gpu)),
+            width: 1,
+            height: 1,
+            initialized: true,
+        });
+        gpu.set_deferred(true);
+        let mut heap = gpu.heap(16).unwrap();
+        heap.write(0, &[0; 4]).unwrap();
+        let mut push = [0; 96];
+        push[8..16].copy_from_slice(&heap.address().to_le_bytes());
+        gpu.load_target(1, 1, &[17; 4]).unwrap();
+        let textures = [binding];
+        let draw = Draw {
+            profile_key: 0,
+            guest_key: 0,
+            raster_discard: false,
+            pipeline_fallback: None,
+            vs: &[0],
+            ps: &[1],
+            push: &push,
+            width: 1,
+            height: 1,
+            viewport: [0., 0., 1., 1.],
+            depth: [0., 1.],
+            scissor: [0, 0, 1, 1],
+            cull: 0,
+            clockwise: false,
+            write_mask: 15,
+            count: 3,
+            instances: 1,
+            blend: BlendState::default(),
+            blend_constants: [0.; 4],
+            depth_buffer: None,
+            textures: [&textures, &[]],
+        };
+        assert_eq!(gpu.surface_stats().tiles, 0);
+        // This public entry holds submission while prepare resolves the source.
+        // The old surface_address() call deadlocked here.
+        gpu.draw_resident(&draw).unwrap();
+        assert_eq!(
+            gpu.surface_stats().tiles,
+            1,
+            "native image converted privately"
+        );
+        let finished = gpu.finish_batch(&mut [0; 4]).unwrap();
+        assert_eq!(finished.flags, [0]);
+        assert!(events().contains(&Event::Object("draw", 1)));
+        assert!(events().contains(&Event::FenceComplete));
+        assert_eq!(
+            gpu.read_surface_baseline(result).unwrap(),
+            vec![17; plan.tiled_bytes()]
+        );
+        drop(heap);
+        gpu.discard_surface(result);
+        gpu.target_cache.lock().unwrap().take();
+        drain_descriptors(&gpu);
     }
 
     #[test]
@@ -1393,6 +1553,7 @@ pub(super) mod tests {
                         format: texture_format(bits, components, 4).unwrap(),
                         pixels: pixels.clone(),
                         tiled: Some(TiledData {
+                            retained: None,
                             plan,
                             bytes: pixels,
                             imported: None,

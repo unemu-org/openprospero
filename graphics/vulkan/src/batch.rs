@@ -97,6 +97,8 @@ struct Execution<'a> {
     depth: Option<Vec<u8>>,
     colour_gpu: Option<Buffer<'a>>,
     depth_gpu: Option<Buffer<'a>>,
+    native_colour: Option<guest_surface::NativeSnapshot>,
+    native_depth: Option<guest_surface::NativeSnapshot>,
 }
 /// Immutable private launch data for one queued draw. Guest translation remains
 /// rooted in the MAP mirror; only compiler-owned pointers are relocated here.
@@ -621,6 +623,19 @@ impl Vk {
         destinations: [Option<ImportedRange>; 2],
         held_depth: Option<(SurfaceResult, ImportedRange)>,
     ) -> Result<BatchResult, String> {
+        self.finish_batch_mode(pixels, destinations, held_depth, false)
+    }
+    /// Complete and validate a prefix, retaining its native attachment versions.
+    pub fn finish_batch_retaining(&self) -> Result<BatchResult, String> {
+        self.finish_batch_mode(&mut [], [None, None], None, true)
+    }
+    fn finish_batch_mode(
+        &self,
+        pixels: &mut [u8],
+        destinations: [Option<ImportedRange>; 2],
+        held_depth: Option<(SurfaceResult, ImportedRange)>,
+        retaining: bool,
+    ) -> Result<BatchResult, String> {
         let plan_mark = self.preparation_profile.mark();
         let _queue = self.submission.lock().map_err(|_| "queue poisoned")?;
         let (commands, enabled, _owners, _depth, retired, retired_targets) = {
@@ -670,7 +685,7 @@ impl Vk {
                         }
                         _ => None,
                     };
-                    plan.filter(|p| p.source.is_some())
+                    plan.filter(|p| p.source.is_some() || retaining)
                         .map(|p| {
                             Buffer::scratch_preparation(
                                 self,
@@ -698,6 +713,7 @@ impl Vk {
                 &snapshots,
                 destinations,
                 held_publication.as_ref(),
+                retaining,
             )?;
             let flags = executed.flags.clone();
             let first_bad = flags.iter().position(|v| *v != 0);
@@ -723,6 +739,7 @@ impl Vk {
                     &snapshots,
                     [None, None],
                     None,
+                    retaining,
                 )?;
                 let source = commands
                     .iter()
@@ -751,6 +768,24 @@ impl Vk {
                     Command::DepthLoad { .. } => executed.depth_gpu.as_mut(),
                     _ => None,
                 };
+                let native = match c {
+                    Command::Load { .. } => executed.native_colour.take(),
+                    Command::DepthLoad { .. } => executed.native_depth.take(),
+                    _ => None,
+                };
+                if let Some(native) = native {
+                    let token = self.retain_native_surface(
+                        snapshots[i].as_mut().ok_or("native baseline missing")?,
+                        native.image,
+                        native.plan,
+                        native.format,
+                    );
+                    if matches!(c, Command::Load { .. }) {
+                        colour_gpu = Some(token)
+                    } else {
+                        depth_gpu = Some(token)
+                    }
+                }
                 if let (Some(output), Some(baseline)) = (output, snapshots[i].as_mut()) {
                     let plane = usize::from(matches!(c, Command::DepthLoad { .. }));
                     if first_bad.is_none() && destinations[plane].is_some() {
@@ -830,6 +865,7 @@ impl Vk {
         snapshots: &[Option<Buffer<'_>>],
         destinations: [Option<ImportedRange>; 2],
         held_publication: Option<&guest_surface::Publication<'_>>,
+        retaining: bool,
     ) -> Result<Execution<'a>, String> {
         let stage_started = std::time::Instant::now();
         let end = prefix
@@ -981,6 +1017,7 @@ impl Vk {
         let mut readback = Buffer::scratch(
             self,
             imported_colour
+                .filter(|_| !retaining)
                 .unwrap_or(pixels.len())
                 .max(4)
                 .next_multiple_of(4),
@@ -1002,6 +1039,7 @@ impl Vk {
         });
         let depth_format = depth.map(|(_, _, _, f)| f);
         let mut depth_readback = depth
+            .filter(|_| !retaining)
             .map(|(_, w, h, format)| {
                 Buffer::scratch(
                     self,
@@ -1012,6 +1050,8 @@ impl Vk {
             .transpose()?;
         let mut load_linear = Vec::with_capacity(commands.len());
         let mut load_dispatch = Vec::with_capacity(commands.len());
+        let mut logical_inputs = Vec::with_capacity(commands.len());
+        let mut load_clears = Vec::with_capacity(commands.len());
         let mut colour_output = None;
         let mut depth_output = None;
         for (i, c) in commands.iter().enumerate() {
@@ -1020,35 +1060,73 @@ impl Vk {
                 _ => None,
             };
             if let Some(plan) = plan {
-                let linear = Buffer::scratch(
-                    self,
-                    plan.linear_bytes().next_multiple_of(4),
-                    compute_usage
-                        | vk::BufferUsageFlags::TRANSFER_SRC
-                        | vk::BufferUsageFlags::TRANSFER_DST,
-                )?;
-                let dispatch = self.surface_dispatch(
-                    plan,
-                    0,
-                    snapshots[i]
-                        .as_ref()
-                        .map_or(staging.address() + offsets[i] as u64, |b| b.address()),
-                    linear.address(),
-                    0,
-                )?;
+                let native = plan
+                    .source
+                    .map(|s| self.native_image(s))
+                    .transpose()?
+                    .flatten();
+                let clear = native
+                    .as_ref()
+                    .map_or(plan.depth_clear, |(_, p, _)| p.depth_clear);
+                let linear = native
+                    .is_none()
+                    .then(|| {
+                        Buffer::scratch(
+                            self,
+                            plan.linear_bytes().next_multiple_of(4),
+                            compute_usage
+                                | vk::BufferUsageFlags::TRANSFER_SRC
+                                | vk::BufferUsageFlags::TRANSFER_DST,
+                        )
+                    })
+                    .transpose()?;
+                // Fast-clear is logical input, distinct from the immutable raw
+                // baseline used for CPU-wins publication and prefix recovery.
+                let logical = clear
+                    .filter(|_| native.is_none() || !retaining)
+                    .map(|_| {
+                        Buffer::scratch(
+                            self,
+                            plan.tiled_bytes().next_multiple_of(4),
+                            compute_usage
+                                | vk::BufferUsageFlags::TRANSFER_SRC
+                                | vk::BufferUsageFlags::TRANSFER_DST,
+                        )
+                    })
+                    .transpose()?;
+                let dispatch = linear
+                    .as_ref()
+                    .map(|linear| {
+                        self.surface_dispatch(
+                            plan,
+                            0,
+                            logical
+                                .as_ref()
+                                .or(snapshots[i].as_ref())
+                                .map_or(staging.address() + offsets[i] as u64, |b| b.address()),
+                            linear.address(),
+                            0,
+                        )
+                    })
+                    .transpose()?;
                 if matches!(c, Command::Load { .. }) {
                     colour_output = Some((i, plan));
                 } else {
                     depth_output = Some((i, plan));
                 }
-                load_linear.push(Some(linear));
-                load_dispatch.push(Some(dispatch));
+                load_linear.push(linear);
+                load_dispatch.push(dispatch);
+                logical_inputs.push(logical);
+                load_clears.push(clear);
             } else {
                 load_linear.push(None);
                 load_dispatch.push(None);
+                logical_inputs.push(None);
+                load_clears.push(None);
             }
         }
         let colour_linear = colour_output
+            .filter(|_| !retaining)
             .map(|(_, p)| {
                 Buffer::scratch(
                     self,
@@ -1058,6 +1136,7 @@ impl Vk {
             })
             .transpose()?;
         let colour_tile = colour_output
+            .filter(|_| !retaining)
             .map(|(_, p)| {
                 self.surface_dispatch(
                     p,
@@ -1069,6 +1148,7 @@ impl Vk {
             })
             .transpose()?;
         let depth_linear = depth_output
+            .filter(|_| !retaining)
             .map(|(_, p)| {
                 Buffer::scratch(
                     self,
@@ -1078,7 +1158,7 @@ impl Vk {
             })
             .transpose()?;
         // The host-visible output contains guest-layout bytes, including padding.
-        if let Some((_, p)) = depth_output {
+        if let Some((_, p)) = depth_output.filter(|_| !retaining) {
             depth_readback = Some(Buffer::scratch(
                 self,
                 p.tiled_bytes().next_multiple_of(4),
@@ -1088,6 +1168,7 @@ impl Vk {
             )?);
         }
         let depth_tile = depth_output
+            .filter(|_| !retaining)
             .map(|(_, p)| {
                 self.surface_dispatch(
                     p,
@@ -1098,6 +1179,75 @@ impl Vk {
                 )
             })
             .transpose()?;
+        let native = |plan: &TransferPlan,
+                      format: Option<DepthFormat>|
+         -> Result<guest_surface::NativeSnapshot, String> {
+            let image = self.image_objects(
+                plan.width,
+                plan.height,
+                format.map_or(vk::Format::B8G8R8A8_UNORM, |f| f.vk()),
+                format.map_or(vk::ImageAspectFlags::COLOR, |f| f.aspect()),
+                format.map_or(vk::ImageUsageFlags::COLOR_ATTACHMENT, |_| {
+                    vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+                }),
+            )?;
+            let mut plan = plan.clone();
+            // Native reuse changes the cropped image only. Keep the original
+            // full-allocation clear state through every retained generation.
+            if let Some((_, source, _)) = plan
+                .source
+                .map(|s| self.native_image(s))
+                .transpose()?
+                .flatten()
+            {
+                plan.depth_clear = source.depth_clear;
+            }
+            plan.source = None;
+            Ok(guest_surface::NativeSnapshot {
+                image,
+                plan,
+                format,
+            })
+        };
+        let native_colour = colour_output
+            .filter(|_| retaining)
+            .map(|(_, p)| native(p, None))
+            .transpose()?;
+        let native_depth = depth_output
+            .filter(|_| retaining)
+            .map(|(_, p)| native(p, depth_format))
+            .transpose()?;
+        let native_sources: Vec<_> = commands
+            .iter()
+            .map(|c| match c {
+                Command::Load { tiling, .. } | Command::DepthLoad { tiling, .. } => tiling
+                    .as_ref()
+                    .and_then(|p| p.source)
+                    .map(|s| self.native_image(s))
+                    .transpose()
+                    .map(Option::flatten),
+                _ => Ok(None),
+            })
+            .collect::<Result<_, _>>()?;
+        for (c, source) in commands.iter().zip(&native_sources) {
+            if let Some((_, plan, format)) = source {
+                let compatible = match c {
+                    Command::Load { width, height, .. } => {
+                        format.is_none() && (*width, *height) == (plan.width, plan.height)
+                    }
+                    Command::DepthLoad {
+                        width,
+                        height,
+                        format: f,
+                        ..
+                    } => *format == Some(*f) && (*width, *height) == (plan.width, plan.height),
+                    _ => false,
+                };
+                if !compatible {
+                    return Err("native LOAD view mismatch".into());
+                }
+            }
+        }
         // Preserve depth-before-colour publication, including overlapping guest
         // ranges. Both dispatches gate every store on the complete status array.
         let publications = [
@@ -1384,6 +1534,36 @@ impl Vk {
                             continue;
                         }
                         if prefix.is_none() {
+                            if source_copies[i].is_none() {
+                                if let Some(snapshot) = &snapshots[i] {
+                                    d.cmd_copy_buffer(
+                                        cmd,
+                                        staging.buffer,
+                                        snapshot.buffer,
+                                        &[vk::BufferCopy {
+                                            src_offset: offsets[i] as u64,
+                                            dst_offset: 0,
+                                            size: snapshot.size as u64,
+                                        }],
+                                    );
+                                    let barrier = [vk::MemoryBarrier::default()
+                                        .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                                        .dst_access_mask(
+                                            vk::AccessFlags::SHADER_READ
+                                                | vk::AccessFlags::TRANSFER_READ,
+                                        )];
+                                    d.cmd_pipeline_barrier(
+                                        cmd,
+                                        vk::PipelineStageFlags::TRANSFER,
+                                        vk::PipelineStageFlags::COMPUTE_SHADER
+                                            | vk::PipelineStageFlags::TRANSFER,
+                                        vk::DependencyFlags::empty(),
+                                        &barrier,
+                                        &[],
+                                        &[],
+                                    );
+                                }
+                            }
                             if let (Some(copies), Some(snapshot)) =
                                 (source_copies[i].as_ref(), snapshots[i].as_ref())
                             {
@@ -1407,6 +1587,21 @@ impl Vk {
                                     &[],
                                 );
                             }
+                        }
+                        if let Some((source, _, _)) = &native_sources[i] {
+                            copy_native_image(
+                                d,
+                                cmd,
+                                *source,
+                                *front,
+                                vk::ImageAspectFlags::COLOR,
+                                *width,
+                                *height,
+                                false,
+                            );
+                            final_image = *front;
+                            extent = (*width, *height);
+                            continue;
                         }
                         let mut region = copy_region(*width, *height);
                         let source = if let Some(dispatch) = &load_dispatch[i] {
@@ -1444,6 +1639,36 @@ impl Vk {
                             vk::AccessFlags::TRANSFER_WRITE,
                         );
                         if prefix.is_none() {
+                            if source_copies[i].is_none() {
+                                if let Some(snapshot) = &snapshots[i] {
+                                    d.cmd_copy_buffer(
+                                        cmd,
+                                        staging.buffer,
+                                        snapshot.buffer,
+                                        &[vk::BufferCopy {
+                                            src_offset: offsets[i] as u64,
+                                            dst_offset: 0,
+                                            size: snapshot.size as u64,
+                                        }],
+                                    );
+                                    let barrier = [vk::MemoryBarrier::default()
+                                        .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                                        .dst_access_mask(
+                                            vk::AccessFlags::SHADER_READ
+                                                | vk::AccessFlags::TRANSFER_READ,
+                                        )];
+                                    d.cmd_pipeline_barrier(
+                                        cmd,
+                                        vk::PipelineStageFlags::TRANSFER,
+                                        vk::PipelineStageFlags::COMPUTE_SHADER
+                                            | vk::PipelineStageFlags::TRANSFER,
+                                        vk::DependencyFlags::empty(),
+                                        &barrier,
+                                        &[],
+                                        &[],
+                                    );
+                                }
+                            }
                             if let (Some(copies), Some(snapshot)) =
                                 (source_copies[i].as_ref(), snapshots[i].as_ref())
                             {
@@ -1452,11 +1677,15 @@ impl Vk {
                                 }
                                 let b = [vk::MemoryBarrier::default()
                                     .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                                    .dst_access_mask(vk::AccessFlags::SHADER_READ)];
+                                    .dst_access_mask(
+                                        vk::AccessFlags::SHADER_READ
+                                            | vk::AccessFlags::TRANSFER_READ,
+                                    )];
                                 d.cmd_pipeline_barrier(
                                     cmd,
                                     vk::PipelineStageFlags::TRANSFER,
-                                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                                    vk::PipelineStageFlags::COMPUTE_SHADER
+                                        | vk::PipelineStageFlags::TRANSFER,
                                     vk::DependencyFlags::empty(),
                                     &b,
                                     &[],
@@ -1464,31 +1693,72 @@ impl Vk {
                                 );
                             }
                         }
-                        // The private staging allocation is recreated for prefix
-                        // recovery. Fill the complete padded D32 baseline before
-                        // detiling, including pixels outside the cropped draw.
-                        if let Some((_, plan)) = depth_output {
-                            if let Some(clear) = plan.depth_clear {
-                                d.cmd_fill_buffer(
-                                    cmd,
-                                    staging.buffer,
-                                    offsets[i] as u64,
-                                    plan.layout.size_bytes(1),
-                                    clear,
-                                );
-                                let barrier = [vk::MemoryBarrier::default()
-                                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                                    .dst_access_mask(vk::AccessFlags::SHADER_READ)];
-                                d.cmd_pipeline_barrier(
-                                    cmd,
-                                    vk::PipelineStageFlags::TRANSFER,
-                                    vk::PipelineStageFlags::COMPUTE_SHADER,
-                                    vk::DependencyFlags::empty(),
-                                    &barrier,
-                                    &[],
-                                    &[],
-                                );
-                            }
+                        // Rebuild logical input on both initial execution and
+                        // prefix replay; never expand the raw publication snapshot.
+                        if let Some(logical) = &logical_inputs[i] {
+                            let plan = depth_output.unwrap().1;
+                            let snapshot = snapshots[i].as_ref();
+                            d.cmd_copy_buffer(
+                                cmd,
+                                snapshot.map_or(staging.buffer, |b| b.buffer),
+                                logical.buffer,
+                                &[vk::BufferCopy {
+                                    src_offset: if snapshot.is_some() {
+                                        0
+                                    } else {
+                                        offsets[i] as u64
+                                    },
+                                    dst_offset: 0,
+                                    size: plan.tiled_bytes() as u64,
+                                }],
+                            );
+                            let transfer = [vk::MemoryBarrier::default()
+                                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                                .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)];
+                            d.cmd_pipeline_barrier(
+                                cmd,
+                                vk::PipelineStageFlags::TRANSFER,
+                                vk::PipelineStageFlags::TRANSFER,
+                                vk::DependencyFlags::empty(),
+                                &transfer,
+                                &[],
+                                &[],
+                            );
+                            d.cmd_fill_buffer(
+                                cmd,
+                                logical.buffer,
+                                0,
+                                plan.layout.size_bytes(1),
+                                load_clears[i].unwrap(),
+                            );
+                            let barrier = [vk::MemoryBarrier::default()
+                                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                                .dst_access_mask(
+                                    vk::AccessFlags::SHADER_READ | vk::AccessFlags::TRANSFER_READ,
+                                )];
+                            d.cmd_pipeline_barrier(
+                                cmd,
+                                vk::PipelineStageFlags::TRANSFER,
+                                vk::PipelineStageFlags::COMPUTE_SHADER
+                                    | vk::PipelineStageFlags::TRANSFER,
+                                vk::DependencyFlags::empty(),
+                                &barrier,
+                                &[],
+                                &[],
+                            );
+                        }
+                        if let Some((source, _, _)) = &native_sources[i] {
+                            copy_native_image(
+                                d,
+                                cmd,
+                                *source,
+                                *image,
+                                format.aspect(),
+                                *width,
+                                *height,
+                                false,
+                            );
+                            continue;
                         }
                         let regions = format.regions(
                             *width,
@@ -1742,7 +2012,31 @@ impl Vk {
                     }
                 }
             }
-            if !pixels.is_empty() || imported_colour.is_some() {
+            if let Some(native) = &native_colour {
+                copy_native_image(
+                    d,
+                    cmd,
+                    final_image,
+                    native.image.image,
+                    vk::ImageAspectFlags::COLOR,
+                    extent.0,
+                    extent.1,
+                    true,
+                );
+            }
+            if let (Some(native), Some((image, w, h, format))) = (&native_depth, depth) {
+                copy_native_image(
+                    d,
+                    cmd,
+                    image,
+                    native.image.image,
+                    format.aspect(),
+                    w,
+                    h,
+                    true,
+                );
+            }
+            if !retaining && (!pixels.is_empty() || imported_colour.is_some()) {
                 image_barrier(
                     d,
                     cmd,
@@ -1789,10 +2083,13 @@ impl Vk {
                 {
                     d.cmd_copy_buffer(
                         cmd,
-                        snapshots[i].as_ref().map_or(staging.buffer, |b| b.buffer),
+                        logical_inputs[i]
+                            .as_ref()
+                            .or(snapshots[i].as_ref())
+                            .map_or(staging.buffer, |b| b.buffer),
                         buffer.buffer,
                         &[vk::BufferCopy {
-                            src_offset: if snapshots[i].is_some() {
+                            src_offset: if logical_inputs[i].is_some() || snapshots[i].is_some() {
                                 0
                             } else {
                                 offsets[i] as u64
@@ -1914,24 +2211,25 @@ impl Vk {
             }
         }
         let read_started = std::time::Instant::now();
-        if imported_colour.is_none() {
+        if !retaining && imported_colour.is_none() {
             readback.read(0, pixels)?;
         }
         let mut bytes = vec![0; count * 4];
         status.read(0, &mut bytes)?;
         let imported_depth = depth_output.is_some_and(|(_, p)| p.source.is_some());
-        let depth_pixels = if let Some((_, w, h, format)) = depth.filter(|_| !imported_depth) {
-            let mut p = vec![
-                0;
-                depth_output
-                    .map_or(w as usize * h as usize * format.bytes(), |(_, p)| p
-                        .tiled_bytes())
-            ];
-            depth_readback.as_mut().unwrap().read(0, &mut p)?;
-            Some(p)
-        } else {
-            None
-        };
+        let depth_pixels =
+            if let Some((_, w, h, format)) = depth.filter(|_| !imported_depth && !retaining) {
+                let mut p = vec![
+                    0;
+                    depth_output
+                        .map_or(w as usize * h as usize * format.bytes(), |(_, p)| p
+                            .tiled_bytes())
+                ];
+                depth_readback.as_mut().unwrap().read(0, &mut p)?;
+                Some(p)
+            } else {
+                None
+            };
         self.batch.lock().unwrap().stats.readback_us += read_started.elapsed().as_micros() as u64;
         Ok(Execution {
             flags: bytes
@@ -1939,8 +2237,14 @@ impl Vk {
                 .map(|v| u32::from_le_bytes(v.try_into().unwrap()))
                 .collect(),
             depth: depth_pixels,
-            colour_gpu: imported_colour.map(|_| readback),
-            depth_gpu: if imported_depth { depth_readback } else { None },
+            colour_gpu: imported_colour.filter(|_| !retaining).map(|_| readback),
+            depth_gpu: if imported_depth && !retaining {
+                depth_readback
+            } else {
+                None
+            },
+            native_colour,
+            native_depth,
         })
     }
 }
@@ -1949,6 +2253,92 @@ impl Vk {
 mod tests {
     use super::*;
     use ash::vk::Handle;
+    #[test]
+    fn fast_clear_detiles_logical_input_and_replays_from_the_raw_snapshot() {
+        use crate::lifetime_tests::{events, Event};
+        let gpu = crate::lifetime_tests::gpu();
+        let layout = opgpu_tiling::Layout::new(
+            &opgpu_tiling::Tables::liverpool(opgpu_tiling::RowSize::Kib2),
+            opgpu_tiling::Surface {
+                tile_index: 5,
+                element_bytes: 4,
+                pitch: 64,
+                height: 64,
+            },
+        )
+        .unwrap();
+        let mut plan = TransferPlan::depth_planes(layout, None, 16, 16).unwrap();
+        let clear = 0.75f32.to_bits();
+        plan.depth_clear = Some(clear);
+        plan.htile_bytes = 16384;
+        let zbytes = layout.size_bytes(1) as usize;
+        let mut raw = 0.25f32.to_le_bytes().repeat(zbytes / 4);
+        raw.extend(vec![0; plan.htile_bytes]);
+        let usage = vk::BufferUsageFlags::STORAGE_BUFFER
+            | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
+            | vk::BufferUsageFlags::TRANSFER_SRC
+            | vk::BufferUsageFlags::TRANSFER_DST;
+        let mut snapshots = vec![None, Some(Buffer::scratch(&gpu, raw.len(), usage).unwrap())];
+        let backup = Buffer::scratch(&gpu, 4, usage).unwrap();
+        let commands = vec![
+            Command::Load {
+                front: vk::Image::from_raw(10),
+                scratch: vk::Image::from_raw(11),
+                initialized: true,
+                clear: false,
+                width: 16,
+                height: 16,
+                pixels: vec![17; 16 * 16 * 4],
+                tiling: None,
+            },
+            Command::DepthLoad {
+                image: vk::Image::from_raw(12),
+                format: DepthFormat::D32,
+                pixels: raw.clone(),
+                tiling: Some(plan),
+                width: 16,
+                height: 16,
+            },
+        ];
+        for (count, prefix) in [None, Some(0)].into_iter().enumerate() {
+            let executed = gpu
+                .execute_batch(
+                    &commands,
+                    prefix,
+                    &mut [0; 16 * 16 * 4],
+                    &backup,
+                    &[],
+                    &snapshots,
+                    [None, None],
+                    None,
+                    false,
+                )
+                .unwrap();
+            assert_eq!(
+                events()
+                    .iter()
+                    .filter(|e| **e == Event::Object("surface_source", clear as u64))
+                    .count(),
+                count + 1,
+                "real detile dispatch must read logical Z, also on prefix replay"
+            );
+            let output = executed.depth.unwrap();
+            assert_eq!(&output[..zbytes], 0.75f32.to_le_bytes().repeat(zbytes / 4));
+            assert_eq!(&output[zbytes..], 0xfffc_000fu32.to_le_bytes().repeat(4096));
+            let mut baseline = vec![0; raw.len()];
+            snapshots[1]
+                .as_mut()
+                .unwrap()
+                .read(0, &mut baseline)
+                .unwrap();
+            assert_eq!(
+                baseline, raw,
+                "publication/recovery baseline must stay physical"
+            );
+        }
+        drop((snapshots, backup));
+        gpu.destroy_resource_pools();
+    }
     fn draw() -> Command {
         Command::Draw {
             prepared: Prepared {
@@ -2292,6 +2682,81 @@ mod tests {
                 (vk::Buffer::from_raw(1), 4096, 16384),
                 (vk::Buffer::from_raw(1), 32, 4)
             ]
+        );
+    }
+}
+
+// All versions use GENERAL. Native sources remain immutable through recovery.
+unsafe fn copy_native_image(
+    d: &ash::Device,
+    cmd: vk::CommandBuffer,
+    source: vk::Image,
+    destination: vk::Image,
+    aspects: vk::ImageAspectFlags,
+    width: u32,
+    height: u32,
+    uninitialized: bool,
+) {
+    unsafe {
+        image_barrier_aspect(
+            d,
+            cmd,
+            source,
+            aspects,
+            vk::ImageLayout::GENERAL,
+            vk::AccessFlags::MEMORY_WRITE,
+            vk::AccessFlags::TRANSFER_READ,
+        );
+        image_barrier_aspect(
+            d,
+            cmd,
+            destination,
+            aspects,
+            if uninitialized {
+                vk::ImageLayout::UNDEFINED
+            } else {
+                vk::ImageLayout::GENERAL
+            },
+            vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
+            vk::AccessFlags::TRANSFER_WRITE,
+        );
+        let regions: Vec<_> = [
+            vk::ImageAspectFlags::COLOR,
+            vk::ImageAspectFlags::DEPTH,
+            vk::ImageAspectFlags::STENCIL,
+        ]
+        .into_iter()
+        .filter(|a| aspects.contains(*a))
+        .map(|aspect| {
+            let sub = vk::ImageSubresourceLayers::default()
+                .aspect_mask(aspect)
+                .layer_count(1);
+            vk::ImageCopy::default()
+                .src_subresource(sub)
+                .dst_subresource(sub)
+                .extent(vk::Extent3D {
+                    width,
+                    height,
+                    depth: 1,
+                })
+        })
+        .collect();
+        d.cmd_copy_image(
+            cmd,
+            source,
+            vk::ImageLayout::GENERAL,
+            destination,
+            vk::ImageLayout::GENERAL,
+            &regions,
+        );
+        image_barrier_aspect(
+            d,
+            cmd,
+            destination,
+            aspects,
+            vk::ImageLayout::GENERAL,
+            vk::AccessFlags::TRANSFER_WRITE,
+            vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
         );
     }
 }

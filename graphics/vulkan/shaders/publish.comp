@@ -38,6 +38,9 @@ void main() {
     Words guest=Words(address);
     if(p.mode==2) { if(p.changed.v[0]!=0) guest.v[0]=result; return; }
     uint now=guest.v[0], merged=result;
+    // HTILE CPU updates supersede the complete metadata word, matching the
+    // runtime's oracle. Colour below keeps its independent byte-wise merge.
+    if(p.mode==3) { if(now==old && now!=result) guest.v[0]=result; return; }
     for(uint b=0;b<4;b++) {
         uint mask=255u<<(b*8);
         if((now&mask)!=(old&mask)) merged=(merged&~mask)|(now&mask);

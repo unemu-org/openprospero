@@ -629,6 +629,18 @@ Strategy: S10 (`op-5ry.14`).
   - Optional buffer-range hints may skip pending words. The GPU feedback guard covers those reads.
   - Measured on the Mac: the compositor's slow mode (about 13 ms and 5 fence waits per submit)
     is gone, and every steady title submit has 12 fence waits instead of 12 or 18.
+- **Amendment 2026-11-12 (ADR-019 step (e) slice E1, op-1y2.15.4, `docs/research/t8-adr019-e1.md`):
+  resident attachments behind `OPGPU_MODE=resident`.**
+  - Faithful mode (the default) is unchanged and byte-identical.
+  - In resident mode, colour, depth, stencil and HTILE outputs become versioned native images at
+    lazy boundaries. Guest RAM is written for eager consumers only: intercepted CPU reads, byte
+    capture, RAM scanout of a flip, conflicting memory uses and budget pressure. Decision 4's
+    stale CPU reads apply only to reads the backend cannot intercept.
+  - Later draws restore or sample the native version; overlaps are checked by physical identity.
+    Resident preparation reads go through the central read barrier, and completed resident
+    versions that will publish are part of its pending set.
+  - Measured on the Mac: resident mode is slower than faithful today (op-1y2.15.9). It stays
+    opt-in.
 
 ## Elements
 

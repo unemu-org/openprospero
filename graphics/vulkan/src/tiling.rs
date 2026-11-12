@@ -18,7 +18,9 @@ pub struct TransferPlan {
     /// Optional independent S8 guest plane following depth in both buffers.
     /// Only raw D32/S8 transfers admit this; neither plane is interleaved.
     pub stencil_layout: Option<Layout>,
-    /// Raw D32 clear of the complete padded LOAD baseline, recorded on the queue.
+    /// Raw D32 clear of the complete padded logical input, recorded on the queue.
+    /// Retained images keep this value to reconstruct pixels outside their crop;
+    /// the original publication/recovery baseline remains physical and unchanged.
     pub depth_clear: Option<u32>,
     /// Private expanded HTILE words appended after the guest planes on STORE.
     /// They are published only after the runtime validates the recovered prefix.
@@ -44,6 +46,8 @@ pub struct TiledData {
     pub plan: TransferPlan,
     pub bytes: std::sync::Arc<[u8]>,
     pub imported: Option<ImportedRange>,
+    /// Validated private guest-layout conversion; never points at guest RAM.
+    pub retained: Option<(SurfaceResult, usize)>,
     pub lookup: std::sync::Arc<[u32]>,
 }
 impl TransferPlan {
@@ -143,7 +147,9 @@ impl TransferPlan {
         if (self.depth_clear.is_some() || self.htile_bytes != 0)
             && (self.role != TransferRole::Depth
                 || s.element_bytes != 4
-                || self.source.is_some()
+                || self
+                    .source
+                    .is_some_and(|s| !matches!(s, SurfaceSource::Native(_)))
                 || self.conversion.is_some()
                 || self.swap_rb
                 || self.slices != 1
@@ -155,7 +161,9 @@ impl TransferPlan {
         if let Some(stencil) = self.stencil_layout {
             if self.conversion.is_some()
                 || self.swap_rb
-                || self.source.is_some()
+                || self
+                    .source
+                    .is_some_and(|s| !matches!(s, SurfaceSource::Native(_)))
                 || s.element_bytes != 4
                 || stencil.surface().element_bytes != 1
                 || self.slices != 1

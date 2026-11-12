@@ -919,6 +919,7 @@ impl Vk {
         if let Some(depth) = info.depth_buffer {
             if let Some(p) = depth.tiling {
                 p.validate_depth(depth.format, info.width, info.height)?;
+                self.validate_native_plan(p, Some(depth.format))?;
             }
         }
         let target_guard = self
@@ -1389,6 +1390,7 @@ impl Vk {
     }
     pub fn load_target_tiled(&self, plan: &TransferPlan, pixels: &[u8]) -> Result<(), String> {
         plan.key(0)?;
+        self.validate_native_plan(plan, None)?;
         if !self.deferred()
             || plan.layout.surface().element_bytes != 4
             || plan.slices != 1

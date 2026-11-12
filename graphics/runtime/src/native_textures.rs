@@ -219,6 +219,19 @@ impl Cache {
         supported: impl Fn(i32, bool, u32, u32) -> bool,
         gpu: Option<&opgpu_vulkan::Vk>,
     ) -> (NativeBindings, Vec<TextureBinding>, NativeReasons) {
+        self.plan_resident_with_reasons(images, p, maps, backing, ctx, supported, gpu, |_, _| None)
+    }
+    pub(crate) fn plan_resident_with_reasons(
+        &mut self,
+        images: &BTreeMap<usize, Bindings>,
+        p: &Program,
+        maps: &Mappings,
+        backing: &impl Backing,
+        ctx: u32,
+        supported: impl Fn(i32, bool, u32, u32) -> bool,
+        gpu: Option<&opgpu_vulkan::Vk>,
+        mut resident: impl FnMut(&Resource, i32) -> Option<Arc<TextureData>>,
+    ) -> (NativeBindings, Vec<TextureBinding>, NativeReasons) {
         let mut routes = NativeBindings::new();
         let mut reasons = NativeReasons::new();
         let mut bindings: Vec<TextureBinding> = Vec::new();
@@ -368,8 +381,11 @@ impl Cache {
                             }
                             result.clone()?
                         } else {
-                            let result =
-                                self.get_imported(maps, backing, ctx, r, native_format, gpu);
+                            let result = if let Some(data) = resident(r, native_format) {
+                                Ok(data)
+                            } else {
+                                self.get_imported(maps, backing, ctx, r, native_format, gpu)
+                            };
                             snapshots.insert(snapshot_key, result.clone());
                             result?
                         };
@@ -845,7 +861,7 @@ impl Cache {
     }
 }
 
-fn gpu_texture_data(
+pub(crate) fn gpu_texture_data(
     r: &Resource,
     format: i32,
     raw: &[u8],
@@ -923,6 +939,7 @@ fn gpu_texture_data(
     debug_assert!(raw.is_empty() || raw.len() == plan.tiled_bytes());
     let pixels: Arc<[u8]> = Arc::from(raw);
     let tiled = Some(opgpu_vulkan::TiledData {
+        retained: None,
         plan,
         bytes: pixels.clone(),
         imported: None,

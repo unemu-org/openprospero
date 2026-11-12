@@ -109,9 +109,27 @@ pub(crate) fn discover_inner(
     dirty_aliases: &[(u64, u64)],
     inspect: &mut impl FnMut(usize, &[u32], Option<[u32; 4]>),
 ) -> Result<BTreeMap<usize, Bindings>, Error> {
-    discover_with_read(shader, p, dirty_aliases, inspect, &mut |at, word| {
-        maps.read(backing, ctx, at, word)
-    })
+    discover_resident(maps, backing, ctx, shader, p, dirty_aliases, false, inspect)
+}
+
+pub(crate) fn discover_resident(
+    maps: &Mappings,
+    backing: &impl Backing,
+    ctx: u32,
+    shader: &Shader,
+    p: &Program,
+    dirty_aliases: &[(u64, u64)],
+    allow_surface_aliases: bool,
+    inspect: &mut impl FnMut(usize, &[u32], Option<[u32; 4]>),
+) -> Result<BTreeMap<usize, Bindings>, Error> {
+    discover_with_read(
+        shader,
+        p,
+        dirty_aliases,
+        allow_surface_aliases,
+        inspect,
+        &mut |at, word| maps.read(backing, ctx, at, word),
+    )
 }
 
 /// Probe the same scalar loads used by descriptor discovery, without reading
@@ -125,7 +143,7 @@ pub(crate) fn needs_host_read(
     pending: &mut impl FnMut(u64, u64) -> bool,
 ) -> bool {
     let mut blocked = false;
-    let _ = discover_with_read(shader, p, &[], &mut |_, _, _| {}, &mut |at, word| {
+    let _ = discover_with_read(shader, p, &[], false, &mut |_, _, _| {}, &mut |at, word| {
         if pending(at, word.len() as u64) {
             blocked = true;
             return Err(Fault::packet(
@@ -142,6 +160,7 @@ fn discover_with_read(
     shader: &Shader,
     p: &Program,
     dirty_aliases: &[(u64, u64)],
+    allow_surface_aliases: bool,
     inspect: &mut impl FnMut(usize, &[u32], Option<[u32; 4]>),
     read: &mut impl FnMut(u64, &mut [u8]) -> Result<(), Fault>,
 ) -> Result<BTreeMap<usize, Bindings>, Error> {
@@ -202,9 +221,10 @@ fn discover_with_read(
                     // through every readable VA alias, then rebuild discovery.
                     // The GPU guard remains necessary for dynamic buffer reads.
                     let range = resource.surface().range();
-                    if dirty_aliases
-                        .iter()
-                        .any(|&(lo, hi)| range.start < hi && lo < range.end)
+                    if !allow_surface_aliases
+                        && dirty_aliases
+                            .iter()
+                            .any(|&(lo, hi)| range.start < hi && lo < range.end)
                     {
                         return Err(Error::Resident);
                     }

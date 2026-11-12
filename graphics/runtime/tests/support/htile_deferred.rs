@@ -980,3 +980,6 @@ fn gpu_htile_first_fault_withholds_all_speculative_outputs() {
         }
     }
 }
+
+#[path = "resident.rs"]
+mod resident;

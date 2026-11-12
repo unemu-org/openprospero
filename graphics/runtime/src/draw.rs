@@ -89,10 +89,21 @@ impl HeapStats {
             self.evictions - before.evictions)
     }
 }
+#[path = "draw_resident.rs"]
+mod residency;
+pub use residency::{GpuMode, ResidentStats};
+
 #[derive(Default)]
 pub struct DrawEngine {
     /// Expensive draw/MAP inventories and detail logs. Counters stay enabled.
     pub verbose: bool,
+    pub mode: GpuMode,
+    pub resident_stats: ResidentStats,
+    /// Optional lower residency limit for constrained hosts and differential tests.
+    /// The process-wide 256 MiB maximum still applies.
+    pub resident_budget_bytes: Option<u64>,
+    residency: residency::Store,
+    planning_sources: Vec<opgpu_vulkan::SurfaceResult>,
     pub diagnostic: DrawDiagnostic,
     pub profile_draws: bool,
     pub profile_sync: bool,
@@ -281,6 +292,7 @@ impl Resident {
 }
 impl DrawEngine {
     pub(crate) fn forget_context(&mut self, ctx: u32) {
+        self.forget_resident_context(ctx);
         self.mirrors.remove(ctx);
         self.uploaded.remove(&ctx);
         if let Some(gpu) = &self.gpu {
@@ -527,6 +539,11 @@ impl DrawEngine {
                 .held_depth
                 .as_ref()
                 .is_some_and(|(r, _)| overlaps(&r.aliases))
+            || self.mode == GpuMode::Resident
+                && self
+                    .depth_resident
+                    .as_ref()
+                    .is_some_and(|r| r.dirty && overlaps(&r.aliases))
     }
     #[cfg(test)]
     fn pending_aliases(&self) -> Vec<(u64, u64)> {
@@ -548,23 +565,27 @@ impl DrawEngine {
             );
             Ok(())
         };
-        if let Some(r) = self.resident.as_ref().filter(|r| r.dirty && r.colour) {
+        if let Some(r) = self.resident.as_ref().filter(|r| {
+            r.colour && (r.dirty || self.mode == GpuMode::Resident && r.result.is_some())
+        }) {
             add(r.ctx, r.surface.base, r.surface.bytes as usize)?;
         }
         for (r, write_depth, write_stencil) in self
             .depth_resident
             .iter()
-            .filter(|r| r.dirty)
+            .filter(|r| r.dirty || self.mode == GpuMode::Resident && r.frame.result.is_some())
             // A resident frame may have been LOADed by a read-only draw.
             // Effective writes belong to queued draws until prefix recovery
             // finalizes the frame's publication flags in flush_inner.
             .map(|r| {
                 (
                     r,
-                    self.pending.iter().any(|p| p.ctx == r.ctx && p.z_write),
+                    self.pending.iter().any(|p| p.ctx == r.ctx && p.z_write)
+                        || self.mode == GpuMode::Resident && r.frame.write_depth,
                     self.pending
                         .iter()
-                        .any(|p| p.ctx == r.ctx && p.stencil_write),
+                        .any(|p| p.ctx == r.ctx && p.stencil_write)
+                        || self.mode == GpuMode::Resident && r.frame.write_stencil,
                 )
             })
             .chain(
@@ -583,6 +604,9 @@ impl DrawEngine {
                 add(r.ctx, s.surface.base, s.surface.bytes as usize)?;
             }
         }
+        if self.mode == GpuMode::Resident {
+            self.residency.add_pending(maps, &mut physical)?;
+        }
         physical.sort_unstable();
         physical.dedup();
         Ok(physical)
@@ -596,13 +620,40 @@ impl DrawEngine {
     ) -> Result<(), Fault> {
         // Publication reads compare CPU baselines and merge the authoritative
         // GPU result. They are the barrier itself, never draw-input reads.
-        self.flush_mode(reason, maps, backing.inner, hold_depth)?;
+        if self.mode == GpuMode::Faithful || hold_depth {
+            self.flush_mode(reason, maps, backing.inner, hold_depth)?;
+        } else {
+            self.flush_for(reason, maps, backing.inner)?;
+        }
         backing.reset(self.pending_physical(maps)?);
         Ok(())
     }
     /// Whole current dwords before the first pending physical/VA alias.
     /// Never inspect pending bytes to decide where the program ends.
-    fn shader_read_words(&self, va: u64) -> usize {
+    fn shader_read_words(&self, maps: &Mappings, ctx: u32, va: u64) -> usize {
+        if self.mode == GpuMode::Resident {
+            let Ok(pending) = self.pending_physical(maps) else {
+                return 0;
+            };
+            let Ok(entries) = maps.entries(ctx) else {
+                return 0;
+            };
+            return entries
+                .iter()
+                .filter(|m| m.attr & crate::GPU_READ != 0)
+                .flat_map(|m| {
+                    pending.iter().filter_map(move |&(id, lo, hi)| {
+                        let lo = lo.max(m.backing_offset);
+                        let hi = hi.min(m.backing_offset + m.size);
+                        (id == m.backing && lo < hi)
+                            .then_some((m.va + lo - m.backing_offset, m.va + hi - m.backing_offset))
+                    })
+                })
+                .filter(|&(_, hi)| va < hi)
+                .map(|(lo, _)| (lo.saturating_sub(va) / 4).min(4096) as usize)
+                .min()
+                .unwrap_or(4096);
+        }
         self.resident
             .iter()
             .filter(|r| r.dirty)
@@ -621,8 +672,15 @@ impl DrawEngine {
         va: u64,
         kind: Kind,
     ) -> Result<Program, Fault> {
-        read_program_prefix(maps, backing, ctx, va, kind, self.shader_read_words(va))?
-            .ok_or_else(|| Fault::packet(va, "shader read requires pending GPU publication"))
+        read_program_prefix(
+            maps,
+            backing,
+            ctx,
+            va,
+            kind,
+            self.shader_read_words(maps, ctx, va),
+        )?
+        .ok_or_else(|| Fault::packet(va, "shader read requires pending GPU publication"))
     }
     fn needs_shader_host_read(
         &self,
@@ -637,7 +695,7 @@ impl DrawEngine {
             ctx,
             shader.addr,
             Kind::Shader,
-            self.shader_read_words(shader.addr),
+            self.shader_read_words(maps, ctx, shader.addr),
         ) {
             Ok(None) => return true,
             Ok(Some(p)) => p,
@@ -654,7 +712,7 @@ impl DrawEngine {
                         ctx,
                         va,
                         Kind::Subroutine,
-                        self.shader_read_words(va),
+                        self.shader_read_words(maps, ctx, va),
                     ) {
                         Ok(None) => return true,
                         Ok(Some(_)) => (),
@@ -669,7 +727,11 @@ impl DrawEngine {
         // are checked separately before native texture preparation.
         p.insts.iter().any(|(_, i)| i.format == Format::Mimg)
             && crate::textures::needs_host_read(maps, backing, ctx, shader, &p, &mut |va, len| {
-                self.needs_host_read(va, len)
+                if self.mode == GpuMode::Resident {
+                    self.needs_memory_read(maps, ctx, va, len)
+                } else {
+                    self.needs_host_read(va, len)
+                }
             })
     }
     fn needs_draw_host_read(
@@ -681,18 +743,29 @@ impl DrawEngine {
     ) -> bool {
         d.shaders.iter().any(|s| {
             // No pending attachment means no discovery work is needed here.
-            (self.resident.as_ref().is_some_and(|r| r.dirty) || self.held_depth.is_some())
+            (self
+                .resident
+                .as_ref()
+                .is_some_and(|r| r.dirty || self.mode == GpuMode::Resident && r.result.is_some())
+                || self.held_depth.is_some()
+                || self.mode == GpuMode::Resident
+                    && (!self.residency.is_empty() || self.depth_resident.is_some()))
                 && self.needs_shader_host_read(maps, backing, ctx, s)
-                || s.user_data.windows(2).any(|pair| {
-                    pair[1] < 256
-                        && self
-                            .needs_host_read(u64::from(pair[0]) | (u64::from(pair[1]) << 32), 16384)
-                })
+                || self.mode == GpuMode::Faithful
+                    && s.user_data.windows(2).any(|pair| {
+                        pair[1] < 256
+                            && self.needs_host_read(
+                                u64::from(pair[0]) | (u64::from(pair[1]) << 32),
+                                16384,
+                            )
+                    })
         }) || d.draw.first_index_addr().is_some_and(|va| {
-            self.needs_host_read(
-                va,
-                u64::from(draw_input_count(d)) * u64::from(d.draw.index_bytes()),
-            )
+            let len = u64::from(draw_input_count(d)) * u64::from(d.draw.index_bytes());
+            if self.mode == GpuMode::Resident {
+                self.needs_memory_read(maps, ctx, va, len)
+            } else {
+                self.needs_host_read(va, len)
+            }
         })
     }
     pub(crate) fn has_pending_serial(&self, serial: u64) -> bool {
@@ -773,7 +846,12 @@ impl DrawEngine {
         maps: &Mappings,
         backing: &mut impl Backing,
     ) -> Result<(), Fault> {
-        self.flush_mode(reason, maps, backing, false)
+        let result = self.flush_mode(reason, maps, backing, false);
+        result?;
+        if self.mode == GpuMode::Resident && !residency::lazy_boundary(reason) {
+            self.materialize_residents(reason, maps, backing)?;
+        }
+        self.enforce_resident_budget(maps, backing)
     }
     fn flush_mode(
         &mut self,
@@ -799,7 +877,50 @@ impl DrawEngine {
             .depth_resident
             .as_ref()
             .map(|r| (r.read_base, r.frame.width, r.frame.height, r.dirty));
-        let result = self.flush_inner(reason, maps, backing, hold_depth);
+        let mut keep_native = self.mode == GpuMode::Resident
+            && residency::lazy_boundary(reason)
+            && !self.pending.is_empty()
+            && self
+                .resident
+                .as_ref()
+                .is_some_and(|r| r.deferred && (!r.colour || r.gpu_tiled))
+            && self
+                .depth_resident
+                .as_ref()
+                .is_none_or(|r| r.frame.gpu_tiled);
+        if keep_native && self.attachment_versions_overlap(maps)? {
+            // Independent native snapshots cannot both describe overlapping
+            // physical bytes. Complete this boundary using faithful depth-then-
+            // colour publication, and reload RAM on the next draw. Drain older
+            // completed versions first to preserve boundary order.
+            self.materialize_residents("attachment_overlap", maps, backing)?;
+            *self
+                .resident_stats
+                .materializations
+                .entry("attachment_overlap")
+                .or_default() += 1;
+            keep_native = false;
+        }
+        let result = self
+            .flush_inner(
+                reason,
+                maps,
+                backing,
+                hold_depth && self.mode == GpuMode::Faithful,
+                keep_native,
+            )
+            .and_then(|()| self.enforce_resident_budget(maps, backing));
+        if self.mode == GpuMode::Resident
+            && !keep_native
+            && self.sync_points != sync
+            && result.is_ok()
+        {
+            *self
+                .resident_stats
+                .materializations
+                .entry(reason)
+                .or_default() += 1;
+        }
         if self.sync_points != sync {
             *self.sync_reasons.entry(reason).or_default() += 1;
         }
@@ -844,10 +965,11 @@ impl DrawEngine {
         maps: &Mappings,
         backing: &mut impl Backing,
         hold_depth: bool,
+        keep_native: bool,
     ) -> Result<(), Fault> {
-        // Every ordinary flush is a visibility boundary (including alias reads,
-        // barriers, labels, faults and submit completion). Only the proven
-        // read-only depth handoff below can retain an unpublished depth plane.
+        // Faithful mode publishes at every boundary. Resident mode completes
+        // and validates the same prefix, then retains immutable native versions
+        // at the boundaries admitted by lazy_boundary().
         // A retained depth handoff is already validated. Publish it at the
         // start of the next draw CB instead of submitting a separate transfer.
         // Failed admission keeps the original publication/fault ordering.
@@ -888,7 +1010,7 @@ impl DrawEngine {
         let level = &target.surface.levels[0];
         let mut pixels = vec![
             0;
-            if !target.colour || target.imported.is_some() {
+            if keep_native || !target.colour || target.imported.is_some() {
                 0
             } else if target.gpu_tiled {
                 target.baseline.len()
@@ -897,6 +1019,25 @@ impl DrawEngine {
             }
         ];
         let pending = std::mem::take(&mut self.pending);
+        let previous_native = if self.mode == GpuMode::Resident {
+            target.result.take()
+        } else {
+            None
+        };
+        let previous_depth = self
+            .depth_resident
+            .as_mut()
+            .and_then(|r| r.frame.result.take());
+        let prior_depth_writes = self
+            .depth_resident
+            .as_ref()
+            .map(|r| {
+                (
+                    previous_depth.is_some() && r.frame.write_depth,
+                    previous_depth.is_some() && r.frame.write_stencil,
+                )
+            })
+            .unwrap_or_default();
         let mut depth_pixels = None;
         let mut depth_gpu = None;
         let mut depth_published = false;
@@ -905,7 +1046,9 @@ impl DrawEngine {
             // results. Private colour scratch has no guest destination or
             // readback allocation; read_target requires a full BGRA image.
             // Deferred depth-only draws must still finish their batch below.
-            if target.colour {
+            if previous_native.is_some() {
+                target.result = previous_native;
+            } else if target.colour {
                 self.gpu
                     .as_ref()
                     .unwrap()
@@ -920,20 +1063,13 @@ impl DrawEngine {
             // A failed probe defers to the original post-recovery checks, keeping
             // fault and valid-prefix publication ordering unchanged.
             let publication_check = self.prep_mark();
-            let destinations = (|| -> Result<_, Fault> {
-                let gpu = self.gpu.as_ref().unwrap();
-                let colour = if target.colour && target.imported.is_some() {
-                    let size = target.surface.bytes as usize;
-                    import_range(
-                        maps,
-                        backing,
-                        gpu,
-                        target.ctx,
-                        target.surface.base,
-                        size,
-                        false,
-                    )?;
-                    Some(
+            let destinations = if keep_native {
+                [None, None]
+            } else {
+                (|| -> Result<_, Fault> {
+                    let gpu = self.gpu.as_ref().unwrap();
+                    let colour = if target.colour && target.imported.is_some() {
+                        let size = target.surface.bytes as usize;
                         import_range(
                             maps,
                             backing,
@@ -941,51 +1077,83 @@ impl DrawEngine {
                             target.ctx,
                             target.surface.base,
                             size,
-                            true,
-                        )?
-                        .ok_or_else(|| Fault::packet(0, "target publication import unavailable"))?,
-                    )
-                } else {
-                    None
-                };
-                let depth = if !hold_depth && pending.iter().any(|p| p.depth_write) {
-                    if let Some(depth) = self.depth_resident.as_ref() {
-                        if depth.frame.source.is_none() {
-                            // A CPU depth store must still precede colour. It
-                            // may fault, so colour cannot be published early.
-                            return Err(Fault::packet(0, "depth publication needs CPU fallback"));
-                        }
+                            false,
+                        )?;
                         Some(
                             import_range(
                                 maps,
                                 backing,
                                 gpu,
-                                depth.ctx,
-                                depth.frame.surface.base,
-                                depth.frame.surface.bytes as usize,
+                                target.ctx,
+                                target.surface.base,
+                                size,
                                 true,
                             )?
                             .ok_or_else(|| {
-                                Fault::packet(0, "depth publication import unavailable")
+                                Fault::packet(0, "target publication import unavailable")
                             })?,
                         )
                     } else {
                         None
-                    }
-                } else {
-                    None
-                };
-                Ok([colour, depth])
-            })()
-            .unwrap_or([None, None]);
+                    };
+                    let depth = if !hold_depth
+                        && (prior_depth_writes.0
+                            || prior_depth_writes.1
+                            || pending.iter().any(|p| p.depth_write))
+                    {
+                        if let Some(depth) = self.depth_resident.as_ref() {
+                            if depth.frame.source.is_none()
+                                || depth.frame.stencil.is_some()
+                                || depth.frame.htile.is_some()
+                            {
+                                // The batch destination describes only Z. Independent
+                                // planes need DepthFrame::store's per-plane destinations
+                                // and write masks. That store must precede colour and
+                                // may fault, so defer colour publication as well.
+                                return Err(Fault::packet(
+                                    0,
+                                    "depth publication needs CPU fallback",
+                                ));
+                            }
+                            Some(
+                                import_range(
+                                    maps,
+                                    backing,
+                                    gpu,
+                                    depth.ctx,
+                                    depth.frame.surface.base,
+                                    depth.frame.surface.bytes as usize,
+                                    true,
+                                )?
+                                .ok_or_else(|| {
+                                    Fault::packet(0, "depth publication import unavailable")
+                                })?,
+                            )
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    Ok([colour, depth])
+                })()
+                .unwrap_or([None, None])
+            };
             self.prep_finish(publication_check, PrepPhase::PublicationCheck);
             let publication_execute = self.prep_mark();
-            let result = self
-                .gpu
-                .as_ref()
-                .unwrap()
-                .finish_batch_publishing(&mut pixels, destinations, held_publication)
-                .map_err(|e| Fault::packet(0, e))?;
+            let gpu = self.gpu.as_ref().unwrap();
+            let result = if keep_native {
+                gpu.finish_batch_retaining()
+            } else {
+                gpu.finish_batch_publishing(&mut pixels, destinations, held_publication)
+            }
+            .map_err(|e| Fault::packet(0, e))?;
+            if let Some(old) = previous_native {
+                gpu.discard_surface(old);
+            }
+            if let Some(old) = previous_depth {
+                gpu.discard_surface(old);
+            }
             self.prep_finish(publication_execute, PrepPhase::PublicationExecute);
             assert_eq!(result.flags.len(), pending.len());
             if held_publication.is_some() {
@@ -1017,12 +1185,16 @@ impl DrawEngine {
         };
         let mut depth = self.depth_resident.take();
         if let Some(r) = depth.as_mut() {
-            r.frame.result = depth_gpu.take();
+            r.frame.result = depth_gpu.take().or(if pending.is_empty() {
+                previous_depth
+            } else {
+                None
+            });
             // Speculative suffix draws can add write enables before failing.
             // Publish only the planes written by the recovered valid prefix.
             let valid = &pending[..bad.unwrap_or(pending.len())];
-            r.frame.write_depth = valid.iter().any(|p| p.z_write);
-            r.frame.write_stencil = valid.iter().any(|p| p.stencil_write);
+            r.frame.write_depth = prior_depth_writes.0 || valid.iter().any(|p| p.z_write);
+            r.frame.write_stencil = prior_depth_writes.1 || valid.iter().any(|p| p.stencil_write);
         }
         if let Some(unused) = depth_gpu {
             self.gpu.as_ref().unwrap().discard_surface(unused);
@@ -1030,10 +1202,31 @@ impl DrawEngine {
         if depth.as_ref().is_some_and(|r| r.frame.result.is_some()) {
             depth_pixels = Some(Vec::new());
         }
+        if keep_native && bad.is_none() {
+            if let Some(depth) = depth.take() {
+                if depth.frame.result.is_some() {
+                    self.park_depth(depth, maps, backing)?;
+                }
+            }
+            if target.colour && target.result.is_some() {
+                self.park_colour(target, maps, backing)?;
+            }
+            self.resident_stats.publications_avoided += 1;
+            return Ok(());
+        }
+        if keep_native && bad.is_some() {
+            *self
+                .resident_stats
+                .materializations
+                .entry("fault_prefix")
+                .or_default() += 1;
+        }
         if !depth_published
-            && pending[..bad.unwrap_or(pending.len())]
-                .iter()
-                .any(|p| p.depth_write)
+            && (prior_depth_writes.0
+                || prior_depth_writes.1
+                || pending[..bad.unwrap_or(pending.len())]
+                    .iter()
+                    .any(|p| p.depth_write))
         {
             if let (Some(mut depth), Some(pixels)) = (depth.take(), depth_pixels.take()) {
                 if hold_depth && bad.is_none() {
@@ -1063,7 +1256,7 @@ impl DrawEngine {
         if let Some(unused) = depth.and_then(|d| d.frame.result) {
             self.gpu.as_ref().unwrap().discard_surface(unused);
         }
-        if bad == Some(0) {
+        if bad == Some(0) && previous_native.is_none() {
             target.dirty = false;
             if let Some(unused) = target.result.take() {
                 self.gpu.as_ref().unwrap().discard_surface(unused);
@@ -1131,6 +1324,7 @@ impl DrawEngine {
         }
         self.target_readbacks += 1;
         if let Some(result) = target.result.take() {
+            let mut imported_publication = false;
             let published = (|| -> Result<(), Fault> {
                 let size = target.surface.bytes as usize;
                 let gpu = self.gpu.as_ref().unwrap();
@@ -1155,6 +1349,7 @@ impl DrawEngine {
                     gpu.publish_surface(result, destination, true)
                         .map_err(|e| Fault::packet(0, e))?;
                     backing.publish().map_err(|e| Fault::packet(0, e))?;
+                    imported_publication = true;
                     Ok(())
                 } else {
                     // Allocation pressure can remove import admission after a
@@ -1171,7 +1366,7 @@ impl DrawEngine {
             })();
             self.gpu.as_ref().unwrap().discard_surface(result);
             published?;
-            if target.imported.is_some() {
+            if imported_publication {
                 return Ok(());
             }
         }
@@ -1261,12 +1456,19 @@ impl DrawEngine {
         Ok(())
     }
     pub fn discard_pending(&mut self) {
-        self.resident = None;
+        let colour = self.resident.take().and_then(|r| r.result);
+        let depth = self.depth_resident.take().and_then(|r| r.frame.result);
         self.pending.clear();
-        self.depth_resident = None;
         if let Some(gpu) = &self.gpu {
             gpu.discard_batch();
+            if let Some(result) = colour {
+                gpu.discard_surface(result);
+            }
+            if let Some(result) = depth {
+                gpu.discard_surface(result);
+            }
         }
+        self.update_resident_bytes();
     }
     /// Check effective fixed-function state without creating a Vulkan device.
     /// This does not compile shaders or admit unsupported draw packet classes.
@@ -1306,6 +1508,7 @@ impl DrawEngine {
         self.mirror_stats.profile_comparisons = self.profile_sync;
         let prep = self.prep_mark();
         let result = self.execute_inner(maps, backing, ctx, regs, packets, packet);
+        self.update_resident_bytes();
         self.prep_finish(prep, PrepPhase::Packet);
         result
     }
@@ -1338,16 +1541,6 @@ impl DrawEngine {
             self.feedback_retries += 1;
             self.flush_for("shader_feedback", maps, backing)?;
             outcome = self.run(maps, backing, ctx, regs, &d);
-        }
-        if outcome.is_err() {
-            if let Some(gpu) = &self.gpu {
-                if gpu.discard_unfinished_draw() {
-                    if self.pending.is_empty() {
-                        self.resident = None;
-                        self.depth_resident = None;
-                    }
-                }
-            }
         }
         match outcome {
             Ok(()) => {
@@ -1536,24 +1729,71 @@ impl DrawEngine {
         let prep = self.prep_mark();
         let mark = self.other_mark();
         let result = loop {
+            let pin_base = self.planning_sources.len();
             let mut guarded = DrawBacking::new(backing, self.pending_physical(maps)?);
             let result = self.run_inner(maps, &mut guarded, ctx, regs, d);
-            if !guarded.blocked() {
-                break result;
-            }
-            // All preparation reads precede draw recording. Even readers that
-            // treat a read failure as a fallback cannot admit stale bytes.
+            let blocked = guarded.blocked();
+            // Restore ownership before publication, even when an overlapping
+            // read was swallowed by a fallback or admission refused a LOAD.
+            // Both modes: every failed or blocked attempt, including feedback
+            // retries and recursive fallback, discards its unfinished commands
+            // and owners before any later flush. Resident mode also returns
+            // restored versions (cancel_failed_draw).
+            let cleanup = if result.is_err() || blocked {
+                self.cancel_failed_draw(maps, guarded.inner)
+            } else {
+                Ok(())
+            };
             if let Some(gpu) = &self.gpu {
-                if gpu.discard_unfinished_draw() && self.pending.is_empty() {
-                    self.resident = None;
-                    self.depth_resident = None;
+                for source in self.planning_sources.drain(pin_base..) {
+                    gpu.unpin_surface(source);
                 }
             }
+            cleanup?;
+            if !blocked {
+                break result;
+            }
+            // No draw can be recorded using a partly prepared snapshot.
             self.flush_for("host_read_alias", maps, guarded.inner)?;
         };
         self.finish_other(mark, 7);
         self.prep_finish(prep, PrepPhase::RunRest);
         result
+    }
+    fn cancel_failed_draw(
+        &mut self,
+        maps: &Mappings,
+        backing: &mut impl Backing,
+    ) -> Result<(), Fault> {
+        let discarded = self
+            .gpu
+            .as_ref()
+            .is_some_and(|gpu| gpu.discard_unfinished_draw());
+        if !self.pending.is_empty() {
+            return Ok(());
+        }
+        if self.mode == GpuMode::Resident {
+            // A native depth restore records no command. Its completed version
+            // still needs an owner when admission refuses before the first LOAD.
+            // Preserve faithful depth-before-colour order if parking publishes.
+            if self
+                .depth_resident
+                .as_ref()
+                .is_some_and(|r| r.frame.result.is_some())
+            {
+                let depth = self.depth_resident.take().unwrap();
+                self.park_depth(depth, maps, backing)?;
+            }
+            if self.resident.as_ref().is_some_and(|r| r.result.is_some()) {
+                let colour = self.resident.take().unwrap();
+                self.park_colour(colour, maps, backing)?;
+            }
+        }
+        if discarded {
+            self.resident = None;
+            self.depth_resident = None;
+        }
+        Ok(())
     }
     fn run_inner(
         &mut self,
@@ -1599,8 +1839,14 @@ impl DrawEngine {
             return skip("skipped_empty_draw");
         }
         validate_state(regs, d)?;
+        if self.mode == GpuMode::Resident {
+            // Boolean baseline checks and publication/CPU-byte merges are the
+            // barrier's resolution path. They never supply prepared draw input.
+            self.invalidate_cpu_residents(maps, backing.inner)?;
+            backing.reset(self.pending_physical(maps)?);
+        }
         // Host-side shader/IB/index fetches must also observe resident writes.
-        // Discover code only from current bytes; retain user-pointer windows;
+        // Discover code only from current bytes; faithful retains user-pointer windows;
         // dynamically addressed buffer feedback is handled by the shader hook.
         if self.needs_draw_host_read(maps, backing, ctx, d) {
             self.flush_draw("host_read_alias", maps, backing, false)?;
@@ -1743,6 +1989,27 @@ impl DrawEngine {
             return skip("skipped_depth_scratch_resource_budget");
         }
         let alias_prep = self.prep_mark();
+        if self.mode == GpuMode::Resident
+            && (self.resident.is_some()
+                || self.depth_resident.is_some()
+                || !self.residency.is_empty())
+            && residency::attachment_loads_overlap(
+                maps,
+                ctx,
+                t.map(|_| &surface),
+                depth_surface.as_ref(),
+                d,
+                htile_layout,
+            )
+            .unwrap_or(true)
+        {
+            // A compatible colour restore must not hide its unpublished bytes
+            // from a newly enabled aliased depth/stencil LOAD (or vice versa).
+            // Publish before selecting either native version or texture source.
+            // An unprovable alias also drains; ordinary admission/LOAD below
+            // still decides whether this draw faults or is unsupported.
+            self.flush_draw("attachment_overlap", maps, backing, false)?;
+        }
         if let (Some(depth), Some(resident)) = (&depth_surface, &self.resident) {
             let read_base = u64::from(d.depth.target.unwrap().z_read_base) << 8;
             let mut aliases = maps.read_aliases(ctx, read_base, depth.bytes as usize)?;
@@ -1768,6 +2035,15 @@ impl DrawEngine {
             }
         }
         self.prep_finish(alias_prep, PrepPhase::AttachmentAlias);
+        if self.mode == GpuMode::Resident
+            && programs
+                .iter()
+                .any(|p| p.insts.iter().any(|(_, i)| i.format == Format::Mimg))
+        {
+            self.flush_draw("resident_draw_boundary", maps, backing, false)?;
+            self.invalidate_cpu_residents(maps, backing.inner)?;
+            backing.reset(self.pending_physical(maps)?);
+        }
         // Compile first; unsupported instructions never allocate a device or change pixels.
         let mut shaders = Vec::new();
         let mut shader_shapes = Vec::new();
@@ -1801,13 +2077,14 @@ impl DrawEngine {
                 }
                 let aliases = backing.aliases(maps, ctx)?;
                 let mut descriptor = None;
-                crate::textures::discover_inner(
+                crate::textures::discover_resident(
                     maps,
                     backing,
                     ctx,
                     shader,
                     p,
                     &aliases,
+                    self.mode == GpuMode::Resident,
                     &mut |site, raw, sampler| {
                         let mut words = [0; 8];
                         words[..raw.len()].copy_from_slice(raw);
@@ -1856,7 +2133,8 @@ impl DrawEngine {
                 && !image_bindings.is_empty()
             {
                 let gpu = self.gpu.as_ref();
-                self.native_textures.plan_imported_with_reasons(
+                let sources = self.resident_texture_sources();
+                self.native_textures.plan_resident_with_reasons(
                     &image_bindings,
                     p,
                     maps,
@@ -1866,6 +2144,11 @@ impl DrawEngine {
                     self.gpu
                         .as_ref()
                         .filter(|_| !self.disable_host_import && !self.cpu_tiling),
+                    |r, format| {
+                        gpu.and_then(|gpu| {
+                            residency::texture_data(&sources, maps, ctx, r, format, gpu)
+                        })
+                    },
                 )
             } else {
                 let mut reasons = crate::shader::NativeReasons::new();
@@ -1884,6 +2167,45 @@ impl DrawEngine {
             // Native planning may turn a failed freshness read into a software
             // fallback. A publication request must still unwind preparation.
             backing.ensure_current()?;
+            if self.mode == GpuMode::Resident {
+                for (&site, bindings) in &image_bindings {
+                    for (ri, resource) in bindings.resources.iter().enumerate() {
+                        let range = resource.surface().range();
+                        if self.needs_memory_read(maps, ctx, range.start, range.end - range.start) {
+                            for si in 0..bindings.samplers.len().max(1) {
+                                let retained = native_routes
+                                    .get(&(site, ri, si))
+                                    .and_then(|(slot, _)| textures.get(*slot as usize))
+                                    .and_then(|b| b.data.tiled.as_ref())
+                                    .is_some_and(|t| t.retained.is_some());
+                                if !retained {
+                                    return skip("retry_resident_feedback");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if self.mode == GpuMode::Resident {
+                for source in textures.iter().filter_map(|b| {
+                    b.data
+                        .tiled
+                        .as_ref()
+                        .and_then(|t| t.retained)
+                        .map(|(s, _)| s)
+                }) {
+                    self.gpu
+                        .as_ref()
+                        .unwrap()
+                        .pin_surface(source)
+                        .map_err(gpu_fault)?;
+                    self.planning_sources.push(source);
+                }
+                self.resident_stats.hits += textures
+                    .iter()
+                    .filter(|b| b.data.tiled.as_ref().is_some_and(|t| t.retained.is_some()))
+                    .count() as u64;
+            }
             self.prep_finish(texture_prep, PrepPhase::TextureLookup);
             let translation_prep = self.prep_mark();
             native_bindings[shaders.len()] = textures;
@@ -1983,6 +2305,11 @@ impl DrawEngine {
             self.flush_draw("htile_immediate_fallback", maps, backing, false)?;
         }
         let defer = self.batching && htile_fallback.is_none();
+        if self.mode == GpuMode::Resident
+            && (!defer || self.cpu_tiling || self.cpu_depth_stencil_tiling)
+        {
+            self.flush_draw("immediate_or_cpu_tiling", maps, backing, false)?;
+        }
         if self.verbose && self.reported_maps.len() < 128 {
             let log_started = std::time::Instant::now();
             for m in maps.entries(ctx)? {
@@ -2037,10 +2364,21 @@ impl DrawEngine {
                 });
             self.flush_draw("attachment_switch", maps, backing, hold_depth)?;
         }
+        if self.mode == GpuMode::Resident && defer {
+            self.restore_colour(
+                maps,
+                backing.inner,
+                ctx,
+                &surface,
+                t.map_or(1, |t| t.comp_swap()),
+                t.is_some(),
+            )?;
+            backing.reset(self.pending_physical(maps)?);
+        }
         let colour_check = self.prep_mark();
         if let Some(old) = &self.resident {
             if old.colour
-                && old.imported.is_none()
+                && (old.imported.is_none() || self.mode == GpuMode::Resident)
                 && (backing.revision().is_none() || backing.revision() != old.revision)
             {
                 let versions =
@@ -2064,6 +2402,19 @@ impl DrawEngine {
             if let Some(depth) = &depth_surface {
                 let read_base = u64::from(d.depth.target.unwrap().z_read_base) << 8;
                 let level = &surface.levels[0];
+                if self.mode == GpuMode::Resident {
+                    self.restore_depth(
+                        maps,
+                        backing.inner,
+                        ctx,
+                        d,
+                        depth,
+                        htile_layout,
+                        level.pitch,
+                        level.height,
+                    )?;
+                    backing.reset(self.pending_physical(maps)?);
+                }
                 if let Some(old) = &self.depth_resident {
                     let changed_layout = old.ctx != ctx
                         || old.read_base != read_base
@@ -2096,7 +2447,7 @@ impl DrawEngine {
                     self.prep_finish(versions_mark, PrepPhase::AttachmentDepthVersions);
                     let mut changed = changed_layout;
                     if !changed_layout
-                        && old.frame.source.is_none()
+                        && (old.frame.source.is_none() || self.mode == GpuMode::Resident)
                         && (backing.revision().is_none() || backing.revision() != old.revision)
                         && (versions.iter().any(Option::is_none) || versions != old.versions)
                     {
@@ -2132,6 +2483,19 @@ impl DrawEngine {
                     }
                     if changed {
                         self.flush_draw("depth_switch_or_cpu_change", maps, backing, false)?;
+                        if self.mode == GpuMode::Resident {
+                            self.restore_depth(
+                                maps,
+                                backing.inner,
+                                ctx,
+                                d,
+                                depth,
+                                htile_layout,
+                                level.pitch,
+                                level.height,
+                            )?;
+                            backing.reset(self.pending_physical(maps)?);
+                        }
                     }
                 }
                 let depth_permission = self.prep_mark();
@@ -2209,6 +2573,10 @@ impl DrawEngine {
                                 .filter(|_| !self.disable_host_import && !self.cpu_tiling),
                         )?
                     };
+                    if self.mode == GpuMode::Resident && frame.tiled.is_empty() {
+                        frame.tiled.resize(depth.bytes as usize, 0);
+                        maps.read(backing, ctx, read_base, &mut frame.tiled)?;
+                    }
                     if let Some(h) = &frame.htile {
                         frame.pixels.extend_from_slice(&h.baseline);
                     }
@@ -2239,6 +2607,17 @@ impl DrawEngine {
             }
         }
         self.prep_finish(depth_check, PrepPhase::AttachmentDepthCheck);
+        if self.mode == GpuMode::Resident && defer {
+            self.restore_colour(
+                maps,
+                backing.inner,
+                ctx,
+                &surface,
+                t.map_or(1, |t| t.comp_swap()),
+                t.is_some(),
+            )?;
+            backing.reset(self.pending_physical(maps)?);
+        }
         self.finish_other(mark, 1);
         self.prep_finish(prep, PrepPhase::Attachment);
         prep = self.prep_mark();
@@ -2403,8 +2782,15 @@ impl DrawEngine {
                 if gpu_tiled && !self.disable_host_import && !size.is_multiple_of(4) {
                     gpu.record_host_import_fallback("attachment_extent_alignment", size);
                 }
-                let mut tiled = vec![0; if imported.is_some() { 0 } else { size }];
-                if imported.is_none() {
+                let mut tiled = vec![
+                    0;
+                    if imported.is_some() && self.mode == GpuMode::Faithful {
+                        0
+                    } else {
+                        size
+                    }
+                ];
+                if !tiled.is_empty() {
                     let refresh_started = std::time::Instant::now();
                     maps.read(backing, ctx, surface.base, &mut tiled)?;
                     let elapsed = refresh_started.elapsed().as_micros() as u64;
@@ -2750,7 +3136,12 @@ impl DrawEngine {
                     height,
                 )?;
                 plan.source = f.source;
-                plan.depth_clear = f.htile.as_ref().and_then(|h| h.clear);
+                plan.depth_clear =
+                    if matches!(f.source, Some(opgpu_vulkan::SurfaceSource::Native(_))) {
+                        None
+                    } else {
+                        f.htile.as_ref().and_then(|h| h.clear)
+                    };
                 if defer {
                     plan.htile_bytes = f.htile.as_ref().map_or(0, |h| h.layout.bytes);
                 }
@@ -3923,6 +4314,14 @@ struct DepthFrame {
     height: u32,
 }
 impl DepthFrame {
+    // Guest byte authority follows writes, not the logical native LOAD contents.
+    fn byte_plane_writes(&self) -> Vec<bool> {
+        Some(self.write_depth)
+            .into_iter()
+            .chain(self.stencil.as_ref().map(|_| self.write_stencil))
+            .chain(self.htile.as_ref().map(|_| self.write_depth))
+            .collect()
+    }
     fn publication_aliases(&self, maps: &Mappings, ctx: u32) -> Result<Vec<(u64, u64)>, Fault> {
         let mut aliases = Vec::new();
         if self.write_depth {
@@ -4105,15 +4504,70 @@ impl DepthFrame {
             let gpu = gpu.ok_or_else(|| gpu_fault("missing imported depth device".into()))?;
             let published = (|| -> Result<(), DrawError> {
                 let size = self.surface.bytes as usize;
-                if let Some(destination) =
-                    import_range(maps, backing, gpu, ctx, self.surface.base, size, true)?
-                {
-                    gpu.publish_surface(result, destination, false)
+                let mut planes = Vec::new();
+                let mut imported = true;
+                if self.write_depth {
+                    if let Some(destination) =
+                        import_range(maps, backing, gpu, ctx, self.surface.base, size, true)?
+                    {
+                        planes.push((0, destination, false));
+                    } else {
+                        imported = false;
+                    }
+                    if let Some(h) = &self.htile {
+                        maps.check_write(backing, ctx, h.layout.base, h.layout.bytes)?;
+                    }
+                }
+                if let Some(s) = self.stencil.as_ref().filter(|_| self.write_stencil) {
+                    if let Some(destination) = import_range(
+                        maps,
+                        backing,
+                        gpu,
+                        ctx,
+                        s.surface.base,
+                        s.surface.bytes as usize,
+                        true,
+                    )? {
+                        planes.push((size, destination, false));
+                    } else {
+                        imported = false;
+                    }
+                }
+                if let Some(h) = self.htile.as_ref().filter(|_| self.write_depth) {
+                    // Metadata publication reads current words for CPU-wins.
+                    for (id, off, len) in maps.read_segments(ctx, h.layout.base, h.layout.bytes)? {
+                        backing.check(id, off, len, false).map_err(gpu_fault)?;
+                    }
+                    if let Some(destination) =
+                        import_range(maps, backing, gpu, ctx, h.layout.base, h.layout.bytes, true)?
+                    {
+                        let offset = size
+                            + self
+                                .stencil
+                                .as_ref()
+                                .map_or(0, |s| s.surface.bytes as usize);
+                        planes.push((offset, destination, true));
+                    } else {
+                        imported = false;
+                    }
+                }
+                if imported {
+                    gpu.publish_surface_planes(result, &planes)
                         .map_err(gpu_fault)?;
                     backing.publish().map_err(gpu_fault)?;
                 } else {
-                    self.tiled = gpu.read_surface_baseline(result).map_err(gpu_fault)?;
-                    self.pixels = self.tiled.clone();
+                    let baseline = gpu.read_surface_baseline(result).map_err(gpu_fault)?;
+                    self.tiled = baseline[..size].to_vec();
+                    let mut at = size;
+                    if let Some(s) = &mut self.stencil {
+                        let end = at + s.surface.bytes as usize;
+                        s.tiled = baseline[at..end].to_vec();
+                        at = end;
+                    }
+                    if let Some(h) = &mut self.htile {
+                        h.baseline = baseline[at..at + h.layout.bytes].to_vec();
+                    }
+                    self.pixels = baseline;
                     let output = gpu.read_surface(result).map_err(gpu_fault)?;
                     self.gpu_tiled = true;
                     self.store(maps, backing, ctx, &output, host, Some(gpu))?;
@@ -4583,6 +5037,7 @@ mod tests {
             )
             .unwrap_or_else(|_| panic!("read-only load htile={htile}"));
             assert!(!frame.write_depth);
+            assert!(frame.byte_plane_writes().iter().all(|written| !written));
             if htile {
                 assert_eq!(frame.pixels, 0.75f32.to_le_bytes().repeat(64 * 64));
             }

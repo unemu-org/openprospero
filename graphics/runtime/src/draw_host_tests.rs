@@ -888,6 +888,36 @@ fn refused_immediate_draws_do_not_count_before_index_admission() {
     }
 }
 
+#[test]
+fn refusal_without_commands_preserves_unpublished_immediate_colour() {
+    // Idle does not mean disposable: an earlier immediate draw can still own
+    // colour bytes awaiting publication, without a native SurfaceResult.
+    for mode in [GpuMode::Faithful, GpuMode::Resident] {
+        let (maps, mut backing, resident) = setup(1);
+        let mut engine = DrawEngine::default();
+        engine.mode = mode;
+        engine.resident = Some(resident);
+        let regs = opgpu_pm4::ShadowRegs::new();
+        let d = state::derive(
+            &regs,
+            &PacketState::default(),
+            DrawPacket {
+                kind: DrawKind::Auto,
+                count: 0,
+                initiator: 2,
+                predicate: false,
+            },
+        );
+        assert!(matches!(
+            engine.run(&maps, &mut backing, fixture::CTX, &regs, &d),
+            Err(DrawError::Skip("skipped_empty_draw"))
+        ));
+        assert!(engine.resident.as_ref().unwrap().dirty);
+        assert!(engine.pending.is_empty());
+        assert!(backing.writes.is_empty());
+    }
+}
+
 fn assert_submit_forgets_dropped_surfaces(contexts: &[u32]) {
     let (maps, mut backing, _) = setup(1);
     let mut engine = DrawEngine::default();
@@ -3082,4 +3112,166 @@ fn physical_barrier_tracks_later_depth_writes_after_a_read_only_load() {
         )
         .is_err());
     assert!(guarded.blocked());
+}
+
+pub(super) fn resident_fixture(swap: u32) -> Resident {
+    setup(swap).2
+}
+
+#[test]
+fn completed_resident_shader_extent_and_reads_use_physical_pending_bytes() {
+    for held in [false, true] {
+        let (mut maps, mut backing, mut engine, mut d) = shader_host_read_fixture(held, true);
+        engine.mode = GpuMode::Resident;
+        if held {
+            let (mut depth, _) = engine.held_depth.take().unwrap();
+            depth.frame.tiled = vec![0; depth.frame.surface.bytes as usize];
+            engine.park_depth(depth, &maps, &mut backing).unwrap();
+        } else {
+            let mut colour = engine.resident.take().unwrap();
+            colour.baseline.truncate(colour.surface.bytes as usize);
+            engine.park_colour(colour, &maps, &mut backing).unwrap();
+        }
+        maps.create(3).unwrap();
+        maps.map(
+            3,
+            crate::Map {
+                va: 0x10000,
+                size: 0x4000,
+                attr: crate::GPU_READ,
+                backing: 99,
+                backing_offset: 0,
+            },
+        )
+        .unwrap();
+        let offset = SHADER_TEST_DIRTY - 12;
+        write_shader_words(&mut backing, offset, &[0xbf800000, 0xbf800000, 0xbf810000]);
+        d.shaders[0].addr = 0x10000 + offset;
+        let guarded = DrawBacking::new(&mut backing, engine.pending_physical(&maps).unwrap());
+        assert!(!engine.needs_draw_host_read(&maps, &guarded, 3, &d));
+        assert_eq!(
+            engine
+                .read_current_program(&maps, &guarded, 3, d.shaders[0].addr, Kind::Shader)
+                .unwrap()
+                .extent(),
+            3
+        );
+        assert!(!guarded.blocked(), "program ends before pending bytes");
+        let reads = guarded.inner.reads.get();
+        let mut bytes = [0x5a; 4];
+        assert!(maps.read(&guarded, 3, 0x11000, &mut bytes).is_err());
+        assert_eq!(bytes, [0x5a; 4]);
+        assert_eq!(guarded.inner.reads.get(), reads);
+        assert!(guarded.blocked());
+        // A terminator or literal inside the version must never be inspected
+        // as stale guest code to discover a shorter program.
+        for words in [
+            vec![0xbf800000, 0xbf810000],
+            vec![0xbe8003ff, 17, 0xbf810000],
+        ] {
+            write_shader_words(guarded.inner, SHADER_TEST_DIRTY - 4, &words);
+            d.shaders[0].addr = 0x10000 + SHADER_TEST_DIRTY - 4;
+            assert!(engine.needs_draw_host_read(&maps, &*guarded.inner, 3, &d));
+        }
+        // Current code can construct a descriptor address without any user
+        // pointer. Its exact scalar load still needs completed-version bytes.
+        let offset = SHADER_TEST_DIRTY - 256;
+        write_shader_words(
+            guarded.inner,
+            offset,
+            &[
+                0xbe8003ff,
+                0x11000,
+                0xbe810380,
+                0xc0020100,
+                0xf0800f00,
+                2 << 21,
+                0xbf810000,
+            ],
+        );
+        d.shaders[0].addr = 0x10000 + offset;
+        assert!(engine.needs_draw_host_read(&maps, &*guarded.inner, 3, &d));
+    }
+}
+
+#[test]
+fn resident_user_pointer_does_not_restore_the_blanket_shader_window() {
+    let (maps, mut backing, mut engine, mut d) = shader_host_read_fixture(false, true);
+    write_shader_words(
+        &mut backing,
+        SHADER_TEST_DIRTY - 8,
+        &[0xbf800000, 0xbf810000],
+    );
+    d.shaders[0].addr = SHADER_TEST_ALIAS + SHADER_TEST_DIRTY - 8;
+    d.shaders[0].rsrc2 = 4;
+    d.shaders[0].user_data = vec![(SHADER_TEST_ALIAS + SHADER_TEST_DIRTY) as u32, 0];
+    assert!(engine.needs_draw_host_read(&maps, &backing, fixture::CTX, &d));
+    engine.mode = GpuMode::Resident;
+    assert!(!engine.needs_draw_host_read(&maps, &backing, fixture::CTX, &d));
+}
+
+#[test]
+fn completed_depth_barrier_tracks_write_destinations_and_only_written_planes() {
+    for (z_write, stencil_write) in [(false, false), (false, true), (true, false), (true, true)] {
+        let (mut maps, mut backing, mut engine, mut d) = shader_host_read_fixture(true, true);
+        engine.mode = GpuMode::Resident;
+        d.depth.depth_control = 0x00700773;
+        d.depth.target = Some(state::DepthTarget {
+            z_info: 3 | (2 << 20) | (1 << 29),
+            stencil_info: 1 | (5 << 20) | (1 << 29),
+            depth_info: 0xc20,
+            z_read_base: 0x40,
+            z_write_base: 0x44,
+            stencil_read_base: 0x41,
+            stencil_write_base: 0x45,
+            size: 7 | (7 << 11),
+            slice: 63,
+            view: 0,
+            htile_base: 0xb000,
+        });
+        let mut regs = opgpu_pm4::ShadowRegs::new();
+        regs.write(reg::DB_HTILE_SURFACE, [0]).unwrap();
+        let layout = htile::Layout::resolve(&regs, &d).ok().flatten().unwrap();
+        maps.map(
+            fixture::CTX,
+            crate::Map {
+                va: layout.base,
+                size: layout.bytes as u64,
+                attr: crate::GPU_READ | crate::GPU_WRITE,
+                backing: 100,
+                backing_offset: 0,
+            },
+        )
+        .unwrap();
+        let (mut depth, _) = engine.held_depth.take().unwrap();
+        depth.frame.tiled = vec![0; 0x100];
+        depth.frame.surface.base = SHADER_TEST_VA + 0x2000;
+        let mut stencil_surface = depth.frame.surface.clone();
+        stencil_surface.base = SHADER_TEST_VA + 0x2100;
+        stencil_surface.bytes = 0x40;
+        depth.frame.stencil = Some(StencilFrame {
+            read_base: SHADER_TEST_VA + 0x1100,
+            surface: stencil_surface,
+            tiled: vec![0; 0x40],
+        });
+        depth.frame.htile = Some(htile::Frame {
+            layout,
+            clear: None,
+            baseline: vec![0; layout.bytes],
+            expanded: true,
+        });
+        depth.frame.write_depth = z_write;
+        depth.frame.write_stencil = stencil_write;
+        engine.park_depth(depth, &maps, &mut backing).unwrap();
+        let mut expected = Vec::new();
+        if z_write {
+            expected.push((99, 0x2000, 0x2100));
+            expected.push((100, 0, layout.bytes as u64));
+        }
+        if stencil_write {
+            expected.push((99, 0x2100, 0x2140));
+        }
+        expected.sort_unstable();
+        assert_eq!(engine.pending_physical(&maps).unwrap(), expected);
+    }
 }

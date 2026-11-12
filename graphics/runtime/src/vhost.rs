@@ -551,6 +551,23 @@ impl<C: Clock> Session<C> {
                 &bytes[20..]
             );
         }
+        let capture_publication = if self.capture.is_some() {
+            if let Some(engine) = &mut self.runtime.draws {
+                engine.flush_for("byte_capture", &self.runtime.mappings, &mut RamBacking(ram))
+            } else {
+                Ok(())
+            }
+        } else {
+            Ok(())
+        };
+        let captured_mode = if self.capture.is_some() {
+            self.runtime
+                .draws
+                .as_mut()
+                .map(|engine| std::mem::replace(&mut engine.mode, crate::draw::GpuMode::Faithful))
+        } else {
+            None
+        };
         if let Some(capture) = &mut self.capture {
             if let Err(error) = capture.observe(&self.runtime, &RamBacking(ram), bytes) {
                 if self.diagnostics.error_detail(self.verbose) {
@@ -608,11 +625,23 @@ impl<C: Clock> Session<C> {
                 ],
             )
         });
+        let old_residency = self
+            .runtime
+            .draws
+            .as_ref()
+            .map(|d| d.resident_stats.clone());
         let execute_start = std::time::Instant::now();
         let labels_before = self.runtime.flip_label_stats();
         trace::mark("execution_start", "");
-        if let Some(head) = async_head.filter(|_| h.ty == proto::FLIP) {
+        // A byte-capture publication fault is reported through the ordinary
+        // error path below; it never schedules a display job.
+        if let Some(head) =
+            async_head.filter(|_| h.ty == proto::FLIP && capture_publication.is_ok())
+        {
             if self.schedule_flip(ram, bytes, head).is_ok() {
+                if let (Some(mode), Some(engine)) = (captured_mode, &mut self.runtime.draws) {
+                    engine.mode = mode;
+                }
                 trace::mark("execution_end", "result=ok display=pending");
                 *completion = Some((execute_start.elapsed().as_micros(), true));
                 return Vec::new();
@@ -632,7 +661,9 @@ impl<C: Clock> Session<C> {
                 presenter.invalidate();
             }
         }
-        let result = if matches!(
+        let result = if let Err(fault) = capture_publication {
+            Err(fault)
+        } else if matches!(
             h.ty,
             0x10 | 0x11 | 0x20 | 0x21 | 0x22 | 0x30 | 0x31 | 0x40 | 0x41 | 0x42
         ) {
@@ -646,6 +677,9 @@ impl<C: Clock> Session<C> {
         } else {
             Err(Fault::BadMessage("unsupported live command".into()))
         };
+        if let (Some(mode), Some(engine)) = (captured_mode, &mut self.runtime.draws) {
+            engine.mode = mode;
+        }
         trace::mark(
             "execution_end",
             if result.is_ok() {
@@ -901,8 +935,12 @@ impl<C: Clock> Session<C> {
                     )
                 });
                 let heaps = d.heap_stats.fields_since(old_heaps);
+                let residency = old_residency
+                    .as_ref()
+                    .map_or_else(String::new, |before| d.resident_stats.fields_since(before));
+                let mode = d.mode;
                 let summary_log_us = summary_log_started.elapsed().as_micros();
-                println!("opgpu: phase=draw_batch ctx={ctx} submit={submit_id} draws={} pipelines_created={} distinct_keys={} pipeline_hits={} compile_us={} fence_waits={} command_buffers={} vertex_prepasses={} render_passes={} merged_draws={} attachment_copies={} sync_points={} resource_drains={} recovery_waits={} mirror_refreshed_bytes={} mirror_uploaded_bytes={} mirror_reused_bytes={} mirror_checked_pieces={} mirror_changed_pieces={} mirror_bounded_draws={} mirror_wide_draws={} mirror_rebuilds={} mirror_metadata_bytes={} mirror_copied_payload_bytes={} mirror_launch_bytes={} mirror_residency_checked_pages={} mirror_residency_entered_pages={} mirror_residency_left_pages={} staging_us={} record_us={} wait_us={} queue_submit_us={} queue_idle_us={} gpu_draw_ns={} gpu_batch_ns={} readback_us={} tiling_us={tiling_us} refresh_us={refresh_us} log_us={log_us} writeback_us={writeback_us} other_us={other_us} execute_us={execute_us} phase_overlap_us={phase_overlap_us} summary_log_us={summary_log_us} target_written_bytes={} unchanged_publications={} {heaps} {diagnostics} {preparation}",
+                println!("opgpu: phase=draw_batch ctx={ctx} submit={submit_id} draws={} pipelines_created={} distinct_keys={} pipeline_hits={} compile_us={} fence_waits={} command_buffers={} vertex_prepasses={} render_passes={} merged_draws={} attachment_copies={} sync_points={} resource_drains={} recovery_waits={} mirror_refreshed_bytes={} mirror_uploaded_bytes={} mirror_reused_bytes={} mirror_checked_pieces={} mirror_changed_pieces={} mirror_bounded_draws={} mirror_wide_draws={} mirror_rebuilds={} mirror_metadata_bytes={} mirror_copied_payload_bytes={} mirror_launch_bytes={} mirror_residency_checked_pages={} mirror_residency_entered_pages={} mirror_residency_left_pages={} staging_us={} record_us={} wait_us={} queue_submit_us={} queue_idle_us={} gpu_draw_ns={} gpu_batch_ns={} readback_us={} tiling_us={tiling_us} refresh_us={refresh_us} log_us={log_us} writeback_us={writeback_us} other_us={other_us} execute_us={execute_us} phase_overlap_us={phase_overlap_us} summary_log_us={summary_log_us} target_written_bytes={} unchanged_publications={} mode={mode:?} {residency} {heaps} {diagnostics} {preparation}",
                     d.executed-old_draws,pipelines.pipelines_created-old_p.pipelines_created,pipelines.distinct_keys,pipelines.pipeline_hits-old_p.pipeline_hits,pipelines.compile_us-old_p.compile_us,
                     phases.fence_waits-old.fence_waits,phases.command_buffers-old.command_buffers,phases.vertex_prepasses-old.vertex_prepasses,phases.render_passes-old.render_passes,phases.merged_draws-old.merged_draws,phases.attachment_copies-old.attachment_copies,d.sync_points-old_sync,d.resource_drains-old_resource,phases.recovery_waits-old.recovery_waits,
                     d.mirror_stats.refreshed_bytes-old_m.refreshed_bytes,d.mirror_uploaded_bytes-old_upload,
@@ -1058,6 +1096,7 @@ impl<C: Clock> Session<C> {
             },
             &mut self.clock,
         )?;
+        self.runtime.materialize_for_flip(&mut RamBacking(ram))?;
         let now = if prepared.deadline.is_some() {
             self.clock.elapsed_ns()
         } else {

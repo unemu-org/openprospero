@@ -596,6 +596,11 @@ pub fn execute_message(
         0x11 => {
             let ctx = b.u32()?;
             b.done()?;
+            if let Some(engine) = &mut runtime.draws {
+                if engine.mode == crate::draw::GpuMode::Resident {
+                    engine.flush_for("context_destroy", &runtime.mappings, backing)?;
+                }
+            }
             runtime.destroy(ctx)?;
         }
         0x20 => {
@@ -608,6 +613,11 @@ pub fn execute_message(
                 backing_offset: b.u64()?,
             };
             b.done()?;
+            if let Some(engine) = &mut runtime.draws {
+                if engine.mode == crate::draw::GpuMode::Resident {
+                    engine.flush_for("mapping_change", &runtime.mappings, backing)?;
+                }
+            }
             runtime.mappings.map(ctx, m)?;
         }
         0x21 | 0x22 => {
@@ -622,6 +632,11 @@ pub fn execute_message(
                     && map.va < va.saturating_add(size)
                     && va < map.va + map.size
             });
+            if let Some(engine) = &mut runtime.draws {
+                if engine.mode == crate::draw::GpuMode::Resident {
+                    engine.flush_for("mapping_change", &runtime.mappings, backing)?;
+                }
+            }
             if let Some(attr) = attr {
                 runtime.mappings.attr(ctx, va, size, attr)?;
             } else {

@@ -173,6 +173,76 @@ unsafe extern "system" fn refuse_image(
 pub(super) fn events() -> Vec<Event> {
     EVENTS.with(|events| events.borrow().clone())
 }
+// Successful object creation for preparation/transfer host regressions. Images
+// still refuse allocation; tests install explicit synthetic image owners.
+macro_rules! create_object {
+    ($name:ident, $info:ty, $handle:ty) => {
+        unsafe extern "system" fn $name(
+            _: vk::Device,
+            _: *const $info,
+            _: *const vk::AllocationCallbacks<'_>,
+            out: *mut $handle,
+        ) -> vk::Result {
+            unsafe {
+                *out = <$handle>::from_raw(next());
+            }
+            vk::Result::SUCCESS
+        }
+    };
+}
+create_object!(
+    create_shader,
+    vk::ShaderModuleCreateInfo<'_>,
+    vk::ShaderModule
+);
+create_object!(
+    create_layout,
+    vk::PipelineLayoutCreateInfo<'_>,
+    vk::PipelineLayout
+);
+create_object!(
+    create_set_layout,
+    vk::DescriptorSetLayoutCreateInfo<'_>,
+    vk::DescriptorSetLayout
+);
+macro_rules! create_pipelines {
+    ($name:ident, $info:ty) => {
+        unsafe extern "system" fn $name(
+            _: vk::Device,
+            _: vk::PipelineCache,
+            count: u32,
+            _: *const $info,
+            _: *const vk::AllocationCallbacks<'_>,
+            out: *mut vk::Pipeline,
+        ) -> vk::Result {
+            for i in 0..count as usize {
+                unsafe {
+                    *out.add(i) = vk::Pipeline::from_raw(next());
+                }
+            }
+            vk::Result::SUCCESS
+        }
+    };
+}
+create_pipelines!(create_compute, vk::ComputePipelineCreateInfo<'_>);
+create_pipelines!(create_graphics, vk::GraphicsPipelineCreateInfo<'_>);
+unsafe extern "system" fn fill_buffer(
+    _: vk::CommandBuffer,
+    dst: vk::Buffer,
+    offset: u64,
+    size: u64,
+    value: u32,
+) {
+    BINDINGS.with(|bindings| {
+        let address = bindings.borrow()[&dst.as_raw()] + offset;
+        for i in 0..size / 4 {
+            unsafe {
+                *((address + i * 4) as *mut u32) = value;
+            }
+        }
+    });
+    record(Event::Object("fill", value as u64));
+}
 pub(super) fn gpu() -> ManuallyDrop<Vk> {
     EVENTS.with(|events| events.borrow_mut().clear());
     let mut gpu = ManuallyDrop::new(tests::teardown_test_device());
@@ -180,6 +250,12 @@ pub(super) fn gpu() -> ManuallyDrop<Vk> {
     gpu.device = unsafe {
         ash::Device::load_with(
             |name| match name.to_bytes() {
+                b"vkCreateShaderModule" => create_shader as *const () as *const _,
+                b"vkCreatePipelineLayout" => create_layout as *const () as *const _,
+                b"vkCreateDescriptorSetLayout" => create_set_layout as *const () as *const _,
+                b"vkCreateComputePipelines" => create_compute as *const () as *const _,
+                b"vkCreateGraphicsPipelines" => create_graphics as *const () as *const _,
+                b"vkCmdFillBuffer" => fill_buffer as *const () as *const _,
                 b"vkCreateCommandPool" => create_command_pool as *const () as *const _,
                 b"vkAllocateCommandBuffers" => allocate_commands as *const () as *const _,
                 b"vkBeginCommandBuffer" => begin_command as *const () as *const _,
@@ -246,6 +322,11 @@ pub(super) fn gpu() -> ManuallyDrop<Vk> {
     };
     gpu.bda = ash::khr::buffer_device_address::Device::new(&instance, &gpu.device);
     gpu.limits.max_image_dimension2_d = 4096;
+    gpu.limits.max_framebuffer_width = 4096;
+    gpu.limits.max_framebuffer_height = 4096;
+    gpu.limits.max_viewport_dimensions = [4096; 2];
+    gpu.limits.viewport_bounds_range = [-4096., 4096.];
+    gpu.limits.max_compute_work_group_count = [65535; 3];
     gpu.memory.memory_type_count = 1;
     gpu.memory.memory_types[0].property_flags =
         vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
@@ -1141,11 +1222,19 @@ unsafe extern "system" fn set_bias(_: vk::CommandBuffer, _: f32, _: f32, _: f32)
 unsafe extern "system" fn push_constants(
     _: vk::CommandBuffer,
     _: vk::PipelineLayout,
-    _: vk::ShaderStageFlags,
+    stage: vk::ShaderStageFlags,
     _: u32,
-    _: u32,
-    _: *const std::ffi::c_void,
+    bytes: u32,
+    data: *const std::ffi::c_void,
 ) {
+    // Surface transfers use the 48-byte ABI whose first word is source BDA.
+    // Observe the actual input prepared by batch execution, without emulating
+    // the tiling shader or pretending to validate raster output on the host.
+    if stage == vk::ShaderStageFlags::COMPUTE && bytes == 48 {
+        let source = unsafe { std::ptr::read_unaligned(data.cast::<u64>()) };
+        let word = unsafe { std::ptr::read_unaligned(source as *const u32) };
+        record(Event::Object("surface_source", word as u64));
+    }
 }
 unsafe extern "system" fn draw(_: vk::CommandBuffer, _: u32, _: u32, _: u32, _: u32) {
     record(Event::Object("draw", 1));
@@ -1306,3 +1395,55 @@ fn recovery_ownership(context_eviction: bool) {
 
 #[path = "pooling_gpu_tests.rs"]
 mod pooling_gpu_tests;
+
+#[test]
+fn sampled_surface_planning_pins_survive_eviction_until_the_last_owner() {
+    let gpu = gpu();
+    let usage = vk::BufferUsageFlags::TRANSFER_SRC;
+    let mut baseline = Buffer::scratch(&gpu, 16, usage).unwrap();
+    let mut output = Buffer::scratch(&gpu, 16, usage).unwrap();
+    let result = gpu.retain_surface(&mut baseline, &mut output);
+    drop((baseline, output));
+    gpu.pin_surface(result).unwrap();
+    gpu.pin_surface(result).unwrap();
+    gpu.discard_surface(result);
+    assert_eq!(
+        gpu.surface_source_len(SurfaceSource::Retained(result))
+            .unwrap(),
+        16
+    );
+    assert_eq!(gpu.buffer_pool.lock().unwrap().len(), 0);
+    gpu.unpin_surface(result);
+    assert!(gpu
+        .surface_source_len(SurfaceSource::Retained(result))
+        .is_ok());
+    gpu.unpin_surface(result);
+    assert!(gpu
+        .surface_source_len(SurfaceSource::Retained(result))
+        .is_err());
+    assert!(gpu.pin_surface(result).is_err());
+    drain_buffers(&gpu);
+    assert!(ALLOCATIONS.with(|a| a.borrow().is_empty()));
+}
+
+#[test]
+fn refused_planning_releases_pins_even_when_no_commands_were_discarded() {
+    let gpu = gpu();
+    let usage = vk::BufferUsageFlags::TRANSFER_SRC;
+    let mut baseline = Buffer::scratch(&gpu, 16, usage).unwrap();
+    let mut output = Buffer::scratch(&gpu, 16, usage).unwrap();
+    let result = gpu.retain_surface(&mut baseline, &mut output);
+    drop((baseline, output));
+    gpu.pin_surface(result).unwrap();
+    gpu.discard_surface(result); // evicted while this draw was being planned
+    assert!(!gpu.discard_unfinished_draw());
+    assert!(gpu
+        .surface_source_len(SurfaceSource::Retained(result))
+        .is_ok());
+    gpu.unpin_surface(result); // failed admission still ends its planning scope
+    assert!(gpu
+        .surface_source_len(SurfaceSource::Retained(result))
+        .is_err());
+    drain_buffers(&gpu);
+    assert!(ALLOCATIONS.with(|a| a.borrow().is_empty()));
+}

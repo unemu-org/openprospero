@@ -629,11 +629,9 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
         Ok(())
     }
     fn flush_command_dependency(&mut self, ib: Ib) -> Result<(), Fault> {
-        if self
-            .draws
-            .as_ref()
-            .is_some_and(|d| d.needs_host_read(ib.va, u64::from(ib.dwords) * 4))
-        {
+        if self.draws.as_ref().is_some_and(|d| {
+            d.needs_memory_read(self.maps, self.submit.ctx, ib.va, u64::from(ib.dwords) * 4)
+        }) {
             self.flush_draws("command_dependency")?;
         }
         Ok(())
@@ -836,6 +834,16 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
             return Err(Fault::packet(at, "LABEL event budget exhausted"));
         }
         self.flush_draws("guest_label")?;
+        // WRITE_DATA and EOP/EOS labels share this release path. Publish an
+        // overlapping attachment before the store, even through another VA or
+        // context, so equal-value CP writes also supersede native pixels.
+        if self
+            .draws
+            .as_ref()
+            .is_some_and(|d| d.needs_memory_write(self.maps, self.submit.ctx, va, width as usize))
+        {
+            self.flush_draws("cp_write_overlap")?;
+        }
         self.maps.write_release(
             self.backing,
             self.submit.ctx,
@@ -906,10 +914,9 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
         // Source faults still resolve queued draws in the packet-fault path.
         // An attachment source is an actual CP reader even for READ_TAGS;
         // include retained HTILE aliases in the ordinary dependency test.
-        let attachment_read = self
-            .draws
-            .as_ref()
-            .is_some_and(|draws| draws.needs_host_read(d.src(), n as u64));
+        let attachment_read = self.draws.as_ref().is_some_and(|draws| {
+            draws.needs_memory_read(self.maps, self.submit.ctx, d.src(), n as u64)
+        });
         if !read_tags || n == 0 || attachment_read {
             self.flush_draws("dma_data")?;
         }

@@ -347,6 +347,18 @@ impl Runtime {
             releases,
         })
     }
+    /// E1 retains RAM scanout. A prepared FLIP materializes resident results
+    /// before label rotation, FLIP_DONE and RAM scanout, including physical
+    /// aliases of a registered surface in another context. Called after
+    /// prepare_flip succeeded; a failure leaves no display state changed.
+    pub(crate) fn materialize_for_flip(&mut self, backing: &mut impl Backing) -> Result<(), Fault> {
+        if let Some(engine) = &mut self.draws {
+            if engine.mode == crate::draw::GpuMode::Resident {
+                engine.flush_for("flip_scanout", &self.mappings, backing)?;
+            }
+        }
+        Ok(())
+    }
     pub(crate) fn retire_flip(&mut self, prepared: PreparedFlip, stats: LabelStats) {
         let key = (prepared.ctx, prepared.flip.videoout);
         if let Some(tick) = prepared.tick {
@@ -365,6 +377,7 @@ impl Runtime {
         sink: &mut impl Sink,
     ) -> Result<(), Fault> {
         let prepared = self.prepare_flip(ctx, f, clock)?;
+        self.materialize_for_flip(backing)?;
         if let Some(deadline) = prepared.deadline {
             clock.wait_until_ns(deadline)?;
         }
