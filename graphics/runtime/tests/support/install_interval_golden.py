@@ -20,7 +20,12 @@ if subprocess.check_output(['git', '-C', str(root), 'status', '--porcelain'], te
 support = root / 'graphics/runtime/tests/support'
 source = Path(__file__).resolve().parent
 for name in ['interval_golden.rs', 'interval_observables.rs', 'interval_regression_fixtures.rs']:
-    (support / name).write_bytes((source / name).read_bytes())
+    # The oracle source uses S4a's ownership paths; the pinned pre-S4a runtime
+    # exposes the same state directly. Adapt test accesses only, preserving the
+    # fixture corpus and every observable byte written by the base renderer.
+    text = (source / name).read_text()
+    text = text.replace('.lane.draws', '.draws').replace('.device.mappings', '.mappings')
+    (support / name).write_text(text)
 with (support / 'host_import.rs').open('a') as out:
     out.write('\n#[path = "interval_observables.rs"]\nmod interval_observables;\n#[path = "interval_golden.rs"]\nmod interval_golden;\n#[path = "interval_regression_fixtures.rs"]\nmod interval_regression_fixtures;\n')
 p = support / 'draw_coverage.rs'

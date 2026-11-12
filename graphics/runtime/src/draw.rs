@@ -122,7 +122,7 @@ pub struct DrawEngine {
     pub disable_host_import: bool,
     /// Differential control: exercise the vertex pre-pass on small public draws.
     pub force_vertex_prepass: bool,
-    /// Differential benchmark control: use the pre-C1 shared device heap.
+    /// Differential benchmark control: use one pre-C1 heap within this lane.
     pub single_device_heap: bool,
     pub heap_stats: HeapStats,
     other_us: std::cell::Cell<[u64; 8]>,
@@ -413,7 +413,7 @@ impl DrawEngine {
             .gpu
             .as_ref()
             .filter(|_| !self.cpu_tiling && !self.disable_host_import);
-        let summary = crate::mirror_budget::inspect(maps, reads, backing, gpu);
+        let summary = crate::mirror_budget::inspect(&maps, reads, backing, gpu);
         let (copy_min, copy_max) = summary.copy_bytes();
         let (read_set, copy_basis) = if reads.bounded().is_some() {
             ("bounded", "bounded_read_set")
@@ -3225,7 +3225,7 @@ impl DrawEngine {
         }
         if self.verbose && self.reported_maps.len() < 128 {
             let log_started = std::time::Instant::now();
-            for m in maps.entries(ctx)? {
+            for m in maps.entries(ctx)?.iter() {
                 if m.va % 16384 != 0 || m.size % 16384 != 0 {
                     self.report_map(format!("shader mirror subpage ctx={ctx}{}", map_detail(m)));
                 }
@@ -4724,7 +4724,7 @@ fn refusal_detail(
     }
     if reason.contains("shader_page") || reason.contains("mirror") {
         if let Ok(entries) = maps.entries(ctx) {
-            for m in entries {
+            for m in entries.iter() {
                 detail.push_str(&map_detail(m));
             }
         }

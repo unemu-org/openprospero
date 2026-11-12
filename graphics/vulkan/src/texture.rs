@@ -578,10 +578,11 @@ impl Vk {
         // Use the same device budget as recording admission, without its
         // portable floor overriding a known small heap. When no heap budget
         // is available, retain recording admission's bounded fallback.
-        if self.recording_heap_bytes == 0 {
+        let heap_bytes = *self.recording_heap_bytes.lock().unwrap();
+        if heap_bytes == 0 {
             allocation_budget
         } else {
-            (self.recording_heap_bytes / 4).min(allocation_budget as u64) as usize
+            (heap_bytes / 4).min(allocation_budget as u64) as usize
         }
     }
 
@@ -608,7 +609,7 @@ impl Vk {
         bindings: [&[TextureBinding]; 2],
         layouts: [vk::DescriptorSetLayout; 2],
     ) -> Result<Option<Descriptors>, String> {
-        let prep = self.preparation_profile.mark();
+        let prep = self.lane.preparation_profile.mark();
         let count = bindings.iter().map(|b| b.len()).sum::<usize>();
         if count == 0 {
             return Ok(None);
@@ -628,12 +629,14 @@ impl Vk {
             cache.used.insert(binding.data.id, used);
             let data = &binding.data;
             let image = if let Some(image) = cache.images.get(&data.id).cloned() {
-                self.preparation_profile
+                self.lane
+                    .preparation_profile
                     .count(crate::PrepCounter::TextureHits, 1);
                 cache.stats.image_hits += 1;
                 image
             } else {
-                self.preparation_profile
+                self.lane
+                    .preparation_profile
                     .count(crate::PrepCounter::TextureMisses, 1);
                 cache.stats.image_misses += 1;
                 if !self.supports_texture(
@@ -829,6 +832,7 @@ impl Vk {
                     if tiled.imported.is_none() && tiled.retained.is_none() {
                         debug_assert!(
                             !self
+                                .lane
                                 .batch
                                 .lock()
                                 .unwrap()
@@ -874,6 +878,7 @@ impl Vk {
                     if !unique.regions.is_empty() {
                         debug_assert!(
                             !self
+                                .lane
                                 .batch
                                 .lock()
                                 .unwrap()
@@ -968,16 +973,18 @@ impl Vk {
         }
         // Trim once at end_submit, after completed draws release their owners.
         // No destruction or repeated LRU scan in per-draw preparation.
-        self.preparation_profile
+        self.lane
+            .preparation_profile
             .finish(prep, crate::PrepPhase::TextureBind, 0);
-        let prep = self.preparation_profile.mark();
+        let prep = self.lane.preparation_profile.mark();
         let sizes = [vk::DescriptorPoolSize::default()
             .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
             .descriptor_count(count as u32)];
-        let pool_mark = self.preparation_profile.mark();
+        let pool_mark = self.lane.preparation_profile.mark();
         let cached = self.descriptor_pool.lock().unwrap().take(count as u32);
         let pool = if let Some(pool) = cached {
-            self.preparation_profile
+            self.lane
+                .preparation_profile
                 .count(crate::PrepCounter::DescriptorPoolHits, 1);
             pool
         } else {
@@ -990,23 +997,25 @@ impl Vk {
                 )
             }
             .map_err(err("texture descriptor pool"))?;
-            self.preparation_profile
+            self.lane
+                .preparation_profile
                 .count(crate::PrepCounter::DescriptorPools, 1);
             pool
         };
-        self.preparation_profile
+        self.lane
+            .preparation_profile
             .finish(pool_mark, crate::PrepPhase::DescriptorPool, 0);
         let mut owned = Descriptors {
             device: self.device.clone(),
             pool,
             capacity: count as u32,
-            profile: self.preparation_profile.clone(),
+            profile: self.lane.preparation_profile.clone(),
             cache: std::sync::Arc::downgrade(&self.descriptor_pool),
             sets: [vk::DescriptorSet::null(); 2],
             images,
             _samplers: samplers,
         };
-        let sets_mark = self.preparation_profile.mark();
+        let sets_mark = self.lane.preparation_profile.mark();
         let sets = unsafe {
             self.device.allocate_descriptor_sets(
                 &vk::DescriptorSetAllocateInfo::default()
@@ -1015,10 +1024,12 @@ impl Vk {
             )
         }
         .map_err(err("texture descriptor sets"))?;
-        self.preparation_profile
+        self.lane
+            .preparation_profile
             .count(crate::PrepCounter::DescriptorSets, sets.len() as u64);
         owned.sets.copy_from_slice(&sets);
-        self.preparation_profile
+        self.lane
+            .preparation_profile
             .finish(sets_mark, crate::PrepPhase::DescriptorSets, 0);
         let mut at = 0;
         for (stage, b) in bindings.into_iter().enumerate() {
@@ -1035,13 +1046,15 @@ impl Vk {
                 unsafe {
                     self.device.update_descriptor_sets(&writes, &[]);
                 }
-                self.preparation_profile
+                self.lane
+                    .preparation_profile
                     .count(crate::PrepCounter::DescriptorWrites, 1);
                 cache.stats.descriptor_updates += 1;
                 at += 1;
             }
         }
-        self.preparation_profile
+        self.lane
+            .preparation_profile
             .finish(prep, crate::PrepPhase::Descriptor, 0);
         cache.stats.descriptor_sets += 2;
         Ok(Some(owned))
@@ -1167,7 +1180,7 @@ pub(super) mod tests {
                 }),
             );
         }
-        *gpu.target_cache.lock().unwrap() = Some(CachedTarget {
+        *gpu.lane.target_cache.lock().unwrap() = Some(CachedTarget {
             front: CachedImage::take(&mut Objects::new(&gpu)),
             scratch: CachedImage::take(&mut Objects::new(&gpu)),
             width: 1,
@@ -1228,7 +1241,7 @@ pub(super) mod tests {
         );
         drop(heap);
         gpu.discard_surface(result);
-        gpu.target_cache.lock().unwrap().take();
+        gpu.lane.target_cache.lock().unwrap().take();
         drain_descriptors(&gpu);
     }
 
@@ -1508,7 +1521,7 @@ pub(super) mod tests {
             device: gpu.device.clone(),
             pool: vk::DescriptorPool::null(),
             capacity: 0,
-            profile: gpu.preparation_profile.clone(),
+            profile: gpu.lane.preparation_profile.clone(),
             cache: std::sync::Weak::new(),
             sets: [vk::DescriptorSet::null(); 2],
             images: images.clone(),
@@ -1542,7 +1555,7 @@ pub(super) mod tests {
 
     #[test]
     fn idle_bound_follows_device_and_allocation_budgets() {
-        let mut gpu = crate::lifetime_tests::gpu();
+        let gpu = crate::lifetime_tests::gpu();
         let mib = 1024 * 1024;
         let mut budget = ImageBudget::default();
         budget.touch(1, 8 * 1024 * mib);
@@ -1554,7 +1567,7 @@ pub(super) mod tests {
             (4 * 1024 * mib, 1024 * mib),
             (64 * 1024 * mib, 1024 * mib), // Recording allocation ceiling.
         ] {
-            gpu.recording_heap_bytes = heap as u64;
+            *gpu.recording_heap_bytes.lock().unwrap() = heap as u64;
             let limit = gpu.texture_idle_limit();
             assert_eq!(limit, expected);
             assert!(limit <= gpu.recording_budget_bytes());
@@ -1568,8 +1581,8 @@ pub(super) mod tests {
 
     #[test]
     fn fitting_working_set_reuses_images_across_submits_without_recreation() {
-        let mut gpu = crate::lifetime_tests::gpu_with_native_images();
-        gpu.recording_heap_bytes = 4 * 1024 * 1024 * 1024;
+        let gpu = crate::lifetime_tests::gpu_with_native_images();
+        *gpu.recording_heap_bytes.lock().unwrap() = 4 * 1024 * 1024 * 1024;
         let layouts = [vk::DescriptorSetLayout::null(); 2];
         gpu.textures.lock().unwrap().samplers.insert(
             binding(0, 0).sampler,
@@ -1620,8 +1633,8 @@ pub(super) mod tests {
 
     #[test]
     fn reduced_device_budget_evicts_idle_images_but_preserves_draw_owners() {
-        let mut gpu = crate::lifetime_tests::gpu();
-        gpu.recording_heap_bytes = 4 * 1024 * 1024 * 1024;
+        let gpu = crate::lifetime_tests::gpu();
+        *gpu.recording_heap_bytes.lock().unwrap() = 4 * 1024 * 1024 * 1024;
         let atlas = MAX_NATIVE_TEXTURE_BYTES;
         {
             let mut cache = gpu.textures.lock().unwrap();
@@ -1634,7 +1647,7 @@ pub(super) mod tests {
         gpu.end_submit();
         assert_eq!(gpu.texture_stats().image_evictions, 0);
         let held = gpu.textures.lock().unwrap().images[&0].clone();
-        gpu.recording_heap_bytes = 1024 * 1024 * 1024;
+        *gpu.recording_heap_bytes.lock().unwrap() = 1024 * 1024 * 1024;
         gpu.end_submit();
         {
             let cache = gpu.textures.lock().unwrap();

@@ -235,7 +235,7 @@ impl FaultDump {
                 }
             }
             if let Some(initial) = &trace.initial {
-                crate::capture::snapshot_seed_state(initial, submit, entries, &mut |record| {
+                crate::capture::snapshot_seed_state(initial, submit, &entries, &mut |record| {
                     budget
                         .record(&mut image, record)
                         .map_err(|_| "fault_dump_budget_or_io")

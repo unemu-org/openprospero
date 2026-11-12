@@ -62,7 +62,7 @@ fn private_capture_inventory_without_gpu() {
             "capture_classes submit={id} text_lines={} depth_only={} no_output={}",
             states
                 .iter()
-                .filter(|d| is_text_line(d, &inventory_runtime.mappings, &inventory_pages))
+                .filter(|d| is_text_line(d, &inventory_runtime.device.mappings, &inventory_pages))
                 .count(),
             states
                 .iter()
@@ -175,7 +175,8 @@ fn no_draw_still_preserves_target() {
     assert_eq!(s[0].skipped_draws, 1);
     assert_eq!(s[0].executed_draws, 0);
     let mut pixels = vec![0; 16384];
-    r.mappings
+    r.device
+        .mappings
         .read(&p, 2, fixture::TARGET, &mut pixels)
         .unwrap();
     assert!(pixels.iter().all(|v| *v == 17));
@@ -336,7 +337,7 @@ fn execute_synthetic_pixels_with_stats(
     dump: opgpu_runtime::dump::Dump,
 ) -> (Vec<u8>, opgpu_vulkan::PhaseStats) {
     let mut runtime = Runtime::default();
-    runtime.draws = Some(Default::default());
+    runtime.lane.draws = Some(Default::default());
     let mut pages = PageImages::default();
     let mut out = Output::default();
     let summaries = dump
@@ -353,6 +354,7 @@ fn execute_synthetic_pixels_with_stats(
     .unwrap();
     let mut tiled = vec![0; surface.bytes as usize];
     runtime
+        .device
         .mappings
         .read(&pages, 2, fixture::TARGET, &mut tiled)
         .unwrap();
@@ -361,7 +363,7 @@ fn execute_synthetic_pixels_with_stats(
         .layout
         .detile(&tiled, 64, 64, 1, &mut pixels)
         .unwrap();
-    (pixels, runtime.draws.as_ref().unwrap().phase_stats())
+    (pixels, runtime.lane.draws.as_ref().unwrap().phase_stats())
 }
 
 #[test]
@@ -442,9 +444,13 @@ fn partial_maps_reach_pixels_and_protected_word_withholds_eop() {
         dump.replay(&mut r, &mut pages, &mut Time, &mut Output::default())
             .unwrap();
         let shader = 0x1_0000_4000;
-        r.mappings.unmap(2, shader + 284, 228).unwrap();
-        r.mappings.unmap(2, shader + 560, 16384 - 560).unwrap();
-        r.mappings
+        r.device.mappings.unmap(2, shader + 284, 228).unwrap();
+        r.device
+            .mappings
+            .unmap(2, shader + 560, 16384 - 560)
+            .unwrap();
+        r.device
+            .mappings
             .map(
                 2,
                 opgpu_runtime::Map {
@@ -457,16 +463,18 @@ fn partial_maps_reach_pixels_and_protected_word_withholds_eop() {
             )
             .unwrap();
         if protected {
-            r.mappings
+            r.device
+                .mappings
                 .attr(2, shader + 512 + 47, 1, opgpu_runtime::GPU_WRITE)
                 .unwrap();
         }
-        r.draws = Some(Default::default());
+        r.lane.draws = Some(Default::default());
         let mut out = Output::default();
         let result =
             opgpu_runtime::dump::execute_message(&mut r, &mut pages, &submit, &mut Time, &mut out);
         let mut target = vec![0; 16384];
-        r.mappings
+        r.device
+            .mappings
             .read(&pages, 2, fixture::TARGET, &mut target)
             .unwrap();
         if protected {
@@ -531,7 +539,7 @@ fn raster_culling_and_face_select_the_actual_triangle() {
                 let front = ccw != (winding_cull & 4 != 0);
                 let culled = winding_cull & if front { 1 } else { 2 } != 0;
                 let mut r = Runtime::default();
-                r.draws = Some(Default::default());
+                r.lane.draws = Some(Default::default());
                 let mut pages = PageImages::default();
                 let mut out = Output::default();
                 let summaries = dump
@@ -541,7 +549,8 @@ fn raster_culling_and_face_select_the_actual_triangle() {
                 assert_eq!(summaries[0].skipped_draws, 0);
                 assert_label_and_interrupt(&out);
                 let mut pixels = vec![0; 16384];
-                r.mappings
+                r.device
+                    .mappings
                     .read(&pages, 2, fixture::TARGET, &mut pixels)
                     .unwrap();
                 let count = pixels
@@ -606,7 +615,7 @@ fn direct_buffer_fetched_triangle_reaches_guest_pixels_before_eop() {
         }
     }
     let mut r = Runtime::default();
-    r.draws = Some(Default::default());
+    r.lane.draws = Some(Default::default());
     let mut p = PageImages::default();
     let mut setup = fixture::fixture();
     let Some(Record::Message(command)) = setup.records.pop() else {
@@ -629,7 +638,7 @@ fn direct_buffer_fetched_triangle_reaches_guest_pixels_before_eop() {
         s[0].executed_draws,
         1,
         "{:?}",
-        r.draws.as_ref().unwrap().refusals
+        r.lane.draws.as_ref().unwrap().refusals
     );
     assert_eq!(s[0].skipped_draws, 0);
     assert!(matches!(
@@ -644,7 +653,8 @@ fn direct_buffer_fetched_triangle_reaches_guest_pixels_before_eop() {
         ]
     ));
     let mut pixels = vec![0; 16384];
-    r.mappings
+    r.device
+        .mappings
         .read(&*p, 2, fixture::TARGET, &mut pixels)
         .unwrap();
     let changed = pixels
@@ -700,7 +710,8 @@ fn compile_frame(dump: opgpu_runtime::dump::Dump) {
         },
     );
     for shader in &d.shaders {
-        let program = opgpu_runtime::draw::read_program(&r.mappings, &p, 2, shader.addr).unwrap();
+        let program =
+            opgpu_runtime::draw::read_program(&r.device.mappings, &p, 2, shader.addr).unwrap();
         assert_eq!(
             opgpu_runtime::draw::DrawEngine::program_refusal(&program),
             None
@@ -710,7 +721,8 @@ fn compile_frame(dump: opgpu_runtime::dump::Dump) {
             .iter()
             .any(|(_, i)| i.format == opgpu_gcn::decode::Format::Mimg)
         {
-            opgpu_runtime::textures::discover(&r.mappings, &p, 2, shader, &program, &[]).unwrap()
+            opgpu_runtime::textures::discover(&r.device.mappings, &p, 2, shader, &program, &[])
+                .unwrap()
         } else {
             Default::default()
         };
@@ -731,7 +743,7 @@ fn compile_frame(dump: opgpu_runtime::dump::Dump) {
                 let va = shader.user_pointer(target as usize).unwrap();
                 subs.insert(
                     va,
-                    opgpu_runtime::draw::read_subroutine(&r.mappings, &p, 2, va).unwrap(),
+                    opgpu_runtime::draw::read_subroutine(&r.device.mappings, &p, 2, va).unwrap(),
                 );
             }
         }
@@ -765,7 +777,7 @@ fn private_compositor_shaders_validate_and_unknown_cp_state_is_refused() {
     let mut r = Runtime::default();
     r.create(2).unwrap();
     r.install_clear_state(2, &[]).unwrap();
-    r.draws = Some(Default::default());
+    r.lane.draws = Some(Default::default());
     let mut p = PageImages::default();
     let s = dump
         .replay(&mut r, &mut p, &mut Time, &mut Output::default())
@@ -773,7 +785,8 @@ fn private_compositor_shaders_validate_and_unknown_cp_state_is_refused() {
     assert_eq!(s[0].executed_draws, 0);
     assert_eq!(s[0].skipped_draws, 1);
     assert_eq!(
-        r.draws
+        r.lane
+            .draws
             .as_ref()
             .unwrap()
             .refusals
@@ -934,11 +947,12 @@ fn private_compositor_clear_executes_with_ci_state() {
     .unwrap();
     let mut before = vec![0; surface.bytes as usize];
     original
+        .device
         .mappings
         .read(&original_pages, 2, surface.base, &mut before)
         .unwrap();
     let mut r = Runtime::default();
-    r.draws = Some(Default::default());
+    r.lane.draws = Some(Default::default());
     let mut pages = PageImages::default();
     let mut out = Output::default();
     let summaries = dump
@@ -966,7 +980,8 @@ fn private_compositor_clear_executes_with_ci_state() {
         }
     ));
     let mut after = vec![0; surface.bytes as usize];
-    r.mappings
+    r.device
+        .mappings
         .read(&pages, 2, surface.base, &mut after)
         .unwrap();
     let width = target.pitch_px();
@@ -1013,7 +1028,8 @@ fn production_context_installs_ci_image_only_on_clear_state() {
     pages
         .insert(0, 0, to_bytes(&[pkt3(opcode::CLEAR_STATE, 0, false), 0]))
         .unwrap();
-    r.mappings
+    r.device
+        .mappings
         .map(
             1,
             Map {
@@ -1117,11 +1133,12 @@ fn assert_refusal_preserves_pixels_and_eop(dump: opgpu_runtime::dump::Dump, reas
     .unwrap();
     let mut before = vec![0; 16384];
     original
+        .device
         .mappings
         .read(&before_pages, 2, fixture::TARGET, &mut before)
         .unwrap();
     let mut r = Runtime::default();
-    r.draws = Some(Default::default());
+    r.lane.draws = Some(Default::default());
     let mut pages = PageImages::default();
     let mut out = Output::default();
     let summaries = dump
@@ -1129,10 +1146,14 @@ fn assert_refusal_preserves_pixels_and_eop(dump: opgpu_runtime::dump::Dump, reas
         .unwrap();
     assert_eq!(summaries[0].executed_draws, 0);
     assert_eq!(summaries[0].skipped_draws, 1);
-    assert_eq!(r.draws.as_ref().unwrap().refusals.get(reason), Some(&1));
+    assert_eq!(
+        r.lane.draws.as_ref().unwrap().refusals.get(reason),
+        Some(&1)
+    );
     assert_label_and_interrupt(&out);
     let mut after = vec![0; 16384];
-    r.mappings
+    r.device
+        .mappings
         .read(&pages, 2, fixture::TARGET, &mut after)
         .unwrap();
     assert_eq!(before, after);
@@ -1153,7 +1174,7 @@ fn empty_draws_and_state_refusals_preserve_labels_without_shader_mappings() {
             let mut r = Runtime::default();
             r.create(2).unwrap();
             if draws {
-                r.draws = Some(Default::default());
+                r.lane.draws = Some(Default::default());
             }
             let words = [
                 pkt3(opcode::NUM_INSTANCES, 0, false),
@@ -1175,7 +1196,8 @@ fn empty_draws_and_state_refusals_preserve_labels_without_shader_mappings() {
             let mut bytes = vec![0; 16384];
             bytes[..words.len() * 4].copy_from_slice(&to_bytes(&words));
             pages.insert(0, 0, bytes).unwrap();
-            r.mappings
+            r.device
+                .mappings
                 .map(
                     2,
                     Map {
@@ -1210,10 +1232,16 @@ fn empty_draws_and_state_refusals_preserve_labels_without_shader_mappings() {
             assert_eq!(summary.skipped_draws, 1);
             assert_label_and_interrupt(&out);
             let mut label = [0; 8];
-            r.mappings.read(&pages, 2, 0x12000, &mut label).unwrap();
+            r.device
+                .mappings
+                .read(&pages, 2, 0x12000, &mut label)
+                .unwrap();
             assert_eq!(u64::from_le_bytes(label), 0x1234);
             if draws {
-                assert_eq!(r.draws.as_ref().unwrap().refusals.get(reason), Some(&1));
+                assert_eq!(
+                    r.lane.draws.as_ref().unwrap().refusals.get(reason),
+                    Some(&1)
+                );
             }
         }
     }
@@ -1274,7 +1302,7 @@ fn lane_descriptor_fixture(dynamic: bool, add_tid: bool) -> opgpu_runtime::dump:
 fn add_tid_descriptors_refuse_before_pixels_and_preserve_eop() {
     for dynamic in [false, true] {
         let mut r = Runtime::default();
-        r.draws = Some(Default::default());
+        r.lane.draws = Some(Default::default());
         let mut out = Output::default();
         let control = lane_descriptor_fixture(dynamic, false)
             .replay(&mut r, &mut PageImages::default(), &mut Time, &mut out)
@@ -1342,7 +1370,8 @@ fn interpret_vertices(dump: opgpu_runtime::dump::Dump, vertex_ids: bool) -> Vec<
         },
     );
     let shader = d.shader(Stage::Vs).unwrap();
-    let program = opgpu_runtime::draw::read_program(&r.mappings, &p, 2, shader.addr).unwrap();
+    let program =
+        opgpu_runtime::draw::read_program(&r.device.mappings, &p, 2, shader.addr).unwrap();
     struct M<'a>(&'a opgpu_runtime::Mappings, &'a mut PageImages);
     impl Memory for M<'_> {
         fn read(&mut self, va: u64, out: &mut [u8]) -> Result<(), MemFault> {
@@ -1367,11 +1396,11 @@ fn interpret_vertices(dump: opgpu_runtime::dump::Dump, vertex_ids: bool) -> Vec<
             let va = shader.user_pointer(target as usize).unwrap();
             subs.insert(
                 va,
-                opgpu_runtime::draw::read_subroutine(&r.mappings, &p, 2, va).unwrap(),
+                opgpu_runtime::draw::read_subroutine(&r.device.mappings, &p, 2, va).unwrap(),
             );
         }
     }
-    let mut memory = M(&r.mappings, &mut p);
+    let mut memory = M(&r.device.mappings, &mut p);
     let mut env = Env {
         code_va: shader.addr,
         subroutines: &subs,
@@ -1737,6 +1766,7 @@ fn rectangle_capture_selects_both_classes_and_replays_inherited_state_and_aliase
         // A second MAP aliases the shader data. A snapshot must retain backing
         // identity/offset, rather than replacing aliases with independent images.
         runtime
+            .device
             .mappings
             .map(
                 2,
@@ -1811,15 +1841,17 @@ fn rectangle_capture_selects_both_classes_and_replays_inherited_state_and_aliase
         let mut before = [0; 13];
         let mut after = [0; 13];
         runtime
+            .device
             .mappings
             .read(&pages, 2, 0x2_0000_0003, &mut before)
             .unwrap();
         replay
+            .device
             .mappings
             .read(&backing, 2, 0x2_0000_0003, &mut after)
             .unwrap();
         assert_eq!(before, after);
-        assert!(replay.mappings.entries(2).unwrap().contains(&Map {
+        assert!(replay.device.mappings.entries(2).unwrap().contains(&Map {
             va: 0x2_0000_0003,
             size: 13,
             attr: GPU_READ,
@@ -1899,7 +1931,7 @@ fn vertex_prepass_matches_direct_interpolation_and_fault_prefix_bits() {
         let mut runtime = Runtime::default();
         let mut engine = opgpu_runtime::draw::DrawEngine::default();
         engine.force_vertex_prepass = cached;
-        runtime.draws = Some(engine);
+        runtime.lane.draws = Some(engine);
         let mut pages = PageImages::default();
         let mut output = Output::default();
         let error = dump
@@ -1921,7 +1953,7 @@ fn vertex_prepass_matches_direct_interpolation_and_fault_prefix_bits() {
             error,
             memory,
             output.events,
-            runtime.draws.as_ref().unwrap().phase_stats(),
+            runtime.lane.draws.as_ref().unwrap().phase_stats(),
         )
     }
     let mut fixtures = vec![
@@ -2040,7 +2072,7 @@ fn private_rectangle_shaders_validate_without_gpu() {
         let mut images = false;
         for shader in &d.shaders {
             let program =
-                opgpu_runtime::draw::read_program(&runtime.mappings, &pages, 2, shader.addr)
+                opgpu_runtime::draw::read_program(&runtime.device.mappings, &pages, 2, shader.addr)
                     .unwrap();
             images |= program
                 .insts
@@ -2052,8 +2084,13 @@ fn private_rectangle_shaders_validate_without_gpu() {
                     let va = shader.user_pointer(target as usize).unwrap();
                     subs.insert(
                         va,
-                        opgpu_runtime::draw::read_subroutine(&runtime.mappings, &pages, 2, va)
-                            .unwrap(),
+                        opgpu_runtime::draw::read_subroutine(
+                            &runtime.device.mappings,
+                            &pages,
+                            2,
+                            va,
+                        )
+                        .unwrap(),
                     );
                 }
             }
@@ -2109,14 +2146,14 @@ fn private_rectangle_headless_replay_changes_nonuniform_pixels() {
     )
     .unwrap();
     let mut runtime = Runtime::default();
-    runtime.draws = Some(Default::default());
+    runtime.lane.draws = Some(Default::default());
     let mut pages = PageImages::default();
     let mut output = Output::default();
     let summaries = dump
         .replay(&mut runtime, &mut pages, &mut Time, &mut output)
         .unwrap();
     assert!(summaries.len() >= 2);
-    let engine = runtime.draws.as_ref().unwrap();
+    let engine = runtime.lane.draws.as_ref().unwrap();
     assert!(
         engine
             .executed_by_packet
@@ -2143,7 +2180,10 @@ fn private_rectangle_headless_replay_changes_nonuniform_pixels() {
     let level = &surface.levels[0];
     let read = |r: &Runtime, p: &PageImages| {
         let mut tiled = vec![0; surface.bytes as usize];
-        r.mappings.read(p, 2, surface.base, &mut tiled).unwrap();
+        r.device
+            .mappings
+            .read(p, 2, surface.base, &mut tiled)
+            .unwrap();
         let mut pixels = vec![0; level.pitch as usize * level.height as usize * 4];
         level
             .layout
@@ -2360,11 +2400,11 @@ fn resident_draws_preserve_blend_refusal_fault_and_eop_boundaries() {
             words.splice(at..at + 3, extra);
         });
         let mut runtime = Runtime::default();
-        runtime.draws = Some(Default::default());
+        runtime.lane.draws = Some(Default::default());
         let mut pages = PageImages::default();
         let mut out = Output::default();
         let result = dump.replay(&mut runtime, &mut pages, &mut Time, &mut out);
-        let engine = runtime.draws.as_ref().unwrap();
+        let engine = runtime.lane.draws.as_ref().unwrap();
         if mode == 0 {
             assert_eq!(engine.target_loads, 1);
             assert_eq!(engine.phase_stats().fence_waits, 1);
@@ -2405,6 +2445,7 @@ fn resident_draws_preserve_blend_refusal_fault_and_eop_boundaries() {
                 .any(|e| matches!(e, Event::Label { .. } | Event::SubmitComplete { .. })));
             let mut target = vec![0; 16384];
             runtime
+                .device
                 .mappings
                 .read(&pages, 2, fixture::TARGET, &mut target)
                 .unwrap();
@@ -2431,6 +2472,7 @@ fn resident_draws_preserve_blend_refusal_fault_and_eop_boundaries() {
         .unwrap();
         let mut tiled = vec![0; surface.bytes as usize];
         runtime
+            .device
             .mappings
             .read(&pages, 2, surface.base, &mut tiled)
             .unwrap();
@@ -2537,7 +2579,7 @@ fn resident_resize_fixture_has_three_distinct_attachment_intervals() {
 fn resident_target_resize_publishes_before_reallocation_and_return() {
     let dump = resident_resize_fixture();
     let mut runtime = Runtime::default();
-    runtime.draws = Some(Default::default());
+    runtime.lane.draws = Some(Default::default());
     let mut pages = PageImages::default();
     let mut out = Output::default();
     let summaries = dump
@@ -2546,7 +2588,7 @@ fn resident_target_resize_publishes_before_reallocation_and_return() {
     assert_eq!(summaries[0].executed_draws, 3);
     assert_eq!(summaries[0].skipped_draws, 0);
     assert_label_and_interrupt(&out);
-    let engine = runtime.draws.as_ref().unwrap();
+    let engine = runtime.lane.draws.as_ref().unwrap();
     assert_eq!(engine.target_loads, 3);
     assert_eq!(engine.target_readbacks, 3);
     assert_eq!(engine.phase_stats().queued_draws, 3);
@@ -2556,6 +2598,7 @@ fn resident_target_resize_publishes_before_reallocation_and_return() {
     for (base, pitch) in [(fixture::TARGET, 64), (fixture::TARGET + 65536, 128)] {
         let mut pixel = [0; 4];
         runtime
+            .device
             .mappings
             .read(&pages, 2, base + (55 * pitch + 8) * 4, &mut pixel)
             .unwrap();
@@ -2587,6 +2630,7 @@ fn private_rectangle_capture_audits_classes_and_targets() {
             for (index, ib) in packets.iter().enumerate() {
                 let mut body = vec![0; ib.dwords as usize * 4];
                 runtime
+                    .device
                     .mappings
                     .read(&pages, ctx, ib.va, &mut body)
                     .unwrap();
@@ -2673,12 +2717,14 @@ fn fragmented_feedback_fixture() -> opgpu_runtime::dump::Dump {
     let mut dump = resident_feedback_fixture();
     let (runtime, _, _) = rectangle_capture_states(&dump);
     let target = runtime
+        .device
         .mappings
         .entries(2)
         .unwrap()
         .iter()
         .find(|m| m.va == fixture::TARGET)
-        .unwrap();
+        .unwrap()
+        .clone();
     let submit = dump.records.pop().unwrap();
     let mut last = 0;
     for n in 0..300 {
@@ -2711,7 +2757,7 @@ fn fragmented_feedback_modules_validate() {
 #[ignore = "requires Vulkan; 300 partial-page aliases, dynamic hidden V#, exact feedback publication before EOP"]
 fn resident_feedback_partial_pages_and_many_aliases_publish_before_completion() {
     let mut runtime = Runtime::default();
-    runtime.draws = Some(Default::default());
+    runtime.lane.draws = Some(Default::default());
     let mut pages = PageImages::default();
     let mut output = Output::default();
     let summaries = fragmented_feedback_fixture()
@@ -2719,13 +2765,14 @@ fn resident_feedback_partial_pages_and_many_aliases_publish_before_completion() 
         .unwrap();
     assert_eq!(summaries[0].executed_draws, 2);
     assert_eq!(summaries[0].skipped_draws, 0);
-    let engine = runtime.draws.as_ref().unwrap();
+    let engine = runtime.lane.draws.as_ref().unwrap();
     assert_eq!(engine.feedback_retries, 1);
     assert_eq!(engine.target_readbacks, 2);
     assert_eq!(engine.phase_stats().recovery_waits, 1);
     assert!(engine.refusals.is_empty(), "{:?}", engine.refusals);
     let mut pixel = [0; 4];
     runtime
+        .device
         .mappings
         .read(&pages, 2, fixture::TARGET + (55 * 64 + 8) * 4, &mut pixel)
         .unwrap();
@@ -2800,13 +2847,13 @@ fn dx_clip_space_selects_the_real_homogeneous_depth_volume() {
 #[ignore = "requires headless Vulkan; dynamically addressed target alias forces publication and exactly one retry"]
 fn resident_feedback_is_retried_before_consuming_stale_target_bytes() {
     let mut runtime = Runtime::default();
-    runtime.draws = Some(Default::default());
+    runtime.lane.draws = Some(Default::default());
     let mut pages = PageImages::default();
     let mut output = Output::default();
     resident_feedback_fixture()
         .replay(&mut runtime, &mut pages, &mut Time, &mut output)
         .unwrap();
-    let engine = runtime.draws.as_ref().unwrap();
+    let engine = runtime.lane.draws.as_ref().unwrap();
     assert_eq!(engine.executed, 2);
     assert_eq!(engine.feedback_retries, 1);
     assert_eq!(engine.target_loads, 2);
@@ -2815,6 +2862,7 @@ fn resident_feedback_is_retried_before_consuming_stale_target_bytes() {
     assert!(engine.refusals.is_empty(), "{:?}", engine.refusals);
     let mut pixels = vec![0; 16384];
     runtime
+        .device
         .mappings
         .read(&pages, 2, fixture::TARGET, &mut pixels)
         .unwrap();
@@ -2889,7 +2937,7 @@ fn resident_mid_submit_eop_observes_cpu_vertex_writes() {
     let mut pages = PageImages::default();
     dump.replay(&mut runtime, &mut pages, &mut Time, &mut Output::default())
         .unwrap();
-    runtime.draws = Some(Default::default());
+    runtime.lane.draws = Some(Default::default());
     let mut backing = Shared(Rc::new(RefCell::new(pages)));
     let mut observer = Observer {
         backing: backing.clone(),
@@ -2904,7 +2952,7 @@ fn resident_mid_submit_eop_observes_cpu_vertex_writes() {
     )
     .unwrap();
     assert_eq!(observer.labels, 2);
-    let engine = runtime.draws.as_ref().unwrap();
+    let engine = runtime.lane.draws.as_ref().unwrap();
     assert_eq!(engine.executed, 2);
     assert_eq!(engine.target_loads, 2);
     assert_eq!(engine.target_readbacks, 2);
@@ -2993,17 +3041,22 @@ fn final_review_cached_heap_remap_clears_former_launch_tail() {
     let mut pages = PageImages::default();
     dump.replay(&mut runtime, &mut pages, &mut Time, &mut Output::default())
         .unwrap();
-    runtime.draws = Some(Default::default());
+    runtime.lane.draws = Some(Default::default());
     let mut first_upload = 0;
     for draw in 0..3 {
         if draw == 1 {
-            runtime.mappings.unmap(2, 0x1_0003_0000, 16384).unwrap();
+            runtime
+                .device
+                .mappings
+                .unmap(2, 0x1_0003_0000, 16384)
+                .unwrap();
             // The middle draw needs no access to the now-unmapped page.
             pages.write(0, 256, &0xbe820380u32.to_le_bytes()).unwrap();
         } else if draw == 2 {
             // A fresh zero backing, rather than the old page's contents.
             pages.insert(4, 0, vec![0; 16384]).unwrap();
             runtime
+                .device
                 .mappings
                 .map(
                     2,
@@ -3029,10 +3082,10 @@ fn final_review_cached_heap_remap_clears_former_launch_tail() {
         .unwrap();
         assert_label_and_interrupt(&out);
         if draw == 0 {
-            first_upload = runtime.draws.as_ref().unwrap().mirror_uploaded_bytes;
+            first_upload = runtime.lane.draws.as_ref().unwrap().mirror_uploaded_bytes;
         }
     }
-    let engine = runtime.draws.as_ref().unwrap();
+    let engine = runtime.lane.draws.as_ref().unwrap();
     assert_eq!(engine.executed, 3);
     assert!(engine.refusals.is_empty(), "{:?}", engine.refusals);
     assert!(
@@ -3045,6 +3098,7 @@ fn final_review_cached_heap_remap_clears_former_launch_tail() {
     let mut pixel = [0; 4];
     // Fixture target is linear BGRA8; (8,55) is well inside the triangle.
     runtime
+        .device
         .mappings
         .read(&pages, 2, fixture::TARGET + (55 * 64 + 8) * 4, &mut pixel)
         .unwrap();
@@ -3071,6 +3125,7 @@ fn private_rectangle_target_copy_profile() {
     let level = &surface.levels[0];
     let mut tiled = vec![0; surface.bytes as usize];
     runtime
+        .device
         .mappings
         .read(&pages, 2, surface.base, &mut tiled)
         .unwrap();
@@ -3387,10 +3442,12 @@ fn texture_capture_selects_67_and_341_classes_with_descriptor_and_texel_pages() 
         let mut before = vec![0; 16384];
         let mut after = vec![0; 16384];
         runtime
+            .device
             .mappings
             .read(&pages, 2, 0x1_0003_0000, &mut before)
             .unwrap();
         replay
+            .device
             .mappings
             .read(&restored, 2, 0x1_0003_0000, &mut after)
             .unwrap();
@@ -3412,12 +3469,14 @@ fn texture_admission_is_value_based_rebuilt_and_named_before_gpu_work() {
     let d = captured_state(&runtime);
     let shader = d.shader(opgpu_drawstate::state::Stage::Ps).unwrap();
     let program =
-        opgpu_runtime::draw::read_program(&runtime.mappings, &pages, 2, shader.addr).unwrap();
-    let first = discover(&runtime.mappings, &pages, 2, shader, &program, &[]).unwrap();
+        opgpu_runtime::draw::read_program(&runtime.device.mappings, &pages, 2, shader.addr)
+            .unwrap();
+    let first = discover(&runtime.device.mappings, &pages, 2, shader, &program, &[]).unwrap();
     let site = first.keys().next().copied().unwrap();
     assert_eq!(first[&site].resources[0].surface().base, 0x1_0003_0000);
     let resource_va = 0x1_0000_4000 + 3072;
     runtime
+        .device
         .mappings
         .write(
             &mut pages,
@@ -3426,9 +3485,10 @@ fn texture_admission_is_value_based_rebuilt_and_named_before_gpu_work() {
             &((0x1_0003_4000u64 >> 8) as u32).to_le_bytes(),
         )
         .unwrap();
-    let changed = discover(&runtime.mappings, &pages, 2, shader, &program, &[]).unwrap();
+    let changed = discover(&runtime.device.mappings, &pages, 2, shader, &program, &[]).unwrap();
     assert_eq!(changed[&site].resources[0].surface().base, 0x1_0003_4000);
     runtime
+        .device
         .mappings
         .write(
             &mut pages,
@@ -3439,6 +3499,7 @@ fn texture_admission_is_value_based_rebuilt_and_named_before_gpu_work() {
         .unwrap();
     let sampler_va = 0x1_0000_4000 + 3104;
     runtime
+        .device
         .mappings
         .write(
             &mut pages,
@@ -3448,7 +3509,7 @@ fn texture_admission_is_value_based_rebuilt_and_named_before_gpu_work() {
         )
         .unwrap();
     assert!(
-        matches!(discover(&runtime.mappings,&pages,2,shader,&program,&[]),Err(Error::Admission(e)) if e.reason()=="sampler reserved MAX_ANISO_RATIO")
+        matches!(discover(&runtime.device.mappings,&pages,2,shader,&program,&[]),Err(Error::Admission(e)) if e.reason()=="sampler reserved MAX_ANISO_RATIO")
     );
     let mut dump = textured_fixture(false, 13);
     let word = 2u32 | 2 << 3 | 1 << 12 | 5 << 9;
@@ -3462,7 +3523,7 @@ fn texture_admission_is_value_based_rebuilt_and_named_before_gpu_work() {
     );
     assert!(matches!(
         discover(
-            &runtime.mappings,
+            &runtime.device.mappings,
             &pages,
             2,
             shader,
@@ -3472,11 +3533,12 @@ fn texture_admission_is_value_based_rebuilt_and_named_before_gpu_work() {
         Err(Error::Resident)
     ));
     runtime
+        .device
         .mappings
         .attr(2, sampler_va, 4, opgpu_runtime::GPU_WRITE)
         .unwrap();
     assert!(matches!(
-        discover(&runtime.mappings, &pages, 2, shader, &program, &[]),
+        discover(&runtime.device.mappings, &pages, 2, shader, &program, &[]),
         Err(Error::Memory(_))
     ));
 }
@@ -3517,7 +3579,7 @@ fn texture_discovery_invalidates_decoded_destination_width_and_keeps_labels() {
         let d = captured_state(&runtime);
         let shader = d.shader(opgpu_drawstate::state::Stage::Ps).unwrap();
         assert!(matches!(
-            discover(&runtime.mappings, &pages, 2, shader, &program, &[]),
+            discover(&runtime.device.mappings, &pages, 2, shader, &program, &[]),
             Err(Error::Unresolved("skipped_image_resource_unresolved"))
         ));
         assert_refusal_preserves_pixels_and_eop(dump, "skipped_image_resource_unresolved");
@@ -3542,7 +3604,7 @@ fn texture_discovery_invalidates_decoded_destination_width_and_keeps_labels() {
         .unwrap();
     let d = captured_state(&runtime);
     let shader = d.shader(opgpu_drawstate::state::Stage::Ps).unwrap();
-    let bindings = discover(&runtime.mappings, &pages, 2, shader, &program, &[]).unwrap();
+    let bindings = discover(&runtime.device.mappings, &pages, 2, shader, &program, &[]).unwrap();
     assert_eq!(
         bindings.values().next().unwrap().resources[0]
             .surface()
@@ -3563,10 +3625,11 @@ fn texture_permission_fault_withholds_the_draw_and_eop() {
     dump.replay(&mut runtime, &mut pages, &mut Time, &mut Output::default())
         .unwrap();
     runtime
+        .device
         .mappings
         .attr(2, 0x1_0003_0000, 16384, opgpu_runtime::GPU_WRITE)
         .unwrap();
-    runtime.draws = Some(Default::default());
+    runtime.lane.draws = Some(Default::default());
     let mut out = Output::default();
     assert!(opgpu_runtime::dump::execute_message(
         &mut runtime,
@@ -3582,6 +3645,7 @@ fn texture_permission_fault_withholds_the_draw_and_eop() {
         .any(|e| matches!(e, Event::Label { .. } | Event::SubmitComplete { .. })));
     let mut pixels = vec![0; 16384];
     runtime
+        .device
         .mappings
         .read(&pages, 2, fixture::TARGET, &mut pixels)
         .unwrap();
@@ -3624,7 +3688,7 @@ fn replay_filtered_draws(
     let mut draw_index = 0;
     let mut runtime = Runtime::default();
     if gpu {
-        runtime.draws = Some(Default::default());
+        runtime.lane.draws = Some(Default::default());
     }
     let mut pages = PageImages::default();
     let mut output = Output::default();
@@ -3640,6 +3704,7 @@ fn replay_filtered_draws(
             {
                 if let Some(surface) = clear {
                     runtime
+                        .device
                         .mappings
                         .write(
                             &mut pages,
@@ -3662,6 +3727,7 @@ fn replay_filtered_draws(
                 for ib in ibs {
                     let mut code = vec![0; ib.dwords as usize * 4];
                     runtime
+                        .device
                         .mappings
                         .read(&pages, ctx, ib.va, &mut code)
                         .unwrap();
@@ -3680,7 +3746,7 @@ fn replay_filtered_draws(
                             }
                             if let Some(draw) = DrawPacket::from_op(header, op) {
                                 let d = state::derive(&regs, &packets, draw);
-                                if !keep(draw_index, &d, &runtime.mappings, &pages) {
+                                if !keep(draw_index, &d, &runtime.device.mappings, &pages) {
                                     patches.push((
                                         item.va(),
                                         pkt3(opcode::NOP, header.count(), false),
@@ -3695,7 +3761,7 @@ fn replay_filtered_draws(
                 for (va, word) in patches {
                     // Counterfactual CPU input edit, including GPU-read-only IBs.
                     // Keep every original GPU permission unchanged.
-                    let maps = runtime.mappings.entries(ctx).unwrap();
+                    let maps = runtime.device.mappings.entries(ctx).unwrap();
                     for (n, byte) in word.to_le_bytes().into_iter().enumerate() {
                         let at = va + n as u64;
                         let m = &maps[maps.partition_point(|m| m.va <= at) - 1];
@@ -3729,6 +3795,7 @@ fn texture_counterfactual_skips_only_image_draws_and_keeps_eop() {
         assert_label_and_interrupt(&output);
         let mut target = vec![0; 16384];
         runtime
+            .device
             .mappings
             .read(&pages, 2, fixture::TARGET, &mut target)
             .unwrap();
@@ -3752,7 +3819,8 @@ fn private_texture_descriptors_and_shaders_validate_without_gpu() {
     let mut found = std::collections::BTreeSet::new();
     for d in states {
         let ps = d.shader(Stage::Ps).unwrap();
-        let p = opgpu_runtime::draw::read_program(&runtime.mappings, &pages, 2, ps.addr).unwrap();
+        let p = opgpu_runtime::draw::read_program(&runtime.device.mappings, &pages, 2, ps.addr)
+            .unwrap();
         if !p
             .insts
             .iter()
@@ -3763,7 +3831,7 @@ fn private_texture_descriptors_and_shaders_validate_without_gpu() {
         found.insert(p.extent());
         for shader in &d.shaders {
             let program =
-                opgpu_runtime::draw::read_program(&runtime.mappings, &pages, 2, shader.addr)
+                opgpu_runtime::draw::read_program(&runtime.device.mappings, &pages, 2, shader.addr)
                     .unwrap();
             assert_eq!(
                 opgpu_runtime::draw::DrawEngine::program_refusal(&program),
@@ -3773,7 +3841,7 @@ fn private_texture_descriptors_and_shaders_validate_without_gpu() {
             );
             let bindings = if shader.stage == Stage::Ps {
                 opgpu_runtime::textures::discover(
-                    &runtime.mappings,
+                    &runtime.device.mappings,
                     &pages,
                     2,
                     shader,
@@ -3818,8 +3886,13 @@ fn private_texture_descriptors_and_shaders_validate_without_gpu() {
                     let va = shader.user_pointer(target as usize).unwrap();
                     subs.insert(
                         va,
-                        opgpu_runtime::draw::read_subroutine(&runtime.mappings, &pages, 2, va)
-                            .unwrap(),
+                        opgpu_runtime::draw::read_subroutine(
+                            &runtime.device.mappings,
+                            &pages,
+                            2,
+                            va,
+                        )
+                        .unwrap(),
                     );
                 }
             }
@@ -3860,7 +3933,7 @@ fn private_texture_headless_replay_changes_nonuniform_textured_pixels() {
         .iter()
         .find(|d| {
             let ps = d.shader(Stage::Ps).unwrap();
-            opgpu_runtime::draw::read_program(&initial.mappings, &pages, 2, ps.addr)
+            opgpu_runtime::draw::read_program(&initial.device.mappings, &pages, 2, ps.addr)
                 .unwrap()
                 .insts
                 .iter()
@@ -3875,12 +3948,12 @@ fn private_texture_headless_replay_changes_nonuniform_textured_pixels() {
     let (control, control_pages, control_output, skipped) = replay_without_image_draws(&dump, true);
     assert!(skipped > 0);
     let mut runtime = Runtime::default();
-    runtime.draws = Some(Default::default());
+    runtime.lane.draws = Some(Default::default());
     let mut pages = PageImages::default();
     let mut output = Output::default();
     dump.replay(&mut runtime, &mut pages, &mut Time, &mut output)
         .unwrap();
-    let engine = runtime.draws.as_ref().unwrap();
+    let engine = runtime.lane.draws.as_ref().unwrap();
     assert!(engine.textured_executed > 0);
     assert_eq!(
         engine.textured_executed, skipped as u64,
@@ -3893,7 +3966,10 @@ fn private_texture_headless_replay_changes_nonuniform_textured_pixels() {
     );
     let read = |r: &Runtime, p: &PageImages| {
         let mut tiled = vec![0; surface.bytes as usize];
-        r.mappings.read(p, 2, surface.base, &mut tiled).unwrap();
+        r.device
+            .mappings
+            .read(p, 2, surface.base, &mut tiled)
+            .unwrap();
         let l = &surface.levels[0];
         let mut pixels = vec![0; l.pitch as usize * l.height as usize * 4];
         l.layout
@@ -4056,9 +4132,10 @@ fn resident_texture_alias_is_a_dependency_before_texel_execution() {
         let (runtime, pages, states) = rectangle_capture_states(&dump);
         let shader = states.last().unwrap().shader(Stage::Ps).unwrap();
         let program =
-            opgpu_runtime::draw::read_program(&runtime.mappings, &pages, 2, shader.addr).unwrap();
+            opgpu_runtime::draw::read_program(&runtime.device.mappings, &pages, 2, shader.addr)
+                .unwrap();
         assert!(opgpu_runtime::textures::discover(
-            &runtime.mappings,
+            &runtime.device.mappings,
             &pages,
             2,
             shader,
@@ -4068,7 +4145,7 @@ fn resident_texture_alias_is_a_dependency_before_texel_execution() {
         .is_ok());
         assert!(matches!(
             opgpu_runtime::textures::discover(
-                &runtime.mappings,
+                &runtime.device.mappings,
                 &pages,
                 2,
                 shader,
@@ -4078,7 +4155,7 @@ fn resident_texture_alias_is_a_dependency_before_texel_execution() {
             Err(opgpu_runtime::textures::Error::Resident)
         ));
         assert!(opgpu_runtime::textures::discover(
-            &runtime.mappings,
+            &runtime.device.mappings,
             &pages,
             2,
             shader,
@@ -4098,13 +4175,13 @@ fn resident_texture_feedback_descriptors_and_modules_validate() {
 #[ignore = "requires headless Vulkan; table-loaded T# samples the resident CB, forcing exact publication/retry before consumption"]
 fn resident_texture_alias_is_published_before_sampling() {
     let mut runtime = Runtime::default();
-    runtime.draws = Some(Default::default());
+    runtime.lane.draws = Some(Default::default());
     let mut pages = PageImages::default();
     let mut out = Output::default();
     resident_texture_feedback_fixture()
         .replay(&mut runtime, &mut pages, &mut Time, &mut out)
         .unwrap();
-    let engine = runtime.draws.as_ref().unwrap();
+    let engine = runtime.lane.draws.as_ref().unwrap();
     assert_eq!(engine.executed, 2);
     assert_eq!(engine.textured_executed, 1);
     assert_eq!(engine.phase_stats().recovery_waits, 0);
@@ -4115,6 +4192,7 @@ fn resident_texture_alias_is_published_before_sampling() {
     assert_label_and_interrupt(&out);
     let mut pixels = vec![0; 16384];
     runtime
+        .device
         .mappings
         .read(&pages, 2, fixture::TARGET, &mut pixels)
         .unwrap();
@@ -4211,13 +4289,13 @@ fn private_texture_colour_path_statistics_without_gpu() {
             continue;
         }
         let p = opgpu_runtime::draw::read_program(
-            &runtime.mappings,
+            &runtime.device.mappings,
             &pages,
             2,
             d.shader(Stage::Ps).unwrap().addr,
         )
         .unwrap();
-        let stats = draw_probe::colours(&runtime.mappings, &pages, d);
+        let stats = draw_probe::colours(&runtime.device.mappings, &pages, d);
         eprintln!("private CPU draw={n} PS_dwords={} bounds={:?} probes={} vertex_PARAM0_min={:?} max={:?} sampled_RGBA_min={:?} max={:?} samples={} exported_RGBA_min={:?} max={:?} RGB_over_black_255_min={:?} max={:?} target_format={} nfmt={} swap={} blend={:#x}",p.extent(),stats.bounds,stats.probes,stats.vertex_min,stats.vertex_max,stats.sample_min,stats.sample_max,stats.samples,stats.source_min,stats.source_max,stats.black_min,stats.black_max,d.targets[0].format(),d.targets[0].number_type(),d.targets[0].comp_swap(),d.targets[0].blend);
         visible += stats.probes;
         if stats.probes == 0 {
@@ -4238,7 +4316,7 @@ fn cpu_colour_probe_samples_authored_texels_and_preserves_opaque_alpha() {
     for filtered in [false, true] {
         let dump = textured_fixture(filtered, 13);
         let (runtime, pages, states) = rectangle_capture_states(&dump);
-        let stats = draw_probe::colours(&runtime.mappings, &pages, states.last().unwrap());
+        let stats = draw_probe::colours(&runtime.device.mappings, &pages, states.last().unwrap());
         assert!(stats.probes > 0);
         assert_eq!(stats.source_min[3], 1.);
         assert_eq!(stats.source_max[3], 1.);
@@ -4276,7 +4354,8 @@ fn private_texture_blend_matches_cpu_probe_over_black() {
     {
         let ps = d.shader(Stage::Ps).unwrap();
         let program =
-            opgpu_runtime::draw::read_program(&initial.mappings, &pages, 2, ps.addr).unwrap();
+            opgpu_runtime::draw::read_program(&initial.device.mappings, &pages, 2, ps.addr)
+                .unwrap();
         if !program
             .insts
             .iter()
@@ -4284,7 +4363,7 @@ fn private_texture_blend_matches_cpu_probe_over_black() {
         {
             continue;
         }
-        let stats = draw_probe::colours(&initial.mappings, &pages, d);
+        let stats = draw_probe::colours(&initial.device.mappings, &pages, d);
         if stats.points.is_empty() {
             continue;
         }
@@ -4295,8 +4374,8 @@ fn private_texture_blend_matches_cpu_probe_over_black() {
         .unwrap();
         let (runtime, pixels, events, _) =
             replay_filtered_draws(&dump, true, Some(&surface), |i, _, _, _| i == n);
-        assert_eq!(runtime.draws.as_ref().unwrap().executed, 1);
-        assert_eq!(runtime.draws.as_ref().unwrap().textured_executed, 1);
+        assert_eq!(runtime.lane.draws.as_ref().unwrap().executed, 1);
+        assert_eq!(runtime.lane.draws.as_ref().unwrap().textured_executed, 1);
         let (_, _, control_events, _) =
             replay_filtered_draws(&dump, false, Some(&surface), |i, _, _, _| i == n);
         assert_eq!(events.events, control_events.events);
@@ -4306,7 +4385,11 @@ fn private_texture_blend_matches_cpu_probe_over_black() {
             let [x, y] = point.xy;
             let va = surface.base + level.layout.offset(x, y, 0);
             let mut actual = [0; 4];
-            runtime.mappings.read(&pixels, 2, va, &mut actual).unwrap();
+            runtime
+                .device
+                .mappings
+                .read(&pixels, 2, va, &mut actual)
+                .unwrap();
             let alpha = point.rgba[3].clamp(0., 1.);
             let expected = point.rgba.map(|v| v.clamp(0., 1.));
             for (channel, component) in [2, 1, 0, 3].into_iter().enumerate() {
@@ -4362,7 +4445,7 @@ fn private_texture_displayed_frame_matches_cpu_probe() {
         .iter()
         .filter(|d| d.targets.len() == 1)
         .flat_map(|d| {
-            draw_probe::colours(&runtime.mappings, &pages, d)
+            draw_probe::colours(&runtime.device.mappings, &pages, d)
                 .points
                 .into_iter()
                 .map(|p| p.xy)
@@ -4373,7 +4456,8 @@ fn private_texture_displayed_frame_matches_cpu_probe() {
     let mut expected = std::collections::BTreeMap::<[u32; 2], [u8; 4]>::new();
     // The capture must contain its full-screen black clear before the panel; don't
     // invent a destination colour from a snapshot of a different displayed frame.
-    let first = draw_probe::colours_at(&runtime.mappings, &pages, &states[0], Some(&queries));
+    let first =
+        draw_probe::colours_at(&runtime.device.mappings, &pages, &states[0], Some(&queries));
     assert_eq!(first.points.len(), queries.len());
     assert!(first.points.iter().all(|p| p.rgba == [0.; 4]));
     for d in &states {
@@ -4382,7 +4466,7 @@ fn private_texture_displayed_frame_matches_cpu_probe() {
         assert_eq!(d.targets[0].number_type(), 0);
         assert_eq!(d.targets[0].comp_swap(), 1);
         assert!(d.targets[0].blend == 0 || d.targets[0].blend == 0x65010504);
-        let stats = draw_probe::colours_at(&runtime.mappings, &pages, d, Some(&queries));
+        let stats = draw_probe::colours_at(&runtime.device.mappings, &pages, d, Some(&queries));
         for point in stats.points {
             let old = *expected.get(&point.xy).unwrap_or(&[0; 4]);
             let alpha = point.rgba[3].clamp(0., 1.);
@@ -4525,14 +4609,14 @@ fn future_render_target_root_requires_the_ordered_gpu_write() {
 #[ignore = "requires headless Vulkan; resident target writeback patches a pending root IB through an alias"]
 fn resident_target_writeback_updates_admitted_root_commands() {
     let mut runtime = Runtime::default();
-    runtime.draws = Some(Default::default());
+    runtime.lane.draws = Some(Default::default());
     let mut pages = PageImages::default();
     let mut out = Output::default();
     let summary = future_root_in_render_target_fixture()
         .replay(&mut runtime, &mut pages, &mut Time, &mut out)
         .unwrap();
     assert_eq!(summary[0].executed_draws, 1);
-    assert_eq!(runtime.draws.as_ref().unwrap().executed, 1);
+    assert_eq!(runtime.lane.draws.as_ref().unwrap().executed, 1);
     assert_label_and_interrupt(&out);
     assert!(matches!(
         out.events.last(),
@@ -4551,9 +4635,11 @@ fn setup_layout_fixture(
     let (runtime, pages, states) = rectangle_capture_states(&dump);
     let d = states.last().unwrap();
     let ps = d.shader(opgpu_drawstate::state::Stage::Ps).unwrap();
-    let p = opgpu_runtime::draw::read_program(&runtime.mappings, &pages, 2, ps.addr).unwrap();
+    let p =
+        opgpu_runtime::draw::read_program(&runtime.device.mappings, &pages, 2, ps.addr).unwrap();
     let bindings =
-        opgpu_runtime::textures::discover(&runtime.mappings, &pages, 2, ps, &p, &[]).unwrap();
+        opgpu_runtime::textures::discover(&runtime.device.mappings, &pages, 2, ps, &p, &[])
+            .unwrap();
     let layout = bindings.values().next().unwrap().resources[0]
         .surface()
         .levels[0]
@@ -4597,7 +4683,7 @@ fn setup_layout_gpu_pixels_match_cpu_for_linear_micro_and_macro_textures() {
             let dump = setup_layout_fixture(filtered, tile, width, height);
             let (initial, pages, states) = rectangle_capture_states(&dump);
             let d = states.last().unwrap();
-            let stats = draw_probe::colours(&initial.mappings, &pages, d);
+            let stats = draw_probe::colours(&initial.device.mappings, &pages, d);
             let pixels = execute_synthetic_pixels(dump);
             assert!(stats.probes > 100);
             for p in stats.points {
@@ -4659,9 +4745,9 @@ fn setup_capture_delays_and_selects_layout_changes_and_unsupported_descriptors()
         let (r, p, states) = rectangle_capture_states(&saved);
         let d = states.last().unwrap();
         let ps = d.shader(opgpu_drawstate::state::Stage::Ps).unwrap();
-        let code = opgpu_runtime::draw::read_program(&r.mappings, &p, 2, ps.addr).unwrap();
+        let code = opgpu_runtime::draw::read_program(&r.device.mappings, &p, 2, ps.addr).unwrap();
         let (resources, result) =
-            opgpu_runtime::textures::inspect_resources(&r.mappings, &p, 2, ps, &code);
+            opgpu_runtime::textures::inspect_resources(&r.device.mappings, &p, 2, ps, &code);
         assert_eq!(resources.len(), 1);
         assert_eq!(resources[0].tiling_index(), tile);
         assert_eq!(resources[0].width(), width);
@@ -4841,14 +4927,14 @@ fn private_setup_layouts_validate_without_gpu() {
                 }
             }
             let mut is_text = false;
-            if is_text_line(&d, &runtime.mappings, &pages) {
+            if is_text_line(&d, &runtime.device.mappings, &pages) {
                 let ps = d.shader(Stage::Ps).unwrap();
                 let program =
-                    opgpu_runtime::draw::read_program(&runtime.mappings, &pages, 2, ps.addr)
+                    opgpu_runtime::draw::read_program(&runtime.device.mappings, &pages, 2, ps.addr)
                         .unwrap();
                 if program.extent() == 67 {
                     is_text = true;
-                    let probes = draw_probe::colours(&runtime.mappings, &pages, &d);
+                    let probes = draw_probe::colours(&runtime.device.mappings, &pages, &d);
                     if let Some(previous) = text_bounds.last() {
                         let previous: &[f32; 4] = previous;
                         assert!(
@@ -4887,9 +4973,13 @@ fn private_setup_layouts_validate_without_gpu() {
                 if !seen.insert(key) {
                     continue;
                 }
-                let program =
-                    opgpu_runtime::draw::read_program(&runtime.mappings, &pages, 2, shader.addr)
-                        .unwrap();
+                let program = opgpu_runtime::draw::read_program(
+                    &runtime.device.mappings,
+                    &pages,
+                    2,
+                    shader.addr,
+                )
+                .unwrap();
                 assert_eq!(
                     opgpu_runtime::draw::DrawEngine::program_refusal(&program),
                     None,
@@ -4902,7 +4992,7 @@ fn private_setup_layouts_validate_without_gpu() {
                     .any(|(_, i)| i.format == opgpu_gcn::decode::Format::Mimg)
                 {
                     let b = opgpu_runtime::textures::discover(
-                        &runtime.mappings,
+                        &runtime.device.mappings,
                         &pages,
                         2,
                         shader,
@@ -4920,7 +5010,7 @@ fn private_setup_layouts_validate_without_gpu() {
                     }
                     if shader.stage == Stage::Ps && program.extent() == 67 {
                         texts += 1;
-                        let probes = draw_probe::colours(&runtime.mappings, &pages, &d);
+                        let probes = draw_probe::colours(&runtime.device.mappings, &pages, &d);
                         eprintln!(
                             "setup text bounds={:?} scissor={:?} source_min={:?} source_max={:?}",
                             probes.bounds, d.scissors, probes.source_min, probes.source_max
@@ -4936,8 +5026,13 @@ fn private_setup_layouts_validate_without_gpu() {
                         let va = shader.user_pointer(target as usize).unwrap();
                         subs.insert(
                             va,
-                            opgpu_runtime::draw::read_subroutine(&runtime.mappings, &pages, 2, va)
-                                .unwrap(),
+                            opgpu_runtime::draw::read_subroutine(
+                                &runtime.device.mappings,
+                                &pages,
+                                2,
+                                va,
+                            )
+                            .unwrap(),
                         );
                     }
                 }
@@ -5060,7 +5155,7 @@ fn setup_d16_depth_only_and_colour_state_and_modules_validate() {
             .unwrap();
             assert_eq!(s.bytes, 8192);
             assert_eq!(s.levels[0].layout.surface().element_bytes, 2);
-            assert!(runtime.draws.is_none());
+            assert!(runtime.lane.draws.is_none());
             assert_eq!(
                 state::derive(
                     &r,
@@ -5131,7 +5226,7 @@ fn setup_padded_buffer_depth_vertices_and_modules_validate() {
 fn setup_padded_buffer_depth_gpu_matches_unpadded_writes() {
     let run = |dump: opgpu_runtime::dump::Dump| {
         let mut runtime = Runtime::default();
-        runtime.draws = Some(Default::default());
+        runtime.lane.draws = Some(Default::default());
         let mut pages = PageImages::default();
         let mut out = Output::default();
         let summaries = dump
@@ -5139,10 +5234,11 @@ fn setup_padded_buffer_depth_gpu_matches_unpadded_writes() {
             .unwrap();
         assert!(summaries.iter().all(|s| s.skipped_draws == 0));
         assert_eq!(summaries.iter().map(|s| s.executed_draws).sum::<u64>(), 1);
-        assert!(runtime.draws.as_ref().unwrap().refusals.is_empty());
+        assert!(runtime.lane.draws.as_ref().unwrap().refusals.is_empty());
         assert_label_and_interrupt(&out);
         let mut depth = vec![0; 8192];
         runtime
+            .device
             .mappings
             .read(&pages, 2, 0x1_0004_0000, &mut depth)
             .unwrap();
@@ -5175,7 +5271,7 @@ fn setup_d16_gpu_comparisons_and_depth_only_writeback() {
             )
             .unwrap();
             let mut runtime = Runtime::default();
-            runtime.draws = Some(Default::default());
+            runtime.lane.draws = Some(Default::default());
             let mut pages = PageImages::default();
             let mut out = Output::default();
             let summaries = dump
@@ -5187,6 +5283,7 @@ fn setup_d16_gpu_comparisons_and_depth_only_writeback() {
             let pass = [false, false, false, false, true, true, true, true][compare as usize]; // 0.5 vs 0.25
             let mut depth = vec![0; 8192];
             runtime
+                .device
                 .mappings
                 .read(&pages, 2, surface.base, &mut depth)
                 .unwrap();
@@ -5207,6 +5304,7 @@ fn setup_d16_gpu_comparisons_and_depth_only_writeback() {
             .unwrap();
             let mut bytes = vec![0; 16384];
             runtime
+                .device
                 .mappings
                 .read(&pages, 2, fixture::TARGET, &mut bytes)
                 .unwrap();
@@ -5314,7 +5412,7 @@ fn setup_batched_depth_visibility_and_single_fence() {
             words.splice(at..at + 3, extra);
         });
         let mut runtime = Runtime::default();
-        runtime.draws = Some(Default::default());
+        runtime.lane.draws = Some(Default::default());
         let mut pages = PageImages::default();
         let mut output = Output::default();
         let summaries = dump
@@ -5323,7 +5421,7 @@ fn setup_batched_depth_visibility_and_single_fence() {
         assert_eq!(summaries[0].executed_draws, 2);
         assert_eq!(summaries[0].skipped_draws, 0);
         assert_label_and_interrupt(&output);
-        let phases = runtime.draws.as_ref().unwrap().phase_stats();
+        let phases = runtime.lane.draws.as_ref().unwrap().phase_stats();
         assert_eq!(phases.queued_draws, 2);
         assert_eq!(phases.fence_waits, 1);
         assert_eq!(phases.command_buffers, 1);
@@ -5334,6 +5432,7 @@ fn setup_batched_depth_visibility_and_single_fence() {
         .unwrap();
         let mut bytes = vec![0; 8192];
         runtime
+            .device
             .mappings
             .read(&pages, 2, surface.base, &mut bytes)
             .unwrap();
@@ -5352,7 +5451,7 @@ fn setup_1d_half_float_gpu_matches_cpu() {
     for filtered in [false, true] {
         let dump = setup_1d_float_fixture(filtered);
         let (initial, pages, states) = rectangle_capture_states(&dump);
-        let probes = draw_probe::colours(&initial.mappings, &pages, states.last().unwrap());
+        let probes = draw_probe::colours(&initial.device.mappings, &pages, states.last().unwrap());
         let pixels = execute_synthetic_pixels(dump);
         assert!(probes.probes > 100);
         for point in probes.points {
@@ -5404,7 +5503,7 @@ fn setup_rgba_render_target_feedback_modules_validate() {
 #[ignore = "requires headless Vulkan; RGBA offscreen target sampled through T#, channel order and resident publication"]
 fn setup_rgba_render_target_gpu_feedback_preserves_channel_order() {
     let mut runtime = Runtime::default();
-    runtime.draws = Some(Default::default());
+    runtime.lane.draws = Some(Default::default());
     let mut pages = PageImages::default();
     let mut out = Output::default();
     let dump = setup_rgba_feedback_fixture();
@@ -5421,6 +5520,7 @@ fn setup_rgba_render_target_gpu_feedback_preserves_channel_order() {
     assert_eq!(summaries[0].skipped_draws, 0);
     let mut tiled = vec![0; surface.bytes as usize];
     runtime
+        .device
         .mappings
         .read(&pages, 2, fixture::TARGET, &mut tiled)
         .unwrap();
@@ -5442,7 +5542,7 @@ fn setup_rgba_render_target_gpu_feedback_preserves_channel_order() {
             );
         }
     }
-    assert_eq!(runtime.draws.as_ref().unwrap().feedback_retries, 1);
+    assert_eq!(runtime.lane.draws.as_ref().unwrap().feedback_retries, 1);
     assert_label_and_interrupt(&out);
 }
 
@@ -5451,7 +5551,7 @@ fn setup_no_output_draw_is_explicitly_refused_and_preserves_memory() {
     let mut dump = fixture::fixture();
     edit_register(&mut dump, opgpu_drawstate::regs::reg::CB_TARGET_MASK, 0);
     let mut runtime = Runtime::default();
-    runtime.draws = Some(Default::default());
+    runtime.lane.draws = Some(Default::default());
     let mut pages = PageImages::default();
     let mut out = Output::default();
     let summaries = dump
@@ -5460,11 +5560,12 @@ fn setup_no_output_draw_is_explicitly_refused_and_preserves_memory() {
     assert_eq!(summaries[0].executed_draws, 0);
     assert_eq!(summaries[0].skipped_draws, 1);
     assert_eq!(
-        runtime.draws.as_ref().unwrap().refusals["skipped_no_output_contract"],
+        runtime.lane.draws.as_ref().unwrap().refusals["skipped_no_output_contract"],
         1
     );
     let mut pixels = vec![0; 16384];
     runtime
+        .device
         .mappings
         .read(&pages, 2, fixture::TARGET, &mut pixels)
         .unwrap();
@@ -5482,7 +5583,7 @@ fn private_setup_submissions_gpu_check_admission_and_label_ordering() {
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
         let dump = opgpu_runtime::dump::Dump::decode(&std::fs::read(path).unwrap()).unwrap();
         let (runtime, _, out, summaries) = replay_with_target_checks_at_labels(&dump);
-        let engine = runtime.draws.as_ref().unwrap();
+        let engine = runtime.lane.draws.as_ref().unwrap();
         assert!(
             engine
                 .refusals
@@ -5532,7 +5633,7 @@ fn private_setup_vertex_memory_without_gpu() {
         let (runtime, pages, states) = rectangle_capture_states(&dump);
         for d in states {
             if d.depth.depth_test() {
-                vertices += draw_probe::vertex_memory(&runtime.mappings, &pages, &d);
+                vertices += draw_probe::vertex_memory(&runtime.device.mappings, &pages, &d);
                 draws += 1;
             }
         }
@@ -5602,7 +5703,7 @@ fn setup_background_refresh_modules_validate() {
 #[ignore = "requires headless Vulkan; full-screen 1D background erases previous opaque/scrolling content after a texture update"]
 fn setup_background_gpu_refresh_erases_previous_frame_content() {
     let mut runtime = Runtime::default();
-    runtime.draws = Some(Default::default());
+    runtime.lane.draws = Some(Default::default());
     let mut pages = PageImages::default();
     let mut out = Output::default();
     let summaries = setup_background_refresh_fixture()
@@ -5612,6 +5713,7 @@ fn setup_background_gpu_refresh_erases_previous_frame_content() {
     assert_eq!(summaries[0].skipped_draws, 0);
     let mut pixels = vec![0; 16384];
     runtime
+        .device
         .mappings
         .read(&pages, 2, fixture::TARGET, &mut pixels)
         .unwrap();
@@ -5677,7 +5779,7 @@ fn setup_timestamp_gpu_samples_after_target_writeback() {
     let mut pages = PageImages::default();
     dump.replay(&mut runtime, &mut pages, &mut Time, &mut Output::default())
         .unwrap();
-    runtime.draws = Some(Default::default());
+    runtime.lane.draws = Some(Default::default());
     let mut backing = Shared(Rc::new(RefCell::new(pages)));
     let mut clock = CompletedClock(backing.clone(), 0);
     let mut output = Output::default();
@@ -5769,11 +5871,12 @@ fn setup_d16_gpu_prepass_equal_colour_pass_shares_guest_depth() {
             assert_eq!(summaries[0].executed_draws, 2);
             assert_eq!(summaries[0].skipped_draws, 0);
             assert_eq!(
-                runtime.draws.as_ref().unwrap().depth_handoffs,
+                runtime.lane.draws.as_ref().unwrap().depth_handoffs,
                 u64::from(!barrier)
             );
             let mut pixels = vec![0; 16384];
             runtime
+                .device
                 .mappings
                 .read(&pages, 2, fixture::TARGET, &mut pixels)
                 .unwrap();
@@ -5820,7 +5923,8 @@ fn setup_texture_discovery_ignores_liverpool_buffer_base_padding() {
         let dump = setup_texture_buffer_descriptor_fixture(padding);
         let (runtime, pages, states) = rectangle_capture_states(&dump);
         let ps = states.last().unwrap().shader(Stage::Ps).unwrap();
-        let p = opgpu_runtime::draw::read_program(&runtime.mappings, &pages, 2, ps.addr).unwrap();
+        let p = opgpu_runtime::draw::read_program(&runtime.device.mappings, &pages, 2, ps.addr)
+            .unwrap();
         assert_eq!(
             p.insts
                 .iter()
@@ -5829,7 +5933,8 @@ fn setup_texture_discovery_ignores_liverpool_buffer_base_padding() {
             2
         );
         let bindings =
-            opgpu_runtime::textures::discover(&runtime.mappings, &pages, 2, ps, &p, &[]).unwrap();
+            opgpu_runtime::textures::discover(&runtime.device.mappings, &pages, 2, ps, &p, &[])
+                .unwrap();
         let raw: Vec<_> = bindings
             .values()
             .flat_map(|b| b.resources.iter().map(|r| r.words().to_vec()))
@@ -5862,7 +5967,7 @@ fn setup_texture_buffer_descriptor_cpu_preserves_prim_mask_and_matches_pointer_l
         }
     }
     let (runtime, pages, states) = rectangle_capture_states(&textured_fixture(false, 13));
-    let expected = draw_probe::colours(&runtime.mappings, &pages, states.last().unwrap());
+    let expected = draw_probe::colours(&runtime.device.mappings, &pages, states.last().unwrap());
     assert!(expected.probes > 0 && expected.samples > 0);
     for padding in [0, 0x70, 0xff] {
         let dump = setup_texture_buffer_descriptor_fixture(padding);
@@ -5872,7 +5977,8 @@ fn setup_texture_buffer_descriptor_cpu_preserves_prim_mask_and_matches_pointer_l
         let launch = d.launch(Stage::Ps).unwrap();
         assert_eq!(launch.user_sgprs, 4);
         assert_eq!(launch.sgpr(SgprInput::PrimMask), Some(4));
-        let p = opgpu_runtime::draw::read_program(&runtime.mappings, &pages, 2, ps.addr).unwrap();
+        let p = opgpu_runtime::draw::read_program(&runtime.device.mappings, &pages, 2, ps.addr)
+            .unwrap();
         let first_interp = p
             .insts
             .iter()
@@ -5881,6 +5987,7 @@ fn setup_texture_buffer_descriptor_cpu_preserves_prim_mask_and_matches_pointer_l
             .0;
         let mut bytes = vec![0; first_interp * 4];
         runtime
+            .device
             .mappings
             .read(&pages, 2, ps.addr, &mut bytes)
             .unwrap();
@@ -5909,7 +6016,7 @@ fn setup_texture_buffer_descriptor_cpu_preserves_prim_mask_and_matches_pointer_l
                 &mut Env {
                     code_va: ps.addr,
                     subroutines: &Default::default(),
-                    memory: &mut Mem(&runtime.mappings, &pages),
+                    memory: &mut Mem(&runtime.device.mappings, &pages),
                     images: None,
                     max_instructions: 100,
                     memtime: 0,
@@ -5919,6 +6026,7 @@ fn setup_texture_buffer_descriptor_cpu_preserves_prim_mask_and_matches_pointer_l
             assert_eq!(w.m0, if broken { 48 } else { 0 });
             let mut descriptors = vec![0; 48];
             runtime
+                .device
                 .mappings
                 .read(&pages, 2, 0x1_0000_4c00, &mut descriptors)
                 .unwrap();
@@ -5933,7 +6041,7 @@ fn setup_texture_buffer_descriptor_cpu_preserves_prim_mask_and_matches_pointer_l
         }
         // Execute the full PS too: discovery and SPIR-V validation alone did
         // not exercise M0 or interpolation in the original regression.
-        let actual = draw_probe::colours(&runtime.mappings, &pages, d);
+        let actual = draw_probe::colours(&runtime.device.mappings, &pages, d);
         assert_eq!(actual.samples, expected.samples);
         assert_eq!(actual.points.len(), expected.points.len());
         for (a, e) in actual.points.iter().zip(&expected.points) {
@@ -5956,7 +6064,7 @@ fn setup_no_output_unsupported_shader_and_unmapped_vertex_reads_remain_refusals(
             edit_register(&mut dump, reg::SPI_SHADER_USER_DATA_VS_0, 0xdead0000);
         }
         let mut runtime = Runtime::default();
-        runtime.draws = Some(Default::default());
+        runtime.lane.draws = Some(Default::default());
         let mut pages = PageImages::default();
         let mut out = Output::default();
         let sums = dump
@@ -5985,8 +6093,9 @@ fn setup_depth_before_shader_modules_declare_early_tests_only_for_ps() {
         let (runtime, pages, states) = rectangle_capture_states(&dump);
         let d = states.last().unwrap();
         for shader in &d.shaders {
-            let p = opgpu_runtime::draw::read_program(&runtime.mappings, &pages, 2, shader.addr)
-                .unwrap();
+            let p =
+                opgpu_runtime::draw::read_program(&runtime.device.mappings, &pages, 2, shader.addr)
+                    .unwrap();
             let mut abi = opgpu_runtime::shader::GraphicsAbi::new(
                 shader.clone(),
                 d.launch(shader.stage).unwrap(),
@@ -6090,13 +6199,13 @@ fn replay_with_target_checks_at_labels(
     assert!(!ranges.is_empty());
     let spans: Vec<_> = ranges
         .into_iter()
-        .map(|(va, n)| mapped.mappings.read_segments(2, va, n).unwrap())
+        .map(|(va, n)| mapped.device.mappings.read_segments(2, va, n).unwrap())
         .collect();
     let mut expected = None;
     let mut result = None;
     for split in [true, false] {
         let mut runtime = Runtime::default();
-        runtime.draws = Some(Default::default());
+        runtime.lane.draws = Some(Default::default());
         let mut pages = LabelPages(Default::default());
         let mut sink = LabelTargets {
             backing: pages.clone(),
@@ -6130,6 +6239,7 @@ fn replay_with_target_checks_at_labels(
                             for ib in packets {
                                 let mut code = vec![0; ib.dwords as usize * 4];
                                 runtime
+                                    .device
                                     .mappings
                                     .read(&pages, ctx, ib.va, &mut code)
                                     .unwrap();
@@ -6260,7 +6370,7 @@ fn read_tags_prefetch_keeps_draws_batched_and_matches_eager_eop_bytes() {
             insert_dma_after_draw(&mut candidate, [0; 6], false);
         }
         let mut runtime = Runtime::default();
-        runtime.draws = Some(Default::default());
+        runtime.lane.draws = Some(Default::default());
         let mut pages = LabelPages(Default::default());
         let mut sink = TargetAtEop {
             backing: pages.clone(),
@@ -6291,7 +6401,7 @@ fn read_tags_prefetch_keeps_draws_batched_and_matches_eager_eop_bytes() {
         assert_label_and_interrupt(&sink.output);
         assert_eq!(sink.snapshots.len(), 1);
         assert!(sink.snapshots[0].iter().any(|&b| b != 17));
-        let engine = runtime.draws.as_ref().unwrap();
+        let engine = runtime.lane.draws.as_ref().unwrap();
         assert!(engine.refusals.is_empty());
         let phases = engine.phase_stats();
         let batches = if eager { 2 } else { 1 };
@@ -6323,14 +6433,14 @@ fn queued_gpu_refusal_precedes_read_tags_source_fault() {
     let source = 0xdead0000;
     insert_dma_after_draw(&mut dump, read_tags_dma(source), false);
     let mut runtime = Runtime::default();
-    runtime.draws = Some(Default::default());
+    runtime.lane.draws = Some(Default::default());
     let mut pages = PageImages::default();
     let mut out = Output::default();
     let error = dump
         .replay(&mut runtime, &mut pages, &mut Time, &mut out)
         .unwrap_err();
     assert!(matches!(error, opgpu_runtime::Fault::BadAddress { va, .. } if va == source));
-    let engine = runtime.draws.as_ref().unwrap();
+    let engine = runtime.lane.draws.as_ref().unwrap();
     assert_eq!(engine.phase_stats().queued_draws, 1);
     assert_eq!(engine.phase_stats().recovery_waits, 1);
     assert_eq!(engine.executed, 0);
@@ -6350,6 +6460,7 @@ fn queued_gpu_refusal_precedes_read_tags_source_fault() {
     assert!(matches!(out.events.as_slice(), [Event::Error { .. }]));
     let mut target = vec![0; 16384];
     runtime
+        .device
         .mappings
         .read(&pages, fixture::CTX, fixture::TARGET, &mut target)
         .unwrap();
@@ -6414,7 +6525,7 @@ fn setup_depth_before_shader_gpu_killed_fragments_and_label_ordering() {
         let d = states.last().unwrap();
         let (runtime, pages, out, sums) = replay_with_target_checks_at_labels(&dump);
         assert_eq!(sums.iter().map(|s| s.executed_draws).sum::<u64>(), 1);
-        assert!(runtime.draws.as_ref().unwrap().refusals.is_empty());
+        assert!(runtime.lane.draws.as_ref().unwrap().refusals.is_empty());
         assert_label_and_interrupt(&out);
         let tables = opgpu_tiling::Tables::liverpool(opgpu_tiling::RowSize::Kib2);
         let depth = opgpu_surface::resolve::depth_plane(&tables, &d.depth.target.unwrap()).unwrap();
@@ -6422,10 +6533,12 @@ fn setup_depth_before_shader_gpu_killed_fragments_and_label_ordering() {
         let mut z = vec![0; depth.bytes as usize];
         let mut rgba = vec![0; colour.bytes as usize];
         runtime
+            .device
             .mappings
             .read(&pages, 2, depth.base, &mut z)
             .unwrap();
         runtime
+            .device
             .mappings
             .read(&pages, 2, colour.base, &mut rgba)
             .unwrap();
@@ -6477,7 +6590,7 @@ fn setup_gpu_fault_then_valid_draw_and_flip_recovers() {
     fixture
         .replay(&mut runtime, &mut pages, &mut Time, &mut output)
         .unwrap();
-    runtime.draws = Some(Default::default());
+    runtime.lane.draws = Some(Default::default());
     pages
         .write(
             1,
@@ -6510,9 +6623,10 @@ fn setup_gpu_fault_then_valid_draw_and_flip_recovers() {
         }]
     ));
     dump::execute_message(&mut runtime, &mut pages, &good, &mut Time, &mut output).unwrap();
-    assert_eq!(runtime.draws.as_ref().unwrap().executed, 1);
+    assert_eq!(runtime.lane.draws.as_ref().unwrap().executed, 1);
     let mut pixels = vec![0; 16384];
     runtime
+        .device
         .mappings
         .read(&pages, 2, fixture::TARGET, &mut pixels)
         .unwrap();
@@ -6570,7 +6684,8 @@ fn setup_gpu_fault_then_valid_draw_and_flip_recovers() {
     // registered scanout layout, not just report an event or change some RAM.
     let registration = runtime.registration(2, 0, 0).unwrap();
     let frame =
-        opgpu_runtime::scanout::read_frame(&runtime.mappings, &pages, 2, registration).unwrap();
+        opgpu_runtime::scanout::read_frame(&runtime.device.mappings, &pages, 2, registration)
+            .unwrap();
     opgpu_runtime::scanout::to_rgba(registration.format, &mut pixels).unwrap();
     assert_eq!(frame.rgba, pixels);
     assert!(frame
@@ -6587,7 +6702,7 @@ fn setup_texture_buffer_descriptor_gpu_reports_interp_fault() {
     let mut dump = setup_texture_buffer_descriptor_fixture(0);
     page_mut(&mut dump, 0)[260..264].copy_from_slice(&0xbefc0302u32.to_le_bytes());
     let mut runtime = Runtime::default();
-    runtime.draws = Some(Default::default());
+    runtime.lane.draws = Some(Default::default());
     let mut pages = PageImages::default();
     let mut out = Output::default();
     let error = dump
@@ -6607,6 +6722,7 @@ fn setup_texture_buffer_descriptor_gpu_reports_interp_fault() {
         .any(|e| matches!(e, Event::Label { .. } | Event::SubmitComplete { .. })));
     let mut target = vec![0; 16384];
     runtime
+        .device
         .mappings
         .read(&pages, 2, fixture::TARGET, &mut target)
         .unwrap();
@@ -6647,7 +6763,7 @@ fn private_setup_text_lines_have_paired_geometry_without_stencil() {
     let (runtime, pages, states) = rectangle_capture_states(&dump);
     let lines: Vec<_> = states
         .iter()
-        .filter(|d| is_text_line(d, &runtime.mappings, &pages))
+        .filter(|d| is_text_line(d, &runtime.device.mappings, &pages))
         .collect();
     assert!(!lines.is_empty() && lines.len() % 2 == 0);
     for pair in lines.chunks_exact(2) {
@@ -6656,7 +6772,7 @@ fn private_setup_text_lines_have_paired_geometry_without_stencil() {
             .map(|d| {
                 assert_eq!(d.depth.depth_control & 3, 0, "stencil and depth disabled");
                 assert!(d.depth.target.is_none());
-                let stats = draw_probe::colours(&runtime.mappings, &pages, d);
+                let stats = draw_probe::colours(&runtime.device.mappings, &pages, d);
                 assert!(stats.samples > 0 && stats.probes > 0);
                 assert_eq!(stats.source_min[..3], [1.; 3]);
                 assert_eq!(stats.source_max[..3], [1.; 3]);
@@ -6688,7 +6804,7 @@ fn private_setup_text_gpu_matches_cpu_line_positions_and_samples() {
     let mut indices: Vec<_> = states
         .iter()
         .enumerate()
-        .filter_map(|(i, d)| is_text_line(d, &initial.mappings, &initial_pages).then_some(i))
+        .filter_map(|(i, d)| is_text_line(d, &initial.device.mappings, &initial_pages).then_some(i))
         .collect();
     assert!(indices.len() >= 12);
     indices.drain(..indices.len() - 12);
@@ -6699,13 +6815,14 @@ fn private_setup_text_gpu_matches_cpu_line_positions_and_samples() {
     .unwrap();
     let expected: Vec<_> = indices
         .iter()
-        .map(|&i| draw_probe::colours(&initial.mappings, &initial_pages, &states[i]))
+        .map(|&i| draw_probe::colours(&initial.device.mappings, &initial_pages, &states[i]))
         .collect();
     // Execute each selected draw once from its own register snapshot. Patching
     // the original IBs would also patch other root occurrences of the same VA.
     let runtime = initial;
     let mut pages = initial_pages;
     runtime
+        .device
         .mappings
         .write(
             &mut pages,
@@ -6719,16 +6836,24 @@ fn private_setup_text_gpu_matches_cpu_line_positions_and_samples() {
         let (regs, packets, draw) = &snapshots[i];
         assert_eq!(
             engine
-                .execute(&runtime.mappings, &mut pages, 2, regs, packets, *draw)
+                .execute(
+                    &runtime.device.mappings,
+                    &mut pages,
+                    2,
+                    regs,
+                    packets,
+                    *draw
+                )
                 .unwrap(),
             "draw_executed"
         );
     }
-    engine.flush(&runtime.mappings, &mut pages).unwrap();
+    engine.flush(&runtime.device.mappings, &mut pages).unwrap();
     assert_eq!(engine.executed, 12, "{:?}", engine.refusals);
     assert!(engine.refusals.is_empty());
     let mut tiled = vec![0; surface.bytes as usize];
     runtime
+        .device
         .mappings
         .read(&pages, 2, surface.base, &mut tiled)
         .unwrap();
@@ -6814,7 +6939,7 @@ fn private_setup_r7_driver_clear_targets_registered_layout_and_outputs_black() {
     for [x, y] in [[0, 0], [127, 63], [128, 64], [1919, 1079]] {
         assert_eq!(render.offset(x, y, 0), scanout.offset(x, y, 0));
     }
-    let stats = draw_probe::colours(&runtime.mappings, &pages, d);
+    let stats = draw_probe::colours(&runtime.device.mappings, &pages, d);
     assert!(stats.probes > 0);
     assert_eq!(stats.source_min[..3], [0.; 3]);
     assert_eq!(stats.source_max[..3], [0.; 3]);
@@ -6828,7 +6953,7 @@ fn synthetic_black_clear_and_registered_scanout_share_exact_surface_addresses() 
     ]));
     let (runtime, pages, states) = rectangle_capture_states(&dump);
     let d = &states[0];
-    let stats = draw_probe::colours(&runtime.mappings, &pages, d);
+    let stats = draw_probe::colours(&runtime.device.mappings, &pages, d);
     assert!(stats.probes > 0);
     assert_eq!(stats.source_min[..3], [0.; 3]);
     assert_eq!(stats.source_max[..3], [0.; 3]);
@@ -6963,7 +7088,7 @@ fn terminal_nop_draws_publish_before_completion_and_predecessors_survive_fault()
     use opgpu_vhost::proto::Message;
     let dump = terminal_nop_draw_fixture();
     let mut runtime = Runtime::default();
-    runtime.draws = Some(Default::default());
+    runtime.lane.draws = Some(Default::default());
     struct Observer {
         pages: LabelPages,
         output: Output,
@@ -7065,11 +7190,13 @@ fn terminal_nop_draws_publish_before_completion_and_predecessors_survive_fault()
     assert_label_and_interrupt(&out.output);
     let mut target = vec![0; 16384];
     runtime
+        .device
         .mappings
         .read(&pages, 2, fixture::TARGET, &mut target)
         .unwrap();
     assert!(target.iter().any(|&x| x != 17));
     runtime
+        .device
         .mappings
         .write(
             &mut pages,
@@ -7092,9 +7219,10 @@ fn terminal_nop_draws_publish_before_completion_and_predecessors_survive_fault()
         out.output.events.as_slice(),
         [Event::Error { submit_id: 3, .. }]
     ));
-    assert_eq!(runtime.draws.as_ref().unwrap().executed, 2);
+    assert_eq!(runtime.lane.draws.as_ref().unwrap().executed, 2);
     let mut after = vec![0; target.len()];
     runtime
+        .device
         .mappings
         .read(&pages, 2, fixture::TARGET, &mut after)
         .unwrap();
@@ -7156,7 +7284,7 @@ fn setup_pipeline_cache_reuses_dynamic_state_and_separates_fixed_state() {
         words.splice(at..at + 3, commands);
     });
     let mut runtime = Runtime::default();
-    runtime.draws = Some(Default::default());
+    runtime.lane.draws = Some(Default::default());
     let mut pages = PageImages::default();
     let mut out = Output::default();
     let summaries = dump
@@ -7165,7 +7293,7 @@ fn setup_pipeline_cache_reuses_dynamic_state_and_separates_fixed_state() {
     assert_eq!(summaries[0].executed_draws, 8);
     assert_eq!(summaries[0].skipped_draws, 0);
     assert_label_and_interrupt(&out);
-    let engine = runtime.draws.as_ref().unwrap();
+    let engine = runtime.lane.draws.as_ref().unwrap();
     let pipelines = engine.pipeline_stats();
     assert_eq!(pipelines.pipelines_created, 3, "{pipelines:?}");
     assert_eq!(pipelines.pipeline_hits, 5, "{pipelines:?}");
@@ -7178,6 +7306,7 @@ fn setup_pipeline_cache_reuses_dynamic_state_and_separates_fixed_state() {
     // Final restored draw must produce the same pixels as the initial fixture.
     let mut target = vec![0; 16384];
     runtime
+        .device
         .mappings
         .read(&pages, 2, fixture::TARGET, &mut target)
         .unwrap();
@@ -7200,19 +7329,19 @@ fn setup_pipeline_cache_reuses_dynamic_state_and_separates_fixed_state() {
         .all(|p| *p == [0, 255, 128, 255] || *p == [17; 4]));
     // Rebuild guest state/RAM but retain the same device. Every successful key
     // from the first submit must hit without recompilation on a repeated submit.
-    let engine = runtime.draws.take().unwrap();
+    let engine = runtime.lane.draws.take().unwrap();
     let before = engine.pipeline_stats();
     let translations = engine.translation_stats();
     let phases = engine.phase_stats();
     let mut warm = Runtime::default();
-    warm.draws = Some(engine);
+    warm.lane.draws = Some(engine);
     let mut pages = PageImages::default();
     let mut out = Output::default();
     dump.replay(&mut warm, &mut pages, &mut Time, &mut out)
         .unwrap();
     assert_eq!(warm.last_summary.executed_draws, 8);
     assert_label_and_interrupt(&out);
-    let engine = warm.draws.as_ref().unwrap();
+    let engine = warm.lane.draws.as_ref().unwrap();
     let after = engine.pipeline_stats();
     assert_eq!(after.pipelines_created, before.pipelines_created);
     assert_eq!(after.pipeline_hits - before.pipeline_hits, 8);
@@ -7225,7 +7354,7 @@ fn setup_pipeline_cache_reuses_dynamic_state_and_separates_fixed_state() {
 fn setup_pipeline_cache_persistence_respects_driver_policy() {
     for pass in 0..2 {
         let mut runtime = Runtime::default();
-        runtime.draws = Some(Default::default());
+        runtime.lane.draws = Some(Default::default());
         let mut pages = PageImages::default();
         let mut out = Output::default();
         let summaries = fixture::fixture()
@@ -7233,7 +7362,7 @@ fn setup_pipeline_cache_persistence_respects_driver_policy() {
             .unwrap();
         assert_eq!(summaries[0].executed_draws, 1);
         assert_label_and_interrupt(&out);
-        let engine = runtime.draws.as_ref().unwrap();
+        let engine = runtime.lane.draws.as_ref().unwrap();
         let stats = engine.pipeline_stats();
         eprintln!("persistent cache pass={pass} {stats:?}");
         if stats.persistence_disabled_moltenvk {
@@ -7299,13 +7428,14 @@ fn replay_setup_r10_submit_564(check_cache: bool) {
         };
         let mut runtime = Runtime::default();
         runtime.limits = opgpu_runtime::vhost::Session::new(Time).runtime.limits;
-        runtime.draws = Some(saved_engine.take().unwrap_or_default());
-        let before = runtime.draws.as_ref().unwrap().pipeline_stats();
-        let phases_before = runtime.draws.as_ref().unwrap().phase_stats();
-        let sync_before = runtime.draws.as_ref().unwrap().sync_points;
-        let executed_before = runtime.draws.as_ref().unwrap().executed;
-        let mirror_before = runtime.draws.as_ref().unwrap().mirror_stats;
+        runtime.lane.draws = Some(saved_engine.take().unwrap_or_default());
+        let before = runtime.lane.draws.as_ref().unwrap().pipeline_stats();
+        let phases_before = runtime.lane.draws.as_ref().unwrap().phase_stats();
+        let sync_before = runtime.lane.draws.as_ref().unwrap().sync_points;
+        let executed_before = runtime.lane.draws.as_ref().unwrap().executed;
+        let mirror_before = runtime.lane.draws.as_ref().unwrap().mirror_stats;
         let refusals_before = runtime
+            .lane
             .draws
             .as_ref()
             .unwrap()
@@ -7325,7 +7455,7 @@ fn replay_setup_r10_submit_564(check_cache: bool) {
         assert!(summary.executed_draws > 0);
         assert_eq!(summary.labels, 81);
         assert_eq!(summary.faults, 0);
-        let engine = runtime.draws.as_ref().unwrap();
+        let engine = runtime.lane.draws.as_ref().unwrap();
         eprintln!("mirror submit=564 pass={pass} refreshed_bytes={} reused_bytes={} checked_pieces={} changed_pieces={} bounded_draws={} wide_draws={} wide_reasons_total={:?}",
             engine.mirror_stats.refreshed_bytes-mirror_before.refreshed_bytes,
             engine.mirror_stats.reused_bytes-mirror_before.reused_bytes,
@@ -7418,6 +7548,7 @@ fn replay_setup_r10_submit_564(check_cache: bool) {
         );
         let mut stored = [0; 8];
         runtime
+            .device
             .mappings
             .read(&pages, 2, 0xff8000608, &mut stored)
             .unwrap();
@@ -7425,7 +7556,7 @@ fn replay_setup_r10_submit_564(check_cache: bool) {
         saved_engine = if check_cache && pass == 0 {
             None // Drop the first device; warm timing must still create pipelines.
         } else {
-            runtime.draws.take()
+            runtime.lane.draws.take()
         };
     }
 }
@@ -7441,7 +7572,7 @@ fn replay_setup_r9_terminal_nop(gpu: bool) {
         Dump::decode(&std::fs::read(dir.join("draw-textures-06.opgpdump")).unwrap()).unwrap();
     let mut runtime = Runtime::default();
     if gpu {
-        runtime.draws = Some(Default::default());
+        runtime.lane.draws = Some(Default::default());
     }
     let mut pages = PageImages::default();
     #[derive(Default)]
@@ -7477,7 +7608,7 @@ fn replay_setup_r9_terminal_nop(gpu: bool) {
                 ))) = Message::parse(&bytes)
                 {
                     saw_submit = true;
-                    if let Some(engine) = runtime.draws.as_ref() {
+                    if let Some(engine) = runtime.lane.draws.as_ref() {
                         // Refusals from the separate state seed must not be
                         // attributed to this submit's skipped-draw summary.
                         refusals_before_submit = Some(engine.refusals.clone());
@@ -7487,6 +7618,7 @@ fn replay_setup_r9_terminal_nop(gpu: bool) {
                     for (index, ib) in packets.iter().enumerate() {
                         let mut code = vec![0; ib.dwords as usize * 4];
                         runtime
+                            .device
                             .mappings
                             .read(&pages, ctx, ib.va, &mut code)
                             .unwrap();
@@ -7539,7 +7671,7 @@ fn replay_setup_r9_terminal_nop(gpu: bool) {
     assert!(saw_submit);
     if gpu {
         assert!(runtime.last_summary.executed_draws > 0);
-        let engine = runtime.draws.as_ref().unwrap();
+        let engine = runtime.lane.draws.as_ref().unwrap();
         let before = refusals_before_submit.unwrap();
         for (&reason, &count) in &engine.refusals {
             if count > before.get(reason).copied().unwrap_or(0) {
@@ -7610,6 +7742,7 @@ fn replay_setup_r9_terminal_nop(gpu: bool) {
     assert_eq!(interrupt_logs[0].ib_index, expected_interrupts[0].0);
     let mut label = [0; 8];
     runtime
+        .device
         .mappings
         .read(&pages, 2, interrupts[0].0, &mut label)
         .unwrap();
@@ -7694,16 +7827,24 @@ fn compile_key_modules_profile(
     d.shaders
         .iter()
         .map(|shader| {
-            let p = opgpu_runtime::draw::read_program(&runtime.mappings, pages, 2, shader.addr)
-                .unwrap();
+            let p =
+                opgpu_runtime::draw::read_program(&runtime.device.mappings, pages, 2, shader.addr)
+                    .unwrap();
             assert_eq!(opgpu_runtime::draw::DrawEngine::program_refusal(&p), None);
             let images = if p
                 .insts
                 .iter()
                 .any(|(_, i)| i.format == opgpu_gcn::decode::Format::Mimg)
             {
-                opgpu_runtime::textures::discover(&runtime.mappings, pages, 2, shader, &p, &[])
-                    .unwrap()
+                opgpu_runtime::textures::discover(
+                    &runtime.device.mappings,
+                    pages,
+                    2,
+                    shader,
+                    &p,
+                    &[],
+                )
+                .unwrap()
             } else {
                 Default::default()
             };
@@ -7713,14 +7854,19 @@ fn compile_key_modules_profile(
                     let va = shader.user_pointer(target as usize).unwrap();
                     subs.insert(
                         va,
-                        opgpu_runtime::draw::read_subroutine(&runtime.mappings, pages, 2, va)
-                            .unwrap(),
+                        opgpu_runtime::draw::read_subroutine(
+                            &runtime.device.mappings,
+                            pages,
+                            2,
+                            va,
+                        )
+                        .unwrap(),
                     );
                 }
             }
             if native {
                 let bases = opgpu_runtime::buffer_ranges::discover(
-                    &runtime.mappings,
+                    &runtime.device.mappings,
                     pages,
                     2,
                     shader,
@@ -7737,8 +7883,14 @@ fn compile_key_modules_profile(
             }
             let (native_routes, stats) = if native {
                 let mut cache = opgpu_runtime::native_textures::Cache::default();
-                let (routes, _) =
-                    cache.plan(&images, &p, &runtime.mappings, pages, 2, |_, _, _, _| true);
+                let (routes, _) = cache.plan(
+                    &images,
+                    &p,
+                    &runtime.device.mappings,
+                    pages,
+                    2,
+                    |_, _, _, _| true,
+                );
                 (routes, cache.stats)
             } else {
                 (Default::default(), Default::default())
@@ -7874,7 +8026,7 @@ fn setup_pipeline_cache_runtime_resources_reuse_structural_classes() {
         module_classes.extend(pair.iter().copied());
         pipeline_classes.insert(pair);
         let mut runtime = Runtime::default();
-        runtime.draws = Some(engine);
+        runtime.lane.draws = Some(engine);
         let mut pages = PageImages::default();
         let mut out = Output::default();
         let summaries = dump
@@ -7883,7 +8035,7 @@ fn setup_pipeline_cache_runtime_resources_reuse_structural_classes() {
         assert_eq!(summaries[0].executed_draws, 1);
         assert_eq!(summaries[0].skipped_draws, 0);
         assert_label_and_interrupt(&out);
-        let d = runtime.draws.as_ref().unwrap();
+        let d = runtime.lane.draws.as_ref().unwrap();
         assert_eq!(
             d.pipeline_stats().pipelines_created,
             pipeline_classes.len() as u64,
@@ -7913,6 +8065,7 @@ fn setup_pipeline_cache_runtime_resources_reuse_structural_classes() {
         );
         let mut pixels = vec![0; 16384];
         runtime
+            .device
             .mappings
             .read(&pages, 2, fixture::TARGET, &mut pixels)
             .unwrap();
@@ -7928,7 +8081,7 @@ fn setup_pipeline_cache_runtime_resources_reuse_structural_classes() {
                 "variant {pass}, pixel {x},{y}"
             );
         }
-        engine = runtime.draws.take().unwrap();
+        engine = runtime.lane.draws.take().unwrap();
     }
 }
 
@@ -8061,7 +8214,7 @@ fn hybrid_run_pixels(
     engine: opgpu_runtime::draw::DrawEngine,
 ) -> (Vec<u8>, opgpu_runtime::draw::DrawEngine) {
     let mut runtime = Runtime::default();
-    runtime.draws = Some(engine);
+    runtime.lane.draws = Some(engine);
     let mut pages = PageImages::default();
     let mut out = Output::default();
     let summaries = dump
@@ -8079,6 +8232,7 @@ fn hybrid_run_pixels(
     .unwrap();
     let mut tiled = vec![0; surface.bytes as usize];
     runtime
+        .device
         .mappings
         .read(&pages, 2, fixture::TARGET, &mut tiled)
         .unwrap();
@@ -8087,7 +8241,7 @@ fn hybrid_run_pixels(
     l.layout
         .detile(&tiled, l.pitch, l.height, 1, &mut pixels)
         .unwrap();
-    (pixels, runtime.draws.take().unwrap())
+    (pixels, runtime.lane.draws.take().unwrap())
 }
 
 #[test]
@@ -8153,7 +8307,7 @@ fn hybrid_textures_match_software_and_cpu_for_existing_layout_fixtures() {
         for filtered in [false, true] {
             let dump = setup_layout_fixture(filtered, tile, w, h);
             let (initial, pages, states) = rectangle_capture_states(&dump);
-            let cpu = draw_probe::colours(&initial.mappings, &pages, states.last().unwrap());
+            let cpu = draw_probe::colours(&initial.device.mappings, &pages, states.last().unwrap());
             let mut software_engine = DrawEngine::default();
             software_engine.texture_mode = TextureMode::Software;
             let (software, _) = hybrid_run_pixels(dump.clone(), software_engine);
@@ -8409,7 +8563,7 @@ fn hybrid_native_formats_match_software_and_cpu_within_one_lsb() {
             }
             let dump = hybrid_format_fixture(bits, components, number, filtered);
             let (initial, pages, states) = rectangle_capture_states(&dump);
-            let cpu = draw_probe::colours(&initial.mappings, &pages, states.last().unwrap());
+            let cpu = draw_probe::colours(&initial.device.mappings, &pages, states.last().unwrap());
             let (native, engine) = hybrid_run_pixels(dump.clone(), Default::default());
             assert!(
                 engine.native_texture_stats().native_sites > 0,
@@ -8506,7 +8660,7 @@ fn hybrid_border_and_shader_address_fixtures_use_their_actual_contracts() {
             !d.targets[0].blend_enabled(),
             "the CPU returns unblended exports"
         );
-        let cpu = draw_probe::colours(&runtime.mappings, &pages, d);
+        let cpu = draw_probe::colours(&runtime.device.mappings, &pages, d);
         assert!(
             cpu.points.iter().any(|p| p.rgba == [0.; 4]),
             "the fixture must actually exercise transparent border taps"
@@ -8520,16 +8674,23 @@ fn hybrid_border_and_shader_address_fixtures_use_their_actual_contracts() {
             let (runtime, pages, states) = rectangle_capture_states(&dump);
             let d = states.last().unwrap();
             let shader = d.shader(Stage::Ps).unwrap();
-            let p = opgpu_runtime::draw::read_program(&runtime.mappings, &pages, 2, shader.addr)
-                .unwrap();
-            let images =
-                opgpu_runtime::textures::discover(&runtime.mappings, &pages, 2, shader, &p, &[])
+            let p =
+                opgpu_runtime::draw::read_program(&runtime.device.mappings, &pages, 2, shader.addr)
                     .unwrap();
+            let images = opgpu_runtime::textures::discover(
+                &runtime.device.mappings,
+                &pages,
+                2,
+                shader,
+                &p,
+                &[],
+            )
+            .unwrap();
             let mut cache = opgpu_runtime::native_textures::Cache::default();
             let (routes, bindings, reasons) = cache.plan_imported_with_reasons(
                 &images,
                 &p,
-                &runtime.mappings,
+                &runtime.device.mappings,
                 &pages,
                 2,
                 |_, _, _, _| true,
@@ -8555,7 +8716,8 @@ fn hybrid_native_address_offsets_and_borders_match_software_and_cpu() {
             for border in 0..3 {
                 let dump = hybrid_address_fixture(filtered, address, border);
                 let (runtime, pages, states) = rectangle_capture_states(&dump);
-                let cpu = draw_probe::colours(&runtime.mappings, &pages, states.last().unwrap());
+                let cpu =
+                    draw_probe::colours(&runtime.device.mappings, &pages, states.last().unwrap());
                 let (native, engine) = hybrid_run_pixels(dump.clone(), Default::default());
                 // native_sites counts selections of native images, including
                 // hybrid fetches with the common GCN sampler for modes 3/4/5/7.
@@ -8602,7 +8764,7 @@ fn hybrid_native_coordinates_keep_software_fault_and_completion_boundary() {
             let mut runtime = Runtime::default();
             let mut engine = opgpu_runtime::draw::DrawEngine::default();
             engine.texture_mode = mode;
-            runtime.draws = Some(engine);
+            runtime.lane.draws = Some(engine);
             let mut pages = PageImages::default();
             let mut output = Output::default();
             let error = dump
@@ -8629,7 +8791,7 @@ fn hybrid_fault_fixtures_reach_the_intended_cpu_domain() {
         let dump = hybrid_coordinate_fixture(filtered, 65536.);
         let (runtime, pages, states) = rectangle_capture_states(&dump);
         let d = states.last().unwrap();
-        let result = draw_probe::colours_result(&runtime.mappings, &pages, d, None);
+        let result = draw_probe::colours_result(&runtime.device.mappings, &pages, d, None);
         assert_eq!(result.is_ok(), filtered);
         if let Ok(cpu) = result {
             assert_eq!(
@@ -8642,7 +8804,7 @@ fn hybrid_fault_fixtures_reach_the_intended_cpu_domain() {
         let dump = hybrid_coordinate_fixture(filtered, 1_048_576.);
         let (runtime, pages, states) = rectangle_capture_states(&dump);
         let d = states.last().unwrap();
-        let error = draw_probe::colours_result(&runtime.mappings, &pages, d, None)
+        let error = draw_probe::colours_result(&runtime.device.mappings, &pages, d, None)
             .err()
             .expect("the fault fixture must actually execute an invalid coordinate");
         assert!(
@@ -8684,12 +8846,21 @@ fn hybrid_ps_compile(
     let (runtime, pages, states) = rectangle_capture_states(dump);
     let d = states.last().unwrap();
     let shader = d.shader(Stage::Ps).unwrap();
-    let p = opgpu_runtime::draw::read_program(&runtime.mappings, &pages, 2, shader.addr).unwrap();
+    let p = opgpu_runtime::draw::read_program(&runtime.device.mappings, &pages, 2, shader.addr)
+        .unwrap();
     let images =
-        opgpu_runtime::textures::discover(&runtime.mappings, &pages, 2, shader, &p, &[]).unwrap();
+        opgpu_runtime::textures::discover(&runtime.device.mappings, &pages, 2, shader, &p, &[])
+            .unwrap();
     let mut cache = opgpu_runtime::native_textures::Cache::default();
     let (routes, _) = if native {
-        cache.plan(&images, &p, &runtime.mappings, &pages, 2, |_, _, _, _| true)
+        cache.plan(
+            &images,
+            &p,
+            &runtime.device.mappings,
+            &pages,
+            2,
+            |_, _, _, _| true,
+        )
     } else {
         Default::default()
     };
@@ -8728,7 +8899,7 @@ fn hybrid_integer_linear_mip_filter_keeps_software_named_refusal() {
             let mut engine = opgpu_runtime::draw::DrawEngine::default();
             engine.texture_mode = mode;
             let mut runtime = Runtime::default();
-            runtime.draws = Some(engine);
+            runtime.lane.draws = Some(engine);
             let mut pages = PageImages::default();
             let mut output = Output::default();
             let summaries = dump
@@ -8738,7 +8909,7 @@ fn hybrid_integer_linear_mip_filter_keeps_software_named_refusal() {
                 (summaries[0].executed_draws, summaries[0].skipped_draws),
                 (0, 1)
             );
-            let engine = runtime.draws.as_ref().unwrap();
+            let engine = runtime.lane.draws.as_ref().unwrap();
             assert_eq!(engine.refusals.get("skipped_shader_compile"), Some(&1));
             assert_eq!(
                 engine
@@ -8749,6 +8920,7 @@ fn hybrid_integer_linear_mip_filter_keeps_software_named_refusal() {
             assert_label_and_interrupt(&output);
             let mut pixels = vec![0; 16384];
             runtime
+                .device
                 .mappings
                 .read(&pages, 2, fixture::TARGET, &mut pixels)
                 .unwrap();
@@ -8856,7 +9028,7 @@ fn hybrid_signed_float_linear_uses_exact_gfx7_weights_and_shared_fetch_helper() 
         for disable_ceil in [false, true] {
             let dump = hybrid_signed_float_linear_fixture(bits, disable_ceil, false);
             let (runtime, pages, states) = rectangle_capture_states(&dump);
-            let cpu = draw_probe::colours(&runtime.mappings, &pages, states.last().unwrap());
+            let cpu = draw_probe::colours(&runtime.device.mappings, &pages, states.last().unwrap());
             let expected = if disable_ceil { 0f32 } else { 1f32 };
             assert!(!cpu.points.is_empty());
             for p in cpu.points {
@@ -8881,7 +9053,7 @@ fn hybrid_signed_float_linear_uses_exact_gfx7_weights_and_shared_fetch_helper() 
             }
             let checked = hybrid_signed_float_linear_fixture(bits, disable_ceil, true);
             let (runtime, pages, states) = rectangle_capture_states(&checked);
-            let cpu = draw_probe::colours(&runtime.mappings, &pages, states.last().unwrap());
+            let cpu = draw_probe::colours(&runtime.device.mappings, &pages, states.last().unwrap());
             assert!(cpu.points.iter().all(|p| p.rgba == [0., 0., 0., 1.]));
             let (module, _) = hybrid_ps_compile(&checked, true);
             validate(&module.unwrap(), "signed-float-bit-check");
@@ -8978,7 +9150,7 @@ fn hybrid_unconditional_native_linear_coordinate_fixture_reaches_sample() {
         let dump = hybrid_unconditional_linear_fixture(coordinate);
         let (runtime, pages, states) = rectangle_capture_states(&dump);
         let d = states.last().unwrap();
-        let error = draw_probe::colours_result(&runtime.mappings, &pages, d, None)
+        let error = draw_probe::colours_result(&runtime.device.mappings, &pages, d, None)
             .err()
             .expect("the unconditional sample must fault");
         assert!(
@@ -9018,7 +9190,7 @@ fn hybrid_unconditional_native_linear_coordinates_fault_before_completion() {
             let mut runtime = Runtime::default();
             let mut engine = opgpu_runtime::draw::DrawEngine::default();
             engine.texture_mode = mode;
-            runtime.draws = Some(engine);
+            runtime.lane.draws = Some(engine);
             let mut pages = PageImages::default();
             let mut output = Output::default();
             let error = dump
@@ -9028,7 +9200,7 @@ fn hybrid_unconditional_native_linear_coordinates_fault_before_completion() {
                 format!("{error:?}").contains("ImageCoordinate"),
                 "{mode:?}: {error:?}"
             );
-            let engine = runtime.draws.as_ref().unwrap();
+            let engine = runtime.lane.draws.as_ref().unwrap();
             let phases = engine.phase_stats();
             assert_eq!(phases.queued_draws, 1);
             assert_eq!(phases.recovery_waits, 1);
@@ -9066,6 +9238,7 @@ fn hybrid_unconditional_native_linear_coordinates_fault_before_completion() {
                 .any(|e| matches!(e, Event::Label { .. } | Event::SubmitComplete { .. })));
             let mut pixels = vec![0; 16384];
             runtime
+                .device
                 .mappings
                 .read(&pages, 2, fixture::TARGET, &mut pixels)
                 .unwrap();
@@ -9094,7 +9267,7 @@ fn hybrid_native_1d_half_float_matches_software_and_cpu() {
     for filtered in [false, true] {
         let dump = setup_1d_float_fixture(filtered);
         let (runtime, pages, states) = rectangle_capture_states(&dump);
-        let cpu = draw_probe::colours(&runtime.mappings, &pages, states.last().unwrap());
+        let cpu = draw_probe::colours(&runtime.device.mappings, &pages, states.last().unwrap());
         let (native, engine) = hybrid_run_pixels(dump.clone(), Default::default());
         assert!(engine.native_texture_stats().native_sites > 0);
         assert_eq!(
@@ -9263,7 +9436,7 @@ fn resolved_buffer_range_faults_match_page_walk_and_oob_stays_zero() {
                 let mut runtime = Runtime::default();
                 let mut engine = opgpu_runtime::draw::DrawEngine::default();
                 engine.page_walk_buffers = page_walk;
-                runtime.draws = Some(engine);
+                runtime.lane.draws = Some(engine);
                 let mut pages = PageImages::default();
                 let mut out = Output::default();
                 let result = dump.replay(&mut runtime, &mut pages, &mut Time, &mut out);
@@ -9278,11 +9451,12 @@ fn resolved_buffer_range_faults_match_page_walk_and_oob_stays_zero() {
                         .iter()
                         .any(|e| matches!(e, Event::Label { .. } | Event::SubmitComplete { .. })));
                     if !page_walk {
-                        assert!(runtime.draws.as_ref().unwrap().buffer_stats.resolved > 0);
+                        assert!(runtime.lane.draws.as_ref().unwrap().buffer_stats.resolved > 0);
                     }
                 }
                 let mut bytes = vec![0; 16384];
                 runtime
+                    .device
                     .mappings
                     .read(&pages, 2, fixture::TARGET, &mut bytes)
                     .unwrap();
@@ -9303,11 +9477,12 @@ fn resolved_buffer_fault_fixture_crosses_an_actual_unmapped_boundary() {
     let (runtime, pages, states) = rectangle_capture_states(&old);
     // The old fixture is not a Memory fault: all three vertex reads succeed.
     assert_eq!(
-        draw_probe::vertex_memory(&runtime.mappings, &pages, states.last().unwrap()),
+        draw_probe::vertex_memory(&runtime.device.mappings, &pages, states.last().unwrap()),
         3
     );
     let mut position = [0; 16];
     runtime
+        .device
         .mappings
         .read(&pages, 2, 0x1_0000_7ff8, &mut position)
         .unwrap();
@@ -9323,11 +9498,13 @@ fn resolved_buffer_fault_fixture_crosses_an_actual_unmapped_boundary() {
     let d = states.last().unwrap();
     assert_eq!(d.shader(Stage::Vs).unwrap().user_data[0], 0x23ff8);
     runtime
+        .device
         .mappings
         .read(&pages, 2, 0x1_0002_3ff8, &mut position[..8])
         .unwrap();
     assert!(
         runtime
+            .device
             .mappings
             .read(&pages, 2, 0x1_0002_3ff8, &mut position)
             .is_err(),
@@ -9335,7 +9512,7 @@ fn resolved_buffer_fault_fixture_crosses_an_actual_unmapped_boundary() {
     );
     assert!(
         matches!(
-            draw_probe::colours_result(&runtime.mappings, &pages, d, None),
+            draw_probe::colours_result(&runtime.device.mappings, &pages, d, None),
             Err(opgpu_gcn::interp::InterpError::Memory { .. })
         ),
         "the CPU must reach the intended buffer load and fault before position export"
@@ -9369,20 +9546,21 @@ fn resolved_buffer_catalogue_follows_fetch_calls_loaded_descriptors_and_base_pad
         let (runtime, pages, states) = rectangle_capture_states(&dump);
         let d = states.last().unwrap();
         let shader = d.shader(Stage::Vs).unwrap();
-        let p =
-            opgpu_runtime::draw::read_program(&runtime.mappings, &pages, 2, shader.addr).unwrap();
+        let p = opgpu_runtime::draw::read_program(&runtime.device.mappings, &pages, 2, shader.addr)
+            .unwrap();
         let mut subs = std::collections::BTreeMap::new();
         for b in &p.blocks {
             if let opgpu_gcn::cfg::Terminator::Call { target, .. } = b.term {
                 let va = shader.user_pointer(target as usize).unwrap();
                 subs.insert(
                     va,
-                    opgpu_runtime::draw::read_subroutine(&runtime.mappings, &pages, 2, va).unwrap(),
+                    opgpu_runtime::draw::read_subroutine(&runtime.device.mappings, &pages, 2, va)
+                        .unwrap(),
                 );
             }
         }
         let bases = opgpu_runtime::buffer_ranges::discover(
-            &runtime.mappings,
+            &runtime.device.mappings,
             &pages,
             2,
             shader,
@@ -9634,7 +9812,7 @@ fn hybrid_filter_bit_fixture(bits: u32, number: u32, variant: u32) -> opgpu_runt
     page[256..256 + code.len() * 4].copy_from_slice(&to_bytes(&code));
     edit_register(&mut dump, reg::CB_BLEND0_CONTROL, 0);
     let (runtime, pages, states) = rectangle_capture_states(&dump);
-    let cpu = draw_probe::colours(&runtime.mappings, &pages, states.last().unwrap());
+    let cpu = draw_probe::colours(&runtime.device.mappings, &pages, states.last().unwrap());
     let expected = cpu.points[0].rgba.map(f32::to_bits);
     assert!(cpu
         .points
@@ -9663,7 +9841,7 @@ fn hybrid_filter_bit_fixture(bits: u32, number: u32, variant: u32) -> opgpu_runt
     code.splice(at..at, checks);
     page_mut(&mut dump, 0)[256..256 + code.len() * 4].copy_from_slice(&to_bytes(&code));
     let (runtime, pages, states) = rectangle_capture_states(&dump);
-    let cpu = draw_probe::colours(&runtime.mappings, &pages, states.last().unwrap());
+    let cpu = draw_probe::colours(&runtime.device.mappings, &pages, states.last().unwrap());
     assert!(cpu.points.iter().all(|p| p.rgba == [0.; 4]));
     dump
 }
@@ -9716,13 +9894,20 @@ fn hybrid_float_range_selects_bounded_or_generic_filtering_without_refusal() {
         page_mut(&mut dump, 3)[..4].copy_from_slice(&value.to_le_bytes());
         let (runtime, pages, states) = rectangle_capture_states(&dump);
         let shader = states.last().unwrap().shader(Stage::Ps).unwrap();
-        let p =
-            opgpu_runtime::draw::read_program(&runtime.mappings, &pages, 2, shader.addr).unwrap();
+        let p = opgpu_runtime::draw::read_program(&runtime.device.mappings, &pages, 2, shader.addr)
+            .unwrap();
         let images =
-            opgpu_runtime::textures::discover(&runtime.mappings, &pages, 2, shader, &p, &[])
+            opgpu_runtime::textures::discover(&runtime.device.mappings, &pages, 2, shader, &p, &[])
                 .unwrap();
         let mut cache = opgpu_runtime::native_textures::Cache::default();
-        let (routes, _) = cache.plan(&images, &p, &runtime.mappings, &pages, 2, |_, _, _, _| true);
+        let (routes, _) = cache.plan(
+            &images,
+            &p,
+            &runtime.device.mappings,
+            &pages,
+            2,
+            |_, _, _, _| true,
+        );
         assert_eq!(cache.stats.native_sites, 1);
         assert_eq!(routes.values().next().unwrap().1, expected);
         let (module, _) = hybrid_ps_compile(&dump, true);
@@ -9745,8 +9930,8 @@ fn private_hot_vertex_fetch_audit() {
             continue;
         }
         let shader = d.shader(Stage::Vs).unwrap();
-        let p =
-            opgpu_runtime::draw::read_program(&runtime.mappings, &pages, 2, shader.addr).unwrap();
+        let p = opgpu_runtime::draw::read_program(&runtime.device.mappings, &pages, 2, shader.addr)
+            .unwrap();
         let mut names = std::collections::BTreeMap::new();
         for (_, i) in &p.insts {
             if i.name().contains("buffer_load") {
@@ -9842,7 +10027,7 @@ fn cold_depth_setup_without_import_device_reaches_late_index_refusal() {
                 let mut engine = opgpu_runtime::draw::DrawEngine::default();
                 engine.cpu_tiling = cpu_tiling;
                 engine.disable_host_import = disable_import;
-                runtime.draws = Some(engine);
+                runtime.lane.draws = Some(engine);
                 let mut out = Output::default();
                 let summary =
                     dump::execute_message(&mut runtime, &mut backing, &submit, &mut Time, &mut out)
@@ -9855,7 +10040,7 @@ fn cold_depth_setup_without_import_device_reaches_late_index_refusal() {
                     8192,
                     "cold depth fallback was not loaded"
                 );
-                let engine = runtime.draws.as_ref().unwrap();
+                let engine = runtime.lane.draws.as_ref().unwrap();
                 assert_eq!(engine.refusals.get("skipped_index_extent"), Some(&1));
                 assert_eq!(engine.native_attempts, 0);
                 assert_eq!(engine.phase_stats().command_buffers, 0);
@@ -9940,11 +10125,19 @@ fn refused_depth_handoff_fixture_has_a_non_aliasing_refusal_then_depth_indices()
     let b = states[1].draw.first_index_addr().unwrap();
     let c = states[2].draw.first_index_addr().unwrap();
     assert_eq!(
-        runtime.mappings.read_segments(fixture::CTX, b, 6).unwrap(),
+        runtime
+            .device
+            .mappings
+            .read_segments(fixture::CTX, b, 6)
+            .unwrap(),
         [(0, 2048, 6)]
     );
     assert_eq!(
-        runtime.mappings.read_segments(fixture::CTX, c, 6).unwrap(),
+        runtime
+            .device
+            .mappings
+            .read_segments(fixture::CTX, c, 6)
+            .unwrap(),
         [(4, offset, 6)]
     );
 }
@@ -9981,7 +10174,7 @@ fn refused_depth_handoff_publishes_before_index_snapshot() {
         let mut runtime = Runtime::default();
         let mut engine = opgpu_runtime::draw::DrawEngine::default();
         engine.eager_depth_publication = eager;
-        runtime.draws = Some(engine);
+        runtime.lane.draws = Some(engine);
         let mut pages = IndexReads {
             pages: PageImages::default(),
             snapshots: Default::default(),
@@ -10004,7 +10197,7 @@ fn refused_depth_handoff_publishes_before_index_snapshot() {
                 _ => (),
             }
         }
-        let engine = runtime.draws.as_ref().unwrap();
+        let engine = runtime.lane.draws.as_ref().unwrap();
         assert_eq!(engine.refusals.get("skipped_index_extent"), Some(&1));
         assert_eq!(engine.depth_handoffs, u64::from(!eager));
         let mut bytes = Vec::new();
@@ -10105,11 +10298,13 @@ fn shader_extent_before_attachment_preserves_single_fence_and_pixels() {
             let code_va = fixture::TARGET - 4096;
             let mut code = vec![0; 4096];
             runtime
+                .device
                 .mappings
                 .read(&pages, 2, 0x1_0000_4000, &mut code)
                 .unwrap();
             pages.insert(99, 0, code).unwrap();
             runtime
+                .device
                 .mappings
                 .map(
                     2,
@@ -10132,13 +10327,20 @@ fn shader_extent_before_attachment_preserves_single_fence_and_pixels() {
         for _ in 0..4 {
             assert_eq!(
                 engine
-                    .execute(&runtime.mappings, &mut pages, 2, &regs, &packets, packet)
+                    .execute(
+                        &runtime.device.mappings,
+                        &mut pages,
+                        2,
+                        &regs,
+                        &packets,
+                        packet
+                    )
                     .unwrap(),
                 "draw_executed"
             );
         }
         engine
-            .flush_for("test_eop", &runtime.mappings, &mut pages)
+            .flush_for("test_eop", &runtime.device.mappings, &mut pages)
             .unwrap();
         engine.end_submit();
         assert!(engine.refusals.is_empty());
@@ -10278,11 +10480,15 @@ fn refused_depth_handoff_texture_consumer_has_current_code_and_literal_descripto
     assert_eq!(states[2].draw.kind, opgpu_drawstate::state::DrawKind::Auto);
     let shader = states[2].shader(Stage::Ps).unwrap();
     assert_eq!(shader.user_sgprs(), 0);
-    let program =
-        opgpu_runtime::draw::read_program(&runtime.mappings, &pages, fixture::CTX, shader.addr)
-            .unwrap();
+    let program = opgpu_runtime::draw::read_program(
+        &runtime.device.mappings,
+        &pages,
+        fixture::CTX,
+        shader.addr,
+    )
+    .unwrap();
     let images = opgpu_runtime::textures::discover(
-        &runtime.mappings,
+        &runtime.device.mappings,
         &pages,
         fixture::CTX,
         shader,
@@ -10303,7 +10509,7 @@ fn refused_depth_handoff_texture_consumer_has_current_code_and_literal_descripto
         assert_handoff_probe_covered(d, [24, 40]);
     }
     let query = [[24, 40]];
-    let stale = draw_probe::colours_at(&runtime.mappings, &pages, &states[2], Some(&query));
+    let stale = draw_probe::colours_at(&runtime.device.mappings, &pages, &states[2], Some(&query));
     assert_eq!(stale.points.len(), 1, "probe must be inside C's primitive");
     assert!((stale.points[0].rgba[0] - 0.25).abs() < 0.001);
     assert_eq!(
@@ -10317,6 +10523,7 @@ fn refused_depth_handoff_texture_consumer_has_current_code_and_literal_descripto
     .unwrap();
     let offset = depth.levels[0].layout.offset(24, 40, 0);
     runtime
+        .device
         .mappings
         .write(
             &mut pages,
@@ -10325,7 +10532,7 @@ fn refused_depth_handoff_texture_consumer_has_current_code_and_literal_descripto
             &0x8000u16.to_le_bytes(),
         )
         .unwrap();
-    let fresh = draw_probe::colours_at(&runtime.mappings, &pages, &states[2], Some(&query));
+    let fresh = draw_probe::colours_at(&runtime.device.mappings, &pages, &states[2], Some(&query));
     assert!((fresh.points[0].rgba[0] - 0.5).abs() < 0.001);
     assert_eq!(
         fresh.points[0].rgba[2], 0.0,
@@ -10361,13 +10568,13 @@ fn refused_depth_handoff_publishes_before_native_texture_snapshot() {
         let mut engine = opgpu_runtime::draw::DrawEngine::default();
         engine.eager_depth_publication = eager;
         engine.disable_host_import = true;
-        runtime.draws = Some(engine);
+        runtime.lane.draws = Some(engine);
         let mut pages = PageImages::default();
         let mut output = Output::default();
         let summaries = dump
             .replay(&mut runtime, &mut pages, &mut Time, &mut output)
             .unwrap();
-        let engine = runtime.draws.as_ref().unwrap();
+        let engine = runtime.lane.draws.as_ref().unwrap();
         assert_eq!(summaries[0].executed_draws, 2);
         assert_eq!(engine.refusals.get("skipped_index_extent"), Some(&1));
         assert_eq!(engine.depth_handoffs, u64::from(!eager));
@@ -10376,6 +10583,7 @@ fn refused_depth_handoff_publishes_before_native_texture_snapshot() {
         assert!(engine.native_texture_stats().native_sites > 0);
         let mut pixels = vec![0; 16384];
         runtime
+            .device
             .mappings
             .read(&pages, fixture::CTX, fixture::TARGET, &mut pixels)
             .unwrap();
@@ -10495,14 +10703,14 @@ fn refused_depth_handoff_colour_load_uses_another_va_and_destination_blending() 
     let ps = c.shader(Stage::Ps).unwrap();
     assert_eq!(ps.user_sgprs(), 0);
     let program =
-        opgpu_runtime::draw::read_program(&runtime.mappings, &pages, fixture::CTX, ps.addr)
+        opgpu_runtime::draw::read_program(&runtime.device.mappings, &pages, fixture::CTX, ps.addr)
             .unwrap();
     assert_eq!(ps.addr + program.extent() as u64 * 4, 0x1_0004_0000);
     assert!(program
         .insts
         .iter()
         .all(|(_, i)| i.format != opgpu_gcn::decode::Format::Mimg));
-    let probe = draw_probe::colours_at(&runtime.mappings, &pages, c, Some(&[xy]));
+    let probe = draw_probe::colours_at(&runtime.device.mappings, &pages, c, Some(&[xy]));
     assert_eq!(probe.points.len(), 1, "C probe must be inside primitive");
     assert!((probe.points[0].rgba[1] - 0.25).abs() < 0.001);
     compile_frame(dump);
@@ -10523,13 +10731,13 @@ fn refused_depth_handoff_publishes_before_aliasing_colour_load() {
         let mut engine = opgpu_runtime::draw::DrawEngine::default();
         engine.eager_depth_publication = eager;
         engine.disable_host_import = true;
-        runtime.draws = Some(engine);
+        runtime.lane.draws = Some(engine);
         let mut pages = PageImages::default();
         let mut output = Output::default();
         let summaries = dump
             .replay(&mut runtime, &mut pages, &mut Time, &mut output)
             .unwrap();
-        let engine = runtime.draws.as_ref().unwrap();
+        let engine = runtime.lane.draws.as_ref().unwrap();
         assert_eq!(summaries[0].executed_draws, 2);
         assert_eq!(engine.refusals.get("skipped_index_extent"), Some(&1));
         assert_eq!(engine.depth_handoffs, u64::from(!eager));
@@ -10539,6 +10747,7 @@ fn refused_depth_handoff_publishes_before_aliasing_colour_load() {
         );
         let mut tiled = vec![0; cb.bytes as usize];
         runtime
+            .device
             .mappings
             .read(&pages, fixture::CTX, cb.base, &mut tiled)
             .unwrap();

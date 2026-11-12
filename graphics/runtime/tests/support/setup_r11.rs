@@ -56,7 +56,7 @@ pub fn replay(gpu: bool) {
     let mut runtime = Runtime::default();
     runtime.limits = opgpu_runtime::vhost::Session::new(Time).runtime.limits;
     if gpu {
-        runtime.draws = Some(opgpu_runtime::draw::DrawEngine::default());
+        runtime.lane.draws = Some(opgpu_runtime::draw::DrawEngine::default());
     }
     let interrupt = Rc::new(Cell::new(false));
     let mut memory = Memory {
@@ -79,7 +79,7 @@ pub fn replay(gpu: bool) {
         interrupt.set(false);
         memory.pages = PageImages::default();
         let before = output.events.len();
-        let mirror_before = runtime.draws.as_ref().map(|d| d.mirror_stats);
+        let mirror_before = runtime.lane.draws.as_ref().map(|d| d.mirror_stats);
         let mut next_maps = Vec::new();
         let mut refusals_before = Default::default();
         for record in dump.records {
@@ -109,7 +109,7 @@ pub fn replay(gpu: bool) {
                     {
                         if submit_id == sid {
                             assert_admission_state(&runtime, &memory, &packets, sid);
-                            if let Some(engine) = &runtime.draws {
+                            if let Some(engine) = &runtime.lane.draws {
                                 refusals_before = engine.refusals.clone();
                             }
                         }
@@ -151,7 +151,7 @@ pub fn replay(gpu: bool) {
         assert_eq!(runtime.last_summary.faults, 0);
         if gpu {
             assert!(runtime.last_summary.executed_draws > 0);
-            let engine = runtime.draws.as_ref().unwrap();
+            let engine = runtime.lane.draws.as_ref().unwrap();
             let old = mirror_before.unwrap();
             let now = engine.mirror_stats;
             eprintln!("mirror submit={sid} refreshed_bytes={} reused_bytes={} checked_pieces={} changed_pieces={} bounded_draws={} wide_draws={} wide_reasons_total={:?}",
@@ -170,6 +170,7 @@ pub fn replay(gpu: bool) {
         }
         let mut label = [0; 8];
         runtime
+            .device
             .mappings
             .read(&memory, 2, 0xff8000608, &mut label)
             .unwrap();
@@ -185,6 +186,7 @@ pub fn replay(gpu: bool) {
     assert_eq!(admission.len(), 1330 * 4);
     interrupt.set(false);
     runtime
+        .device
         .mappings
         .write(&mut memory, 2, 0x1000000500, &admission)
         .unwrap();
@@ -237,6 +239,7 @@ fn assert_admission_state(
     ] {
         let mut before = [0; 8];
         runtime
+            .device
             .mappings
             .read(memory, 2, address, &mut before)
             .unwrap();
@@ -247,6 +250,7 @@ fn assert_admission_state(
         .iter()
         .flat_map(|ib| {
             runtime
+                .device
                 .mappings
                 .read_segments(2, ib.va, ib.dwords as usize * 4)
                 .unwrap()
@@ -255,7 +259,11 @@ fn assert_admission_state(
     let mut targets = 0;
     for ib in ibs {
         let mut bytes = vec![0; ib.dwords as usize * 4];
-        runtime.mappings.read(memory, 2, ib.va, &mut bytes).unwrap();
+        runtime
+            .device
+            .mappings
+            .read(memory, 2, ib.va, &mut bytes)
+            .unwrap();
         for item in Walker::new(&bytes, ib.va) {
             assert!(item.jump().is_none());
             regs.apply(&item).unwrap();
@@ -282,6 +290,7 @@ fn assert_admission_state(
                         )
                         .unwrap();
                         for (id, off, len) in runtime
+                            .device
                             .mappings
                             .read_segments(2, surface.base, surface.bytes as usize)
                             .unwrap()

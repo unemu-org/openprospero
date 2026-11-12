@@ -117,6 +117,7 @@ fn destroy_and_authority_revocation_drop_only_the_retired_context_mirror() {
             runtime.create(ctx).unwrap();
             for off in [0, 4096] {
                 runtime
+                    .device
                     .mappings
                     .map(
                         ctx,
@@ -133,7 +134,7 @@ fn destroy_and_authority_revocation_drop_only_the_retired_context_mirror() {
             pages.insert(ctx, 0, vec![ctx as u8; 8192]).unwrap();
             Mirror::refresh_cached(
                 engine.mirrors.entry(ctx),
-                &runtime.mappings,
+                &runtime.device.mappings,
                 &pages,
                 ctx,
                 None,
@@ -143,7 +144,7 @@ fn destroy_and_authority_revocation_drop_only_the_retired_context_mirror() {
             .unwrap_or_else(|_| panic!("prime mirror"));
         }
         engine.uploaded.insert(if size == 4096 { 2 } else { 1 }, 7);
-        runtime.draws = Some(engine);
+        runtime.lane.draws = Some(engine);
         // A failed mutation and an ATTR that preserves GPU authority must
         // retain the coherent mirror. Only confirmed revocation invalidates it.
         for (change, len, attr) in [
@@ -164,7 +165,14 @@ fn destroy_and_authority_revocation_drop_only_the_retired_context_mirror() {
                 &mut Sink,
             );
             assert_eq!(result.is_err(), change == 0x21);
-            assert!(runtime.draws.as_mut().unwrap().mirrors.entry(1).is_some());
+            assert!(runtime
+                .lane
+                .draws
+                .as_mut()
+                .unwrap()
+                .mirrors
+                .entry(1)
+                .is_some());
         }
         let mut body = 1u32.to_le_bytes().to_vec();
         if ty != 0x11 {
@@ -182,7 +190,7 @@ fn destroy_and_authority_revocation_drop_only_the_retired_context_mirror() {
             &mut Sink,
         )
         .unwrap();
-        let engine = runtime.draws.as_mut().unwrap();
+        let engine = runtime.lane.draws.as_mut().unwrap();
         assert!(engine.mirrors.entry(1).is_none());
         assert!(engine.mirrors.entry(2).is_some());
         assert_eq!(
@@ -195,6 +203,7 @@ fn destroy_and_authority_revocation_drop_only_the_retired_context_mirror() {
         );
         if size == 4096 {
             assert!(runtime
+                .device
                 .mappings
                 .entries(1)
                 .unwrap()
@@ -203,7 +212,7 @@ fn destroy_and_authority_revocation_drop_only_the_retired_context_mirror() {
             let rebuilds = engine.mirror_stats.rebuild_missing;
             Mirror::refresh_cached(
                 engine.mirrors.entry(1),
-                &runtime.mappings,
+                &runtime.device.mappings,
                 &pages,
                 1,
                 None,
@@ -215,7 +224,7 @@ fn destroy_and_authority_revocation_drop_only_the_retired_context_mirror() {
         }
         if ty == 0x11 {
             runtime.create(1).unwrap();
-            let engine = runtime.draws.as_mut().unwrap();
+            let engine = runtime.lane.draws.as_mut().unwrap();
             assert!(
                 engine.mirrors.entry(1).is_none(),
                 "recycled context ID must be cold"
@@ -228,6 +237,7 @@ fn destroy_and_authority_revocation_drop_only_the_retired_context_mirror() {
             pages.write(1, 0, &vec![0x91; 8192]).unwrap();
             for off in [0, 4096] {
                 runtime
+                    .device
                     .mappings
                     .map(
                         1,
@@ -245,7 +255,7 @@ fn destroy_and_authority_revocation_drop_only_the_retired_context_mirror() {
             let changed = engine
                 .mirrors
                 .refresh_cached(
-                    &runtime.mappings,
+                    &runtime.device.mappings,
                     &pages,
                     1,
                     None,
@@ -320,7 +330,7 @@ fn rectlist_interp_mov_compiler_guard_preserves_flat_selectors() {
 fn rectlist_complete_triples_bound_expansion_and_index_reads() {
     let (runtime, mut pages, states) =
         crate::capture_states::rectangle_capture_states(&fixture::fixture());
-    let mut maps = runtime.mappings;
+    let mut maps = runtime.device.mappings;
     let mut d = states[0].clone();
     d.primitive_type = 17;
     for count in 0..9 {
@@ -397,7 +407,7 @@ fn rectlist_complete_triples_bound_expansion_and_index_reads() {
 fn z_only_depth_frame_reads_and_writes_no_stencil_plane() {
     let (runtime, mut pages, states) =
         crate::capture_states::rectangle_capture_states(&fixture::fixture());
-    let mut maps = runtime.mappings;
+    let mut maps = runtime.device.mappings;
     let mut d = states[0].clone();
     d.depth.depth_control = 0x76;
     d.depth.target = Some(state::DepthTarget {
@@ -590,7 +600,7 @@ fn rectangle_export_coefficients_cover_two_triangles_and_preserve_winding() {
     let mut d = states[0].clone();
     d.primitive_type = 17;
     d.index_offset = 0x8000_0000;
-    let ids = triangle_vertices(&runtime.mappings, &pages, fixture::CTX, &d)
+    let ids = triangle_vertices(&runtime.device.mappings, &pages, fixture::CTX, &d)
         .unwrap_or_else(|_| panic!("rect indices"));
     assert_eq!(
         ids,
@@ -621,7 +631,7 @@ fn rectangle_export_coefficients_cover_two_triangles_and_preserve_winding() {
         ));
         // An impossible indexed request is rejected before reading address 0.
         assert!(matches!(
-            triangle_vertices(&runtime.mappings, &pages, fixture::CTX, &d),
+            triangle_vertices(&runtime.device.mappings, &pages, fixture::CTX, &d),
             Err(DrawError::Skip("skipped_geometry_resource_budget"))
         ));
     }
@@ -703,7 +713,7 @@ fn d32_s8_cropped_roundtrip_preserves_padding_and_checks_both_writes_first() {
     for gpu_tiled in [false, true] {
         let (runtime, mut pages, states) =
             crate::capture_states::rectangle_capture_states(&fixture::fixture());
-        let mut maps = runtime.mappings;
+        let mut maps = runtime.device.mappings;
         let mut d = states[0].clone();
         d.depth.depth_control = 0x777;
         d.depth.stencil_control = 3 << 4;
@@ -907,7 +917,7 @@ fn setup(swap: u32) -> (Mappings, Counted, Resident) {
         revision: None,
     };
     (
-        runtime.mappings,
+        runtime.device.mappings,
         Counted {
             pages,
             tracked: true,
@@ -951,7 +961,7 @@ fn refused_immediate_draws_do_not_count_before_index_admission() {
             index_addr: 0xdead0000,
             max_size,
         };
-        let result = engine.run(&runtime.mappings, &mut pages, fixture::CTX, regs, &d);
+        let result = engine.run(&runtime.device.mappings, &mut pages, fixture::CTX, regs, &d);
         if max_size == 2 {
             assert!(matches!(
                 result,
@@ -1029,12 +1039,17 @@ fn assert_reloads_stay_within_submits(contexts: &[u32]) {
     let (mut runtime, mut pages, snapshots) =
         crate::capture_states::rectangle_capture_snapshots(&fixture::fixture());
     let (regs, packets, packet) = &snapshots[0];
-    let maps = runtime.mappings.entries(fixture::CTX).unwrap().to_vec();
+    let maps = runtime
+        .device
+        .mappings
+        .entries(fixture::CTX)
+        .unwrap()
+        .to_vec();
     for &ctx in contexts {
-        if ctx != fixture::CTX && runtime.mappings.entries(ctx).is_err() {
-            runtime.mappings.create(ctx).unwrap();
+        if ctx != fixture::CTX && runtime.device.mappings.entries(ctx).is_err() {
+            runtime.device.mappings.create(ctx).unwrap();
             for map in &maps {
-                runtime.mappings.map(ctx, map.clone()).unwrap();
+                runtime.device.mappings.map(ctx, map.clone()).unwrap();
             }
         }
     }
@@ -1047,7 +1062,14 @@ fn assert_reloads_stay_within_submits(contexts: &[u32]) {
             let warm = !drawn_contexts.insert(ctx);
             assert_eq!(
                 engine
-                    .execute(&runtime.mappings, &mut pages, ctx, regs, packets, *packet)
+                    .execute(
+                        &runtime.device.mappings,
+                        &mut pages,
+                        ctx,
+                        regs,
+                        packets,
+                        *packet
+                    )
                     .unwrap(),
                 "draw_executed"
             );
@@ -1061,7 +1083,7 @@ fn assert_reloads_stay_within_submits(contexts: &[u32]) {
             assert_eq!(engine.target_loads, (submit * 2 + load + 1) as u64);
             assert_eq!(engine.reloads_same_surface, (submit + load) as u64);
             engine
-                .flush_for("guest_label", &runtime.mappings, &mut pages)
+                .flush_for("guest_label", &runtime.device.mappings, &mut pages)
                 .unwrap();
         }
         engine.end_submit();
@@ -1105,12 +1127,19 @@ fn assert_interleaved_context_vertex_writes(writer: Option<u8>) {
     let (regs, packets, packet) = &snapshots[0];
     let other = fixture::CTX + 1;
     runtime.create(other).unwrap();
-    for map in runtime.mappings.entries(fixture::CTX).unwrap().to_vec() {
-        runtime.mappings.map(other, map).unwrap();
+    for map in runtime
+        .device
+        .mappings
+        .entries(fixture::CTX)
+        .unwrap()
+        .to_vec()
+    {
+        runtime.device.mappings.map(other, map).unwrap();
     }
     // B's command and DMA source MAPs also give it a different heap layout.
     for (va, id) in [(0x4000, 4), (0x8000, 5)] {
         runtime
+            .device
             .mappings
             .map(
                 other,
@@ -1179,7 +1208,7 @@ fn assert_interleaved_context_vertex_writes(writer: Option<u8>) {
                 pages.write(4, 0, &to_bytes(&commands)).unwrap();
                 // Keep the real engine attached while the executor flushes and
                 // publishes the CP store, as it does in the live runtime.
-                runtime.draws = Some(engine);
+                runtime.lane.draws = Some(engine);
                 runtime
                     .submit(
                         &crate::Submit {
@@ -1199,7 +1228,7 @@ fn assert_interleaved_context_vertex_writes(writer: Option<u8>) {
                         &mut Sink,
                     )
                     .unwrap();
-                engine = runtime.draws.take().unwrap();
+                engine = runtime.lane.draws.take().unwrap();
             } else {
                 for vertex in 0..3 {
                     pages
@@ -1212,12 +1241,19 @@ fn assert_interleaved_context_vertex_writes(writer: Option<u8>) {
         engine.begin_submit();
         assert_eq!(
             engine
-                .execute(&runtime.mappings, &mut pages, ctx, regs, packets, *packet)
+                .execute(
+                    &runtime.device.mappings,
+                    &mut pages,
+                    ctx,
+                    regs,
+                    packets,
+                    *packet
+                )
                 .unwrap(),
             "draw_executed"
         );
         engine
-            .flush_for("submit_end", &runtime.mappings, &mut pages)
+            .flush_for("submit_end", &runtime.device.mappings, &mut pages)
             .unwrap();
         engine.end_submit();
         let mut target = vec![0; 16384];
@@ -1249,11 +1285,18 @@ fn interleaved_context_mirrors_refresh_gpu_publication_on_the_next_draw() {
     let (regs, packets, packet) = &snapshots[0];
     let other = fixture::CTX + 1;
     runtime.create(other).unwrap();
-    for map in runtime.mappings.entries(fixture::CTX).unwrap().to_vec() {
-        runtime.mappings.map(other, map).unwrap();
+    for map in runtime
+        .device
+        .mappings
+        .entries(fixture::CTX)
+        .unwrap()
+        .to_vec()
+    {
+        runtime.device.mappings.map(other, map).unwrap();
     }
     pages.insert(4, 0, vec![44; 4096]).unwrap();
     runtime
+        .device
         .mappings
         .map(
             other,
@@ -1283,7 +1326,14 @@ fn interleaved_context_mirrors_refresh_gpu_publication_on_the_next_draw() {
         engine.begin_submit();
         assert_eq!(
             engine
-                .execute(&runtime.mappings, &mut pages, ctx, regs, packets, *packet)
+                .execute(
+                    &runtime.device.mappings,
+                    &mut pages,
+                    ctx,
+                    regs,
+                    packets,
+                    *packet
+                )
                 .unwrap(),
             "draw_executed"
         );
@@ -1298,7 +1348,7 @@ fn interleaved_context_mirrors_refresh_gpu_publication_on_the_next_draw() {
             assert_eq!(engine.mirror_stats.residency_entered_pages, entered);
         }
         engine
-            .flush_for("submit_end", &runtime.mappings, &mut pages)
+            .flush_for("submit_end", &runtime.device.mappings, &mut pages)
             .unwrap();
         engine.end_submit();
         let mut target = vec![0; 16384];
@@ -1343,6 +1393,7 @@ fn sampled_counter_fixture() -> (crate::Runtime, PageImages, opgpu_pm4::ShadowRe
     ];
     let shader_va = 0x1_0000_4000;
     runtime
+        .device
         .mappings
         .write(
             &mut pages,
@@ -1366,6 +1417,7 @@ fn sampled_counter_fixture() -> (crate::Runtime, PageImages, opgpu_pm4::ShadowRe
         0,
     ];
     runtime
+        .device
         .mappings
         .write(
             &mut pages,
@@ -1409,7 +1461,13 @@ fn sampled_counter_fixture_reaches_late_index_admission_without_vulkan() {
     ] {
         let mut engine = DrawEngine::default();
         engine.texture_mode = mode;
-        match engine.run(&runtime.mappings, &mut pages, fixture::CTX, &regs, &d) {
+        match engine.run(
+            &runtime.device.mappings,
+            &mut pages,
+            fixture::CTX,
+            &regs,
+            &d,
+        ) {
             Err(DrawError::Skip("skipped_index_extent")) => (),
             Err(DrawError::Skip(why)) => panic!("unexpected refusal: {why}"),
             Err(DrawError::Fault(error)) => panic!("unexpected fault: {error:?}"),
@@ -1440,6 +1498,7 @@ fn retained_untracked_colour_preparation(textured: bool, submitted: bool) {
     backing.tracked = false; // Same contract as READ_TAGS' LabelPages and untracked imports.
     resident.deferred = true;
     resident.aliases = runtime
+        .device
         .mappings
         .read_aliases(
             fixture::CTX,
@@ -1452,6 +1511,7 @@ fn retained_untracked_colour_preparation(textured: bool, submitted: bool) {
     engine.batching = true;
     if submitted {
         let spans = runtime
+            .device
             .mappings
             .write_segments(fixture::CTX, resident.surface.base, resident.baseline.len())
             .unwrap();
@@ -1492,7 +1552,7 @@ fn retained_untracked_colour_preparation(textured: bool, submitted: bool) {
         index_addr: 0xdead0000,
         max_size: 2,
     };
-    let maps = &runtime.mappings;
+    let maps = &runtime.device.mappings;
     let mut guarded = DrawBacking::new(
         &mut backing,
         engine.pending_physical(maps).unwrap(),
@@ -1619,7 +1679,13 @@ fn recursive_software_texture_fallback_counts_one_immediate_draw() {
     let mut engine = DrawEngine::default();
     engine.force_native_texture_fallback = true;
     engine
-        .run(&runtime.mappings, &mut pages, fixture::CTX, &regs, &d)
+        .run(
+            &runtime.device.mappings,
+            &mut pages,
+            fixture::CTX,
+            &regs,
+            &d,
+        )
         .unwrap_or_else(|_| panic!("software texture fallback draw"));
     assert_eq!(
         engine
@@ -1890,7 +1956,7 @@ fn normal_verbosity_keeps_named_refusal_counters_without_formatted_catalogues() 
     let mut engine = DrawEngine::default();
     let reason = engine
         .execute(
-            &runtime.mappings,
+            &runtime.device.mappings,
             &mut pages,
             fixture::CTX,
             &regs,
@@ -2106,7 +2172,7 @@ fn vertex_export_prepass_validates_and_preserves_the_raster_interface() {
     // The fragment module is compiled with the same ABI; no interpolation or
     // texture instruction is changed by selecting the vertex execution mode.
     let ps = d.shader(Stage::Ps).unwrap();
-    let p = read_program(&runtime.mappings, &pages, fixture::CTX, ps.addr).unwrap();
+    let p = read_program(&runtime.device.mappings, &pages, fixture::CTX, ps.addr).unwrap();
     let mut abi = GraphicsAbi::new(
         ps.clone(),
         d.launch(Stage::Ps).unwrap(),
@@ -2195,7 +2261,7 @@ fn held_depth_flush_without_colour_publishes_full_extent_and_clears_aliases() {
 #[test]
 fn sparse_mirror_initialization_clears_unknown_bytes_and_rebuilds_revoked_maps() {
     let (runtime, pages, _) = crate::capture_states::rectangle_capture_states(&fixture::fixture());
-    let mut maps = runtime.mappings;
+    let mut maps = runtime.device.mappings;
     let mut mirror =
         Mirror::build(&maps, &pages, fixture::CTX).unwrap_or_else(|_| panic!("mirror build"));
     mirror.relocate(0x10000);
@@ -2275,7 +2341,7 @@ fn sparse_mirror_initialization_clears_unknown_bytes_and_rebuilds_revoked_maps()
 fn sparse_mirror_shrink_and_remap_preserve_tail_bytes_and_incremental_upload_bound() {
     let (runtime, mut pages, _) =
         crate::capture_states::rectangle_capture_states(&fixture::fixture());
-    let mut maps = runtime.mappings;
+    let mut maps = runtime.device.mappings;
     let high = 0x1_0003_0000;
     let shader = 0x1_0000_4000;
     maps.map(

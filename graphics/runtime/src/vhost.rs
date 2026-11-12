@@ -556,22 +556,26 @@ impl<C: Clock> Session<C> {
             );
         }
         let capture_publication = if self.capture.is_some() {
-            if let Some(engine) = &mut self.runtime.draws {
-                engine.flush_for("byte_capture", &self.runtime.mappings, &mut RamBacking(ram))
+            if let Some(engine) = &mut self.runtime.lane.draws {
+                engine.flush_for(
+                    "byte_capture",
+                    &self.runtime.device.mappings,
+                    &mut RamBacking(ram),
+                )
             } else {
                 Ok(())
             }
         } else {
             Ok(())
         };
-        let captured_mode = if self.capture.is_some() {
-            self.runtime
-                .draws
-                .as_mut()
-                .map(|engine| std::mem::replace(&mut engine.mode, crate::draw::GpuMode::Faithful))
-        } else {
-            None
-        };
+        let captured_mode =
+            if self.capture.is_some() {
+                self.runtime.lane.draws.as_mut().map(|engine| {
+                    std::mem::replace(&mut engine.mode, crate::draw::GpuMode::Faithful)
+                })
+            } else {
+                None
+            };
         if let Some(capture) = &mut self.capture {
             if let Err(error) = capture.observe(&self.runtime, &RamBacking(ram), bytes) {
                 if self.diagnostics.error_detail(self.verbose) {
@@ -593,7 +597,7 @@ impl<C: Clock> Session<C> {
         } else {
             None
         };
-        if let Some(d) = &mut self.runtime.draws {
+        if let Some(d) = &mut self.runtime.lane.draws {
             d.verbose = self.verbose;
             d.profile_other = true;
             d.profile_sync = self.profile_sync;
@@ -605,7 +609,7 @@ impl<C: Clock> Session<C> {
                 d.mirror_normalized_ranges_per_draw.clear();
             }
         }
-        let draw_before = self.runtime.draws.as_ref().map(|d| {
+        let draw_before = self.runtime.lane.draws.as_ref().map(|d| {
             (
                 d.phase_stats(),
                 d.heap_stats,
@@ -637,6 +641,7 @@ impl<C: Clock> Session<C> {
         });
         let old_residency = self
             .runtime
+            .lane
             .draws
             .as_ref()
             .map(|d| d.resident_stats.clone());
@@ -649,7 +654,7 @@ impl<C: Clock> Session<C> {
             async_head.filter(|_| h.ty == proto::FLIP && capture_publication.is_ok())
         {
             if self.schedule_flip(ram, bytes, head).is_ok() {
-                if let (Some(mode), Some(engine)) = (captured_mode, &mut self.runtime.draws) {
+                if let (Some(mode), Some(engine)) = (captured_mode, &mut self.runtime.lane.draws) {
                     engine.mode = mode;
                 }
                 trace::mark("execution_end", "result=ok display=pending");
@@ -687,7 +692,7 @@ impl<C: Clock> Session<C> {
         } else {
             Err(Fault::BadMessage("unsupported live command".into()))
         };
-        if let (Some(mode), Some(engine)) = (captured_mode, &mut self.runtime.draws) {
+        if let (Some(mode), Some(engine)) = (captured_mode, &mut self.runtime.lane.draws) {
             engine.mode = mode;
         }
         trace::mark(
@@ -804,7 +809,7 @@ impl<C: Clock> Session<C> {
                     old_overlap,
                 )),
                 Some(d),
-            ) = (draw_before, self.runtime.draws.as_ref())
+            ) = (draw_before, self.runtime.lane.draws.as_ref())
             {
                 let phases = d.phase_stats();
                 let pipelines = d.pipeline_stats();
@@ -1106,7 +1111,7 @@ impl<C: Clock> Session<C> {
         }
         if self.diagnostics.summary_due() {
             println!("opgpu: summary {:?}", self.diagnostics);
-            if let Some(draws) = &self.runtime.draws {
+            if let Some(draws) = &self.runtime.lane.draws {
                 println!(
                     "opgpu: draws executed={} refusals={:?} shader_refusals={:?} textured_executed={}",
                     draws.executed, draws.refusals, draws.shader_refusals, draws.textured_executed
@@ -1177,7 +1182,7 @@ impl<C: Clock> Session<C> {
             crate::display_scheduler::Job::new(
                 prepared,
                 request,
-                self.runtime.mappings.snapshot(ctx),
+                self.runtime.device.mappings.snapshot(ctx),
                 observation,
                 self.runtime.scanout_allowed(ctx, videoout),
                 now,
@@ -1437,12 +1442,12 @@ impl<C: Clock + Send> Backend for Session<C> {
         if let Some(capture) = &mut self.capture {
             capture.reset_contexts();
         }
-        let draws_enabled = self.runtime.draws.is_some();
+        let draws_enabled = self.runtime.lane.draws.is_some();
         let fault_dump = std::mem::take(&mut self.runtime.fault_dump);
         self.runtime = Runtime::default();
         self.runtime.fault_dump = fault_dump;
         if draws_enabled {
-            self.runtime.draws = Some(Default::default());
+            self.runtime.lane.draws = Some(Default::default());
         }
         self.runtime.limits.max_labels = MAX_EVENTS as u64 - 1;
         self.event_seq = 0;
@@ -1464,7 +1469,7 @@ impl<C: Clock + Send> Backend for Session<C> {
             println!("opgpu: scanout dropped={}", presenter.dropped());
         }
         println!("opgpu: stopped summary {:?}", self.diagnostics);
-        if let Some(draws) = &self.runtime.draws {
+        if let Some(draws) = &self.runtime.lane.draws {
             if let Err(error) = draws.save_pipeline_cache() {
                 eprintln!("opgpu: pipeline cache save failed: {error}");
             }
@@ -2028,17 +2033,17 @@ mod tests {
     fn graphics_mode_survives_transport_reset() {
         use opgpu_vhost::Backend;
         let mut session = Session::new(crate::clock::HostClock::default());
-        session.runtime.draws = Some(Default::default());
+        session.runtime.lane.draws = Some(Default::default());
         session.reset();
-        assert!(session.runtime.draws.is_some());
+        assert!(session.runtime.lane.draws.is_some());
         assert_eq!(
             session.runtime.limits.max_dwords,
             crate::executor::Limits::default().max_dwords
         );
         assert_eq!(session.runtime.limits.max_labels, MAX_EVENTS as u64 - 1);
-        session.runtime.draws = None;
+        session.runtime.lane.draws = None;
         session.reset();
-        assert!(session.runtime.draws.is_none());
+        assert!(session.runtime.lane.draws.is_none());
     }
 
     #[test]
@@ -2048,6 +2053,7 @@ mod tests {
         session.runtime.create(7).unwrap();
         session
             .runtime
+            .device
             .mappings
             .map(
                 7,
@@ -2141,6 +2147,7 @@ mod tests {
         create.extend(0u32.to_le_bytes());
         assert!(s.command(&r, &dump::message(0x10, 1, &create)).is_empty());
         s.runtime
+            .device
             .mappings
             .map(
                 7,
@@ -2186,7 +2193,7 @@ mod tests {
         assert!(manifest.contains("\"pid\":123"));
         assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 2);
         // Unmapped pixels remain a presenter error, never a guest flip failure.
-        s.runtime.mappings.unmap(7, 0x900000000, 8).unwrap();
+        s.runtime.device.mappings.unmap(7, 0x900000000, 8).unwrap();
         let events = s.command(&r, &dump::message(0x31, 4, &flip));
         assert_eq!(Header::parse(&events[0]).unwrap().ty, 0x52);
         s.presenter.take().unwrap().invalidate();
@@ -2401,6 +2408,7 @@ mod tests {
             (0x500000, 8, 0x8000),
         ] {
             s.runtime
+                .device
                 .mappings
                 .map(
                     1,

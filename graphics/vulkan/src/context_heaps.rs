@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause
-//! Idle owners follow the runtime's two host-mirror slots. Checked-out owners
+//! Each lane's idle owners follow its runtime engine's two host-mirror slots.
+//! Checked-out owners
 //! carry a slot generation so revocation cannot resurrect an old context heap.
 pub(super) struct ContextHeaps<T> {
     entries: Vec<(u32, u64, Option<T>)>,

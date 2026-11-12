@@ -200,7 +200,7 @@ fn base_revision_observables() {
         let mut runtime = Runtime::default();
         let mut engine = opgpu_runtime::draw::DrawEngine::default();
         engine.mode = mode;
-        runtime.draws = Some(engine);
+        runtime.lane.draws = Some(engine);
         runtime.limits.max_labels = budget;
         let mut observer = Observer {
             pages: pages.clone(),

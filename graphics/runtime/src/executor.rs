@@ -196,22 +196,46 @@ impl ConstantEngine {
     }
 }
 
+/// Connection-wide MAP authority, shared by future lanes. Mappings locks table
+/// metadata internally; immutable table owners survive lookup without a lock.
+#[derive(Default)]
+pub struct Device {
+    pub mappings: Mappings,
+}
+
+/// CP images, draw execution and rollback belong to one execution lane. S4a
+/// retains one lane on the existing worker and drains it at every SUBMIT boundary.
+/// A future lane may share Device MAPs and Vulkan Device caches, never this state.
+///
+/// S4b prerequisites (review findings 4 and 5): join physical root-range producers
+/// BEFORE CommandBacking::new snapshots command roots, and register admitted roots
+/// against other lanes' publications. Before WAIT_REG_MEM polling, drain our own
+/// output and wait for all older ingress requests, including a producer delayed
+/// by compilation or a fence. A bounded poll alone cannot synchronize lanes.
+/// No cross-lane wait may hold unpublished output or a device/cache lock.
+#[derive(Default)]
+pub struct Lane {
+    states: BTreeMap<u32, State>,
+    /// None is synchronization-only mode; Some enables faithful draw admission.
+    pub draws: Option<crate::draw::DrawEngine>,
+    checkpoints: VecDeque<DrawCheckpoint>,
+}
+
 #[derive(Default)]
 pub struct Runtime {
-    pub mappings: Mappings,
+    pub device: Device,
+    pub lane: Lane,
     pub(crate) display: crate::display::Display,
-    states: BTreeMap<u32, State>,
     last_ns: Option<u128>,
     pub limits: Limits,
     pub last_summary: Summary,
-    /// None is the synchronization-only mode; Some enables faithful draw admission.
-    pub draws: Option<crate::draw::DrawEngine>,
     pub(crate) fault_dump: crate::fault_dump::FaultDump,
 }
+
 impl Runtime {
     pub fn create(&mut self, ctx: u32) -> Result<(), Fault> {
-        self.mappings.create(ctx)?;
-        self.states.insert(
+        self.device.mappings.create(ctx)?;
+        self.lane.states.insert(
             ctx,
             State {
                 // READ (amdgpu CI) / ASSUMED (PS4), plus the MEASURED PS4
@@ -224,17 +248,18 @@ impl Runtime {
         Ok(())
     }
     pub fn destroy(&mut self, ctx: u32) -> Result<(), Fault> {
-        self.mappings.destroy(ctx)?;
-        if let Some(engine) = &mut self.draws {
+        self.device.mappings.destroy(ctx)?;
+        if let Some(engine) = &mut self.lane.draws {
             engine.forget_context(ctx);
         }
-        self.states.remove(&ctx);
+        self.lane.states.remove(&ctx);
         self.display.destroy(ctx);
         Ok(())
     }
     /// Install a caller-supplied CP image; never synthesize firmware defaults.
     pub fn install_clear_state(&mut self, ctx: u32, image: &[(u32, u32)]) -> Result<(), Fault> {
-        self.states
+        self.lane
+            .states
             .get_mut(&ctx)
             .ok_or(Fault::NoContext(ctx))?
             .regs
@@ -242,7 +267,7 @@ impl Runtime {
             .map_err(|e| Fault::BadMessage(e.to_string()))
     }
     pub fn state(&self, ctx: u32) -> Option<&State> {
-        self.states.get(&ctx)
+        self.lane.states.get(&ctx)
     }
 
     /// Synchronous borrowing serializes submits, mapping mutations and revocation.
@@ -254,17 +279,19 @@ impl Runtime {
         clock: &mut impl Clock,
         sink: &mut impl Sink,
     ) -> Result<Summary, Fault> {
+        self.lane.checkpoints.clear();
         let trace = self.fault_dump.begin();
         if let Some(trace) = &trace {
-            trace.borrow_mut().initial = self.states.get(&submit.ctx).cloned();
+            trace.borrow_mut().initial = self.lane.states.get(&submit.ctx).cloned();
         }
         self.display.failed_or_started(submit.ctx);
-        if let Some(draws) = &mut self.draws {
+        if let Some(draws) = &mut self.lane.draws {
             draws.begin_submit();
         }
         let mut sum = Summary::default();
         let result = (|| {
             let state = self
+                .lane
                 .states
                 .get_mut(&submit.ctx)
                 .ok_or(Fault::NoContext(submit.ctx))?;
@@ -281,10 +308,13 @@ impl Runtime {
             // Acquire the submitted command streams before the first observable
             // EOP/WRITE_DATA can release their producer's command-ring storage.
             // Shader/resource memory is still read at its ordered use point.
-            let mut commands = CommandBacking::new(&self.mappings, backing, submit, self.limits);
+            // S4b: the cross-lane producer join must precede this acquisition,
+            // not merely Run::flush_command_dependency below (finding 4).
+            let mut commands =
+                CommandBacking::new(&self.device.mappings, backing, submit, self.limits);
             commands.trace = trace.as_ref();
             let mut run = Run {
-                maps: &self.mappings,
+                maps: &self.device.mappings,
                 state,
                 backing: &mut commands,
                 clock,
@@ -294,16 +324,17 @@ impl Runtime {
                 limits: self.limits,
                 budget: 0,
                 last_ns: &mut self.last_ns,
-                draw_base: self.draws.as_ref().map_or(0, |d| d.executed),
+                draw_base: self.lane.draws.as_ref().map_or(0, |d| d.executed),
                 refusal_base: self
+                    .lane
                     .draws
                     .as_ref()
                     .map_or(0, |d| d.refusals.values().sum::<u64>()),
-                checkpoints: VecDeque::new(),
+                checkpoints: &mut self.lane.checkpoints,
                 reported_shader_fault: None,
                 trace: trace.as_ref(),
                 other_skipped_draws: 0,
-                draws: &mut self.draws,
+                draws: &mut self.lane.draws,
             };
             // Each engine keeps FIFO order. Normally retain descriptor order;
             // at a counter wait, advance the other engine until it can unblock us.
@@ -359,9 +390,10 @@ impl Runtime {
             run.flush_draws("submit_completion")?;
             Ok(())
         })();
+        self.lane.checkpoints = VecDeque::new();
         match result {
             Ok(()) => {
-                if let Some(engine) = &mut self.draws {
+                if let Some(engine) = &mut self.lane.draws {
                     engine.end_submit();
                 }
                 self.last_summary = sum;
@@ -374,11 +406,11 @@ impl Runtime {
                 Ok(sum)
             }
             Err(fault) => {
-                if let Some(engine) = self.draws.as_mut() {
+                if let Some(engine) = self.lane.draws.as_mut() {
                     // ERROR is also a CPU-visible boundary. Preserve the
                     // completed prefix, just as immediate per-draw publication
                     // did; the faulting draw never committed its scratch image.
-                    if let Err(publication) = engine.flush(&self.mappings, backing) {
+                    if let Err(publication) = engine.flush(&self.device.mappings, backing) {
                         eprintln!("opgpu: completed draw publication before submit error failed: {publication}");
                     }
                     engine.discard_pending();
@@ -386,6 +418,7 @@ impl Runtime {
                 }
                 if let Some(trace) = trace {
                     let interval = self
+                        .lane
                         .draws
                         .as_ref()
                         .map(|d| d.fault_dump_state())
@@ -393,8 +426,8 @@ impl Runtime {
                     self.fault_dump.finish(
                         trace.into_inner(),
                         submit,
-                        self.states.get(&submit.ctx),
-                        &self.mappings,
+                        self.lane.states.get(&submit.ctx),
+                        &self.device.mappings,
                         backing,
                         &fault,
                         &interval,
@@ -642,7 +675,7 @@ struct Run<'a, B, C, S> {
     draw_base: u64,
     refusal_base: u64,
     other_skipped_draws: u64,
-    checkpoints: VecDeque<DrawCheckpoint>,
+    checkpoints: &'a mut VecDeque<DrawCheckpoint>,
     reported_shader_fault: Option<u64>,
     trace: Option<&'a std::cell::RefCell<crate::fault_dump::Trace>>,
 }
@@ -1518,6 +1551,10 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
                 }
                 let mut ready = false;
                 let mut last = None;
+                // S4b: an ingress barrier must complete every older request
+                // before this bounded poll, even if its producer is delayed by
+                // a fence or pipeline compilation (finding 5). Own output has
+                // already been joined above; never wait holding it or locks.
                 for _ in 0..self.limits.wait_polls {
                     let mut bytes = [0; 4];
                     self.maps
@@ -1689,7 +1726,7 @@ mod import_capability_tests {
             draw_base: 0,
             refusal_base: 0,
             other_skipped_draws: 0,
-            checkpoints: Default::default(),
+            checkpoints: &mut VecDeque::new(),
             reported_shader_fault: None,
             trace: None,
         };

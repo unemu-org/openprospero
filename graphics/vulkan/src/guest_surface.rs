@@ -119,6 +119,7 @@ impl Vk {
         };
         self.surface_source_len(source)?;
         let store = self
+            .lane
             .guest_surfaces
             .lock()
             .map_err(|_| "surface store poisoned")?;
@@ -179,7 +180,7 @@ impl Vk {
             size: baseline.size,
             ..Default::default()
         };
-        let mut store = self.guest_surfaces.lock().unwrap();
+        let mut store = self.lane.guest_surfaces.lock().unwrap();
         store.next += 1;
         let id = store.next;
         store.results.insert(
@@ -244,6 +245,7 @@ impl Vk {
         result: SurfaceResult,
     ) -> Result<Buffer<'_>, String> {
         let store = self
+            .lane
             .guest_surfaces
             .lock()
             .map_err(|_| "surface store poisoned")?;
@@ -277,6 +279,7 @@ impl Vk {
     ) -> Result<(), String> {
         self.surface_source_len(SurfaceSource::Retained(result))?;
         let store = self
+            .lane
             .guest_surfaces
             .lock()
             .map_err(|_| "surface store poisoned")?;
@@ -288,6 +291,7 @@ impl Vk {
             return Ok(());
         }
         let queued = self
+            .lane
             .batch
             .lock()
             .unwrap()
@@ -331,7 +335,8 @@ impl Vk {
         let dispatch = self.surface_dispatch(&plan, 1, linear.address(), output_address, 0)?;
         drop(store);
         if let Some(output) = output.as_mut() {
-            self.guest_surfaces
+            self.lane
+                .guest_surfaces
                 .lock()
                 .unwrap()
                 .results
@@ -358,7 +363,8 @@ impl Vk {
             dispatch,
         );
         if gpu_consumer && self.deferred() {
-            self.batch
+            self.lane
+                .batch
                 .lock()
                 .unwrap()
                 .commands
@@ -371,6 +377,7 @@ impl Vk {
     }
     pub(super) fn native_surface_rewritten(&self, result: SurfaceResult) {
         if let Some(s) = self
+            .lane
             .guest_surfaces
             .lock()
             .unwrap()
@@ -382,6 +389,7 @@ impl Vk {
     }
     pub(super) fn surface_conversion_completed(&self, result: SurfaceResult) {
         if let Some(s) = self
+            .lane
             .guest_surfaces
             .lock()
             .unwrap()
@@ -403,6 +411,7 @@ impl Vk {
             return Err("native snapshot admission".into());
         }
         let image = self
+            .lane
             .target_cache
             .lock()
             .unwrap()
@@ -422,6 +431,7 @@ impl Vk {
             return Err("native depth snapshot admission".into());
         }
         let image = self
+            .lane
             .batch
             .lock()
             .unwrap()
@@ -449,7 +459,8 @@ impl Vk {
         let dispatch = self.surface_dispatch(plan, 1, linear.address(), output.address(), 0)?;
         let (baseline_buffer, output_buffer) = (baseline.buffer, output.buffer);
         let result = self.retain_surface(&mut baseline, &mut output);
-        self.guest_surfaces
+        self.lane
+            .guest_surfaces
             .lock()
             .unwrap()
             .results
@@ -467,7 +478,8 @@ impl Vk {
             format,
             dispatch,
         );
-        self.batch
+        self.lane
+            .batch
             .lock()
             .unwrap()
             .commands
@@ -476,7 +488,8 @@ impl Vk {
     }
     /// Allocation requirements of retained native images and their private buffers.
     pub fn native_surface_bytes(&self) -> u64 {
-        self.guest_surfaces
+        self.lane
+            .guest_surfaces
             .lock()
             .unwrap()
             .results
@@ -507,7 +520,7 @@ impl Vk {
         buffers: &mut std::collections::HashSet<vk::Buffer>,
         images: &mut std::collections::HashSet<vk::Image>,
     ) -> usize {
-        let store = self.guest_surfaces.lock().unwrap();
+        let store = self.lane.guest_surfaces.lock().unwrap();
         let snapshot = &store.results[&result.id];
         let mut bytes = 0;
         for b in [&snapshot.baseline, &snapshot.output] {
@@ -535,6 +548,7 @@ impl Vk {
     pub(super) fn surface_address_locked(&self, result: SurfaceResult) -> Result<u64, String> {
         self.materialize_surface_mode(result, true)?;
         Ok(self
+            .lane
             .guest_surfaces
             .lock()
             .unwrap()
@@ -545,7 +559,7 @@ impl Vk {
             .address)
     }
     fn surface_owner(&self) -> u64 {
-        self.identity
+        self.lane.identity.0
     }
     pub fn surface_source_len(&self, source: SurfaceSource) -> Result<usize, String> {
         match source {
@@ -561,6 +575,7 @@ impl Vk {
                     return Err("foreign surface result".into());
                 }
                 let store = self
+                    .lane
                     .guest_surfaces
                     .lock()
                     .map_err(|_| "surface store poisoned")?;
@@ -595,6 +610,7 @@ impl Vk {
             SurfaceSource::Imported(range) => self.import_copies(&range),
             SurfaceSource::Native(result) => {
                 let store = self
+                    .lane
                     .guest_surfaces
                     .lock()
                     .map_err(|_| "surface store poisoned")?;
@@ -615,6 +631,7 @@ impl Vk {
             SurfaceSource::Retained(result) => {
                 self.materialize_surface(result)?;
                 let store = self
+                    .lane
                     .guest_surfaces
                     .lock()
                     .map_err(|_| "surface store poisoned")?;
@@ -647,7 +664,7 @@ impl Vk {
             generation: 0,
             allocation: b.allocation.take(),
         };
-        let mut store = self.guest_surfaces.lock().unwrap();
+        let mut store = self.lane.guest_surfaces.lock().unwrap();
         store.next += 1;
         let id = store.next;
         store.results.insert(
@@ -670,7 +687,8 @@ impl Vk {
     /// can retain its source through the batch command list.
     pub fn pin_surface(&self, result: SurfaceResult) -> Result<(), String> {
         self.surface_source_len(SurfaceSource::Retained(result))?;
-        self.guest_surfaces
+        self.lane
+            .guest_surfaces
             .lock()
             .map_err(|_| "surface store poisoned")?
             .results
@@ -681,7 +699,7 @@ impl Vk {
     }
     pub fn unpin_surface(&self, result: SurfaceResult) {
         let _queue = self.submission.lock().unwrap();
-        let mut store = self.guest_surfaces.lock().unwrap();
+        let mut store = self.lane.guest_surfaces.lock().unwrap();
         if let Some(s) = store.results.get_mut(&result.id) {
             assert!(s.pins != 0);
             s.pins -= 1;
@@ -695,6 +713,7 @@ impl Vk {
         }
         let _queue = self.submission.lock().unwrap();
         if let Some(s) = self
+            .lane
             .guest_surfaces
             .lock()
             .unwrap()
@@ -708,7 +727,7 @@ impl Vk {
         self.collect_published_surfaces();
     }
     pub(super) fn collect_published_surfaces(&self) {
-        let batch = self.batch.lock().unwrap();
+        let batch = self.lane.batch.lock().unwrap();
         if batch.executing_intervals {
             return;
         }
@@ -737,7 +756,7 @@ impl Vk {
                 }
             }
         }
-        let mut store = self.guest_surfaces.lock().unwrap();
+        let mut store = self.lane.guest_surfaces.lock().unwrap();
         let dead: Vec<_> = store
             .results
             .iter()
@@ -770,6 +789,7 @@ impl Vk {
         }
         let size = self.surface_source_len(SurfaceSource::Retained(result))?;
         let store = self
+            .lane
             .guest_surfaces
             .lock()
             .map_err(|_| "surface store poisoned")?;
@@ -824,6 +844,7 @@ impl Vk {
         let _queue = self.submission.lock().map_err(|_| "queue poisoned")?;
         self.materialize_surface(result)?;
         let store = self
+            .lane
             .guest_surfaces
             .lock()
             .map_err(|_| "surface store poisoned")?;
@@ -868,7 +889,8 @@ impl Vk {
             .iter()
             .map(|(_, d, _)| d.len() as u64)
             .sum::<u64>();
-        self.guest_surfaces
+        self.lane
+            .guest_surfaces
             .lock()
             .unwrap()
             .results
@@ -907,6 +929,7 @@ impl Vk {
             return Err("foreign surface result".into());
         }
         let mut store = self
+            .lane
             .guest_surfaces
             .lock()
             .map_err(|_| "surface store poisoned")?;
@@ -931,7 +954,8 @@ impl Vk {
         destination: ImportedRange,
     ) {
         self.imports.lock().unwrap().stats.published_bytes += destination.len() as u64;
-        self.guest_surfaces
+        self.lane
+            .guest_surfaces
             .lock()
             .unwrap()
             .results
@@ -954,6 +978,7 @@ impl Vk {
             return Err("publication import extent".into());
         }
         let mut store = self
+            .lane
             .guest_surfaces
             .lock()
             .map_err(|_| "surface store poisoned")?;
@@ -1203,7 +1228,7 @@ impl Conversion {
             generation: 0,
             allocation: linear.allocation.take(),
         };
-        let store = gpu.guest_surfaces.lock().unwrap();
+        let store = gpu.lane.guest_surfaces.lock().unwrap();
         let snapshot = &store.results[&result.id];
         let capacity =
             |b: &CachedBuffer| b.allocation.as_ref().map_or(b.size, |a| a.bytes as usize);

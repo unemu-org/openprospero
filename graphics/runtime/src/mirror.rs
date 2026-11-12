@@ -2,8 +2,8 @@
 //! Read-only shader VA mirror. Translation metadata follows MAP authority;
 //! per-draw residency uses stable copy slots without changing the shader ABI.
 use crate::{
-    Backing, GPU_READ, Mappings,
-    draw::{DrawError, skip},
+    draw::{skip, DrawError},
+    Backing, Mappings, GPU_READ,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -22,7 +22,7 @@ const MAX_CATALOGUE_PAGES: usize = 1 << 20;
 const MASK_BYTES: usize = PAGE / 8;
 #[path = "mirror_import_index.rs"]
 mod import_index;
-use import_index::{INDEX_BUDGET, ImportedRangeIndex, ImportedSelection};
+use import_index::{ImportedRangeIndex, ImportedSelection, INDEX_BUDGET};
 #[cfg(test)]
 #[path = "mirror_selection_tests.rs"]
 mod selection_tests;
@@ -1438,7 +1438,7 @@ fn set_coverage(mask: &mut [u8], mut lo: usize, hi: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{GPU_WRITE, Map, PageImages};
+    use crate::{Map, PageImages, GPU_WRITE};
 
     fn refresh_context(
         cache: &mut Cache,
@@ -1543,6 +1543,7 @@ mod tests {
             for ctx in [1, 2] {
                 runtime.create(ctx).unwrap();
                 runtime
+                    .device
                     .mappings
                     .map(
                         ctx,
@@ -1553,14 +1554,17 @@ mod tests {
             // Different metadata extents and payload offsets, sharing only the
             // physical destination. B's command/source pages are not A's MAPs.
             runtime
+                .device
                 .mappings
                 .map(1, mapping(1 << 26, super::PAGE as u64, GPU_READ, 4))
                 .unwrap();
             runtime
+                .device
                 .mappings
                 .map(2, mapping(0x8000, super::PAGE as u64, GPU_READ, 2))
                 .unwrap();
             runtime
+                .device
                 .mappings
                 .map(2, mapping(0xc000, super::PAGE as u64, GPU_READ, 3))
                 .unwrap();
@@ -1571,7 +1575,13 @@ mod tests {
             let mut cache = Cache::default();
             let mut stats = MirrorStats::default();
             for ctx in [1, 2] {
-                refresh_context(&mut cache, &runtime.mappings, &backing, ctx, &mut stats);
+                refresh_context(
+                    &mut cache,
+                    &runtime.device.mappings,
+                    &backing,
+                    ctx,
+                    &mut stats,
+                );
             }
             assert_ne!(
                 cache.entries[0].1.as_ref().unwrap().metadata_bytes,
@@ -1620,9 +1630,20 @@ mod tests {
                 if opcode == op::DMA_DATA {
                     assert_eq!(summary.dma_memory, 1);
                 }
-                refresh_context(&mut cache, &runtime.mappings, &backing, 2, &mut stats);
-                let changed =
-                    refresh_context(&mut cache, &runtime.mappings, &backing, 1, &mut stats);
+                refresh_context(
+                    &mut cache,
+                    &runtime.device.mappings,
+                    &backing,
+                    2,
+                    &mut stats,
+                );
+                let changed = refresh_context(
+                    &mut cache,
+                    &runtime.device.mappings,
+                    &backing,
+                    1,
+                    &mut stats,
+                );
                 assert_eq!(changed.iter().map(|p| p.1).sum::<usize>(), super::PAGE);
                 let mirror = cache.entry(1).as_ref().unwrap();
                 for (index, value) in expected.into_iter().enumerate() {
@@ -2036,7 +2057,7 @@ mod tests {
             let dump = crate::dump::Dump::decode(&std::fs::read(&path).unwrap()).unwrap();
             let (runtime, pages, states) = crate::capture_states::rectangle_capture_states(&dump);
             let backing = Volatile(&pages);
-            let maps = &runtime.mappings;
+            let maps = &runtime.device.mappings;
             let mut full = Mirror::layout(maps, 2).unwrap_or_else(|_| panic!("full layout"));
             let mut bounded = Mirror::layout(maps, 2).unwrap_or_else(|_| panic!("bounded layout"));
             let (mut old, mut new) = (MirrorStats::default(), MirrorStats::default());
@@ -2261,12 +2282,10 @@ mod tests {
         let mut mirror = Mirror::build(&maps, &backing, 1).unwrap_or_else(|_| panic!("mirror"));
         backing.reads.set(0);
         let mut stats = MirrorStats::default();
-        assert!(
-            mirror
-                .refresh(&maps, &backing, 1, &mut stats)
-                .unwrap_or_else(|_| panic!("refresh"))
-                .is_empty()
-        );
+        assert!(mirror
+            .refresh(&maps, &backing, 1, &mut stats)
+            .unwrap_or_else(|_| panic!("refresh"))
+            .is_empty());
         assert_eq!(backing.reads.get(), 0);
         backing.write(1, 4, &[9; 4]).unwrap();
         let dirty = mirror
@@ -2484,15 +2503,17 @@ mod tests {
             .unwrap();
         let setup = begin.elapsed();
         let start = std::time::Instant::now();
-        let mirror =
-            Mirror::build(&runtime.mappings, &backing, 2).unwrap_or_else(|_| panic!("mirror"));
+        let mirror = Mirror::build(&runtime.device.mappings, &backing, 2)
+            .unwrap_or_else(|_| panic!("mirror"));
         let elapsed = start.elapsed();
         let readable: Vec<_> = runtime
+            .device
             .mappings
             .entries(2)
             .unwrap()
             .iter()
             .filter(|m| m.attr & GPU_READ != 0)
+            .cloned()
             .collect();
         let page_set: BTreeSet<_> = readable
             .iter()
@@ -3006,16 +3027,15 @@ mod tests {
         .unwrap_or_else(|_| panic!("bounded imports"));
         assert!(m.wide_imports_complete);
         let mut stats = MirrorStats::default();
-        assert!(
-            m.select_with_probe(
+        assert!(m
+            .select_with_probe(
                 None,
                 |_, _, _| panic!("reprobe"),
                 |_, _| panic!("fallback"),
                 &mut stats
             )
             .unwrap_or_else(|_| panic!("wide"))
-            .is_empty()
-        );
+            .is_empty());
         assert_eq!(stats.residency_checked_pages, 0);
     }
 
@@ -3064,18 +3084,16 @@ mod tests {
         assert_eq!(m.copied_bytes, 4 * super::PAGE);
         assert_eq!(stats.residency_left_pages, 2);
         let read_bytes = backing.reads.get();
-        assert!(
-            m.refresh_ranges(&maps, &backing, 1, Some(&[(0, 2 * page)]), &mut stats)
-                .unwrap_or_else(|_| panic!("reuse pinned survivors"))
-                .is_empty()
-        );
+        assert!(m
+            .refresh_ranges(&maps, &backing, 1, Some(&[(0, 2 * page)]), &mut stats)
+            .unwrap_or_else(|_| panic!("reuse pinned survivors"))
+            .is_empty());
         assert_eq!(backing.reads.get(), read_bytes);
         backing.write(1, 0, &[91; 4]).unwrap();
-        assert!(
-            !m.refresh_ranges(&maps, &backing, 1, Some(&[(0, 2 * page)]), &mut stats)
-                .unwrap_or_else(|_| panic!("guest write"))
-                .is_empty()
-        );
+        assert!(!m
+            .refresh_ranges(&maps, &backing, 1, Some(&[(0, 2 * page)]), &mut stats)
+            .unwrap_or_else(|_| panic!("guest write"))
+            .is_empty());
         assert_eq!(word(&m, 0, false), Some([91; 4]));
     }
 
@@ -3264,33 +3282,29 @@ mod tests {
         ));
         assert_eq!(cache.as_ref().unwrap().bytes.as_ptr(), pointer);
         assert_eq!(stats.rebuilds, 1);
-        assert!(
-            Mirror::refresh_cached(
-                &mut cache,
-                &maps,
-                &backing,
-                1,
-                Some(&[(0, 4)]),
-                &mut stats,
-                None
-            )
-            .unwrap_or_else(|_| panic!("reuse"))
-            .is_empty()
-        );
+        assert!(Mirror::refresh_cached(
+            &mut cache,
+            &maps,
+            &backing,
+            1,
+            Some(&[(0, 4)]),
+            &mut stats,
+            None
+        )
+        .unwrap_or_else(|_| panic!("reuse"))
+        .is_empty());
         // A fault after residency/bytes may have changed must lose its trusted
         // GPU baseline. Only preflighted admission refusals preserve the cache.
-        assert!(
-            Mirror::refresh_cached(
-                &mut cache,
-                &maps,
-                &backing,
-                1,
-                Some(&[(0, 2 * page)]),
-                &mut stats,
-                None
-            )
-            .is_err()
-        );
+        assert!(Mirror::refresh_cached(
+            &mut cache,
+            &maps,
+            &backing,
+            1,
+            Some(&[(0, 2 * page)]),
+            &mut stats,
+            None
+        )
+        .is_err());
         assert!(cache.is_none());
         backing.insert(1, page, vec![53; super::PAGE]).unwrap();
         let dirty = Mirror::refresh_cached(

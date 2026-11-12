@@ -96,7 +96,7 @@ impl Sink for Observer {
     fn log(&mut self, _: Log) {}
 }
 fn selection_report(runtime: &Runtime, label: &str) {
-    if let Some(engine) = &runtime.draws {
+    if let Some(engine) = &runtime.lane.draws {
         eprintln!(
             "host_import_waits label={label:?} wait_origins={}",
             engine.wait_origin_summary()
@@ -117,7 +117,7 @@ fn run(dump: &Dump, disabled: bool, software: bool) -> (Runtime, Vec<Vec<u8>>, O
     if software {
         engine.texture_mode = opgpu_runtime::native_textures::TextureMode::Software;
     }
-    runtime.draws = Some(engine);
+    runtime.lane.draws = Some(engine);
     let mut observer = Observer {
         pages: pages.clone(),
         ranges: regions(dump),
@@ -138,7 +138,7 @@ fn run(dump: &Dump, disabled: bool, software: bool) -> (Runtime, Vec<Vec<u8>>, O
     selection_report(&runtime, if disabled { "copy" } else { "import" });
     // This runner issues one SUBMIT. Include standalone transfer and recovery
     // waits; startup qualification resets both counters before guest work.
-    let engine = runtime.draws.as_ref().unwrap();
+    let engine = runtime.lane.draws.as_ref().unwrap();
     assert_eq!(engine.attributed_waits(), engine.phase_stats().fence_waits);
     let data = bytes(&pages, &observer.ranges);
     (runtime, data, observer, fault)
@@ -209,7 +209,7 @@ fn run_d32(
     let mut runtime = Runtime::default();
     let mut engine = opgpu_runtime::draw::DrawEngine::default();
     engine.cpu_depth_stencil_tiling = cpu;
-    runtime.draws = Some(engine);
+    runtime.lane.draws = Some(engine);
     let mut observer = Observer {
         pages: shared,
         ranges: regions(dump),
@@ -275,7 +275,8 @@ fn gpu_imported_d32_publication_matches_cpu_at_labels() {
         assert_eq!(error, None);
         assert_eq!(a.labels.len(), 2);
         assert_eq!(
-            cpu.draws
+            cpu.lane
+                .draws
                 .as_ref()
                 .unwrap()
                 .host_import_stats()
@@ -299,7 +300,7 @@ fn gpu_imported_d32_publication_matches_cpu_at_labels() {
             for label in &b.labels {
                 assert_depth_fixture_samples(&fixture, label, expected_z, None);
             }
-            let engine = runtime.draws.as_ref().unwrap();
+            let engine = runtime.lane.draws.as_ref().unwrap();
             let imports = engine.host_import_stats();
             // Colour writes are disabled, so this counter proves D32 imports.
             assert!(
@@ -430,7 +431,7 @@ fn gpu_imported_d32_fault_suffix_restores_prefix() {
             depth_fixture_outputs(&prefix, &prefix_bytes),
             "speculative Z=.75 survived recovery, fallback={fallback}"
         );
-        let engine = runtime.draws.as_ref().unwrap();
+        let engine = runtime.lane.draws.as_ref().unwrap();
         assert_eq!(engine.phase_stats().recovery_waits, 1);
         assert!(
             engine.host_import_stats().attachment_bytes >= 16384,
@@ -497,15 +498,29 @@ fn private_host_import_differential_public_fixtures() {
         assert_eq!(a.labels, b.labels, "label visibility fixture {index}");
         assert_eq!(expected, actual, "all backing bytes fixture {index}");
         assert!(
-            runtime.draws.as_ref().unwrap().host_import_stats().regions > 0,
+            runtime
+                .lane
+                .draws
+                .as_ref()
+                .unwrap()
+                .host_import_stats()
+                .regions
+                > 0,
             "fixture {index} never imported"
         );
         assert!(
-            runtime.draws.as_ref().unwrap().mirror_stats.imported_bytes > 0,
+            runtime
+                .lane
+                .draws
+                .as_ref()
+                .unwrap()
+                .mirror_stats
+                .imported_bytes
+                > 0,
             "fixture {index} never used imported shader pages"
         );
         if index == 0 {
-            let stats = runtime.draws.as_ref().unwrap().host_import_stats();
+            let stats = runtime.lane.draws.as_ref().unwrap().host_import_stats();
             assert!(
                 stats.attachment_bytes > 0 && stats.published_bytes > 0,
                 "fixture 0 fell back for attachment transfers: {stats:?}"
@@ -514,6 +529,7 @@ fn private_host_import_differential_public_fixtures() {
         if index == 6 {
             assert!(
                 runtime
+                    .lane
                     .draws
                     .as_ref()
                     .unwrap()
@@ -542,6 +558,7 @@ fn private_host_import_differential_public_fixtures() {
             );
             assert!(
                 runtime
+                    .lane
                     .draws
                     .as_ref()
                     .unwrap()
@@ -632,7 +649,7 @@ fn private_host_import_cpu_writes_and_label_ordering() {
     for vertex in 0..4 {
         pages.write(0, 528 + vertex * 32, &blue).unwrap();
     }
-    runtime.draws = Some(Default::default());
+    runtime.lane.draws = Some(Default::default());
     let mut labels = Labels {
         pages: pages.clone(),
         count: 0,
@@ -647,7 +664,16 @@ fn private_host_import_cpu_writes_and_label_ordering() {
     .unwrap();
     assert_eq!(labels.count, 2);
     selection_report(&runtime, "label_ordering");
-    assert!(runtime.draws.as_ref().unwrap().mirror_stats.imported_bytes > 0);
+    assert!(
+        runtime
+            .lane
+            .draws
+            .as_ref()
+            .unwrap()
+            .mirror_stats
+            .imported_bytes
+            > 0
+    );
 }
 #[test]
 #[ignore = "requires Vulkan host import; no render stores before flush, and bad speculative suffix publishes only valid prefix"]
@@ -704,10 +730,11 @@ fn private_host_import_private_targets_and_fault_prefix() {
     let mut engine = opgpu_runtime::draw::DrawEngine::default();
     engine.begin_submit();
     engine
-        .execute(&runtime.mappings, &mut pages, 2, &regs, &state, draw)
+        .execute(&runtime.device.mappings, &mut pages, 2, &regs, &state, draw)
         .unwrap();
     let mut target = vec![0; 16384];
     runtime
+        .device
         .mappings
         .read(&pages, 2, fixture::TARGET, &mut target)
         .unwrap();
@@ -718,11 +745,12 @@ fn private_host_import_private_targets_and_fault_prefix() {
     regs.write(reg::SPI_SHADER_USER_DATA_VS_0, [0xdead0000])
         .unwrap();
     engine
-        .execute(&runtime.mappings, &mut pages, 2, &regs, &state, draw)
+        .execute(&runtime.device.mappings, &mut pages, 2, &regs, &state, draw)
         .unwrap();
-    let result: Result<(), Fault> = engine.flush(&runtime.mappings, &mut pages);
+    let result: Result<(), Fault> = engine.flush(&runtime.device.mappings, &mut pages);
     assert!(result.is_err());
     runtime
+        .device
         .mappings
         .read(&pages, 2, fixture::TARGET, &mut target)
         .unwrap();
@@ -756,7 +784,7 @@ fn private_host_import_replaced_backing_and_mixed_fallback() {
     };
     set_colour(&mut fixture, [0., 0., 1., 1.]);
     let mut runtime = Runtime::default();
-    runtime.draws = Some(Default::default());
+    runtime.lane.draws = Some(Default::default());
     let mut a = memory(&fixture);
     let mut submit = None;
     for record in &fixture.records {
@@ -790,7 +818,13 @@ fn private_host_import_replaced_backing_and_mixed_fallback() {
     let mut first = vec![0; 16384];
     a.read(2, 0, &mut first).unwrap();
     assert!(first.as_chunks::<4>().0.contains(&[255, 0, 0, 255]));
-    let before = runtime.draws.as_ref().unwrap().host_import_stats().regions;
+    let before = runtime
+        .lane
+        .draws
+        .as_ref()
+        .unwrap()
+        .host_import_stats()
+        .regions;
     set_colour(&mut fixture, [0., 1., 0., 1.]);
     let mut b = memory(&fixture);
     dump::execute_message(
@@ -806,7 +840,14 @@ fn private_host_import_replaced_backing_and_mixed_fallback() {
     assert!(second.as_chunks::<4>().0.contains(&[0, 255, 0, 255]));
     selection_report(&runtime, "replaced_backing");
     assert!(
-        runtime.draws.as_ref().unwrap().host_import_stats().regions > before,
+        runtime
+            .lane
+            .draws
+            .as_ref()
+            .unwrap()
+            .host_import_stats()
+            .regions
+            > before,
         "replaced table did not import new owners"
     );
     // The old table remains valid and is never accidentally used as destination.
@@ -844,7 +885,7 @@ fn private_host_import_replaced_backing_and_mixed_fallback() {
         }
     }
     let mut runtime = Runtime::default();
-    runtime.draws = Some(Default::default());
+    runtime.lane.draws = Some(Default::default());
     let mut mixed = Mixed(memory(&fixture));
     for record in &fixture.records {
         if let Record::Message(command) = record {
@@ -861,7 +902,7 @@ fn private_host_import_replaced_backing_and_mixed_fallback() {
     let mut fallback = vec![0; 16384];
     mixed.read(2, 0, &mut fallback).unwrap();
     assert_eq!(fallback, second);
-    let engine = runtime.draws.as_ref().unwrap();
+    let engine = runtime.lane.draws.as_ref().unwrap();
     assert!(engine.mirror_stats.imported_bytes > 0);
     assert_eq!(engine.host_import_stats().published_bytes, 0);
     assert!(engine.host_stats().target_written_bytes > 0);
@@ -1043,20 +1084,27 @@ fn fragmented_shared_fixture_retains_bytes_permissions_and_aliases() {
         }
         let mut windows = std::collections::BTreeSet::new();
         let mut ids = std::collections::BTreeSet::new();
-        for map in new.mappings.entries(2).unwrap() {
+        for map in new.device.mappings.entries(2).unwrap().iter() {
             assert!(map.size <= 4096);
             ids.insert(map.backing);
             windows.insert(map.backing_offset / (256 * 1024 * 1024));
             let mut a = vec![0; map.size as usize];
             let mut b = a.clone();
             assert_eq!(
-                old.mappings.read(&old_pages, 2, map.va, &mut a).is_ok(),
-                new.mappings.read(&new_pages, 2, map.va, &mut b).is_ok()
+                old.device
+                    .mappings
+                    .read(&old_pages, 2, map.va, &mut a)
+                    .is_ok(),
+                new.device
+                    .mappings
+                    .read(&new_pages, 2, map.va, &mut b)
+                    .is_ok()
             );
             assert_eq!(a, b);
             assert_eq!(
                 map.attr,
-                old.mappings
+                old.device
+                    .mappings
                     .entries(2)
                     .unwrap()
                     .iter()
@@ -1097,7 +1145,7 @@ fn private_host_import_fragmented_live_shapes() {
         assert_eq!(a.events, b.events, "fragmented fixture {index}");
         assert_eq!(a.labels, b.labels, "fragmented label bytes {index}");
         assert_eq!(expected, actual, "fragmented all guest bytes {index}");
-        let engine = runtime.draws.as_ref().unwrap();
+        let engine = runtime.lane.draws.as_ref().unwrap();
         let stats = engine.host_import_stats();
         assert!(
             engine.mirror_stats.imported_bytes > 0,
@@ -1154,7 +1202,7 @@ fn private_host_import_fragmented_live_shapes() {
     assert_eq!(a.events, b.events);
     assert_eq!(a.labels, b.labels);
     assert_eq!(expected, actual);
-    let engine = runtime.draws.as_ref().unwrap();
+    let engine = runtime.lane.draws.as_ref().unwrap();
     assert!(engine
         .host_import_fallbacks()
         .contains_key("overlapping_publication_fragments"));
@@ -1239,7 +1287,7 @@ fn imported_texture_generation_cache() {
             tracked,
         };
         let mut runtime = Runtime::default();
-        runtime.draws = Some(Default::default());
+        runtime.lane.draws = Some(Default::default());
         let mut submit = None;
         for record in &fixture.records {
             if let Record::Message(message) = record {
@@ -1273,8 +1321,9 @@ fn imported_texture_generation_cache() {
                 }
                 pages.write(3, 0, &texture).unwrap();
             }
-            let before = runtime.draws.as_ref().unwrap().texture_stats();
+            let before = runtime.lane.draws.as_ref().unwrap().texture_stats();
             let native_before = runtime
+                .lane
                 .draws
                 .as_ref()
                 .unwrap()
@@ -1291,7 +1340,7 @@ fn imported_texture_generation_cache() {
             .unwrap();
             assert_eq!(summary.faults, 0);
             assert_eq!(summary.skipped_draws, 0);
-            let engine = runtime.draws.as_ref().unwrap();
+            let engine = runtime.lane.draws.as_ref().unwrap();
             let after = engine.texture_stats();
             let native = engine.native_texture_stats();
             assert_eq!(after.image_trims - before.image_trims, 1);

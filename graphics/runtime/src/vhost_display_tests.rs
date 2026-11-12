@@ -49,6 +49,7 @@ fn pending_flip_gates_its_context_while_another_submits_and_controls_finish() {
     ram.write(0x80000, &opgpu_pm4::header::PKT3_NOP_PAD.to_le_bytes())
         .unwrap();
     s.runtime
+        .device
         .mappings
         .map(
             8,
@@ -378,6 +379,7 @@ fn labelled() -> (GuestRam, Session<Time>, u32) {
     let (ram, mut s, submit) = prepared();
     let seq = Header::parse(&submit).unwrap().seq;
     s.runtime
+        .device
         .mappings
         .map(
             1,
@@ -792,6 +794,7 @@ fn guest_fifo_composite_display_wait_yields_to_independent_submit() {
     assert_eq!(Header::parse(completed.last().unwrap()).unwrap().ty, 0x51);
     s.runtime.create(8).unwrap();
     s.runtime
+        .device
         .mappings
         .map(
             8,

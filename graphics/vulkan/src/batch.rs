@@ -824,7 +824,7 @@ impl Vk {
         held_depth: Option<(SurfaceResult, ImportedRange)>,
         retaining: bool,
     ) -> Result<usize, String> {
-        let batch = self.batch.lock().map_err(|_| "batch poisoned")?;
+        let batch = self.lane.batch.lock().map_err(|_| "batch poisoned")?;
         if batch.commands.is_empty() {
             return Ok(batch.sealed.len());
         }
@@ -869,7 +869,7 @@ impl Vk {
             }
         }
         // No ownership moves until every fallible native reservation succeeds.
-        let mut batch = self.batch.lock().map_err(|_| "batch poisoned")?;
+        let mut batch = self.lane.batch.lock().map_err(|_| "batch poisoned")?;
         self.update_recording_charge(&mut batch);
         let seen = &mut batch.recording.seen;
         let native_bytes: usize = native
@@ -906,12 +906,12 @@ impl Vk {
     }
 
     pub fn sealed_native_surfaces(&self, ordinal: usize) -> [Option<SurfaceResult>; 2] {
-        self.batch.lock().unwrap().sealed[ordinal].native
+        self.lane.batch.lock().unwrap().sealed[ordinal].native
     }
 
     /// Poll completion only. Results and publication bookkeeping belong to a join.
     pub fn eager_submission_ready(&self, policy: EagerSubmit) -> bool {
-        let batch = self.batch.lock().unwrap();
+        let batch = self.lane.batch.lock().unwrap();
         if policy == EagerSubmit::Off || !batch.enabled || batch.executing_intervals {
             return false;
         }
@@ -943,7 +943,7 @@ impl Vk {
             return self.submitted_interval_count();
         }
         let (intervals, mut group) = {
-            let mut batch = self.batch.lock().unwrap();
+            let mut batch = self.lane.batch.lock().unwrap();
             (batch.sealed.clone(), batch.join.take().unwrap_or_default())
         };
         let offset = group.next_status;
@@ -963,12 +963,13 @@ impl Vk {
             group.stopped = true;
         }
         group.eager |= !group.submissions.is_empty();
-        self.batch.lock().unwrap().join = Some(group);
+        self.lane.batch.lock().unwrap().join = Some(group);
         self.submitted_interval_count()
     }
 
     pub fn submitted_interval_count(&self) -> usize {
-        self.batch
+        self.lane
+            .batch
             .lock()
             .unwrap()
             .sealed
@@ -984,7 +985,7 @@ impl Vk {
 
     /// Diagnostic polling never observes an owner or reads guest bytes/status.
     pub fn outstanding_intervals(&self) -> usize {
-        let batch = self.batch.lock().unwrap();
+        let batch = self.lane.batch.lock().unwrap();
         let Some(group) = &batch.join else { return 0 };
         group
             .submissions
@@ -1003,7 +1004,7 @@ impl Vk {
     }
 
     fn outstanding_interval_ranges(&self) -> Vec<(usize, usize)> {
-        let batch = self.batch.lock().unwrap();
+        let batch = self.lane.batch.lock().unwrap();
         let Some(group) = &batch.join else {
             return vec![];
         };
@@ -1030,7 +1031,7 @@ impl Vk {
     }
 
     pub(super) unsafe fn retire_buffer(&self, heap: CachedBuffer) {
-        let mut batch = self.batch.lock().expect("batch poisoned");
+        let mut batch = self.lane.batch.lock().expect("batch poisoned");
         if batch.references_buffer(heap.buffer) {
             // finish_batch holds these allocations through its submission fence
             // and any prefix replay. Cancellation releases unsubmitted users.
@@ -1053,13 +1054,13 @@ impl Vk {
             .saturating_add(scratch_bytes(linear).saturating_mul(2))
     }
     pub fn recording_budget_bytes(&self) -> usize {
-        recording_limit(self.recording_heap_bytes)
+        recording_limit(*self.recording_heap_bytes.lock().unwrap())
     }
     pub fn recording_budget_accepts(&self, additional: usize) -> bool {
         self.recorded_bytes().saturating_add(additional) <= self.recording_budget_bytes()
     }
     pub fn recorded_bytes(&self) -> usize {
-        let mut batch = self.batch.lock().expect("batch poisoned");
+        let mut batch = self.lane.batch.lock().expect("batch poisoned");
         self.update_recording_charge(&mut batch);
         batch
             .recording
@@ -1217,7 +1218,7 @@ impl Vk {
     }
 
     pub fn discard_unfinished_draw(&self) -> bool {
-        let mut batch = self.batch.lock().expect("batch poisoned");
+        let mut batch = self.lane.batch.lock().expect("batch poisoned");
         let keep = batch
             .commands
             .iter()
@@ -1250,7 +1251,7 @@ impl Vk {
         }
         drop(batch);
         if uninitialized_load {
-            if let Some(target) = self.target_cache.lock().unwrap().as_mut() {
+            if let Some(target) = self.lane.target_cache.lock().unwrap().as_mut() {
                 target.initialized = false;
             }
         }
@@ -1258,7 +1259,7 @@ impl Vk {
     }
 
     pub fn take_invalidated_uploads(&self, heap: &Buffer<'_>) -> Vec<(usize, usize)> {
-        let mut batch = self.batch.lock().expect("batch poisoned");
+        let mut batch = self.lane.batch.lock().expect("batch poisoned");
         let mut invalid = Vec::new();
         batch.invalid_uploads.retain(|&(buffer, offset, len)| {
             if buffer == heap.buffer {
@@ -1272,17 +1273,19 @@ impl Vk {
     }
 
     pub fn deferred(&self) -> bool {
-        self.batch.lock().expect("batch poisoned").enabled
+        self.lane.batch.lock().expect("batch poisoned").enabled
     }
     pub fn set_deferred(&self, enabled: bool) {
-        self.batch.lock().expect("batch poisoned").enabled = enabled;
+        self.lane.batch.lock().expect("batch poisoned").enabled = enabled;
     }
     pub fn phase_stats(&self) -> PhaseStats {
-        let mut stats = self.batch.lock().expect("batch poisoned").stats;
+        let mut stats = self.lane.batch.lock().expect("batch poisoned").stats;
         stats.buffer_allocs = self
+            .lane
             .buffer_allocs
             .load(std::sync::atomic::Ordering::Relaxed);
         stats.buffer_alloc_us = self
+            .lane
             .buffer_alloc_us
             .load(std::sync::atomic::Ordering::Relaxed);
         stats
@@ -1291,18 +1294,18 @@ impl Vk {
     // normally joins first; release builds defensively use discard on violation.
     pub(super) fn discard_intervals_at_boundary(&self) {
         let pending = {
-            let batch = self.batch.lock().unwrap();
+            let batch = self.lane.batch.lock().unwrap();
             !batch.sealed.is_empty() || batch.join.is_some()
         };
         if pending {
             self.discard_batch();
         }
-        debug_assert!(self.batch.lock().unwrap().sealed.is_empty());
+        debug_assert!(self.lane.batch.lock().unwrap().sealed.is_empty());
     }
     pub fn discard_batch(&self) {
         let _queue = self.submission.lock().unwrap();
         let (intervals, mut group) = {
-            let mut b = self.batch.lock().unwrap();
+            let mut b = self.lane.batch.lock().unwrap();
             (b.sealed.clone(), b.join.take().unwrap_or_default())
         };
         self.observe_intervals(&intervals, &mut group);
@@ -1312,7 +1315,7 @@ impl Vk {
         }
         group.release(self);
         {
-            let mut surfaces = self.guest_surfaces.lock().unwrap();
+            let mut surfaces = self.lane.guest_surfaces.lock().unwrap();
             for token in intervals
                 .iter()
                 .flat_map(|i| i.native.into_iter().flatten())
@@ -1320,7 +1323,7 @@ impl Vk {
                 surfaces.retire(token);
             }
         }
-        let mut b = self.batch.lock().expect("batch poisoned");
+        let mut b = self.lane.batch.lock().expect("batch poisoned");
         let invalid: Vec<_> = b
             .recorded_commands()
             .filter_map(Command::written_range)
@@ -1345,7 +1348,7 @@ impl Vk {
             }
         }
         drop(b);
-        if let Some(target) = self.target_cache.lock().unwrap().as_mut() {
+        if let Some(target) = self.lane.target_cache.lock().unwrap().as_mut() {
             target.initialized = false;
         }
         drop(intervals);
@@ -1378,6 +1381,7 @@ impl Vk {
         depth_planes: Vec<(usize, ImportedRange, bool)>,
     ) -> Result<BatchResult, String> {
         if !self
+            .lane
             .batch
             .lock()
             .map_err(|_| "batch poisoned")?
@@ -1406,6 +1410,7 @@ impl Vk {
         retaining: bool,
     ) -> Result<BatchResult, String> {
         if !self
+            .lane
             .batch
             .lock()
             .map_err(|_| "batch poisoned")?
@@ -1427,12 +1432,12 @@ impl Vk {
     /// and recover in ONE backward pass. Runtime resolution remains forward.
     pub fn complete_for_host_consumer(&self) -> Result<Vec<CompletedInterval>, String> {
         let _queue = self.submission.lock().map_err(|_| "queue poisoned")?;
-        self.wait_attribution.lock().unwrap().join(
+        self.lane.wait_attribution.lock().unwrap().join(
             self.submitted_interval_count(),
             self.outstanding_interval_ranges(),
         );
         let (intervals, enabled, owners, depth, retired, targets, mut group) = {
-            let mut batch = self.batch.lock().map_err(|_| "batch poisoned")?;
+            let mut batch = self.lane.batch.lock().map_err(|_| "batch poisoned")?;
             if !batch.commands.is_empty() {
                 return Err("unsealed current interval".into());
             }
@@ -1495,7 +1500,8 @@ impl Vk {
                 let mut offset = offset;
                 for (index, interval) in intervals.iter().enumerate().skip(prefix) {
                     if failed {
-                        self.batch
+                        self.lane
+                            .batch
                             .lock()
                             .unwrap()
                             .invalid_uploads
@@ -1551,7 +1557,7 @@ impl Vk {
         // Every fallible record/process exit reaches the same cleanup. There
         // can be no submitted owner left here, even on a second record failure.
         self.observe_intervals(&intervals, &mut group);
-        let mut batch = self.batch.lock().map_err(|_| "batch poisoned")?;
+        let mut batch = self.lane.batch.lock().map_err(|_| "batch poisoned")?;
         batch.enabled = enabled;
         batch.executing_intervals = false;
         batch.stats.resolved_intervals += intervals.len() as u64;
@@ -1559,7 +1565,7 @@ impl Vk {
             batch
                 .invalid_uploads
                 .extend(intervals.iter().flat_map(|i| upload_ranges(&i.commands)));
-            if let Some(target) = self.target_cache.lock().unwrap().as_mut() {
+            if let Some(target) = self.lane.target_cache.lock().unwrap().as_mut() {
                 target.initialized = false;
             }
         }
@@ -1567,9 +1573,9 @@ impl Vk {
             batch.invalid_uploads.retain(|r| r.0 != heap.buffer);
         }
         drop(batch);
-        let release = self.preparation_profile.mark();
+        let release = self.lane.preparation_profile.mark();
         if result.is_err() {
-            let mut surfaces = self.guest_surfaces.lock().unwrap();
+            let mut surfaces = self.lane.guest_surfaces.lock().unwrap();
             for token in intervals
                 .iter()
                 .flat_map(|i| i.native.into_iter().flatten())
@@ -1583,7 +1589,7 @@ impl Vk {
         group.release(self);
         // Keep commands, image Arcs and retirement references visible until all
         // processing and explicit releases finish.
-        self.batch.lock().unwrap().sealed.clear();
+        self.lane.batch.lock().unwrap().sealed.clear();
         drop(intervals);
         drop(owners);
         drop(depth);
@@ -1598,7 +1604,8 @@ impl Vk {
             }
         }
         self.collect_published_surfaces();
-        self.preparation_profile
+        self.lane
+            .preparation_profile
             .finish(release, PrepPhase::BatchRelease, 0);
         result
     }
@@ -1749,7 +1756,7 @@ impl Vk {
         let commands = interval.commands.as_slice();
         let retaining = interval.retaining;
         let held_depth = interval.held_depth;
-        let plan_mark = self.preparation_profile.mark();
+        let plan_mark = self.lane.preparation_profile.mark();
         if !commands.iter().any(|c| matches!(c, Command::Load { .. })) {
             return Err("batch missing retained target LOAD".into());
         }
@@ -1799,7 +1806,8 @@ impl Vk {
         let held_publication = held_depth
             .map(|(result, destination)| self.retained_publication(result, destination, false))
             .transpose()?;
-        self.preparation_profile
+        self.lane
+            .preparation_profile
             .finish(plan_mark, PrepPhase::BatchPlan, 0);
         let mut recording = self.record_batch(
             commands,
@@ -1876,8 +1884,8 @@ impl Vk {
         let result = (|| {
             if executed.earlier_failed {
                 if !ranges.is_empty() {
-                    let _scope = wait_attribution::recovery_scope(&self.wait_attribution);
-                    self.batch.lock().unwrap().stats.recovery_waits += 1;
+                    let _scope = wait_attribution::recovery_scope(&self.lane.wait_attribution);
+                    self.lane.batch.lock().unwrap().stats.recovery_waits += 1;
                     self.commands_at(
                         wait_attribution::Site::new(file!(), 1336),
                         |d, cmd| unsafe {
@@ -1912,7 +1920,8 @@ impl Vk {
                         },
                     )?;
                 }
-                self.batch
+                self.lane
+                    .batch
                     .lock()
                     .unwrap()
                     .invalid_uploads
@@ -1927,7 +1936,7 @@ impl Vk {
             let flags = executed.flags.clone();
             let first_bad = flags.iter().position(|v| *v != 0);
             if let Some(bad) = first_bad {
-                let _wait_scope = wait_attribution::recovery_scope(&self.wait_attribution);
+                let _wait_scope = wait_attribution::recovery_scope(&self.lane.wait_attribution);
                 let end = commands
                     .iter()
                     .enumerate()
@@ -1938,8 +1947,13 @@ impl Vk {
                 // Recovery includes uploads before the rejected draw. Anything
                 // after it is undone, although the CPU mirror already advanced.
                 let invalid: Vec<_> = upload_ranges(&commands[end..]).collect();
-                self.batch.lock().unwrap().invalid_uploads.extend(invalid);
-                self.batch.lock().unwrap().stats.recovery_waits += 1;
+                self.lane
+                    .batch
+                    .lock()
+                    .unwrap()
+                    .invalid_uploads
+                    .extend(invalid);
+                self.lane.batch.lock().unwrap().stats.recovery_waits += 1;
                 // Speculative outputs have been consumed and will be replaced
                 // by replay. No GPU user remains after observe-all; keep only
                 // the immutable backup/snapshots alive for that replay.
@@ -1967,6 +1981,7 @@ impl Vk {
                     .nth(bad)
                     .unwrap();
                 let mut target = self
+                    .lane
                     .target_cache
                     .lock()
                     .map_err(|_| "target cache poisoned")?;
@@ -1977,7 +1992,7 @@ impl Vk {
                     t.initialized = false;
                 }
             }
-            self.batch.lock().unwrap().stats.batches += 1;
+            self.lane.batch.lock().unwrap().stats.batches += 1;
             let mut colour_gpu = interval.native[0];
             let mut depth_gpu = interval.native[1];
             let mut published = [false; 2];
@@ -2184,7 +2199,7 @@ impl Vk {
             })
             .sum();
         {
-            let mut batch = self.batch.lock().unwrap();
+            let mut batch = self.lane.batch.lock().unwrap();
             batch.stats.render_passes += groups.len() as u64;
             batch.stats.merged_draws += (count - groups.len()) as u64;
             batch.stats.attachment_copies += groups
@@ -2200,7 +2215,7 @@ impl Vk {
                 })
                 .count() as u64;
         }
-        self.batch.lock().unwrap().stats.vertex_prepasses += commands.iter()
+        self.lane.batch.lock().unwrap().stats.vertex_prepasses += commands.iter()
             .filter(|c| matches!(c, Command::Draw { prepared, .. } if prepared.vertex_prepass.is_some())).count() as u64;
         let mut size = 0usize;
         for c in commands {
@@ -2266,8 +2281,8 @@ impl Vk {
         }
         uploads.push((launch_start, &launch_bytes));
         staging.write_ranges(&uploads)?;
-        self.batch.lock().unwrap().stats.staged_bytes += (launch_start + launch_size) as u64;
-        self.batch.lock().unwrap().stats.cleared_bytes += commands
+        self.lane.batch.lock().unwrap().stats.staged_bytes += (launch_start + launch_size) as u64;
+        self.lane.batch.lock().unwrap().stats.cleared_bytes += commands
             .iter()
             .enumerate()
             .filter_map(|(i, c)| {
@@ -2612,7 +2627,8 @@ impl Vk {
                 publications.insert(at, Some(p));
             }
         }
-        self.batch.lock().unwrap().stats.staging_us += stage_started.elapsed().as_micros() as u64;
+        self.lane.batch.lock().unwrap().stats.staging_us +=
+            stage_started.elapsed().as_micros() as u64;
         let requested = std::env::var_os("OPGPU_GPU_TIMESTAMPS").is_some();
         if requested && self.timestamp_bits == 0 {
             return Err("GPU timestamps unavailable on graphics queue".into());
@@ -3622,7 +3638,7 @@ impl Vk {
                     self.phase_stats().batches,
                     prefix.is_some()
                 );
-                let mut batch = self.batch.lock().unwrap();
+                let mut batch = self.lane.batch.lock().unwrap();
                 batch.stats.gpu_draw_ns += total;
                 batch.stats.gpu_batch_ns += batch_ns;
             }
@@ -3651,7 +3667,8 @@ impl Vk {
         } else {
             None
         };
-        self.batch.lock().unwrap().stats.readback_us += read_started.elapsed().as_micros() as u64;
+        self.lane.batch.lock().unwrap().stats.readback_us +=
+            read_started.elapsed().as_micros() as u64;
         let colour_gpu = if imported_colour && !retaining {
             Some(readback)
         } else {

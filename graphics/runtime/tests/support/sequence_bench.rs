@@ -280,7 +280,7 @@ impl Snapshot {
                 &mut output,
             )?;
         }
-        let entries = runtime.mappings.entries(ctx)?;
+        let entries = runtime.device.mappings.entries(ctx)?;
         let seed_map = entries
             .iter()
             .find(|m| m.va == packets[0].va)
@@ -296,7 +296,7 @@ impl Snapshot {
             // Reconstruct only the exact merged MAP spans. Stale previous chunks
             // are dropped; extra, overlapping, partial and absent chunks fail.
             let mut spans: BTreeMap<u32, Vec<(u64, u64)>> = BTreeMap::new();
-            for m in entries {
+            for m in entries.iter() {
                 spans.entry(m.backing).or_default().push((
                     m.backing_offset,
                     m.backing_offset
@@ -355,7 +355,7 @@ impl Snapshot {
                     return Err(bad("overlapping admission pages"));
                 }
             }
-            for m in entries {
+            for m in entries.iter() {
                 let mut at = m.backing_offset;
                 let end = at.checked_add(m.size).ok_or_else(|| bad("MAP overflow"))?;
                 for &(lo, hi) in actual.get(&m.backing).into_iter().flatten() {
@@ -398,6 +398,7 @@ impl Snapshot {
             return Err(bad("invalid state seed execution"));
         }
         let maps = runtime
+            .device
             .mappings
             .entries(ctx)?
             .iter()
@@ -569,6 +570,7 @@ fn flip_hash(
     while offset < layout.slice_bytes() {
         let n = (layout.slice_bytes() - offset).min(bytes.len() as u64) as usize;
         runtime
+            .device
             .mappings
             .read(
                 pages,
@@ -700,7 +702,7 @@ pub fn run() {
             }
         }
         if !audit {
-            runtime.draws = Some(engine);
+            runtime.lane.draws = Some(engine);
         }
         let mut previous = None;
         for (index, path) in paths.iter().enumerate() {
@@ -760,7 +762,7 @@ pub fn run() {
             // Retain the admission image for the next file's SAME records.
             let preparation_us = preparation.elapsed().as_micros();
             let warmup = window == 0 || index == 0;
-            let before = runtime.draws.as_ref().map(|e| {
+            let before = runtime.lane.draws.as_ref().map(|e| {
                 (
                     e.phase_stats(),
                     e.host_stats(),
@@ -796,11 +798,12 @@ pub fn run() {
             });
             let mut output = Output::default();
             let prep_before = runtime
+                .lane
                 .draws
                 .as_ref()
                 .filter(|e| e.profile_sync)
                 .map(|e| (e.prep_stats(), e.mirror_stats));
-            let pipeline_before = runtime.draws.as_ref().map(|e| e.pipeline_stats());
+            let pipeline_before = runtime.lane.draws.as_ref().map(|e| e.pipeline_stats());
             eprintln!("sequence_begin window={window} index={index} submit={id} mode={mode} tracked={} warmup={warmup}",pages.tracked);
             let start = std::time::Instant::now();
             let summary =
@@ -845,7 +848,7 @@ pub fn run() {
                 mirror,
             )) = before
             {
-                let e = runtime.draws.as_ref().unwrap();
+                let e = runtime.lane.draws.as_ref().unwrap();
                 let pp = e.phase_stats();
                 let old_pipeline = pipeline_before.unwrap();
                 let pipeline = e.pipeline_stats();
@@ -999,7 +1002,7 @@ pub fn run() {
             }
         }
         if !audit {
-            engine = runtime.draws.take().unwrap();
+            engine = runtime.lane.draws.take().unwrap();
         } else {
             engine = Default::default();
         }

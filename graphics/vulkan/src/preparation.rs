@@ -181,6 +181,7 @@ impl Vk {
             .expect("renderpass cache poisoned")
             .stats;
         let framebuffers = self
+            .lane
             .batch
             .lock()
             .expect("batch poisoned")

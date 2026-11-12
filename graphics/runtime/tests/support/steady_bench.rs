@@ -108,11 +108,11 @@ pub fn run() {
                 Record::Expected(_) => (),
             }
         }
-        runtime.draws = Some(engine);
+        runtime.lane.draws = Some(engine);
         output.events.clear();
-        let before = runtime.draws.as_ref().unwrap().phase_stats();
-        let host = runtime.draws.as_ref().unwrap().host_stats();
-        let textures = runtime.draws.as_ref().unwrap().texture_stats();
+        let before = runtime.lane.draws.as_ref().unwrap().phase_stats();
+        let host = runtime.lane.draws.as_ref().unwrap().host_stats();
+        let textures = runtime.lane.draws.as_ref().unwrap().texture_stats();
         let Record::Message(bytes) = &dump.records[submit] else {
             unreachable!()
         };
@@ -132,7 +132,7 @@ pub fn run() {
             output.events.last(),
             Some(Event::SubmitComplete { .. })
         ));
-        engine = runtime.draws.take().unwrap();
+        engine = runtime.lane.draws.take().unwrap();
         assert!(
             engine
                 .refusals
@@ -202,11 +202,17 @@ pub fn cpu_refresh() {
             let Some(shader) = d.shader(stage) else {
                 continue;
             };
-            let p = opgpu_runtime::draw::read_program(&runtime.mappings, &pages, 2, shader.addr)
-                .unwrap();
-            let Ok(images) =
-                opgpu_runtime::textures::discover(&runtime.mappings, &pages, 2, shader, &p, &[])
-            else {
+            let p =
+                opgpu_runtime::draw::read_program(&runtime.device.mappings, &pages, 2, shader.addr)
+                    .unwrap();
+            let Ok(images) = opgpu_runtime::textures::discover(
+                &runtime.device.mappings,
+                &pages,
+                2,
+                shader,
+                &p,
+                &[],
+            ) else {
                 continue;
             };
             if !images.is_empty() {
@@ -250,17 +256,23 @@ pub fn cpu_refresh() {
         .filter(|r| r.descriptor().num_format() == 0)
         .max_by_key(|r| r.surface().bytes)
         .map(|r| r.surface().base);
-    bench(&mut pages, &runtime.mappings, &plans, "tracked", None);
     bench(
         &mut pages,
-        &runtime.mappings,
+        &runtime.device.mappings,
+        &plans,
+        "tracked",
+        None,
+    );
+    bench(
+        &mut pages,
+        &runtime.device.mappings,
         &plans,
         "sparse-tracked",
         sparse,
     );
     bench(
         &mut Volatile(pages),
-        &runtime.mappings,
+        &runtime.device.mappings,
         &plans,
         "volatile",
         None,

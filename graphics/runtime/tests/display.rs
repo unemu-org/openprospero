@@ -184,6 +184,7 @@ fn malformed_submit_reports_error_and_same_context_can_submit_and_flip_again() {
         .insert(9, 0, to_bytes(&[pkt3(opcode::WRITE_DATA, 3, false)]))
         .unwrap();
     runtime
+        .device
         .mappings
         .map(
             2,
@@ -263,7 +264,8 @@ fn bound_flip(port: u32, index: u32, base: u64) -> Flip {
 fn label_map(r: &mut Runtime, p: &mut PageImages, ctx: u32, base: u64, backing: u32) {
     use opgpu_runtime::{Map, GPU_READ, GPU_WRITE};
     p.insert(backing, 0, vec![0; 128]).unwrap();
-    r.mappings
+    r.device
+        .mappings
         .map(
             ctx,
             Map {
@@ -400,12 +402,13 @@ fn unavailable_revoked_and_protected_labels_are_counted_without_fault_or_partial
         r.flip(7, bound_flip(0, 0, LABEL_BASE), &mut p, &mut t, &mut e)
             .unwrap();
         match case {
-            0 => r.mappings.unmap(7, LABEL_BASE, 128).unwrap(),
-            1 => r.mappings.attr(7, LABEL_BASE, 8, GPU_READ).unwrap(),
-            2 => r.mappings.unmap(7, LABEL_BASE + 4, 4).unwrap(),
+            0 => r.device.mappings.unmap(7, LABEL_BASE, 128).unwrap(),
+            1 => r.device.mappings.attr(7, LABEL_BASE, 8, GPU_READ).unwrap(),
+            2 => r.device.mappings.unmap(7, LABEL_BASE + 4, 4).unwrap(),
             3 => {
-                r.mappings.unmap(7, LABEL_BASE, 128).unwrap();
-                r.mappings
+                r.device.mappings.unmap(7, LABEL_BASE, 128).unwrap();
+                r.device
+                    .mappings
                     .map(
                         7,
                         Map {
@@ -419,7 +422,11 @@ fn unavailable_revoked_and_protected_labels_are_counted_without_fault_or_partial
                     .unwrap();
             }
             // No GPU_WRITE on the high half must not clear the low half.
-            _ => r.mappings.attr(7, LABEL_BASE + 4, 4, GPU_READ).unwrap(),
+            _ => r
+                .device
+                .mappings
+                .attr(7, LABEL_BASE + 4, 4, GPU_READ)
+                .unwrap(),
         }
         r.flip(7, bound_flip(0, 1, LABEL_BASE), &mut p, &mut t, &mut e)
             .unwrap();
@@ -460,7 +467,8 @@ fn label_publications_retire_with_binding_buffer_and_context() {
             _ => {
                 r.destroy(7).unwrap();
                 r.create(7).unwrap();
-                r.mappings
+                r.device
+                    .mappings
                     .map(
                         7,
                         opgpu_runtime::Map {

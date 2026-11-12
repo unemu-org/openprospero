@@ -680,6 +680,7 @@ impl Capture {
             }
             let mut data = vec![0; n];
             if runtime
+                .device
                 .mappings
                 .read(backing, ctx, ib.va, &mut data)
                 .is_ok()
@@ -806,6 +807,7 @@ impl Capture {
             let mut data = vec![0; n];
             let available = n != 0
                 && runtime
+                    .device
                     .mappings
                     .read(backing, ctx, ib.va, &mut data)
                     .is_ok();
@@ -1032,6 +1034,7 @@ fn rectangle_classes(
         }
         let mut bytes = vec![0; ib.dwords as usize * 4];
         if runtime
+            .device
             .mappings
             .read(backing, submit.ctx, ib.va, &mut bytes)
             .is_err()
@@ -1066,7 +1069,7 @@ fn rectangle_classes(
                         if textures {
                             if let Some(ps) = d.shader(opgpu_drawstate::state::Stage::Ps) {
                                 if let Ok(p) = crate::draw::read_program(
-                                    &runtime.mappings,
+                                    &runtime.device.mappings,
                                     backing,
                                     submit.ctx,
                                     ps.addr,
@@ -1081,7 +1084,7 @@ fn rectangle_classes(
                                             d.primitive_type == 6 && p.extent() == 341;
                                         let (resources, result) =
                                             crate::textures::inspect_resources(
-                                                &runtime.mappings,
+                                                &runtime.device.mappings,
                                                 backing,
                                                 submit.ctx,
                                                 ps,
@@ -1205,13 +1208,14 @@ fn snapshot_window(
     use std::os::unix::fs::OpenOptionsExt as _;
     runtime.state(submit.ctx).ok_or("missing_context")?;
     let maps = runtime
+        .device
         .mappings
         .entries(submit.ctx)
         .map_err(|_| "missing_maps")?;
     if maps.len() as u64 > remaining / 60 {
         return Err("aborted_byte_budget");
     }
-    let full = window.saved == 0 || maps != window.maps;
+    let full = window.saved == 0 || maps.as_slice() != window.maps;
     let partial = directory.join(format!("{name}.partial"));
     let file = File::options()
         .write(true)
@@ -1262,7 +1266,7 @@ fn snapshot_window(
         }
         emit(&R::Message(dump::create_message(submit.ctx, 0, 1)))?;
         let mut ranges: BTreeMap<u32, Vec<(u64, u64)>> = BTreeMap::new();
-        for m in maps {
+        for m in maps.iter() {
             emit(&R::Message(dump::map_message(submit.ctx, m, 1)))?;
             ranges
                 .entry(m.backing)
@@ -1328,7 +1332,7 @@ fn snapshot_window(
         // The seed MAP is emitted by the helper before REGISTER setup. Seed and
         // real SUBMIT remain the final two Message records, as replay expects.
         let mut registered = false;
-        snapshot_seed(runtime, submit, maps, &mut |record| match record {
+        snapshot_seed(runtime, submit, &maps, &mut |record| match record {
             dump::Record::Message(bytes) => {
                 if !registered && bytes[6..8] == 0x30u16.to_le_bytes() {
                     for registration in runtime.registrations(submit.ctx) {
@@ -1384,6 +1388,7 @@ fn snapshot_submit(
     use crate::dump::{self, Dump, Record};
     runtime.state(submit.ctx).ok_or("missing_context")?;
     let maps = runtime
+        .device
         .mappings
         .entries(submit.ctx)
         .map_err(|_| "missing_maps")?;
@@ -1396,7 +1401,7 @@ fn snapshot_submit(
     }
     let mut records = vec![Record::Message(dump::create_message(submit.ctx, 0, 1))];
     let mut ranges: BTreeMap<u32, Vec<(u64, u64)>> = BTreeMap::new();
-    for m in maps {
+    for m in maps.iter() {
         records.push(Record::Message(dump::map_message(submit.ctx, m, 1)));
         ranges
             .entry(m.backing)
@@ -1426,7 +1431,7 @@ fn snapshot_submit(
             }
         }
     }
-    snapshot_seed(runtime, submit, maps, &mut |record| {
+    snapshot_seed(runtime, submit, &maps, &mut |record| {
         records.push(record);
         Ok(())
     })?;
@@ -1577,6 +1582,7 @@ fn draw_frame(
         }
         let mut bytes = vec![0; ib.dwords as usize * 4];
         runtime
+            .device
             .mappings
             .read(backing, submit.ctx, ib.va, &mut bytes)
             .ok()?;
@@ -1628,6 +1634,7 @@ fn draw_frame(
     for (id, va) in pages.into_iter().enumerate() {
         let mut bytes = vec![0; 16384];
         if runtime
+            .device
             .mappings
             .read(backing, submit.ctx, va, &mut bytes)
             .is_err()
@@ -1635,11 +1642,13 @@ fn draw_frame(
             continue;
         }
         let original = runtime
+            .device
             .mappings
             .entries(submit.ctx)
             .ok()?
             .iter()
-            .find(|m| m.va <= va && va + 16384 <= m.va + m.size)?;
+            .find(|m| m.va <= va && va + 16384 <= m.va + m.size)?
+            .clone();
         let map = Map {
             va,
             size: 16384,
@@ -1713,8 +1722,9 @@ mod tests {
         let (mut c, mut runtime, _, mut submit) = window_fixture("1200:3@1", 1 << 20);
         let directory = c.directory.clone();
         let len = 4 * dump::WINDOW_PAGE + 7;
-        runtime.mappings.unmap(1, 0x1000, 64).unwrap();
+        runtime.device.mappings.unmap(1, 0x1000, 64).unwrap();
         runtime
+            .device
             .mappings
             .map(
                 1,
@@ -1900,9 +1910,10 @@ mod tests {
     fn scoped_window_allows_over_65536_aliases_but_legacy_snapshot_refuses() {
         let (mut c, mut runtime, _, mut submit) = window_fixture("1200:1@1", 16 << 20);
         let directory = c.directory.clone();
-        runtime.mappings.unmap(1, 0x1000, 64).unwrap();
+        runtime.device.mappings.unmap(1, 0x1000, 64).unwrap();
         for i in 0..65537u64 {
             runtime
+                .device
                 .mappings
                 .map(
                     1,
@@ -1955,6 +1966,7 @@ mod tests {
         let directory = c.directory.clone();
         runtime.create(2).unwrap();
         runtime
+            .device
             .mappings
             .map(
                 2,
@@ -2000,9 +2012,10 @@ mod tests {
         use dump::WindowRecord as R;
         let (mut c, mut runtime, _, mut submit) = window_fixture("1200:3@1", 1 << 20);
         let directory = c.directory.clone();
-        runtime.mappings.unmap(1, 0x1000, 64).unwrap();
+        runtime.device.mappings.unmap(1, 0x1000, 64).unwrap();
         // An unaligned start and tail exercise chunk edges as well as aliases.
         runtime
+            .device
             .mappings
             .map(
                 1,
@@ -2034,6 +2047,7 @@ mod tests {
         .unwrap();
         assert_eq!(same, vec![(1, 32768)]);
         runtime
+            .device
             .mappings
             .map(
                 1,
@@ -2183,8 +2197,9 @@ mod tests {
         use std::os::unix::fs::PermissionsExt as _;
         let (mut c, mut runtime, _, mut submit) = window_fixture("1200:1@1", 1024);
         let directory = c.directory.clone();
-        runtime.mappings.unmap(1, 0x1000, 64).unwrap();
+        runtime.device.mappings.unmap(1, 0x1000, 64).unwrap();
         runtime
+            .device
             .mappings
             .map(
                 1,
@@ -2262,6 +2277,7 @@ mod tests {
         let mut runtime = Runtime::default();
         runtime.create(1).unwrap();
         runtime
+            .device
             .mappings
             .map(
                 1,
@@ -2407,6 +2423,7 @@ mod tests {
         let mut runtime = Runtime::default();
         runtime.create(1).unwrap();
         runtime
+            .device
             .mappings
             .map(
                 1,
@@ -2623,6 +2640,7 @@ mod tests {
         let mut runtime = Runtime::default();
         runtime.create(1).unwrap();
         runtime
+            .device
             .mappings
             .map(
                 1,

@@ -49,7 +49,7 @@ pub mod spill;
 pub mod textures;
 pub mod vhost;
 
-pub use executor::{Event, Ib, Limits, Log, Runtime, Sink, Submit, Summary};
+pub use executor::{Device, Event, Ib, Lane, Limits, Log, Runtime, Sink, Submit, Summary};
 pub use memory::{Backing, Map, Mappings, PageImages, GPU_READ, GPU_WRITE};
 
 /// Protocol-v1 execution errors. Already published labels survive a submit fault.

@@ -224,7 +224,7 @@ mod tests {
         let (runtime, mut pages, states) =
             crate::capture_states::rectangle_capture_states(&fixture::fixture());
         let mut regs = runtime.state(fixture::CTX).unwrap().regs.clone();
-        let mut maps = runtime.mappings;
+        let mut maps = runtime.device.mappings;
         let mut d = states[0].clone();
         d.depth.depth_control = 0x76;
         d.depth.depth_clear = 0.75;

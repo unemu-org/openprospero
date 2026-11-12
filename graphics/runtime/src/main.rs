@@ -178,7 +178,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         println!("{}", opgpu_runtime::display::POLICY);
         let mut backend = opgpu_runtime::vhost::Session::new(HostClock::default());
         if args[1] == "--draws" {
-            backend.runtime.draws = Some(Default::default());
+            backend.runtime.lane.draws = Some(Default::default());
         }
         backend.capture = capture;
         backend.verbose = verbose;
@@ -242,7 +242,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     println!("{POLICY}; original_queue=3 protocol_queue=0; EOP route=-14/0x41 (future adapter)");
     let mut runtime = Runtime::default();
     if args[1] == "--draws" {
-        runtime.draws = Some(Default::default());
+        runtime.lane.draws = Some(Default::default());
     }
     let result = dump.replay(
         &mut runtime,

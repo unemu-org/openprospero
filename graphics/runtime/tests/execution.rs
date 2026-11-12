@@ -112,10 +112,12 @@ fn setup(words: &[u32]) -> (Runtime, PageImages, Submit) {
     pages.insert(9, 0x100, to_bytes(words)).unwrap();
     pages.insert(9, 0x5000, vec![0xa5; 64]).unwrap();
     runtime
+        .device
         .mappings
         .map(1, map(IB, words.len() as u64 * 4, GPU_READ, 0x100))
         .unwrap();
     runtime
+        .device
         .mappings
         .map(1, map(LABEL, 64, GPU_READ | GPU_WRITE, 0x5000))
         .unwrap();
@@ -138,7 +140,7 @@ fn setup(words: &[u32]) -> (Runtime, PageImages, Submit) {
 }
 fn read(r: &Runtime, p: &impl Backing, ctx: u32, va: u64, len: usize) -> Vec<u8> {
     let mut b = vec![0; len];
-    r.mappings.read(p, ctx, va, &mut b).unwrap();
+    r.device.mappings.read(p, ctx, va, &mut b).unwrap();
     b
 }
 fn labels(c: &Capture) -> Vec<(u64, u64, u32, u32)> {
@@ -274,40 +276,51 @@ fn mapping_adjacency_aliases_permissions_and_context_isolation() {
     let mut p = PageImages::default();
     p.insert(9, 100, vec![0xaa; 16]).unwrap();
     // Unrelated guest VA, backing offset and host address. CPU protections are 0.
-    r.mappings
+    r.device
+        .mappings
         .map(1, map(LABEL, 4, GPU_READ | GPU_WRITE, 100))
         .unwrap();
-    r.mappings
+    r.device
+        .mappings
         .map(1, map(LABEL + 4, 12, GPU_READ | GPU_WRITE, 104))
         .unwrap();
-    r.mappings
+    r.device
+        .mappings
         .map(1, map(0x400000, 16, GPU_READ | GPU_WRITE, 100))
         .unwrap();
-    r.mappings
+    r.device
+        .mappings
         .write(&mut p, 1, LABEL, &123456u64.to_le_bytes())
         .unwrap();
     assert_eq!(read(&r, &p, 1, 0x400000, 8), 123456u64.to_le_bytes());
-    assert!(r.mappings.read(&p, 2, LABEL, &mut [0; 8]).is_err());
-    r.mappings.attr(1, LABEL + 4, 4, GPU_READ).unwrap();
+    assert!(r.device.mappings.read(&p, 2, LABEL, &mut [0; 8]).is_err());
+    r.device.mappings.attr(1, LABEL + 4, 4, GPU_READ).unwrap();
     assert!(r
+        .device
         .mappings
         .write(&mut p, 1, LABEL, &0u64.to_le_bytes())
         .is_err());
     assert_eq!(read(&r, &p, 1, LABEL, 8), 123456u64.to_le_bytes());
-    r.mappings.attr(1, LABEL + 4, 4, GPU_WRITE).unwrap();
-    assert!(r.mappings.read(&p, 1, LABEL, &mut [0; 8]).is_err());
-    r.mappings
+    r.device.mappings.attr(1, LABEL + 4, 4, GPU_WRITE).unwrap();
+    assert!(r.device.mappings.read(&p, 1, LABEL, &mut [0; 8]).is_err());
+    r.device
+        .mappings
         .attr(1, LABEL + 4, 4, GPU_READ | GPU_WRITE)
         .unwrap();
-    r.mappings.unmap(1, LABEL + 4, 4).unwrap();
+    r.device.mappings.unmap(1, LABEL + 4, 4).unwrap();
     assert!(r
+        .device
         .mappings
         .write(&mut p, 1, LABEL, &0u64.to_le_bytes())
         .is_err());
     assert_eq!(read(&r, &p, 1, 0x400000, 8), 123456u64.to_le_bytes());
     r.destroy(1).unwrap();
     r.create(1).unwrap();
-    assert!(r.mappings.read(&p, 1, 0x400000, &mut [0; 4]).is_err());
+    assert!(r
+        .device
+        .mappings
+        .read(&p, 1, 0x400000, &mut [0; 4])
+        .is_err());
 }
 
 #[test]
@@ -345,11 +358,13 @@ fn mapping_overflows_holes_bad_backings_and_mutation_atomicity() {
 fn eop_crosses_adjacent_maps_and_faults_without_partial_store() {
     for writable in [true, false] {
         let (mut r, mut p, s) = setup(&eop(LABEL, 2, 2, 0x12345678abcdef01, false));
-        r.mappings.unmap(1, LABEL, 64).unwrap();
-        r.mappings
+        r.device.mappings.unmap(1, LABEL, 64).unwrap();
+        r.device
+            .mappings
             .map(1, map(LABEL, 4, GPU_READ | GPU_WRITE, 0x5000))
             .unwrap();
-        r.mappings
+        r.device
+            .mappings
             .map(
                 1,
                 map(
@@ -437,7 +452,8 @@ fn ccb_dcb_order_and_nested_constant_ib_are_preserved() {
     s.ibs[0].kind = 1;
     let other = IB + 0x1000;
     p.insert(9, 0x2000, to_bytes(&second)).unwrap();
-    r.mappings
+    r.device
+        .mappings
         .map(1, map(other, second.len() as u64 * 4, GPU_READ, 0x2000))
         .unwrap();
     s.ibs.push(Ib {
@@ -452,7 +468,8 @@ fn ccb_dcb_order_and_nested_constant_ib_are_preserved() {
     let root = jump(other, first.len() as u32, false, true);
     let (mut r, mut p, s) = setup(&root);
     p.insert(9, 0x2000, to_bytes(&first)).unwrap();
-    r.mappings
+    r.device
+        .mappings
         .map(1, map(other, first.len() as u64 * 4, GPU_READ, 0x2000))
         .unwrap();
     let mut c = Capture::default();
@@ -471,7 +488,8 @@ fn ib_call_returns_chain_discards_tail_and_loops_are_bounded() {
         root.extend(write(LABEL, 0x500, &[3]));
         let (mut r, mut p, s) = setup(&root);
         p.insert(9, 0x2000, to_bytes(&callee)).unwrap();
-        r.mappings
+        r.device
+            .mappings
             .map(1, map(target, callee.len() as u64 * 4, GPU_READ, 0x2000))
             .unwrap();
         let mut c = Capture::default();
@@ -647,10 +665,10 @@ fn live_work_budget_is_independent_of_event_capacity() {
     assert!(words.len() > opgpu_runtime::vhost::MAX_EVENTS);
     for old_limit in [true, false] {
         let (mut runtime, mut pages, mut submit) = setup(&[pkt3(op::NOP, 0, false), 0]);
-        runtime.mappings.unmap(1, IB, 8).unwrap();
+        runtime.device.mappings.unmap(1, IB, 8).unwrap();
         let mut commands = map(IB, words.len() as u64 * 4, GPU_READ, 0);
         commands.backing = 10;
-        runtime.mappings.map(1, commands).unwrap();
+        runtime.device.mappings.map(1, commands).unwrap();
         pages.insert(10, 0, to_bytes(&words)).unwrap();
         submit.ibs[0].dwords = words.len() as u32;
         runtime.limits = opgpu_runtime::vhost::Session::new(Time(0)).runtime.limits;
@@ -828,8 +846,12 @@ fn clock_scaling_is_exact_monotonic_nonzero_and_connection_wide() {
         r.submit(&s, &mut p, &mut Time(ns), &mut c).unwrap();
     }
     r.create(2).unwrap();
-    r.mappings.map(2, map(IB, 24, GPU_READ, 0x100)).unwrap();
-    r.mappings
+    r.device
+        .mappings
+        .map(2, map(IB, 24, GPU_READ, 0x100))
+        .unwrap();
+    r.device
+        .mappings
         .map(2, map(LABEL, 64, GPU_READ | GPU_WRITE, 0x5000))
         .unwrap();
     s.ctx = 2;
@@ -1068,17 +1090,20 @@ fn high_backing_offsets_are_translated_without_intermediate_overflow() {
     let offset = u64::MAX - 15;
     p.insert(9, offset, vec![0; 8]).unwrap();
     p.insert(9, offset + 8, vec![0; 7]).unwrap();
-    r.mappings
+    r.device
+        .mappings
         .map(1, map(LABEL, 15, GPU_READ | GPU_WRITE, offset))
         .unwrap();
-    r.mappings
+    r.device
+        .mappings
         .attr(1, LABEL + 4, 4, GPU_READ | GPU_WRITE)
         .unwrap();
-    r.mappings
+    r.device
+        .mappings
         .write(&mut p, 1, LABEL, &12345678u64.to_le_bytes())
         .unwrap();
     assert_eq!(read(&r, &p, 1, LABEL, 8), 12345678u64.to_le_bytes());
-    r.mappings.unmap(1, LABEL + 8, 4).unwrap();
+    r.device.mappings.unmap(1, LABEL + 8, 4).unwrap();
     assert_eq!(read(&r, &p, 1, LABEL + 12, 3), [0; 3]);
 }
 
@@ -1154,7 +1179,7 @@ fn bad_ib_controls_permissions_and_unaligned_labels_fault() {
         assert!(labels(&c).is_empty());
     }
     let (mut r, mut p, s) = setup(&eop(LABEL, 1, 0, 1, false));
-    r.mappings.attr(1, IB, 24, GPU_WRITE).unwrap();
+    r.device.mappings.attr(1, IB, 24, GPU_WRITE).unwrap();
     let mut c = Capture::default();
     assert!(r.submit(&s, &mut p, &mut Time(0), &mut c).is_err());
     assert_failed(&c, 4);
@@ -1196,8 +1221,12 @@ fn fault_evidence_keeps_consumed_bytes_and_exact_fragment_layout() {
     let mut p = PageImages::default();
     p.insert(9, 0x100, data[..4].to_vec()).unwrap();
     p.insert(9, 0x900, data[4..].to_vec()).unwrap();
-    r.mappings.map(1, map(va, 4, GPU_READ, 0x100)).unwrap();
-    r.mappings
+    r.device
+        .mappings
+        .map(1, map(va, 4, GPU_READ, 0x100))
+        .unwrap();
+    r.device
+        .mappings
         .map(1, map(va + 4, (data.len() - 4) as u64, GPU_READ, 0x900))
         .unwrap();
     let submit = Submit {
@@ -1280,10 +1309,12 @@ fn root_commands_are_owned_before_labels_release_the_guest_producer() {
     let (mut r, mut pages, mut submit) = setup(&eop(LABEL, 1, 0, 1, false));
     pages.insert(9, 0x10000, original[..1792].to_vec()).unwrap();
     pages.insert(9, 0xe700, original[1792..].to_vec()).unwrap();
-    r.mappings
+    r.device
+        .mappings
         .map(1, map(later, 1792, GPU_READ | GPU_WRITE, 0x10000))
         .unwrap();
-    r.mappings
+    r.device
+        .mappings
         .map(1, map(later + 1792, 3464, GPU_READ | GPU_WRITE, 0xe700))
         .unwrap();
     submit.ibs.push(Ib {
@@ -1330,10 +1361,12 @@ fn ordered_gpu_writes_patch_future_root_commands_through_physical_aliases() {
     pages.insert(9, 0x10000, bytes[..20].to_vec()).unwrap();
     pages.insert(9, 0xe700, bytes[20..].to_vec()).unwrap();
     for va in [later, alias] {
-        r.mappings
+        r.device
+            .mappings
             .map(1, map(va, 20, GPU_READ | GPU_WRITE, 0x10000))
             .unwrap();
-        r.mappings
+        r.device
+            .mappings
             .map(1, map(va + 20, 4, GPU_READ | GPU_WRITE, 0xe700))
             .unwrap();
     }
@@ -1496,6 +1529,7 @@ fn private_fault_copies_reproduce_recycling_without_segment_reordering() {
             .insert(id, off, admission[at..at + len].to_vec())
             .unwrap();
         runtime
+            .device
             .mappings
             .map(
                 1,
@@ -1614,6 +1648,7 @@ fn private_setup_fault_is_an_overwritten_header_not_a_register_window() {
     let mut runtime = Runtime::default();
     runtime.create(1).unwrap();
     runtime
+        .device
         .mappings
         .map(
             1,
@@ -1768,6 +1803,7 @@ fn exercise_completion_recycle(mut next: Vec<u8>, offset: usize, broken: bool) {
     let mut runtime = Runtime::default();
     runtime.create(1).unwrap();
     runtime
+        .device
         .mappings
         .map(1, map(IB, next.len() as u64, GPU_READ | GPU_WRITE, 0x10000))
         .unwrap();
@@ -1868,6 +1904,7 @@ fn private_setup_r4_truncated_nop_precedes_execution_and_context_recovers() {
             let (mut runtime, mut pages, mut submit) = setup(&words);
             let va = 0x1000100900;
             runtime
+                .device
                 .mappings
                 .map(1, map(va, bytes.len() as u64, GPU_READ | GPU_WRITE, 0x100))
                 .unwrap();
@@ -2313,7 +2350,8 @@ fn add_ib(r: &mut Runtime, p: &mut PageImages, s: &mut Submit, kind: u32, words:
     let va = IB + index * 0x10000;
     let offset = 0x10000 + index * 0x10000;
     p.insert(9, offset, to_bytes(words)).unwrap();
-    r.mappings
+    r.device
+        .mappings
         .map(1, map(va, words.len() as u64 * 4, GPU_READ, offset))
         .unwrap();
     s.ibs.push(Ib {
@@ -2336,7 +2374,8 @@ fn measured_load_const_ram_write_dump_and_draw_preamble_reach_eop() {
     s.ibs[0].kind = 1;
     let source: Vec<u32> = (0..256).map(|i| 0xdead0000 + i).collect();
     p.insert(9, 0x8000, to_bytes(&source)).unwrap();
-    r.mappings
+    r.device
+        .mappings
         .map(1, map(0xfe0000c00, 1024, GPU_READ, 0x8000))
         .unwrap();
     let mut de = packet(op::WAIT_ON_CE_COUNTER, &[1]);
@@ -2489,15 +2528,18 @@ fn synthetic_dma_memory_form_requires_the_entire_mapped_destination() {
         let data: Vec<u8> = (0..n).map(|i| (i % 251) as u8).collect();
         p.insert(9, 0x100000, data.clone()).unwrap();
         p.insert(9, 0x200000, vec![0xa5; n]).unwrap();
-        r.mappings
+        r.device
+            .mappings
             .map(1, map(0x803400000, n as u64, GPU_READ, 0x100000))
             .unwrap();
         if mapped {
             // Deliberately fragment the destination: translation must cover both.
-            r.mappings
+            r.device
+                .mappings
                 .map(1, map(0x3022c, 100, GPU_WRITE | GPU_READ, 0x200000))
                 .unwrap();
-            r.mappings
+            r.device
+                .mappings
                 .map(
                     1,
                     map(
@@ -2545,7 +2587,8 @@ fn dma_copy_fill_fixed_addresses_and_explicit_read_tags_sink() {
             body[2] = 0;
         }
         let (mut r, mut p, s) = setup(&packet(op::DMA_DATA, &body));
-        r.mappings
+        r.device
+            .mappings
             .write(&mut p, 1, LABEL, &to_bytes(&[1, 2, 3, 4]))
             .unwrap();
         let summary = r
@@ -2637,7 +2680,8 @@ fn nested_ce_wait_resumes_at_the_same_packet_with_one_budget_charge() {
     let (mut r, mut p, mut s) = setup(&ce);
     s.ibs[0].kind = 1;
     p.insert(9, 0x8000, to_bytes(&child)).unwrap();
-    r.mappings
+    r.device
+        .mappings
         .map(1, map(child_va, child.len() as u64 * 4, GPU_READ, 0x8000))
         .unwrap();
     add_ib(&mut r, &mut p, &mut s, 0, &de);
@@ -2675,8 +2719,8 @@ fn ce_ram_persists_per_context_and_load_dump_use_mapped_permissions() {
         .unwrap();
     assert_eq!(read(&r, &p, 1, LABEL, 4), to_bytes(&[99]));
     r.create(2).unwrap();
-    for mapping in r.mappings.entries(1).unwrap().to_vec() {
-        r.mappings.map(2, mapping).unwrap();
+    for mapping in r.device.mappings.entries(1).unwrap().to_vec() {
+        r.device.mappings.map(2, mapping).unwrap();
     }
     s.ctx = 2;
     assert!(matches!(
@@ -2685,7 +2729,7 @@ fn ce_ram_persists_per_context_and_load_dump_use_mapped_permissions() {
     ));
     // A valid RAM range still needs a mapped writable destination.
     s.ctx = 1;
-    r.mappings.attr(1, LABEL, 64, GPU_READ).unwrap();
+    r.device.mappings.attr(1, LABEL, 64, GPU_READ).unwrap();
     assert!(matches!(
         r.submit(&s, &mut p, &mut Time(0), &mut Capture::default()),
         Err(Fault::BadAddress { .. })
@@ -2718,7 +2762,8 @@ fn all_corrected_measured_dma_read_tags_packets_reach_eop_only_with_readable_sou
             p.insert(9, 0x100000, data.clone()).unwrap();
             // Split the source to exercise full MAP translation. No memory MAP
             // at the destination register exists or is needed.
-            r.mappings
+            r.device
+                .mappings
                 .map(
                     1,
                     map(
@@ -2730,7 +2775,8 @@ fn all_corrected_measured_dma_read_tags_packets_reach_eop_only_with_readable_sou
                 )
                 .unwrap();
             if scenario != 1 {
-                r.mappings
+                r.device
+                    .mappings
                     .map(
                         1,
                         map(source + n as u64 - 4, 4, GPU_READ, 0x100000 + n as u64 - 4),
@@ -2845,7 +2891,8 @@ fn liverpool_ram_upper_region_load_write_dump_and_exact_end_are_checked() {
     s.ibs[0].kind = 1;
     let data: Vec<_> = (0..size).map(|i| (i % 251) as u8).collect();
     p.insert(9, 0x100000, data.clone()).unwrap();
-    r.mappings
+    r.device
+        .mappings
         .map(1, map(source, size as u64, GPU_READ, 0x100000))
         .unwrap();
     r.submit(&s, &mut p, &mut Time(0), &mut Capture::default())

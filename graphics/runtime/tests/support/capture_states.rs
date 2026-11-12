@@ -65,6 +65,7 @@ pub fn rectangle_capture_snapshots(
                 for ib in ibs {
                     let mut code = vec![0; ib.dwords as usize * 4];
                     runtime
+                        .device
                         .mappings
                         .read(&pages, ctx, ib.va, &mut code)
                         .unwrap();

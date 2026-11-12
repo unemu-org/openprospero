@@ -545,7 +545,7 @@ impl Vk {
     /// Raw addresses must never be cached independently of checked ranges.
     pub fn retire_import_views(&self) {
         let _queue = self.submission.lock().expect("queue poisoned");
-        let mut batch = self.batch.lock().expect("batch poisoned");
+        let mut batch = self.lane.batch.lock().expect("batch poisoned");
         assert!(
             batch.commands.is_empty(),
             "retirement with queued import users"

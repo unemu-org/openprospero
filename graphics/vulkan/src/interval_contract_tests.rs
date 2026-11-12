@@ -7,7 +7,7 @@ use crate::lifetime_tests::{events, gpu, Event};
 fn interval(gpu: &Vk, heap: &Buffer<'_>, flag: u32, payload: u32) {
     let mut bytes = flag.to_le_bytes().to_vec();
     bytes.extend(payload.to_le_bytes());
-    let mut batch = gpu.batch.lock().unwrap();
+    let mut batch = gpu.lane.batch.lock().unwrap();
     batch.commands.push(Command::Load {
         front: vk::Image::null(),
         scratch: vk::Image::null(),
@@ -51,7 +51,7 @@ fn interval(gpu: &Vk, heap: &Buffer<'_>, flag: u32, payload: u32) {
     });
 }
 fn target(gpu: &Vk) {
-    *gpu.target_cache.lock().unwrap() = Some(CachedTarget {
+    *gpu.lane.target_cache.lock().unwrap() = Some(CachedTarget {
         front: CachedImage::take(&mut Objects::new(gpu)),
         scratch: CachedImage::take(&mut Objects::new(gpu)),
         width: 1,
@@ -78,7 +78,12 @@ fn sealed_intervals_submit_once_and_keep_command_pools_until_completion() {
             0,
             "sealing cannot submit or wait"
         );
-        assert!(gpu.batch.lock().unwrap().references_buffer(heap.buffer));
+        assert!(gpu
+            .lane
+            .batch
+            .lock()
+            .unwrap()
+            .references_buffer(heap.buffer));
     }
     let completed = gpu.complete_for_host_consumer().unwrap();
     assert_eq!(completed.len(), 3);
@@ -90,7 +95,7 @@ fn sealed_intervals_submit_once_and_keep_command_pools_until_completion() {
     let ev = events();
     assert_eq!(ev.iter().filter(|e| **e == Event::Submit).count(), 1);
     assert_eq!(gpu.phase_stats().fence_waits, 1);
-    assert_eq!(gpu.wait_attribution.lock().unwrap().count(), 1);
+    assert_eq!(gpu.lane.wait_attribution.lock().unwrap().count(), 1);
     let fence = ev.iter().position(|e| *e == Event::FenceComplete).unwrap();
     for (i, event) in ev.iter().enumerate() {
         if matches!(event, Event::Object("command_pool", _)) {
@@ -100,7 +105,12 @@ fn sealed_intervals_submit_once_and_keep_command_pools_until_completion() {
             );
         }
     }
-    assert!(!gpu.batch.lock().unwrap().references_buffer(heap.buffer));
+    assert!(!gpu
+        .lane
+        .batch
+        .lock()
+        .unwrap()
+        .references_buffer(heap.buffer));
     drop(heap);
     gpu.destroy_resource_pools();
 }
@@ -151,10 +161,10 @@ fn first_middle_and_last_interval_faults_undo_suffix_heap_writes_without_replayi
             1 + gpu.phase_stats().recovery_waits
         );
         assert_eq!(
-            gpu.wait_attribution.lock().unwrap().count(),
+            gpu.lane.wait_attribution.lock().unwrap().count(),
             gpu.phase_stats().fence_waits
         );
-        gpu.target_cache.lock().unwrap().take();
+        gpu.lane.target_cache.lock().unwrap().take();
         drop(heap);
         gpu.destroy_resource_pools();
     }
@@ -174,7 +184,7 @@ fn failed_native_reservation_keeps_the_active_commands_and_owners() {
     )
     .unwrap();
     let plan = TransferPlan::new(layout, 64, 64, 1).unwrap();
-    gpu.batch.lock().unwrap().commands.push(Command::Load {
+    gpu.lane.batch.lock().unwrap().commands.push(Command::Load {
         front: vk::Image::null(),
         scratch: vk::Image::null(),
         initialized: true,
@@ -192,8 +202,8 @@ fn failed_native_reservation_keeps_the_active_commands_and_owners() {
         mark,
         "failed sealing lost retained LOAD state"
     );
-    assert_eq!(gpu.batch.lock().unwrap().commands.len(), 1);
-    assert!(gpu.batch.lock().unwrap().sealed.is_empty());
+    assert_eq!(gpu.lane.batch.lock().unwrap().commands.len(), 1);
+    assert!(gpu.lane.batch.lock().unwrap().sealed.is_empty());
     assert_eq!(gpu.phase_stats().fence_waits, 0);
     gpu.discard_batch();
     gpu.destroy_resource_pools();
@@ -225,7 +235,7 @@ fn native_versions_are_reserved_without_waiting_and_own_their_raw_load_baselines
     for value in [17, 29, 43] {
         interval(&gpu, &heap, 0, value);
         {
-            let mut batch = gpu.batch.lock().unwrap();
+            let mut batch = gpu.lane.batch.lock().unwrap();
             let Command::Load {
                 tiling,
                 pixels,
@@ -301,7 +311,7 @@ fn cancelled_active_native_snapshot_never_becomes_a_host_result() {
         .surface_source_len(SurfaceSource::Retained(token))
         .is_err());
     assert_eq!(gpu.phase_stats().fence_waits, 0);
-    gpu.target_cache.lock().unwrap().take();
+    gpu.lane.target_cache.lock().unwrap().take();
     gpu.destroy_resource_pools();
 }
 
@@ -323,7 +333,7 @@ fn imported_empty_pixel_loads_budget_snapshots_readbacks_and_conversions_before_
         plan.tiled_bytes(),
     )));
     assert_eq!(plan.tiled_bytes(), 128 * 1024 * 1024);
-    gpu.batch.lock().unwrap().commands.push(Command::Load {
+    gpu.lane.batch.lock().unwrap().commands.push(Command::Load {
         front: vk::Image::null(),
         scratch: vk::Image::null(),
         initialized: true,
@@ -392,15 +402,15 @@ fn twenty_two_draws_with_eleven_eight_mib_imported_loads_fit_the_smallest_device
                 8 * 1024 * 1024,
                 8 * 1024 * 1024
             )));
-            gpu.batch.lock().unwrap().commands.push(budget_load(
+            gpu.lane.batch.lock().unwrap().commands.push(budget_load(
                 2048,
                 1024,
                 if reused { 10 } else { 10 + index * 2 },
             ));
             for _ in 0..2 {
-                let start = gpu.batch.lock().unwrap().commands.len();
+                let start = gpu.lane.batch.lock().unwrap().commands.len();
                 interval(&gpu, &heap, 0, 0);
-                gpu.batch.lock().unwrap().commands.remove(start); // helper's 1x1 LOAD
+                gpu.lane.batch.lock().unwrap().commands.remove(start); // helper's 1x1 LOAD
             }
             gpu.seal_interval(0, [None, None], None, false).unwrap();
         }
@@ -426,7 +436,8 @@ fn huge_targets_hit_the_memory_budget_long_before_sixty_four_intervals() {
         if !gpu.recording_budget_accepts(next) {
             break;
         }
-        gpu.batch
+        gpu.lane
+            .batch
             .lock()
             .unwrap()
             .commands
@@ -444,18 +455,24 @@ fn huge_targets_hit_the_memory_budget_long_before_sixty_four_intervals() {
 #[test]
 fn repeated_clear_records_and_reused_target_handles_add_no_new_allocations() {
     let gpu = gpu();
-    gpu.batch
+    gpu.lane
+        .batch
         .lock()
         .unwrap()
         .commands
         .push(budget_load(2048, 1024, 10));
     let before = gpu.recorded_bytes();
     for _ in 0..22 {
-        gpu.batch.lock().unwrap().commands.push(Command::Clear {
-            buffer: vk::Buffer::null(),
-            offset: 0,
-            len: 256 * 1024 * 1024,
-        });
+        gpu.lane
+            .batch
+            .lock()
+            .unwrap()
+            .commands
+            .push(Command::Clear {
+                buffer: vk::Buffer::null(),
+                offset: 0,
+                len: 256 * 1024 * 1024,
+            });
     }
     // The first Clear initializes the destination, so backup_ranges needs no
     // rollback buffer. Repeating it never allocates another 256 MiB heap.
@@ -470,7 +487,9 @@ fn independent_imported_depth_planes_admit_empty_cpu_pixels_and_reject_invalid_c
     for stencil in [false, true] {
         for metadata in [false, true] {
             let mut gpu = crate::lifetime_tests::gpu_with_native_images();
-            gpu.depth_formats = [true; 3];
+            std::sync::Arc::get_mut(&mut gpu.shared)
+                .unwrap()
+                .depth_formats = [true; 3];
             target(&gpu);
             gpu.set_deferred(true);
             let heap = gpu.heap(16).unwrap();
@@ -560,10 +579,11 @@ fn independent_imported_depth_planes_admit_empty_cpu_pixels_and_reject_invalid_c
             assert_eq!(gpu.phase_stats().queued_draws, 1);
             assert_eq!(gpu.phase_stats().fence_waits, 0);
             gpu.discard_batch();
-            gpu.target_cache.lock().unwrap().take();
+            gpu.lane.target_cache.lock().unwrap().take();
             gpu.imports.lock().unwrap().destroy(&gpu.device);
             drop(heap);
-            gpu.heap_cache
+            gpu.lane
+                .heap_cache
                 .lock()
                 .unwrap()
                 .take()
@@ -613,7 +633,7 @@ fn active_surface_snapshots_charge_all_token_buffers_once() {
     for token in tokens {
         gpu.discard_surface(token);
     }
-    gpu.target_cache.lock().unwrap().take();
+    gpu.lane.target_cache.lock().unwrap().take();
     gpu.destroy_resource_pools();
 }
 
@@ -660,22 +680,32 @@ fn fragmented_upload_budget_probes_cache_sealed_and_incremental_active_charges()
     let gpu = gpu();
     let heap = Buffer::scratch(&gpu, 16, vk::BufferUsageFlags::TRANSFER_DST).unwrap();
     interval(&gpu, &heap, 0, 0);
-    let draw = gpu.batch.lock().unwrap().commands.pop().unwrap();
+    let draw = gpu.lane.batch.lock().unwrap().commands.pop().unwrap();
     let buffer = vk::Buffer::from_raw(200);
     for offset in (0..4096).step_by(8) {
-        gpu.batch.lock().unwrap().commands.push(Command::Upload {
-            buffer,
-            offset,
-            bytes: vec![0; 4],
-        });
+        gpu.lane
+            .batch
+            .lock()
+            .unwrap()
+            .commands
+            .push(Command::Upload {
+                buffer,
+                offset,
+                bytes: vec![0; 4],
+            });
     }
-    gpu.batch.lock().unwrap().commands.push(draw);
+    gpu.lane.batch.lock().unwrap().commands.push(draw);
     for offset in (0..4096).step_by(4) {
-        gpu.batch.lock().unwrap().commands.push(Command::Upload {
-            buffer,
-            offset,
-            bytes: vec![1; 4],
-        });
+        gpu.lane
+            .batch
+            .lock()
+            .unwrap()
+            .commands
+            .push(Command::Upload {
+                buffer,
+                offset,
+                bytes: vec![1; 4],
+            });
     }
     let active = gpu.recorded_bytes();
     assert_eq!(
@@ -695,11 +725,16 @@ fn fragmented_upload_budget_probes_cache_sealed_and_incremental_active_charges()
         0,
         "immutable sealed uploads must never be reconstructed during a budget probe"
     );
-    gpu.batch.lock().unwrap().commands.push(Command::Clear {
-        buffer,
-        offset: 0,
-        len: 4,
-    });
+    gpu.lane
+        .batch
+        .lock()
+        .unwrap()
+        .commands
+        .push(Command::Clear {
+            buffer,
+            offset: 0,
+            len: 4,
+        });
     let added = allocations(|| {
         assert!(gpu.recorded_bytes() > active);
     });
@@ -743,15 +778,20 @@ fn skip_only_draws_preserve_active_budget_spans_and_owner_identities() {
     gpu.seal_interval(0, [None, None], None, false).unwrap();
     let active = gpu.snapshot_target_tiled(&plan, &baseline).unwrap();
     interval(&gpu, &heap, 0, 0);
-    let draw = gpu.batch.lock().unwrap().commands.pop().unwrap();
+    let draw = gpu.lane.batch.lock().unwrap().commands.pop().unwrap();
     for offset in (0..4096).step_by(8) {
-        gpu.batch.lock().unwrap().commands.push(Command::Upload {
-            buffer: vk::Buffer::from_raw(200),
-            offset,
-            bytes: vec![0; 4],
-        });
+        gpu.lane
+            .batch
+            .lock()
+            .unwrap()
+            .commands
+            .push(Command::Upload {
+                buffer: vk::Buffer::from_raw(200),
+                offset,
+                bytes: vec![0; 4],
+            });
     }
-    gpu.batch.lock().unwrap().commands.push(draw);
+    gpu.lane.batch.lock().unwrap().commands.push(draw);
     let charged = gpu.recorded_bytes();
     let count = allocations(|| {
         for _ in 0..22 {
@@ -768,7 +808,7 @@ fn skip_only_draws_preserve_active_budget_spans_and_owner_identities() {
     assert_eq!(gpu.recorded_bytes(), 0);
     gpu.discard_surface(sealed);
     gpu.discard_surface(active);
-    gpu.target_cache.lock().unwrap().take();
+    gpu.lane.target_cache.lock().unwrap().take();
     drop(heap);
     gpu.destroy_resource_pools();
 }
@@ -791,7 +831,7 @@ fn native_load_and_later_conversion_share_one_baseline_charge() {
     .unwrap();
     let plan = TransferPlan::new(layout, 64, 64, 1).unwrap();
     {
-        let mut batch = gpu.batch.lock().unwrap();
+        let mut batch = gpu.lane.batch.lock().unwrap();
         let Command::Load {
             pixels,
             tiling,

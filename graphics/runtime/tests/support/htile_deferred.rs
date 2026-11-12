@@ -480,7 +480,7 @@ fn run(dump: &Dump, immediate: bool, flip: bool) -> ResultAtBoundaries {
     let mut runtime = Runtime::default();
     let mut engine = opgpu_runtime::draw::DrawEngine::default();
     engine.immediate_htile = immediate;
-    runtime.draws = Some(engine);
+    runtime.lane.draws = Some(engine);
     let mut pages = LabelPages(Default::default());
     let spans = dump
         .records
@@ -565,7 +565,7 @@ fn run(dump: &Dump, immediate: bool, flip: bool) -> ResultAtBoundaries {
     }
     out.snapshot("final memory; after packet".into(), out.last_packet.clone());
     out.points.pop();
-    let engine = runtime.draws.as_ref().unwrap();
+    let engine = runtime.lane.draws.as_ref().unwrap();
     ResultAtBoundaries {
         error,
         summary,

@@ -114,7 +114,11 @@ const ALIAS_CACHE_ENTRIES: usize = 16;
 const ALIAS_CACHE_RANGES: usize = 4096;
 #[derive(Default)]
 pub struct Mappings {
-    contexts: BTreeMap<u32, Arc<Vec<Map>>>,
+    // Concurrent lane readers retain immutable Arc tables, not lock guards.
+    // MAP controls still require exclusive &mut access after all lanes drain;
+    // this also serializes alias-cache invalidation with table mutation. The
+    // metadata read lock never encloses guest backing access or Vulkan work.
+    contexts: std::sync::RwLock<BTreeMap<u32, Arc<Vec<Map>>>>,
     // Pure MAP metadata, never backing contents or generations. At most 1 MiB
     // of ranges; every successful table mutation invalidates the whole cache.
     alias_cache: std::sync::Mutex<std::collections::VecDeque<AliasEntry>>,
@@ -158,10 +162,12 @@ impl Mappings {
         self.spans(ctx, va, len as u64, GPU_WRITE)
     }
     /// Immutable MAPs for constructing an executor-owned device-address mirror.
-    pub fn entries(&self, ctx: u32) -> Result<&[Map], Fault> {
+    pub fn entries(&self, ctx: u32) -> Result<Arc<Vec<Map>>, Fault> {
         self.contexts
+            .read()
+            .unwrap()
             .get(&ctx)
-            .map(|v| v.as_slice())
+            .cloned()
             .ok_or(Fault::NoContext(ctx))
     }
 
@@ -169,6 +175,8 @@ impl Mappings {
     /// time until the next mutation (which then uses Arc's copy-on-write path).
     pub(crate) fn shared_entries(&self, ctx: u32) -> Result<Arc<Vec<Map>>, Fault> {
         self.contexts
+            .read()
+            .unwrap()
             .get(&ctx)
             .cloned()
             .ok_or(Fault::NoContext(ctx))
@@ -180,27 +188,42 @@ impl Mappings {
             alias_cache: Default::default(),
             contexts: self
                 .contexts
+                .read()
+                .unwrap()
                 .get(&ctx)
                 .map(|maps| (ctx, maps.clone()))
                 .into_iter()
-                .collect(),
+                .collect::<BTreeMap<_, _>>()
+                .into(),
         }
     }
     pub fn create(&mut self, ctx: u32) -> Result<(), Fault> {
-        if self.contexts.contains_key(&ctx) {
+        if self.contexts.get_mut().unwrap().contains_key(&ctx) {
             return Err(Fault::BadMessage("context already exists".into()));
         }
         self.alias_cache.get_mut().unwrap().clear();
-        self.contexts.insert(ctx, Arc::new(Vec::new()));
+        self.contexts
+            .get_mut()
+            .unwrap()
+            .insert(ctx, Arc::new(Vec::new()));
         Ok(())
     }
     pub fn destroy(&mut self, ctx: u32) -> Result<(), Fault> {
-        self.contexts.remove(&ctx).ok_or(Fault::NoContext(ctx))?;
+        self.contexts
+            .get_mut()
+            .unwrap()
+            .remove(&ctx)
+            .ok_or(Fault::NoContext(ctx))?;
         self.alias_cache.get_mut().unwrap().clear();
         Ok(())
     }
     pub fn map(&mut self, ctx: u32, map: Map) -> Result<(), Fault> {
-        let maps = self.contexts.get_mut(&ctx).ok_or(Fault::NoContext(ctx))?;
+        let maps = self
+            .contexts
+            .get_mut()
+            .unwrap()
+            .get_mut(&ctx)
+            .ok_or(Fault::NoContext(ctx))?;
         let stop = end(map.va, map.size)?;
         map.backing_offset
             .checked_add(map.size)
@@ -227,7 +250,8 @@ impl Mappings {
         len: u64,
         permission: u32,
     ) -> Result<Vec<(u32, u64, usize)>, Fault> {
-        let maps = self.contexts.get(&ctx).ok_or(Fault::NoContext(ctx))?;
+        let contexts = self.contexts.read().unwrap();
+        let maps = contexts.get(&ctx).ok_or(Fault::NoContext(ctx))?;
         let stop = end(va, len)?;
         let mut pos = va;
         let mut spans = Vec::new();
@@ -256,7 +280,7 @@ impl Mappings {
     fn change(&mut self, ctx: u32, va: u64, size: u64, attr: Option<u32>) -> Result<(), Fault> {
         self.spans(ctx, va, size, 0)?;
         let stop = end(va, size)?;
-        let maps = self.contexts.get_mut(&ctx).unwrap();
+        let maps = self.contexts.get_mut().unwrap().get_mut(&ctx).unwrap();
         let mut changed = Vec::new();
         for m in maps.iter() {
             let lo = va.max(m.va);
@@ -601,6 +625,35 @@ impl Backing for PageImages {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn retained_tables_release_metadata_lock_and_keep_their_original_authority() {
+        use super::*;
+        let mut maps = Mappings::default();
+        maps.create(1).unwrap();
+        maps.map(
+            1,
+            Map {
+                va: 0x4000,
+                size: 16,
+                attr: GPU_READ | GPU_WRITE,
+                backing: 1,
+                backing_offset: 0,
+            },
+        )
+        .unwrap();
+        let before = maps.entries(1).unwrap();
+        let same = maps.entries(1).unwrap();
+        assert!(Arc::ptr_eq(&before, &same));
+        // A retained owner must not retain a read guard that blocks revocation.
+        maps.attr(1, 0x4000, 16, GPU_READ).unwrap();
+        let after = maps.entries(1).unwrap();
+        assert!(!Arc::ptr_eq(&before, &after));
+        assert_eq!(before[0].attr, GPU_READ | GPU_WRITE);
+        assert_eq!(after[0].attr, GPU_READ);
+        maps.destroy(1).unwrap();
+        assert!(maps.entries(1).is_err());
+        assert_eq!(before[0].size, 16);
+    }
     #[test]
     fn page_images_changed_read_validates_all_pieces_before_mutation() {
         use super::*;

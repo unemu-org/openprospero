@@ -124,7 +124,7 @@ fn bounded_mirror_observes_untracked_guest_writes_between_submits() {
         let mut backing = Untracked(pages);
         let mut engine = DrawEngine::default();
         engine.texture_mode = mode;
-        runtime.draws = Some(engine);
+        runtime.lane.draws = Some(engine);
         let mut images = Vec::new();
         for pass in 0..2 {
             if pass == 1 {
@@ -172,6 +172,7 @@ fn bounded_mirror_observes_untracked_guest_writes_between_submits() {
             .unwrap();
             let mut tiled = vec![0; surface.bytes as usize];
             runtime
+                .device
                 .mappings
                 .read(&backing, 2, fixture::TARGET, &mut tiled)
                 .unwrap();
@@ -201,7 +202,7 @@ fn bounded_mirror_observes_untracked_guest_writes_between_submits() {
             ),
             _ => unreachable!(),
         }
-        let stats = runtime.draws.as_ref().unwrap().mirror_stats;
+        let stats = runtime.lane.draws.as_ref().unwrap().mirror_stats;
         assert_eq!(stats.bounded_draws, 2);
         assert_eq!(stats.wide_draws, 0);
     }
@@ -248,7 +249,7 @@ fn bounded_mirror_large_maps_do_not_change_read_proofs_or_completion_without_gpu
                 let mut reads = ReadSet::default();
                 for shader in &draw.shaders {
                     let program = opgpu_runtime::draw::read_program(
-                        &runtime.mappings,
+                        &runtime.device.mappings,
                         &pages,
                         2,
                         shader.addr,
@@ -261,7 +262,7 @@ fn bounded_mirror_large_maps_do_not_change_read_proofs_or_completion_without_gpu
                             subs.insert(
                                 va,
                                 opgpu_runtime::draw::read_subroutine(
-                                    &runtime.mappings,
+                                    &runtime.device.mappings,
                                     &pages,
                                     2,
                                     va,
@@ -271,7 +272,16 @@ fn bounded_mirror_large_maps_do_not_change_read_proofs_or_completion_without_gpu
                         }
                     }
                     reads.merge(
-                        analyze(&runtime.mappings, &pages, 2, shader, &program, &subs, &[]).reads,
+                        analyze(
+                            &runtime.device.mappings,
+                            &pages,
+                            2,
+                            shader,
+                            &program,
+                            &subs,
+                            &[],
+                        )
+                        .reads,
                     );
                 }
                 reads.normalize();

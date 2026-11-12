@@ -66,7 +66,7 @@ fn execute(dump: &Dump, mode: GpuMode, cpu: bool) -> (Runtime, Vec<Vec<u8>>, Obs
     let mut engine = opgpu_runtime::draw::DrawEngine::default();
     engine.mode = mode;
     engine.cpu_depth_stencil_tiling = cpu;
-    runtime.draws = Some(engine);
+    runtime.lane.draws = Some(engine);
     let mut observer = Observer {
         pages: pages.clone(),
         ranges: regions(dump),
@@ -121,7 +121,7 @@ fn gpu_imported_depth_reuse_matches_cpu_at_labels_in_both_modes() {
                     actual, expected,
                     "all bytes including padding and read-only Z"
                 );
-                let engine = gpu.draws.as_ref().unwrap();
+                let engine = gpu.lane.draws.as_ref().unwrap();
                 assert!(
                     engine.host_import_stats().attachment_bytes > 0,
                     "DB LOAD must be imported"

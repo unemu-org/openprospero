@@ -33,7 +33,7 @@ fn fixture(gpu: &Vk, bad: Option<usize>) -> Buffer<'_> {
             *source = vk::Image::from_raw(10);
             *image = *source;
         }
-        gpu.batch.lock().unwrap().commands = vec![
+        gpu.lane.batch.lock().unwrap().commands = vec![
             Command::Load {
                 front: vk::Image::from_raw(10),
                 scratch: vk::Image::from_raw(11),
@@ -58,7 +58,7 @@ fn fixture(gpu: &Vk, bad: Option<usize>) -> Buffer<'_> {
         ];
         gpu.seal_interval(4, [None, None], None, false).unwrap();
     }
-    *gpu.target_cache.lock().unwrap() = Some(CachedTarget {
+    *gpu.lane.target_cache.lock().unwrap() = Some(CachedTarget {
         front: CachedImage::take(&mut Objects::new(gpu)),
         scratch: CachedImage::take(&mut Objects::new(gpu)),
         width: 1,
@@ -68,7 +68,7 @@ fn fixture(gpu: &Vk, bad: Option<usize>) -> Buffer<'_> {
     heap
 }
 fn group(gpu: &Vk) -> (Vec<std::sync::Arc<SealedInterval>>, JoinGroup) {
-    let intervals = gpu.batch.lock().unwrap().sealed.clone();
+    let intervals = gpu.lane.batch.lock().unwrap().sealed.clone();
     let status = Buffer::scratch(
         gpu,
         MAX_INTERVALS * MAX_INTERVAL_DRAWS * 4,
@@ -130,7 +130,7 @@ fn overlapping_uploads_restore_suffix_backwards_before_every_fault_prefix() {
                 assert!(origins.contains("batch.rs:2881@"), "{origins}");
                 assert_eq!(origins.contains("batch.rs:1336@"), k < 2, "{origins}");
             }
-            assert!(gpu.batch.lock().unwrap().sealed.is_empty());
+            assert!(gpu.lane.batch.lock().unwrap().sealed.is_empty());
             drop(heap);
             gpu.discard_batch();
             gpu.destroy_resource_pools();
@@ -162,7 +162,12 @@ fn owned_states_keep_commands_and_all_scratch_until_release() {
             requests.push((b.size, vk::BufferUsageFlags::from_raw(key.usage)));
         }
     }
-    assert!(gpu.batch.lock().unwrap().references_buffer(heap.buffer));
+    assert!(gpu
+        .lane
+        .batch
+        .lock()
+        .unwrap()
+        .references_buffer(heap.buffer));
     gpu.submit_recorded(&intervals, &mut group).unwrap();
     assert!(intervals
         .iter()
@@ -199,7 +204,7 @@ fn owned_states_keep_commands_and_all_scratch_until_release() {
                 "recycled before the join release"
             );
         }
-        assert_eq!(gpu.batch.lock().unwrap().sealed.len(), 3);
+        assert_eq!(gpu.lane.batch.lock().unwrap().sealed.len(), 3);
     }
     finish(&gpu, intervals, group);
     drop(heap);
@@ -220,7 +225,7 @@ fn fallback_recycles_each_recording_under_sustained_allocation_pressure() {
     let limit = crate::lifetime_tests::allocated_bytes();
     probe.release(&gpu);
     drop(probe);
-    gpu.batch.lock().unwrap().join = Some(group);
+    gpu.lane.batch.lock().unwrap().join = Some(group);
     crate::lifetime_tests::memory_limit(limit);
     let completed = gpu.complete_for_host_consumer().unwrap();
     assert_eq!(completed.len(), 3);
@@ -251,13 +256,14 @@ fn fallback_recycles_each_recording_under_sustained_allocation_pressure() {
 fn prefix_replay_reuses_observed_transient_scratch_without_a_new_allocation() {
     let gpu = gpu();
     let mut heap = fixture(&gpu, Some(0));
-    gpu.batch.lock().unwrap().sealed.truncate(1);
+    gpu.lane.batch.lock().unwrap().sealed.truncate(1);
     // Keep the speculative and prefix staging in the same capacity class.
     // The trailing upload is irrelevant to this allocation regression.
-    let interval = gpu.batch.lock().unwrap().sealed.pop().unwrap();
+    let interval = gpu.lane.batch.lock().unwrap().sealed.pop().unwrap();
     let mut interval = std::sync::Arc::try_unwrap(interval).ok().unwrap();
     interval.commands.pop();
-    gpu.batch
+    gpu.lane
+        .batch
         .lock()
         .unwrap()
         .sealed
@@ -344,7 +350,7 @@ fn second_record_failure_at_every_position_releases_and_invalidates_every_interv
             let heap = fixture(&gpu, None);
             failures(&[("command_pool", first), ("command_pool", second)]);
             assert!(gpu.complete_for_host_consumer().is_err());
-            let batch = gpu.batch.lock().unwrap();
+            let batch = gpu.lane.batch.lock().unwrap();
             assert!(batch.sealed.is_empty());
             assert!(!batch.executing_intervals);
             assert!(batch.enabled);
@@ -357,7 +363,8 @@ fn second_record_failure_at_every_position_releases_and_invalidates_every_interv
                 6
             );
             assert!(
-                !gpu.target_cache
+                !gpu.lane
+                    .target_cache
                     .lock()
                     .unwrap()
                     .as_ref()
@@ -381,9 +388,10 @@ fn backward_restore_and_prefix_record_errors_release_observed_owners() {
         failures(&[("command_pool", 3)]); // three records, then restore or prefix
         assert!(gpu.complete_for_host_consumer().is_err());
         assert_eq!(gpu.phase_stats().fence_waits, 1);
-        assert!(gpu.batch.lock().unwrap().sealed.is_empty());
+        assert!(gpu.lane.batch.lock().unwrap().sealed.is_empty());
         assert!(
-            !gpu.target_cache
+            !gpu.lane
+                .target_cache
                 .lock()
                 .unwrap()
                 .as_ref()
@@ -404,9 +412,10 @@ fn fence_allocation_and_status_read_errors_use_the_common_cleanup() {
         // Staging writes map three times, then the group status read maps once.
         failures(&[(stage, if stage == "map" { 3 } else { 0 })]);
         assert!(gpu.complete_for_host_consumer().is_err());
-        assert!(gpu.batch.lock().unwrap().sealed.is_empty());
+        assert!(gpu.lane.batch.lock().unwrap().sealed.is_empty());
         assert!(
-            !gpu.target_cache
+            !gpu.lane
+                .target_cache
                 .lock()
                 .unwrap()
                 .as_ref()
@@ -429,14 +438,19 @@ fn unfinished_draw_discard_preserves_sealed_and_submitted_intervals() {
             gpu.record_intervals(&intervals, &mut group).unwrap();
             gpu.submit_recorded(&intervals, &mut group).unwrap();
         }
-        gpu.batch.lock().unwrap().commands.push(Command::Upload {
-            buffer: heap.buffer,
-            offset: 12,
-            bytes: vec![7; 4],
-        });
+        gpu.lane
+            .batch
+            .lock()
+            .unwrap()
+            .commands
+            .push(Command::Upload {
+                buffer: heap.buffer,
+                offset: 12,
+                bytes: vec![7; 4],
+            });
         assert!(gpu.discard_unfinished_draw());
-        assert!(gpu.batch.lock().unwrap().commands.is_empty());
-        assert_eq!(gpu.batch.lock().unwrap().sealed.len(), 3);
+        assert!(gpu.lane.batch.lock().unwrap().commands.is_empty());
+        assert_eq!(gpu.lane.batch.lock().unwrap().sealed.len(), 3);
         for interval in &intervals {
             let state = interval.state.lock().unwrap();
             assert!(if submitted {
@@ -462,7 +476,7 @@ fn discard_and_submit_boundaries_observe_without_status_or_recovery() {
                 gpu.record_intervals(&intervals, &mut group).unwrap();
                 gpu.submit_recorded(&intervals, &mut group).unwrap();
             }
-            gpu.batch.lock().unwrap().join = Some(group);
+            gpu.lane.batch.lock().unwrap().join = Some(group);
             // Retired heap is owned only by Batch. Its release must follow the fence.
             let heap_id = heap.buffer.as_raw();
             drop(heap);
@@ -494,7 +508,7 @@ fn discard_and_submit_boundaries_observe_without_status_or_recovery() {
                 }
                 _ => gpu.discard_batch(),
             }
-            assert!(gpu.batch.lock().unwrap().sealed.is_empty());
+            assert!(gpu.lane.batch.lock().unwrap().sealed.is_empty());
             let ev = events();
             assert!(!ev.contains(&Event::StatusRead));
             assert_eq!(gpu.phase_stats().recovery_waits, 0);
@@ -607,7 +621,7 @@ fn failed_join_and_discard_retire_reserved_native_tokens() {
         )
         .unwrap();
         let plan = TransferPlan::new(layout, 16, 16, 1).unwrap();
-        gpu.batch.lock().unwrap().commands.push(Command::Load {
+        gpu.lane.batch.lock().unwrap().commands.push(Command::Load {
             front: vk::Image::from_raw(10),
             scratch: vk::Image::from_raw(11),
             initialized: true,
@@ -675,9 +689,9 @@ fn join_preserves_the_complete_wait_origin_tuple_and_recovery_scopes() {
 }
 
 fn eager_fixture(gpu: &Vk, policy: EagerSubmit) {
-    let intervals = std::mem::take(&mut gpu.batch.lock().unwrap().sealed);
+    let intervals = std::mem::take(&mut gpu.lane.batch.lock().unwrap().sealed);
     for interval in intervals {
-        gpu.batch.lock().unwrap().sealed.push(interval);
+        gpu.lane.batch.lock().unwrap().sealed.push(interval);
         gpu.submit_sealed(policy);
     }
 }
@@ -737,11 +751,17 @@ fn every_preparation_join_origin_observes_an_eager_prefix_even_when_already_sign
 fn idle_submits_only_after_the_queue_drains_and_keeps_a_prefix_without_reading_results() {
     let gpu = gpu();
     let heap = fixture(&gpu, None);
-    let intervals = std::mem::take(&mut gpu.batch.lock().unwrap().sealed);
-    gpu.batch.lock().unwrap().sealed.push(intervals[0].clone());
+    let intervals = std::mem::take(&mut gpu.lane.batch.lock().unwrap().sealed);
+    gpu.lane
+        .batch
+        .lock()
+        .unwrap()
+        .sealed
+        .push(intervals[0].clone());
     assert_eq!(gpu.submit_sealed(EagerSubmit::Idle), 1);
     watch_status(
-        gpu.batch
+        gpu.lane
+            .batch
             .lock()
             .unwrap()
             .join
@@ -750,7 +770,12 @@ fn idle_submits_only_after_the_queue_drains_and_keeps_a_prefix_without_reading_r
             .status
             .memory,
     );
-    gpu.batch.lock().unwrap().sealed.push(intervals[1].clone());
+    gpu.lane
+        .batch
+        .lock()
+        .unwrap()
+        .sealed
+        .push(intervals[1].clone());
     failures(&[("not_ready", 0)]);
     assert_eq!(gpu.submit_sealed(EagerSubmit::Idle), 1);
     assert!(matches!(
@@ -759,7 +784,12 @@ fn idle_submits_only_after_the_queue_drains_and_keeps_a_prefix_without_reading_r
     ));
     assert_eq!(gpu.phase_stats().queue_submissions, 1);
     // Once drained, the next seal submits every remaining interval together.
-    gpu.batch.lock().unwrap().sealed.push(intervals[2].clone());
+    gpu.lane
+        .batch
+        .lock()
+        .unwrap()
+        .sealed
+        .push(intervals[2].clone());
     assert_eq!(gpu.submit_sealed(EagerSubmit::Idle), 3);
     assert_eq!(gpu.phase_stats().queue_submissions, 2);
     assert_eq!(gpu.phase_stats().fence_waits, 0);
@@ -807,7 +837,7 @@ fn eager_submissions_preserve_all_fault_prefixes_and_overlapping_heap_bytes_in_e
                         assert_eq!(result.result.flags, [if bad == Some(i) { flag } else { 0 }]);
                     }
                 }
-                assert!(gpu.batch.lock().unwrap().sealed.is_empty());
+                assert!(gpu.lane.batch.lock().unwrap().sealed.is_empty());
                 assert_eq!(gpu.attributed_waits(), gpu.phase_stats().fence_waits);
                 drop(heap);
                 gpu.destroy_resource_pools();
@@ -822,8 +852,9 @@ fn seal_record_and_fence_allocation_failures_stop_the_group_and_retry_at_the_joi
         for stage in ["command_pool", "memory", "fence"] {
             let gpu = gpu();
             let mut heap = fixture(&gpu, None);
-            let intervals = std::mem::take(&mut gpu.batch.lock().unwrap().sealed);
-            gpu.batch
+            let intervals = std::mem::take(&mut gpu.lane.batch.lock().unwrap().sealed);
+            gpu.lane
+                .batch
                 .lock()
                 .unwrap()
                 .sealed
@@ -831,7 +862,8 @@ fn seal_record_and_fence_allocation_failures_stop_the_group_and_retry_at_the_joi
             if prefix != 0 {
                 assert_eq!(gpu.submit_sealed(EagerSubmit::All), prefix);
             }
-            gpu.batch
+            gpu.lane
+                .batch
                 .lock()
                 .unwrap()
                 .sealed
@@ -843,7 +875,16 @@ fn seal_record_and_fence_allocation_failures_stop_the_group_and_retry_at_the_joi
             let submitted = gpu.phase_stats().queue_submissions;
             assert_eq!(gpu.submit_sealed(EagerSubmit::All), prefix);
             assert_eq!(gpu.phase_stats().queue_submissions, submitted);
-            assert!(gpu.batch.lock().unwrap().join.as_ref().unwrap().stopped);
+            assert!(
+                gpu.lane
+                    .batch
+                    .lock()
+                    .unwrap()
+                    .join
+                    .as_ref()
+                    .unwrap()
+                    .stopped
+            );
             assert!(intervals[prefix..]
                 .iter()
                 .all(|i| matches!(*i.state.lock().unwrap(), IntervalState::Sealed)));
@@ -852,7 +893,7 @@ fn seal_record_and_fence_allocation_failures_stop_the_group_and_retry_at_the_joi
                 .iter()
                 .all(|r| !r.cancelled && r.result.first_bad.is_none()));
             assert_eq!(word(&mut heap), 22);
-            assert!(gpu.batch.lock().unwrap().join.is_none());
+            assert!(gpu.lane.batch.lock().unwrap().join.is_none());
             drop(intervals);
             drop(heap);
             gpu.destroy_resource_pools();
@@ -866,14 +907,16 @@ fn join_record_failure_with_an_eager_prefix_observes_then_falls_back_or_cancels_
         for bad in [None, Some(0), Some(1), Some(2)] {
             let gpu = gpu();
             let mut heap = fixture(&gpu, bad);
-            let intervals = std::mem::take(&mut gpu.batch.lock().unwrap().sealed);
-            gpu.batch
+            let intervals = std::mem::take(&mut gpu.lane.batch.lock().unwrap().sealed);
+            gpu.lane
+                .batch
                 .lock()
                 .unwrap()
                 .sealed
                 .extend(intervals[..prefix].iter().cloned());
             gpu.submit_sealed(EagerSubmit::All);
-            gpu.batch
+            gpu.lane
+                .batch
                 .lock()
                 .unwrap()
                 .sealed
@@ -899,11 +942,16 @@ fn eager_discard_retry_and_submit_boundaries_keep_owners_until_observation() {
         let heap = fixture(&gpu, None);
         eager_fixture(&gpu, EagerSubmit::All);
         if boundary == "cancel" {
-            gpu.batch.lock().unwrap().commands.push(Command::Upload {
-                buffer: heap.buffer,
-                offset: 12,
-                bytes: vec![3; 4],
-            });
+            gpu.lane
+                .batch
+                .lock()
+                .unwrap()
+                .commands
+                .push(Command::Upload {
+                    buffer: heap.buffer,
+                    offset: 12,
+                    bytes: vec![3; 4],
+                });
             assert!(gpu.discard_unfinished_draw());
             assert_eq!(gpu.submitted_interval_count(), 3);
         }
@@ -913,8 +961,8 @@ fn eager_discard_retry_and_submit_boundaries_keep_owners_until_observation() {
             _ => gpu.discard_batch(),
         }
         assert_eq!(gpu.submitted_interval_count(), 0);
-        assert!(gpu.batch.lock().unwrap().sealed.is_empty());
-        assert!(gpu.batch.lock().unwrap().join.is_none());
+        assert!(gpu.lane.batch.lock().unwrap().sealed.is_empty());
+        assert!(gpu.lane.batch.lock().unwrap().join.is_none());
         assert!(!events().contains(&Event::StatusRead));
         assert_eq!(gpu.phase_stats().recovery_waits, 0);
         drop(heap);
@@ -934,7 +982,7 @@ fn cpu_writes_to_submitted_inputs_are_rejected_but_ordered_heap_uploads_remain_l
     heap.recycle = true;
     heap.write(12, &[6; 4]).unwrap();
     assert!(matches!(
-        gpu.batch.lock().unwrap().commands.last(),
+        gpu.lane.batch.lock().unwrap().commands.last(),
         Some(Command::Upload { .. })
     ));
     assert!(gpu.discard_unfinished_draw());
@@ -951,11 +999,12 @@ fn partial_unsubmitted_tail_is_released_before_observed_prefix_replay_under_pres
     let mut heap = fixture(&gpu, Some(0));
     // Put speculative and replay staging in the same class. Recovery needs
     // one extra private status allocation, so retaining interval 1 would fail.
-    let sealed = std::mem::take(&mut gpu.batch.lock().unwrap().sealed);
+    let sealed = std::mem::take(&mut gpu.lane.batch.lock().unwrap().sealed);
     for interval in sealed {
         let mut interval = std::sync::Arc::try_unwrap(interval).ok().unwrap();
         interval.commands.pop();
-        gpu.batch
+        gpu.lane
+            .batch
             .lock()
             .unwrap()
             .sealed
@@ -977,7 +1026,7 @@ fn partial_unsubmitted_tail_is_released_before_observed_prefix_replay_under_pres
     let limit = crate::lifetime_tests::allocated_bytes();
     probe.release(&gpu);
     drop(probe);
-    gpu.batch.lock().unwrap().join = Some(group);
+    gpu.lane.batch.lock().unwrap().join = Some(group);
     crate::lifetime_tests::memory_limit(limit);
     let before = events().len();
     let completed = gpu.complete_for_host_consumer().unwrap();
@@ -1018,4 +1067,49 @@ fn partial_unsubmitted_tail_is_released_before_observed_prefix_replay_under_pres
     drop(intervals);
     drop(heap);
     gpu.destroy_resource_pools();
+}
+
+#[test]
+fn another_lane_retains_heaps_without_evicting_an_eager_producers_heap() {
+    let a = gpu();
+    let b = std::mem::ManuallyDrop::new(Vk {
+        shared: std::sync::Arc::clone(&a.shared),
+        lane: Lane::default(),
+    });
+    a.retain_context_heaps(&[1]);
+    let mut heap = fixture(&a, None);
+    heap.recycle = true;
+    heap.context_slot = Some((1, a.lane.context_heaps.lock().unwrap().take(1).unwrap().0));
+    drop(heap);
+    eager_fixture(&a, EagerSubmit::All);
+    assert_eq!(a.submitted_interval_count(), 3);
+    let before = events();
+
+    // Exercise the actual retention entry point with a disjoint mirror LRU
+    // while A's deferred copies still own their heap references.
+    b.retain_context_heaps(&[2, 3]);
+    b.retain_context_heaps(&[3, 4]);
+    b.retain_context_heaps(&[]);
+    assert_eq!(events(), before);
+    assert!(b.lane.batch.lock().unwrap().retired.is_empty());
+    assert!(b.lane.batch.lock().unwrap().sealed.is_empty());
+    let (generation, owner) = a.lane.context_heaps.lock().unwrap().take(1).unwrap();
+    assert!(owner.is_some());
+    assert!(a
+        .lane
+        .context_heaps
+        .lock()
+        .unwrap()
+        .put(1, generation, owner.unwrap())
+        .is_none());
+
+    // Only A may evict it; its own batch retains the allocation until all
+    // submitted users are observed and forward completion has finished.
+    assert_eq!(a.retain_context_heaps(&[]), 1);
+    assert_eq!(a.lane.batch.lock().unwrap().retired.len(), 1);
+    assert_eq!(events(), before);
+    assert_eq!(a.complete_for_host_consumer().unwrap().len(), 3);
+    assert_eq!(a.submitted_interval_count(), 0);
+    assert!(a.lane.batch.lock().unwrap().retired.is_empty());
+    a.destroy_resource_pools();
 }

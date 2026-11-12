@@ -43,7 +43,7 @@ fn execute_mode_eager(
     engine.eager_submit = eager;
     runtime.limits.max_labels = max_labels;
     engine.separate_dependency_intervals = separate;
-    runtime.draws = Some(engine);
+    runtime.lane.draws = Some(engine);
     let mut observer = Observer {
         pages: pages.clone(),
         ranges: regions(dump),
@@ -107,7 +107,7 @@ fn compare_policy(dump: &Dump, copied: Option<u32>) -> (Runtime, Runtime) {
         "register, packet and CE state"
     );
     for runtime in [&reference, &combined] {
-        let engine = runtime.draws.as_ref().unwrap();
+        let engine = runtime.lane.draws.as_ref().unwrap();
         assert_eq!(engine.attributed_waits(), engine.phase_stats().fence_waits);
     }
     (reference, combined)
@@ -170,8 +170,17 @@ fn imported_acquires_share_terminal_wait_and_preserve_every_release() {
     let (reference, combined) = compare(&repeated_acquires());
     assert_eq!(combined.last_summary.executed_draws, 4);
     assert_eq!(combined.last_summary.skipped_draws, 0);
-    assert!(reference.draws.as_ref().unwrap().phase_stats().fence_waits >= 4);
-    let engine = combined.draws.as_ref().unwrap();
+    assert!(
+        reference
+            .lane
+            .draws
+            .as_ref()
+            .unwrap()
+            .phase_stats()
+            .fence_waits
+            >= 4
+    );
+    let engine = combined.lane.draws.as_ref().unwrap();
     assert_clean_join_waits(engine, 1);
     if engine.eager_submit == opgpu_vulkan::EagerSubmit::Off {
         assert_eq!(
@@ -277,7 +286,7 @@ fn imported_interval_release_widths_and_event_budgets_match() {
         });
         let (_, combined) = compare(&dump);
         assert_eq!(combined.last_summary.labels, 2);
-        assert_clean_join_waits(combined.draws.as_ref().unwrap(), 2);
+        assert_clean_join_waits(combined.lane.draws.as_ref().unwrap(), 2);
         for budget in [0, 1] {
             let (a, ba, oa, fa) =
                 execute_mode(&dump, true, opgpu_runtime::draw::GpuMode::Faithful, budget);
@@ -333,7 +342,7 @@ fn resident_combined_intervals_match_separate_versions_and_events() {
         assert_eq!(oa.labels, ob.labels);
         assert_eq!(ba, bb);
         assert_eq!(a.last_summary, b.last_summary);
-        let engine = b.draws.as_ref().unwrap();
+        let engine = b.lane.draws.as_ref().unwrap();
         assert_eq!(engine.phase_stats().fence_waits, 1);
         assert!(!engine
             .wait_origin_summary()
@@ -409,6 +418,7 @@ fn imported_shader_fault_positions_gate_every_later_interval() {
             let (_, combined) = compare(&dump);
             assert!(
                 combined
+                    .lane
                     .draws
                     .as_ref()
                     .unwrap()
@@ -435,7 +445,7 @@ fn acquired_colour_cpu_load_completes_the_physical_producer() {
         ),
         (2, 0)
     );
-    let engine = combined.draws.as_ref().unwrap();
+    let engine = combined.lane.draws.as_ref().unwrap();
     assert!(engine
         .host_import_fallbacks()
         .contains_key("admitted_root_overlap"));
@@ -456,7 +466,9 @@ fn acquired_depth_cpu_load_completes_the_physical_producer() {
         ),
         (2, 0)
     );
-    assert!(completion_origins(combined.draws.as_ref().unwrap()).contains("cpu_preparation_read"));
+    assert!(
+        completion_origins(combined.lane.draws.as_ref().unwrap()).contains("cpu_preparation_read")
+    );
 }
 #[test]
 #[ignore = "requires Vulkan host import; copied shader payload completion must rebuild prepared rejecting depth attachment"]
@@ -473,7 +485,7 @@ fn copied_payload_completion_rebuilds_depth_before_recording_the_draw() {
         ),
         (2, 0)
     );
-    let engine = combined.draws.as_ref().unwrap();
+    let engine = combined.lane.draws.as_ref().unwrap();
     assert!(
         completion_origins(engine).contains("host_copied_shader_payload"),
         "{}",
@@ -656,7 +668,7 @@ fn cancelled_resident_suffix_preserves_committed_pixels_and_retires_the_old_allo
         let mut runtime = Runtime::default();
         let mut engine = opgpu_runtime::draw::DrawEngine::default();
         engine.mode = mode;
-        runtime.draws = Some(engine);
+        runtime.lane.draws = Some(engine);
         let mut out = Output::default();
         let mut error = None;
         for record in &dump.records {
@@ -670,7 +682,7 @@ fn cancelled_resident_suffix_preserves_committed_pixels_and_retires_the_old_allo
             }
         }
         assert!(error.is_some());
-        let engine = runtime.draws.as_mut().unwrap();
+        let engine = runtime.lane.draws.as_mut().unwrap();
         if mode == opgpu_runtime::draw::GpuMode::Resident {
             assert!(
                 engine.resident_stats.hits > 0,
@@ -678,7 +690,7 @@ fn cancelled_resident_suffix_preserves_committed_pixels_and_retires_the_old_allo
             );
         }
         engine
-            .flush_for("byte_capture", &runtime.mappings, &mut pages)
+            .flush_for("byte_capture", &runtime.device.mappings, &mut pages)
             .unwrap();
         assert_eq!(
             engine.resident_stats.bytes, 0,
@@ -709,10 +721,12 @@ fn copied_payload_fixture_has_a_colour_producer_and_a_physical_payload_alias() {
     let payload = u64::from(shader.user_data[0]) | (u64::from(shader.user_data[1]) << 32);
     assert_eq!(
         runtime
+            .device
             .mappings
             .read_segments(fixture::CTX, payload, 4)
             .unwrap(),
         runtime
+            .device
             .mappings
             .read_segments(fixture::CTX, fixture::TARGET, 4)
             .unwrap()
@@ -740,7 +754,7 @@ fn acquired_imported_depth_planes_share_the_terminal_wait() {
     let (_, combined) = compare(&dump);
     assert_eq!(combined.last_summary.executed_draws, 2);
     assert_eq!(combined.last_summary.skipped_draws, 0);
-    let engine = combined.draws.as_ref().unwrap();
+    let engine = combined.lane.draws.as_ref().unwrap();
     assert_clean_join_waits(engine, 1);
     assert!(!engine
         .wait_origin_summary()
@@ -754,7 +768,7 @@ fn acquired_imported_depth_planes_share_the_terminal_wait() {
     assert_eq!(a.labels, b.labels);
     assert_eq!(a.events, b.events);
     assert_eq!(reference.last_summary, combined.last_summary);
-    let engine = combined.draws.as_ref().unwrap();
+    let engine = combined.lane.draws.as_ref().unwrap();
     assert_clean_join_waits(engine, 1);
 }
 
@@ -772,11 +786,15 @@ fn resident_atlas_fixture_resolves_a_texture_disjoint_from_the_pending_attachmen
     let (runtime, pages, states) = rectangle_capture_states(&dump);
     assert_eq!(states.len(), 2);
     let shader = states[1].shader(opgpu_drawstate::state::Stage::Ps).unwrap();
-    let program =
-        opgpu_runtime::draw::read_program(&runtime.mappings, &pages, fixture::CTX, shader.addr)
-            .unwrap();
+    let program = opgpu_runtime::draw::read_program(
+        &runtime.device.mappings,
+        &pages,
+        fixture::CTX,
+        shader.addr,
+    )
+    .unwrap();
     let bindings = opgpu_runtime::textures::discover(
-        &runtime.mappings,
+        &runtime.device.mappings,
         &pages,
         fixture::CTX,
         shader,
@@ -788,6 +806,7 @@ fn resident_atlas_fixture_resolves_a_texture_disjoint_from_the_pending_attachmen
     for resource in bindings.values().flat_map(|b| &b.resources) {
         let range = resource.surface().range();
         let texture = runtime
+            .device
             .mappings
             .read_segments(
                 fixture::CTX,
@@ -816,7 +835,7 @@ fn unrelated_resident_texture_is_planned_before_deciding_completion() {
     assert_eq!(b.events, a.events);
     assert_eq!(combined.last_summary, reference.last_summary);
     assert_eq!(combined.last_summary.executed_draws, 2);
-    let engine = combined.draws.as_ref().unwrap();
+    let engine = combined.lane.draws.as_ref().unwrap();
     assert_clean_join_waits(engine, 1);
     assert!(!engine
         .wait_origin_summary()
@@ -874,7 +893,10 @@ fn resident_fault_prefix_publishes_the_newest_committed_attachment_version() {
             format!("{:?}", combined.state(fixture::CTX)),
             format!("{:?}", reference.state(fixture::CTX))
         );
-        assert_eq!(combined.draws.as_ref().unwrap().resident_stats.bytes, 0);
+        assert_eq!(
+            combined.lane.draws.as_ref().unwrap().resident_stats.bytes,
+            0
+        );
     }
 }
 
@@ -969,7 +991,7 @@ fn resident_fault_prefix_retires_depth_retained_by_an_earlier_submit() {
     let mut runtime = Runtime::default();
     let mut engine = opgpu_runtime::draw::DrawEngine::default();
     engine.mode = opgpu_runtime::draw::GpuMode::Resident;
-    runtime.draws = Some(engine);
+    runtime.lane.draws = Some(engine);
     let mut observer = Output::default();
     let mut submits = 0;
     let mut fault = None;
@@ -981,7 +1003,7 @@ fn resident_fault_prefix_retires_depth_retained_by_an_earlier_submit() {
                 submits += 1;
                 if submits == 1 {
                     result.unwrap();
-                    let engine = runtime.draws.as_ref().unwrap();
+                    let engine = runtime.lane.draws.as_ref().unwrap();
                     assert_eq!(runtime.last_summary.executed_draws, 1);
                     assert!(engine.resident_stats.bytes > 0, "retain D0 across submits");
                     assert_eq!(engine.resident_stats.versions, 2, "native colour and depth");
@@ -997,13 +1019,13 @@ fn resident_fault_prefix_retires_depth_retained_by_an_earlier_submit() {
     assert_eq!(submits, 2);
     assert!(matches!(&fault, Some(Fault::BadPacket { reason, .. }) if reason.contains("Memory")));
     assert_eq!(runtime.last_summary.executed_draws, 2);
-    let engine = runtime.draws.as_mut().unwrap();
+    let engine = runtime.lane.draws.as_mut().unwrap();
     assert!(
         engine.resident_stats.hits >= 2,
         "reuse retained colour and D0"
     );
     engine
-        .flush_for("byte_capture", &runtime.mappings, &mut pages)
+        .flush_for("byte_capture", &runtime.device.mappings, &mut pages)
         .unwrap();
     assert_eq!(
         engine.resident_stats.bytes, 0,
@@ -1061,7 +1083,7 @@ fn eager_arms_match_publication_fault_alias_metadata_and_preparation_observables
                 format!("{:?}", actual.state(fixture::CTX)),
                 format!("{:?}", reference.state(fixture::CTX))
             );
-            let engine = actual.draws.as_ref().unwrap();
+            let engine = actual.lane.draws.as_ref().unwrap();
             assert_eq!(engine.attributed_waits(), engine.phase_stats().fence_waits);
             assert!(engine.phase_stats().queue_submissions != 0);
             if case == 0 {

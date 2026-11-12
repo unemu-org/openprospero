@@ -97,3 +97,25 @@ flip under 50 ms, so the typical frame drops from four ticks to three.
 
 On the pre-F1b base the same change saved 7.5 ms of execute but only 1.5 ms of frame
 (r133-r136): the saving did not cross a tick.
+
+## S4a: device state split from lane state
+
+S4a prepares per-context execution lanes (C4). It changes no behaviour.
+
+- **Device.** One shared `Device` holds:
+  - the Vulkan handles and queue mutex;
+  - the pipeline, render-pass, texture, compute and import caches;
+  - the buffer and descriptor reuse pools;
+  - the recording-budget cap.
+  Each of these sits behind its own lock.
+- **Lane.** A `Lane` owns:
+  - the CP state map, draw engine and checkpoint queue;
+  - the batch with its sealed intervals and recordings;
+  - the heap caches;
+  - the context heaps (retention is per lane, so a lane never evicts another lane's heap);
+  - the target scratch and the guest surface store.
+- **Today.** One lane runs on the existing worker.
+
+Validation: golden oracle against c41dbf05 byte-identical, public draws GPU tests 142/142, review
+with no findings. Live r144 ran at 17.10 fps (median frame 50.8 ms), the same three-tick typical
+frame as main.

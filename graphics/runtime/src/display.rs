@@ -352,9 +352,9 @@ impl Runtime {
     /// aliases of a registered surface in another context. Called after
     /// prepare_flip succeeded; a failure leaves no display state changed.
     pub(crate) fn materialize_for_flip(&mut self, backing: &mut impl Backing) -> Result<(), Fault> {
-        if let Some(engine) = &mut self.draws {
+        if let Some(engine) = &mut self.lane.draws {
             if engine.mode == crate::draw::GpuMode::Resident {
-                engine.flush_for("flip_scanout", &self.mappings, backing)?;
+                engine.flush_for("flip_scanout", &self.device.mappings, backing)?;
             }
         }
         Ok(())
@@ -381,7 +381,7 @@ impl Runtime {
         if let Some(deadline) = prepared.deadline {
             clock.wait_until_ns(deadline)?;
         }
-        let (stats, event) = prepared.complete(&self.mappings, backing);
+        let (stats, event) = prepared.complete(&self.device.mappings, backing);
         self.retire_flip(prepared, stats);
         sink.event(event);
         Ok(())

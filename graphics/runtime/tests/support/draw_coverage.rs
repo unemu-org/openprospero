@@ -106,8 +106,9 @@ fn inactive_anisotropy_matches_ordinary_cpu_sampling_and_shader_structure() {
                 let (runtime, pages, states) = rectangle_capture_states(&dump);
                 let (base, ram, draws) = rectangle_capture_states(&reference);
                 let d = states.last().unwrap();
-                let expected = draw_probe::colours(&base.mappings, &ram, draws.last().unwrap());
-                let got = draw_probe::colours(&runtime.mappings, &pages, d);
+                let expected =
+                    draw_probe::colours(&base.device.mappings, &ram, draws.last().unwrap());
+                let got = draw_probe::colours(&runtime.device.mappings, &pages, d);
                 assert_eq!(
                     got.points
                         .iter()
@@ -143,10 +144,10 @@ fn native_anisotropic_min_and_mag_filters_translate_independently() {
             let d = states.last().unwrap();
             let shader = d.shader(opgpu_drawstate::state::Stage::Ps).unwrap();
             let program =
-                opgpu_runtime::draw::read_program(&runtime.mappings, &pages, 2, shader.addr)
+                opgpu_runtime::draw::read_program(&runtime.device.mappings, &pages, 2, shader.addr)
                     .unwrap();
             let images = opgpu_runtime::textures::discover(
-                &runtime.mappings,
+                &runtime.device.mappings,
                 &pages,
                 2,
                 shader,
@@ -158,7 +159,7 @@ fn native_anisotropic_min_and_mag_filters_translate_independently() {
             let (_, bindings) = cache.plan(
                 &images,
                 &program,
-                &runtime.mappings,
+                &runtime.device.mappings,
                 &pages,
                 2,
                 |_, _, _, _| true,
@@ -250,15 +251,22 @@ fn anisotropy_profile_maps_ratios_and_emits_explicit_quad_gradients() {
         let d = states.last().unwrap();
         let shader = d.shader(opgpu_drawstate::state::Stage::Ps).unwrap();
         let program =
-            opgpu_runtime::draw::read_program(&runtime.mappings, &pages, 2, shader.addr).unwrap();
-        let bindings =
-            opgpu_runtime::textures::discover(&runtime.mappings, &pages, 2, shader, &program, &[])
+            opgpu_runtime::draw::read_program(&runtime.device.mappings, &pages, 2, shader.addr)
                 .unwrap();
+        let bindings = opgpu_runtime::textures::discover(
+            &runtime.device.mappings,
+            &pages,
+            2,
+            shader,
+            &program,
+            &[],
+        )
+        .unwrap();
         let mut cache = opgpu_runtime::native_textures::Cache::default();
         let (routes, native) = cache.plan(
             &bindings,
             &program,
-            &runtime.mappings,
+            &runtime.device.mappings,
             &pages,
             2,
             |_, _, _, _| true,
@@ -298,7 +306,7 @@ fn anisotropy_profile_maps_ratios_and_emits_explicit_quad_gradients() {
     let (runtime, pages, states) = rectangle_capture_states(&dump);
     let queries = ANISO_POINTS.map(|(x, y, _)| [x, y]);
     let cpu = draw_probe::colours_at(
-        &runtime.mappings,
+        &runtime.device.mappings,
         &pages,
         states.last().unwrap(),
         Some(&queries),
@@ -605,7 +613,7 @@ fn gpu_z_only_ignores_unmapped_stencil() {
             );
         });
         let mut runtime = Runtime::default();
-        runtime.draws = Some(Default::default());
+        runtime.lane.draws = Some(Default::default());
         let mut pages = PageImages::default();
         let mut out = Output::default();
         let summary = dump
@@ -624,6 +632,7 @@ fn gpu_z_only_ignores_unmapped_stencil() {
         .unwrap();
         let mut tiled = vec![0; surface.bytes as usize];
         runtime
+            .device
             .mappings
             .read(&pages, 2, surface.base, &mut tiled)
             .unwrap();
@@ -821,7 +830,7 @@ fn gpu_draw_depth_stencil_clears() {
             let z = opgpu_surface::resolve::depth_plane(&tables, &target).unwrap();
             let s = opgpu_surface::resolve::stencil_plane(&tables, &target).unwrap();
             let mut runtime = Runtime::default();
-            runtime.draws = Some(Default::default());
+            runtime.lane.draws = Some(Default::default());
             let mut pages = PageImages::default();
             let mut out = Output::default();
             let summaries = dump
@@ -835,16 +844,19 @@ fn gpu_draw_depth_stencil_clears() {
             let mut depth = vec![0; z.bytes as usize];
             let mut stencil = vec![0; s.bytes as usize];
             runtime
+                .device
                 .mappings
                 .read(&pages, 2, z.base, &mut depth)
                 .unwrap();
             runtime
+                .device
                 .mappings
                 .read(&pages, 2, s.base, &mut stencil)
                 .unwrap();
             let color = opgpu_surface::resolve::color_target(&tables, &color_target).unwrap();
             let mut tiled = vec![0; color.bytes as usize];
             runtime
+                .device
                 .mappings
                 .read(&pages, 2, color.base, &mut tiled)
                 .unwrap();
@@ -1119,10 +1131,11 @@ fn assert_fault_suffix_access(dump: &Dump, fault: bool) {
     }
     let (runtime, pages, states) = rectangle_capture_states(dump);
     let d = states.last().unwrap();
-    draw_probe::vertex_memory(&runtime.mappings, &pages, d);
+    draw_probe::vertex_memory(&runtime.device.mappings, &pages, d);
     let ps = d.shader(Stage::Ps).unwrap();
     let launch = d.launch(Stage::Ps).unwrap();
-    let program = opgpu_runtime::draw::read_program(&runtime.mappings, &pages, 2, ps.addr).unwrap();
+    let program =
+        opgpu_runtime::draw::read_program(&runtime.device.mappings, &pages, 2, ps.addr).unwrap();
     let mut wave = Wave {
         exec: 1,
         sgprs: launch.rsrc1.sgprs as usize,
@@ -1140,7 +1153,7 @@ fn assert_fault_suffix_access(dump: &Dump, fault: bool) {
         &mut Env {
             code_va: ps.addr,
             subroutines: &Default::default(),
-            memory: &mut Mem(&runtime.mappings, &pages),
+            memory: &mut Mem(&runtime.device.mappings, &pages),
             images: None,
             max_instructions: 100,
             memtime: 0,
@@ -1320,7 +1333,7 @@ fn gpu_z_read_only_view_preserves_depth_and_htile() {
                 .collect();
             assert_eq!(originals.len(), if htile { 2 } else { 1 });
             let mut runtime = Runtime::default();
-            runtime.draws = Some(Default::default());
+            runtime.lane.draws = Some(Default::default());
             let mut pages = PageImages::default();
             let mut out = Output::default();
             let summaries = dump
@@ -1333,12 +1346,17 @@ fn gpu_z_read_only_view_preserves_depth_and_htile() {
             assert_label_and_interrupt(&out);
             for (va, original) in originals {
                 let mut actual = vec![0; original.len()];
-                runtime.mappings.read(&pages, 2, va, &mut actual).unwrap();
+                runtime
+                    .device
+                    .mappings
+                    .read(&pages, 2, va, &mut actual)
+                    .unwrap();
                 assert_eq!(actual, original, "htile={htile} func={func} va={va:x}");
             }
             let cb = opgpu_surface::resolve::color_target(&tables, &states[0].targets[0]).unwrap();
             let mut pixels = vec![0; cb.bytes as usize];
             runtime
+                .device
                 .mappings
                 .read(&pages, 2, cb.base, &mut pixels)
                 .unwrap();
@@ -1422,6 +1440,7 @@ fn separate_nonwriting_depth_planes_admit_and_compile_without_a_device() {
                 assert_ne!(target.z_read_base, target.z_write_base);
                 for base in [target.z_write_base, target.stencil_write_base] {
                     assert!(runtime
+                        .device
                         .mappings
                         .read(&pages, 2, u64::from(base) << 8, &mut [0])
                         .is_err());
@@ -1456,6 +1475,7 @@ fn gpu_nonwriting_depth_planes_use_read_bases_in_batches() {
                 .map(|(base, len)| {
                     let mut bytes = vec![0; len];
                     initial
+                        .device
                         .mappings
                         .read(&initial_pages, 2, base, &mut bytes)
                         .unwrap();
@@ -1463,7 +1483,7 @@ fn gpu_nonwriting_depth_planes_use_read_bases_in_batches() {
                 })
                 .collect();
             let mut runtime = Runtime::default();
-            runtime.draws = Some(Default::default());
+            runtime.lane.draws = Some(Default::default());
             let mut pages = PageImages::default();
             let mut out = Output::default();
             let summaries = dump
@@ -1481,15 +1501,20 @@ fn gpu_nonwriting_depth_planes_use_read_bases_in_batches() {
             assert_label_and_interrupt(&out);
             for (base, original) in originals {
                 let mut actual = vec![0; original.len()];
-                runtime.mappings.read(&pages, 2, base, &mut actual).unwrap();
+                runtime
+                    .device
+                    .mappings
+                    .read(&pages, 2, base, &mut actual)
+                    .unwrap();
                 assert_eq!(actual, original, "read plane {base:x}");
             }
-            let phases = runtime.draws.as_ref().unwrap().phase_stats();
+            let phases = runtime.lane.draws.as_ref().unwrap().phase_stats();
             assert_eq!(phases.queued_draws, 2);
             assert!(phases.render_passes > 0);
             let cb = opgpu_surface::resolve::color_target(&tables, &states[0].targets[0]).unwrap();
             let mut colour = vec![0; cb.bytes as usize];
             runtime
+                .device
                 .mappings
                 .read(&pages, 2, cb.base, &mut colour)
                 .unwrap();
@@ -1548,7 +1573,7 @@ fn gpu_stencil_read_only_view_preserves_overlapping_tests() {
                 .unwrap();
         let cb = opgpu_surface::resolve::color_target(&tables, &states[0].targets[0]).unwrap();
         let mut runtime = Runtime::default();
-        runtime.draws = Some(Default::default());
+        runtime.lane.draws = Some(Default::default());
         let mut pages = PageImages::default();
         let mut out = Output::default();
         let summaries = dump
@@ -1561,12 +1586,14 @@ fn gpu_stencil_read_only_view_preserves_overlapping_tests() {
         assert_label_and_interrupt(&out);
         let mut actual = vec![0; stencil.bytes as usize];
         runtime
+            .device
             .mappings
             .read(&pages, 2, stencil.base, &mut actual)
             .unwrap();
         assert_eq!(actual, vec![7; stencil.bytes as usize]);
         let mut pixels = vec![0; cb.bytes as usize];
         runtime
+            .device
             .mappings
             .read(&pages, 2, cb.base, &mut pixels)
             .unwrap();
@@ -1667,12 +1694,14 @@ fn depth_only_htile_clear_then_colour_admits_and_compiles_without_a_device() {
                 opgpu_surface::resolve::color_target(&tables, &states[1].targets[0]).unwrap(),
             ] {
                 runtime
+                    .device
                     .mappings
                     .check_write(&pages, 2, plane.base, plane.bytes as usize)
                     .unwrap();
             }
             if htile {
                 runtime
+                    .device
                     .mappings
                     .check_write(&pages, 2, HTILE_VA, 16384)
                     .unwrap();
@@ -1702,7 +1731,7 @@ fn gpu_depth_only_clear_then_colour_retained_load() {
             let s = opgpu_surface::resolve::stencil_plane(&tables, &db).unwrap();
             let cb = opgpu_surface::resolve::color_target(&tables, &states[1].targets[0]).unwrap();
             let mut runtime = Runtime::default();
-            runtime.draws = Some(Default::default());
+            runtime.lane.draws = Some(Default::default());
             let mut pages = PageImages::default();
             let mut out = Output::default();
             let summaries = dump
@@ -1722,14 +1751,17 @@ fn gpu_depth_only_clear_then_colour_retained_load() {
             let mut stencil = vec![0; s.bytes as usize];
             let mut colour = vec![0; cb.bytes as usize];
             runtime
+                .device
                 .mappings
                 .read(&pages, 2, z.base, &mut depth)
                 .unwrap();
             runtime
+                .device
                 .mappings
                 .read(&pages, 2, s.base, &mut stencil)
                 .unwrap();
             runtime
+                .device
                 .mappings
                 .read(&pages, 2, cb.base, &mut colour)
                 .unwrap();
@@ -1761,6 +1793,7 @@ fn gpu_depth_only_clear_then_colour_retained_load() {
             if htile {
                 let mut metadata = vec![0; 16384];
                 runtime
+                    .device
                     .mappings
                     .read(&pages, 2, HTILE_VA, &mut metadata)
                     .unwrap();
@@ -1768,7 +1801,16 @@ fn gpu_depth_only_clear_then_colour_retained_load() {
             }
             // Both paths really reached deferred execution; a silent switch
             // to synchronous drawing would hide the missing-LOAD regression.
-            assert!(runtime.draws.as_ref().unwrap().phase_stats().render_passes > 0);
+            assert!(
+                runtime
+                    .lane
+                    .draws
+                    .as_ref()
+                    .unwrap()
+                    .phase_stats()
+                    .render_passes
+                    > 0
+            );
         }
     }
 }
@@ -1785,7 +1827,7 @@ fn gpu_htile_expansion_and_covered_depth_stencil_clears() {
             let z = opgpu_surface::resolve::depth_plane(&tables, &t).unwrap();
             let s = opgpu_surface::resolve::stencil_plane(&tables, &t).unwrap();
             let mut runtime = Runtime::default();
-            runtime.draws = Some(Default::default());
+            runtime.lane.draws = Some(Default::default());
             let mut pages = PageImages::default();
             let mut out = Output::default();
             let summaries = dump
@@ -1803,10 +1845,12 @@ fn gpu_htile_expansion_and_covered_depth_stencil_clears() {
             let mut depth = vec![0; z.bytes as usize];
             let mut stencil = vec![0; s.bytes as usize];
             runtime
+                .device
                 .mappings
                 .read(&pages, 2, z.base, &mut depth)
                 .unwrap();
             runtime
+                .device
                 .mappings
                 .read(&pages, 2, s.base, &mut stencil)
                 .unwrap();
@@ -1845,6 +1889,7 @@ fn gpu_htile_expansion_and_covered_depth_stencil_clears() {
             }
             let mut metadata = vec![0; 16384];
             runtime
+                .device
                 .mappings
                 .read(&pages, 2, HTILE_VA, &mut metadata)
                 .unwrap();
@@ -2121,9 +2166,13 @@ fn rectlist_vertex_and_fragment_modules_validate() {
             let d = states.last().unwrap();
             assert_eq!(d.primitive_type, 17);
             for shader in &d.shaders {
-                let program =
-                    opgpu_runtime::draw::read_program(&runtime.mappings, &pages, 2, shader.addr)
-                        .unwrap();
+                let program = opgpu_runtime::draw::read_program(
+                    &runtime.device.mappings,
+                    &pages,
+                    2,
+                    shader.addr,
+                )
+                .unwrap();
                 let mut abi = opgpu_runtime::shader::GraphicsAbi::new(
                     shader.clone(),
                     d.launch(shader.stage).unwrap(),
@@ -2138,8 +2187,13 @@ fn rectlist_vertex_and_fragment_modules_validate() {
                         let va = shader.user_pointer(target as usize).unwrap();
                         subs.insert(
                             va,
-                            opgpu_runtime::draw::read_subroutine(&runtime.mappings, &pages, 2, va)
-                                .unwrap(),
+                            opgpu_runtime::draw::read_subroutine(
+                                &runtime.device.mappings,
+                                &pages,
+                                2,
+                                va,
+                            )
+                            .unwrap(),
                         );
                     }
                 }
@@ -2257,7 +2311,7 @@ fn gpu_d32s8_depth_and_stencil_outcomes() {
             // Replay from a fresh runtime so tests exercise batching/publication.
             let mut runtime = Runtime::default();
             let mut pages = PageImages::default();
-            runtime.draws = Some(Default::default());
+            runtime.lane.draws = Some(Default::default());
             let mut out = Output::default();
             let summaries = dump
                 .replay(&mut runtime, &mut pages, &mut Time, &mut out)
@@ -2270,10 +2324,12 @@ fn gpu_d32s8_depth_and_stencil_outcomes() {
             let mut depth = vec![0; z.bytes as usize];
             let mut stencil = vec![0; s.bytes as usize];
             runtime
+                .device
                 .mappings
                 .read(&pages, 2, z.base, &mut depth)
                 .unwrap();
             runtime
+                .device
                 .mappings
                 .read(&pages, 2, s.base, &mut stencil)
                 .unwrap();
@@ -2288,7 +2344,11 @@ fn gpu_d32s8_depth_and_stencil_outcomes() {
             }
             let cb = opgpu_surface::resolve::color_target(&tables, &states[0].targets[0]).unwrap();
             let mut c = vec![0; cb.bytes as usize];
-            runtime.mappings.read(&pages, 2, cb.base, &mut c).unwrap();
+            runtime
+                .device
+                .mappings
+                .read(&pages, 2, cb.base, &mut c)
+                .unwrap();
             let at = cb.levels[0].layout.offset(8, 55, 0) as usize;
             assert_eq!(
                 &c[at..at + 4],
@@ -2447,7 +2507,7 @@ fn repeated_translucent_triangles_explain_large_draw_mismatch() {
     assert!(triangle.targets[0].blend_enabled());
     assert_eq!(triangle.targets[0].blend, 0x65010504);
     let queries = [[0, 1], [0, 2]];
-    let stats = draw_probe::colours_at(&runtime.mappings, &pages, &triangle, Some(&queries));
+    let stats = draw_probe::colours_at(&runtime.device.mappings, &pages, &triangle, Some(&queries));
     assert_eq!(stats.points.len(), 2);
     for (point, (once, repeated)) in stats.points.iter().zip([
         ([133, 9, 10, 136], [249, 2, 4, 255]),
@@ -2496,6 +2556,7 @@ fn large_auto_and_indexed_fixtures_have_bounded_mapped_inputs() {
             let stride = descriptor.stride() as usize;
             let mut source = vec![0; stride * 3];
             runtime
+                .device
                 .mappings
                 .read(&pages, 2, descriptor.base(), &mut source)
                 .unwrap();
@@ -2503,6 +2564,7 @@ fn large_auto_and_indexed_fixtures_have_bounded_mapped_inputs() {
             for id in [0u32, 65535, 65536, 65537, 65538, 100253] {
                 let mut vertex = vec![0; stride];
                 runtime
+                    .device
                     .mappings
                     .read(
                         &pages,
@@ -2516,6 +2578,7 @@ fn large_auto_and_indexed_fixtures_have_bounded_mapped_inputs() {
                 if let Some(va) = d.draw.first_index_addr() {
                     let mut index = [0; 4];
                     runtime
+                        .device
                         .mappings
                         .read(&pages, 2, va + u64::from(id) * 4, &mut index)
                         .unwrap();
@@ -2527,7 +2590,7 @@ fn large_auto_and_indexed_fixtures_have_bounded_mapped_inputs() {
                 rectangle_capture_states(&reference_dump);
             assert!(!reference_states[0].targets[0].blend_enabled());
             let reference = draw_probe::colours_at(
-                &reference_runtime.mappings,
+                &reference_runtime.device.mappings,
                 &reference_pages,
                 &reference_states[0],
                 Some(&queries),
@@ -2546,8 +2609,12 @@ fn large_auto_and_indexed_fixtures_have_bounded_mapped_inputs() {
                 } else {
                     triangle.index_offset = first;
                 }
-                let stats =
-                    draw_probe::colours_at(&runtime.mappings, &pages, &triangle, Some(&queries));
+                let stats = draw_probe::colours_at(
+                    &runtime.device.mappings,
+                    &pages,
+                    &triangle,
+                    Some(&queries),
+                );
                 assert_eq!(stats.points.len(), reference.points.len());
                 for (actual, expected) in stats.points.iter().zip(&reference.points) {
                     assert_eq!(actual.xy, expected.xy);
@@ -2624,7 +2691,7 @@ fn gpu_stencil_backface_references() {
         )
         .unwrap();
         let mut runtime = Runtime::default();
-        runtime.draws = Some(Default::default());
+        runtime.lane.draws = Some(Default::default());
         let mut pages = PageImages::default();
         let mut out = Output::default();
         let summary = dump
@@ -2637,6 +2704,7 @@ fn gpu_stencil_backface_references() {
         assert_label_and_interrupt(&out);
         let mut bytes = vec![0; stencil.bytes as usize];
         runtime
+            .device
             .mappings
             .read(&pages, 2, stencil.base, &mut bytes)
             .unwrap();
@@ -2666,7 +2734,7 @@ fn gpu_depth_stencil_publication_matches_cpu_including_htile_and_fault_prefix() 
         let mut engine = opgpu_runtime::draw::DrawEngine::default();
         engine.cpu_depth_stencil_tiling = cpu;
         engine.disable_host_import = true;
-        runtime.draws = Some(engine);
+        runtime.lane.draws = Some(engine);
         let mut pages = PageImages::default();
         let mut output = Output::default();
         let error = dump
@@ -2685,7 +2753,7 @@ fn gpu_depth_stencil_publication_matches_cpu_including_htile_and_fault_prefix() 
                 }
             })
             .collect();
-        let engine = runtime.draws.as_ref().unwrap();
+        let engine = runtime.lane.draws.as_ref().unwrap();
         (
             error,
             runtime.last_summary,

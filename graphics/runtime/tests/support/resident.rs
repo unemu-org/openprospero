@@ -60,7 +60,7 @@ fn replay_mode(dump: &Dump, mode: GpuMode) -> ResultMode {
     let mut runtime = Runtime::default();
     let mut engine = DrawEngine::default();
     engine.mode = mode;
-    runtime.draws = Some(engine);
+    runtime.lane.draws = Some(engine);
     let mut pages = LabelPages(Default::default());
     let mut output = Points {
         pages: pages.clone(),
@@ -122,10 +122,15 @@ fn replay_mode(dump: &Dump, mode: GpuMode) -> ResultMode {
 fn capture(result: &mut ResultMode) {
     result
         .runtime
+        .lane
         .draws
         .as_mut()
         .unwrap()
-        .flush_for("byte_capture", &result.runtime.mappings, &mut result.pages)
+        .flush_for(
+            "byte_capture",
+            &result.runtime.device.mappings,
+            &mut result.pages,
+        )
         .unwrap();
     result.output.bytes.push(result.output.snapshot());
 }
@@ -212,12 +217,14 @@ fn resident_review5_refusal_fixtures_have_disjoint_mapped_indices_and_compile() 
         assert_eq!(states.len(), 3);
         let ctx = 2;
         let indices = runtime
+            .device
             .mappings
             .read_segments(ctx, REFUSED_INDEX_VA, 12)
             .unwrap();
         assert_eq!(indices, vec![(19, 0, 12)]);
         let mut bytes = [0; 12];
         runtime
+            .device
             .mappings
             .read(&pages, ctx, REFUSED_INDEX_VA, &mut bytes)
             .unwrap();
@@ -250,36 +257,39 @@ fn gpu_resident_review5_refused_admission_materializes_completed_versions() {
             let mut resident = replay_mode(&dump, GpuMode::Resident);
             for result in [&faithful, &resident] {
                 assert!(result.error.is_none(), "kind={kind}: {:?}", result.error);
-                let engine = result.runtime.draws.as_ref().unwrap();
+                let engine = result.runtime.lane.draws.as_ref().unwrap();
                 assert_eq!(engine.executed, 1);
                 assert_eq!(engine.refusals.get("skipped_index_extent"), Some(&2));
                 assert_eq!(engine.feedback_retries, 0);
             }
-            let engine = resident.runtime.draws.as_ref().unwrap();
+            let engine = resident.runtime.lane.draws.as_ref().unwrap();
             assert!(engine.resident_stats.publications_avoided > 0);
             assert!(engine.resident_stats.hits >= 2);
             assert!(engine.resident_stats.bytes > 0);
             if evict {
                 resident
                     .runtime
+                    .lane
                     .draws
                     .as_mut()
                     .unwrap()
                     .resident_budget_bytes = Some(0);
                 resident
                     .runtime
+                    .lane
                     .draws
                     .as_mut()
                     .unwrap()
                     .flush_for(
                         "submit_completion",
-                        &resident.runtime.mappings,
+                        &resident.runtime.device.mappings,
                         &mut resident.pages,
                     )
                     .unwrap();
                 assert!(
                     resident
                         .runtime
+                        .lane
                         .draws
                         .as_ref()
                         .unwrap()
@@ -294,7 +304,7 @@ fn gpu_resident_review5_refused_admission_materializes_completed_versions() {
             assert_eq!(resident.output.events, faithful.output.events);
             assert_eq!(resident.output.labels, faithful.output.labels);
             assert_eq!(resident.runtime.last_summary, faithful.runtime.last_summary);
-            assert_eq!(resident.runtime.draws.as_ref().unwrap().resident_stats.bytes, 0,
+            assert_eq!(resident.runtime.lane.draws.as_ref().unwrap().resident_stats.bytes, 0,
                 "publication must retire every native allocation, including planned texture sources");
 
             let memory = resident.output.snapshot();
@@ -378,7 +388,7 @@ fn gpu_resident_attachment_texture_differential() {
         let mut resident = replay_mode(&fixture, GpuMode::Resident);
         assert!(faithful.error.is_none());
         assert!(resident.error.is_none());
-        let engine = resident.runtime.draws.as_ref().unwrap();
+        let engine = resident.runtime.lane.draws.as_ref().unwrap();
         assert!(engine.resident_stats.publications_avoided > 0);
         assert_eq!(engine.feedback_retries, 0);
         assert_eq!(
@@ -414,9 +424,20 @@ fn gpu_resident_cross_submit_cpu_invalidation_and_flip() {
         &mut result.output,
     )
     .unwrap();
-    assert!(result.runtime.draws.as_ref().unwrap().resident_stats.hits > 0);
+    assert!(
+        result
+            .runtime
+            .lane
+            .draws
+            .as_ref()
+            .unwrap()
+            .resident_stats
+            .hits
+            > 0
+    );
     result
         .runtime
+        .device
         .mappings
         .write(&mut result.pages, 2, fixture::TARGET, &vec![73; 16384])
         .unwrap();
@@ -431,6 +452,7 @@ fn gpu_resident_cross_submit_cpu_invalidation_and_flip() {
     assert!(
         result
             .runtime
+            .lane
             .draws
             .as_ref()
             .unwrap()
@@ -483,7 +505,14 @@ fn gpu_resident_cross_submit_cpu_invalidation_and_flip() {
         faithful.output.snapshot()[target]
     );
     assert_eq!(
-        result.runtime.draws.as_ref().unwrap().resident_stats.bytes,
+        result
+            .runtime
+            .lane
+            .draws
+            .as_ref()
+            .unwrap()
+            .resident_stats
+            .bytes,
         0
     );
 }
@@ -496,6 +525,7 @@ fn gpu_resident_eviction_publishes_first() {
     let mut resident = replay_mode(&fixture, GpuMode::Resident);
     resident
         .runtime
+        .lane
         .draws
         .as_mut()
         .unwrap()
@@ -511,7 +541,7 @@ fn gpu_resident_eviction_publishes_first() {
         &mut resident.output,
     )
     .unwrap();
-    let stats = &resident.runtime.draws.as_ref().unwrap().resident_stats;
+    let stats = &resident.runtime.lane.draws.as_ref().unwrap().resident_stats;
     assert!(stats.evictions > 0);
     assert_eq!(stats.bytes, 0);
     capture(&mut faithful);
@@ -556,7 +586,7 @@ fn compare_imported(fixture: &Dump, require_native_reload: bool) -> Vec<Vec<u8>>
         let mut engine = DrawEngine::default();
         engine.mode = mode;
         let mut runtime = Runtime::default();
-        runtime.draws = Some(engine);
+        runtime.lane.draws = Some(engine);
         let mut output = Output::default();
         for record in &fixture.records {
             if let Record::Message(bytes) = record {
@@ -565,14 +595,15 @@ fn compare_imported(fixture: &Dump, require_native_reload: bool) -> Vec<Vec<u8>>
             }
         }
         runtime
+            .lane
             .draws
             .as_mut()
             .unwrap()
-            .flush_for("byte_capture", &runtime.mappings, &mut pages)
+            .flush_for("byte_capture", &runtime.device.mappings, &mut pages)
             .unwrap();
-        let stats = runtime.draws.as_ref().unwrap().host_import_stats();
+        let stats = runtime.lane.draws.as_ref().unwrap().host_import_stats();
         if require_native_reload && mode == GpuMode::Resident {
-            let stats = &runtime.draws.as_ref().unwrap().resident_stats;
+            let stats = &runtime.lane.draws.as_ref().unwrap().resident_stats;
             assert!(stats.publications_avoided > 0);
             assert!(
                 stats.hits > 0,
@@ -1175,11 +1206,12 @@ fn gpu_resident_review3_overlapping_attachment_versions() {
                 split_alias_submits(dump, true),
             ] {
                 let (faithful, resident) = compare_at_capture(&dump);
-                assert_eq!(faithful.runtime.draws.as_ref().unwrap().executed, 2);
-                assert_eq!(resident.runtime.draws.as_ref().unwrap().executed, 2);
+                assert_eq!(faithful.runtime.lane.draws.as_ref().unwrap().executed, 2);
+                assert_eq!(resident.runtime.lane.draws.as_ref().unwrap().executed, 2);
                 assert!(
                     resident
                         .runtime
+                        .lane
                         .draws
                         .as_ref()
                         .unwrap()
@@ -1214,8 +1246,8 @@ fn gpu_resident_review3_overlapping_texture_versions() {
         split_alias_submits(dump, true),
     ] {
         let (faithful, resident) = compare_at_capture(&dump);
-        assert_eq!(faithful.runtime.draws.as_ref().unwrap().executed, 2);
-        let engine = resident.runtime.draws.as_ref().unwrap();
+        assert_eq!(faithful.runtime.lane.draws.as_ref().unwrap().executed, 2);
+        let engine = resident.runtime.lane.draws.as_ref().unwrap();
         assert_eq!(engine.executed, 2);
         assert_eq!(engine.textured_executed, 1);
         assert!(
@@ -1242,10 +1274,11 @@ fn gpu_resident_review3_compatible_colour_new_depth_alias() {
         split_alias_submits(fixture, true),
     ] {
         let (faithful, resident) = compare_at_capture(&dump);
-        assert_eq!(resident.runtime.draws.as_ref().unwrap().executed, 2);
+        assert_eq!(resident.runtime.lane.draws.as_ref().unwrap().executed, 2);
         assert!(
             resident
                 .runtime
+                .lane
                 .draws
                 .as_ref()
                 .unwrap()
@@ -1273,8 +1306,8 @@ fn gpu_resident_review3_retained_htile_colour_alias() {
         split_alias_submits(dump, true),
     ] {
         let (faithful, resident) = compare_at_capture(&dump);
-        assert_eq!(faithful.runtime.draws.as_ref().unwrap().executed, 3);
-        assert_eq!(resident.runtime.draws.as_ref().unwrap().executed, 3);
+        assert_eq!(faithful.runtime.lane.draws.as_ref().unwrap().executed, 3);
+        assert_eq!(resident.runtime.lane.draws.as_ref().unwrap().executed, 3);
         let memory = faithful.output.snapshot();
         assert_eq!(allocation(&dump, &memory, 2), &[17; 16384]);
         // The final LEQUAL draw has Z writes enabled. Even though all its
@@ -1427,7 +1460,17 @@ fn gpu_resident_review_native_depth_reload() {
     for htile in [false, true] {
         let dump = native_depth_reload_fixture(htile);
         let (_, resident) = compare_at_capture(&dump);
-        assert!(resident.runtime.draws.as_ref().unwrap().resident_stats.hits > 0);
+        assert!(
+            resident
+                .runtime
+                .lane
+                .draws
+                .as_ref()
+                .unwrap()
+                .resident_stats
+                .hits
+                > 0
+        );
         // Exercise submit LOAD independently of label LOAD, without a capture
         // between the two submits retiring the retained version.
         let mut faithful = replay_mode(&dump, GpuMode::Faithful);
@@ -1488,6 +1531,7 @@ fn gpu_resident_review_depth_plane_alias_switch() {
             assert!(
                 resident
                     .runtime
+                    .lane
                     .draws
                     .as_ref()
                     .unwrap()
@@ -1580,6 +1624,7 @@ fn gpu_resident_review4_partial_cpu_write_differential() {
             assert!(
                 resident
                     .runtime
+                    .lane
                     .draws
                     .as_ref()
                     .unwrap()
@@ -1626,6 +1671,7 @@ fn gpu_resident_review4_partial_cpu_write_differential() {
             assert!(
                 resident
                     .runtime
+                    .lane
                     .draws
                     .as_ref()
                     .unwrap()
@@ -1772,6 +1818,7 @@ fn gpu_resident_review4_cp_alias_store_differential() {
                 assert!(
                     resident
                         .runtime
+                        .lane
                         .draws
                         .as_ref()
                         .unwrap()
@@ -1850,7 +1897,7 @@ fn gpu_resident_review4_duplicate_backing_spans_differential() {
             fixture::fixture()
         });
         let (faithful, resident) = compare_at_capture(&dump);
-        let engine = resident.runtime.draws.as_ref().unwrap();
+        let engine = resident.runtime.lane.draws.as_ref().unwrap();
         assert_eq!(engine.resident_stats.hits, 0);
         assert_eq!(engine.resident_stats.publications_avoided, 0);
         assert!(

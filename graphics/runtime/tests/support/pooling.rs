@@ -59,7 +59,7 @@ struct Snapshot {
 
 fn run(dump: &Dump, engine: DrawEngine) -> (Snapshot, DrawEngine) {
     let mut runtime = Runtime::default();
-    runtime.draws = Some(engine);
+    runtime.lane.draws = Some(engine);
     let mut pages = PageImages::default();
     let mut output = Output::default();
     let error = dump
@@ -88,7 +88,7 @@ fn run(dump: &Dump, engine: DrawEngine) -> (Snapshot, DrawEngine) {
             summary.faults,
         ),
     };
-    (result, runtime.draws.take().unwrap())
+    (result, runtime.lane.draws.take().unwrap())
 }
 
 fn engine() -> DrawEngine {
@@ -288,7 +288,7 @@ fn alternating_contexts(single: bool, recovery: bool, pairs: usize) -> ContextRu
     let mut runtime = Runtime::default();
     let mut draw = engine();
     draw.single_device_heap = single;
-    runtime.draws = Some(draw);
+    runtime.lane.draws = Some(draw);
     let mut pages = PageImages::default();
     let mut output = Output::default();
     let mut submits = Vec::new();
@@ -313,7 +313,7 @@ fn alternating_contexts(single: bool, recovery: bool, pairs: usize) -> ContextRu
     // Two warm-up pairs seed pipelines, residency and scratch size classes.
     for i in 0..(pairs + 2) * 2 {
         if i == 4 {
-            let draw = runtime.draws.as_ref().unwrap();
+            let draw = runtime.lane.draws.as_ref().unwrap();
             before = draw.heap_stats;
             before_upload = draw.mirror_uploaded_bytes;
             before_phases = draw.phase_stats();
@@ -376,7 +376,7 @@ fn alternating_contexts(single: bool, recovery: bool, pairs: usize) -> ContextRu
             });
         }
     }
-    let draw = runtime.draws.as_ref().unwrap();
+    let draw = runtime.lane.draws.as_ref().unwrap();
     let stats = draw.heap_stats;
     let delta = opgpu_runtime::draw::HeapStats {
         forced_switch_full_uploads: stats.forced_switch_full_uploads
@@ -467,7 +467,7 @@ fn context_heap_alternating_fixtures_have_distinct_backing_at_identical_vas() {
                 &mut Output::default(),
             )
             .unwrap();
-        let maps = runtime.mappings.entries(ctx).unwrap();
+        let maps = runtime.device.mappings.entries(ctx).unwrap();
         assert_eq!(maps.len(), 3);
         assert!(maps
             .iter()
@@ -482,7 +482,7 @@ fn context_heap_alternating_fixtures_have_distinct_backing_at_identical_vas() {
 fn context_lifecycle(single: Option<bool>) -> Vec<Snapshot> {
     use opgpu_runtime::dump;
     let mut runtime = Runtime::default();
-    runtime.draws = single.map(|single| {
+    runtime.lane.draws = single.map(|single| {
         let mut draw = engine();
         draw.single_device_heap = single;
         draw
@@ -504,6 +504,7 @@ fn context_lifecycle(single: Option<bool>) -> Vec<Snapshot> {
         .enumerate()
     {
         let before = runtime
+            .lane
             .draws
             .as_ref()
             .map(|draw| (draw.heap_stats, draw.prep_stats(), draw.mirror_stats));
@@ -526,7 +527,7 @@ fn context_lifecycle(single: Option<bool>) -> Vec<Snapshot> {
         );
         assert_label_and_interrupt(&output);
         if let Some((heaps, prep, mirrors)) = before {
-            let draw = runtime.draws.as_ref().unwrap();
+            let draw = runtime.lane.draws.as_ref().unwrap();
             let fields = draw.prep_stats().fields_since(prep, 0);
             let allocations: u64 = fields
                 .split_whitespace()
@@ -575,6 +576,7 @@ fn context_lifecycle(single: Option<bool>) -> Vec<Snapshot> {
             // Revoke an inactive context's write authority, or UNMAP its
             // shader page, then restore authority with new guest bytes.
             let map = runtime
+                .device
                 .mappings
                 .entries(3)
                 .unwrap()
@@ -601,11 +603,12 @@ fn context_lifecycle(single: Option<bool>) -> Vec<Snapshot> {
             .unwrap();
             if i == 6 {
                 runtime
+                    .device
                     .mappings
                     .attr(3, map.va, map.size, map.attr)
                     .unwrap();
             } else {
-                runtime.mappings.map(3, map).unwrap();
+                runtime.device.mappings.map(3, map).unwrap();
             }
             // ATTR restores red = 0.5; UNMAP/remap must observe a new red = 1.0.
             let instruction = if i == 6 { 0x7e0002f0u32 } else { 0x7e0002f2 };
@@ -614,7 +617,7 @@ fn context_lifecycle(single: Option<bool>) -> Vec<Snapshot> {
         if i == 10 {
             runtime.destroy(3).unwrap();
             assert!(runtime.state(3).is_none());
-            assert!(runtime.mappings.entries(3).is_err());
+            assert!(runtime.device.mappings.entries(3).is_err());
             let (mut setup, submit) = context_fixture(3, false);
             // A distinct shader and padding expose stale bytes from the old
             // context even if both arms were to make the same reuse mistake.
@@ -636,7 +639,7 @@ fn context_lifecycle(single: Option<bool>) -> Vec<Snapshot> {
                 .unwrap();
             submits.insert(3, submit);
             assert!(runtime.state(3).is_some());
-            assert_eq!(runtime.mappings.entries(3).unwrap().len(), 3);
+            assert_eq!(runtime.device.mappings.entries(3).unwrap().len(), 3);
         }
         let memory = [3, 2, 4]
             .into_iter()
@@ -661,7 +664,7 @@ fn context_lifecycle(single: Option<bool>) -> Vec<Snapshot> {
         });
     }
     if single == Some(false) {
-        assert_eq!(runtime.draws.as_ref().unwrap().heap_stats.evictions, 3);
+        assert_eq!(runtime.lane.draws.as_ref().unwrap().heap_stats.evictions, 3);
     }
     snapshots
 }

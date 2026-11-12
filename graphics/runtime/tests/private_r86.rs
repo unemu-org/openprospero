@@ -55,7 +55,7 @@ fn replay_complete_private_r86_first_submit() {
     assert_eq!(summaries[0].barriers, 2);
     for va in fixture::LABELS {
         let mut b = [0; 8];
-        runtime.mappings.read(&pages, 1, va, &mut b).unwrap();
+        runtime.device.mappings.read(&pages, 1, va, &mut b).unwrap();
         assert_eq!(u64::from_le_bytes(b), 27001);
     }
 }

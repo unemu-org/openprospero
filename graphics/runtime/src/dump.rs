@@ -596,9 +596,9 @@ pub fn execute_message(
         0x11 => {
             let ctx = b.u32()?;
             b.done()?;
-            if let Some(engine) = &mut runtime.draws {
+            if let Some(engine) = &mut runtime.lane.draws {
                 if engine.mode == crate::draw::GpuMode::Resident {
-                    engine.flush_for("context_destroy", &runtime.mappings, backing)?;
+                    engine.flush_for("context_destroy", &runtime.device.mappings, backing)?;
                 }
             }
             runtime.destroy(ctx)?;
@@ -613,12 +613,12 @@ pub fn execute_message(
                 backing_offset: b.u64()?,
             };
             b.done()?;
-            if let Some(engine) = &mut runtime.draws {
+            if let Some(engine) = &mut runtime.lane.draws {
                 if engine.mode == crate::draw::GpuMode::Resident {
-                    engine.flush_for("mapping_change", &runtime.mappings, backing)?;
+                    engine.flush_for("mapping_change", &runtime.device.mappings, backing)?;
                 }
             }
-            runtime.mappings.map(ctx, m)?;
+            runtime.device.mappings.map(ctx, m)?;
         }
         0x21 | 0x22 => {
             let ctx = b.u32()?;
@@ -626,28 +626,28 @@ pub fn execute_message(
             let size = b.u64()?;
             let attr = if ty == 0x22 { Some(b.u32()?) } else { None };
             b.done()?;
-            let revokes_authority = runtime.mappings.entries(ctx)?.iter().any(|map| {
+            let revokes_authority = runtime.device.mappings.entries(ctx)?.iter().any(|map| {
                 let access = crate::GPU_READ | crate::GPU_WRITE;
                 map.attr & access & !attr.unwrap_or(0) != 0
                     && map.va < va.saturating_add(size)
                     && va < map.va + map.size
             });
-            if let Some(engine) = &mut runtime.draws {
+            if let Some(engine) = &mut runtime.lane.draws {
                 if engine.mode == crate::draw::GpuMode::Resident {
-                    engine.flush_for("mapping_change", &runtime.mappings, backing)?;
+                    engine.flush_for("mapping_change", &runtime.device.mappings, backing)?;
                 }
             }
             if let Some(attr) = attr {
-                runtime.mappings.attr(ctx, va, size, attr)?;
+                runtime.device.mappings.attr(ctx, va, size, attr)?;
             } else {
-                runtime.mappings.unmap(ctx, va, size)?;
+                runtime.device.mappings.unmap(ctx, va, size)?;
             }
             // READ (kernel/sys/compat/orbis/dev/gc/gc_exec.c:458): revocation
             // retires exports through UNMAP.
             // Drop payload and import metadata immediately after any confirmed
             // loss of GPU authority, including in an inactive context.
             if revokes_authority {
-                if let Some(engine) = &mut runtime.draws {
+                if let Some(engine) = &mut runtime.lane.draws {
                     engine.forget_context(ctx);
                 }
             }

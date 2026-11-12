@@ -256,7 +256,7 @@ impl Presenter {
             videoout,
             index,
             registration: runtime.registration(ctx, videoout, index),
-            maps: runtime.mappings.snapshot(ctx),
+            maps: runtime.device.mappings.snapshot(ctx),
         }
     }
     pub fn flip(

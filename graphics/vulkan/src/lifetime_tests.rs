@@ -384,7 +384,8 @@ pub(super) fn gpu() -> ManuallyDrop<Vk> {
     EVENTS.with(|events| events.borrow_mut().clear());
     let mut gpu = ManuallyDrop::new(tests::teardown_test_device());
     // Only typed callbacks are called; no Vulkan loader or GPU is needed.
-    gpu.device = unsafe {
+    let shared = std::sync::Arc::get_mut(&mut gpu.shared).unwrap();
+    shared.device = unsafe {
         ash::Device::load_with(
             |name| match name.to_bytes() {
                 b"vkDestroyDevice" => destroy_device as *const () as *const _,
@@ -469,19 +470,19 @@ pub(super) fn gpu() -> ManuallyDrop<Vk> {
             vk::Instance::null(),
         )
     };
-    gpu.bda = ash::khr::buffer_device_address::Device::new(&instance, &gpu.device);
-    gpu.instance = instance;
-    gpu.limits.max_image_dimension2_d = 4096;
-    gpu.limits.max_framebuffer_width = 4096;
-    gpu.limits.max_framebuffer_height = 4096;
-    gpu.limits.max_viewport_dimensions = [4096; 2];
-    gpu.limits.viewport_bounds_range = [-4096., 4096.];
-    gpu.limits.max_compute_work_group_count = [65535; 3];
-    gpu.memory.memory_type_count = 1;
-    gpu.memory.memory_types[0].property_flags =
+    shared.bda = ash::khr::buffer_device_address::Device::new(&instance, &shared.device);
+    shared.instance = instance;
+    shared.limits.max_image_dimension2_d = 4096;
+    shared.limits.max_framebuffer_width = 4096;
+    shared.limits.max_framebuffer_height = 4096;
+    shared.limits.max_viewport_dimensions = [4096; 2];
+    shared.limits.viewport_bounds_range = [-4096., 4096.];
+    shared.limits.max_compute_work_group_count = [65535; 3];
+    shared.memory.memory_type_count = 1;
+    shared.memory.memory_types[0].property_flags =
         vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
     for format in texture::formats() {
-        gpu.sampled_formats.insert(
+        shared.sampled_formats.insert(
             format,
             vk::FormatFeatureFlags::SAMPLED_IMAGE
                 | vk::FormatFeatureFlags::TRANSFER_SRC
@@ -523,13 +524,13 @@ fn context_heap_eviction_waits_for_submission_and_prefix_recovery() {
     let mut bytes = [0u8; 32768];
     let memory = bytes.as_mut_ptr() as u64;
     let mut heap = buffer(&gpu, &mut bytes, 61, true);
-    heap.context_slot = Some((2, gpu.context_heaps.lock().unwrap().take(2).unwrap().0));
+    heap.context_slot = Some((2, gpu.lane.context_heaps.lock().unwrap().take(2).unwrap().0));
     heap.write(0, &[1, 2, 3, 4]).unwrap();
     drop(heap);
     assert_eq!(gpu.retain_context_heaps(&[3, 4]), 1); // host LRU evicts context 2
     assert_events(&[]);
     let (commands, retired) = {
-        let mut batch = gpu.batch.lock().unwrap();
+        let mut batch = gpu.lane.batch.lock().unwrap();
         assert_eq!(batch.retired.len(), 1);
         (
             std::mem::take(&mut batch.commands),
@@ -563,7 +564,10 @@ fn context_heaps_retain_identity_and_revocation_cannot_return_an_old_owner() {
     let mut b = [0u8; 32768];
     for (ctx, id, bytes) in [(3, 62, &mut a[..]), (2, 63, &mut b[..])] {
         let mut heap = buffer(&gpu, bytes, id, true);
-        heap.context_slot = Some((ctx, gpu.context_heaps.lock().unwrap().take(ctx).unwrap().0));
+        heap.context_slot = Some((
+            ctx,
+            gpu.lane.context_heaps.lock().unwrap().take(ctx).unwrap().0,
+        ));
         drop(heap);
     }
     for ctx in [3, 2, 3, 2] {
@@ -577,6 +581,7 @@ fn context_heaps_retain_identity_and_revocation_cannot_return_an_old_owner() {
     drop(old);
     assert_events(&[Event::Destroy(63), Event::Free(b.as_mut_ptr() as u64)]);
     assert!(gpu
+        .lane
         .context_heaps
         .lock()
         .unwrap()
@@ -602,7 +607,10 @@ fn cancelled_upload_invalidation_survives_selection_of_another_context() {
     let mut b = [0u8; 32768];
     for (ctx, id, bytes) in [(3, 64, &mut a[..]), (2, 65, &mut b[..])] {
         let mut heap = buffer(&gpu, bytes, id, true);
-        heap.context_slot = Some((ctx, gpu.context_heaps.lock().unwrap().take(ctx).unwrap().0));
+        heap.context_slot = Some((
+            ctx,
+            gpu.lane.context_heaps.lock().unwrap().take(ctx).unwrap().0,
+        ));
         heap.write(8, &[4; 4]).unwrap();
         drop(heap);
         gpu.discard_batch();
@@ -627,13 +635,13 @@ fn private_initialization_does_not_leave_uploads_after_preparation_failure() {
     lookup.write(0, &[1, 2, 3, 4]).unwrap();
     lookup.write_ranges(&[(4, &[5, 6, 7, 8])]).unwrap();
     assert_eq!(&bytes[..8], &[1, 2, 3, 4, 5, 6, 7, 8]);
-    assert!(gpu.batch.lock().unwrap().commands.is_empty());
+    assert!(gpu.lane.batch.lock().unwrap().commands.is_empty());
     // Model a pipeline/descriptor/dispatch allocation failing before the
     // private buffer is transferred into its long-lived image/import owner.
     drop(lookup);
     assert_events(&[Event::Destroy(1), Event::Free(memory)]);
-    assert!(gpu.batch.lock().unwrap().commands.is_empty());
-    assert!(gpu.batch.lock().unwrap().retired.is_empty());
+    assert!(gpu.lane.batch.lock().unwrap().commands.is_empty());
+    assert!(gpu.lane.batch.lock().unwrap().retired.is_empty());
 }
 
 #[test]
@@ -647,7 +655,7 @@ fn dropped_private_clear_buffer_survives_submission_and_prefix_replay_fences() {
     drop(scratch);
     assert_events(&[]);
     let (commands, retired) = {
-        let mut batch = gpu.batch.lock().unwrap();
+        let mut batch = gpu.lane.batch.lock().unwrap();
         assert_eq!(batch.retired.len(), 1);
         (
             std::mem::take(&mut batch.commands),
@@ -688,12 +696,13 @@ fn replaced_heap_survives_queued_upload_and_clear_until_cancellation() {
     let next_memory = next_bytes.as_mut_ptr() as u64;
     drop(buffer(&gpu, &mut next_bytes, 4, true)); // replaces the cached heap
     assert_events(&[]);
-    assert_eq!(gpu.batch.lock().unwrap().retired.len(), 1);
+    assert_eq!(gpu.lane.batch.lock().unwrap().retired.len(), 1);
     gpu.discard_batch(); // no submission, so there is no fence to wait for
     assert_events(&[Event::Destroy(3), Event::Free(first_memory)]);
-    assert!(gpu.batch.lock().unwrap().commands.is_empty());
+    assert!(gpu.lane.batch.lock().unwrap().commands.is_empty());
     unsafe {
-        gpu.heap_cache
+        gpu.lane
+            .heap_cache
             .lock()
             .unwrap()
             .take()
@@ -726,7 +735,8 @@ fn disabling_deferred_mode_cannot_overwrite_queued_heap_inputs() {
     assert_eq!(&bytes[..4], &[9; 4]);
     drop(heap);
     unsafe {
-        gpu.heap_cache
+        gpu.lane
+            .heap_cache
             .lock()
             .unwrap()
             .take()
@@ -741,7 +751,7 @@ fn draw_reference_alone_keeps_replaced_device_address_heap_alive() {
     let mut bytes = [0u8; 16];
     let memory = bytes.as_mut_ptr() as u64;
     let heap = buffer(&gpu, &mut bytes, 6, true);
-    gpu.batch.lock().unwrap().commands.push(Command::Draw {
+    gpu.lane.batch.lock().unwrap().commands.push(Command::Draw {
         prepared: Prepared {
             blend_constants: [0.; 4],
             stencil_reference: [0; 2],
@@ -772,7 +782,7 @@ fn draw_reference_alone_keeps_replaced_device_address_heap_alive() {
     drop(buffer(&gpu, &mut replacement, 7, true));
     assert_events(&[]);
     let owners = {
-        let mut batch = gpu.batch.lock().unwrap();
+        let mut batch = gpu.lane.batch.lock().unwrap();
         assert_eq!(batch.retired.len(), 1);
         (
             std::mem::take(&mut batch.commands),
@@ -790,7 +800,8 @@ fn draw_reference_alone_keeps_replaced_device_address_heap_alive() {
         Event::Free(memory),
     ]);
     unsafe {
-        gpu.heap_cache
+        gpu.lane
+            .heap_cache
             .lock()
             .unwrap()
             .take()
@@ -811,13 +822,13 @@ fn leaving_deferred_mode_allocates_a_fresh_heap_for_host_writes() {
     gpu.set_deferred(false);
     let mut next = gpu.heap(16).unwrap();
     assert_ne!(next.generation(), generation);
-    assert_eq!(gpu.batch.lock().unwrap().retired.len(), 1);
+    assert_eq!(gpu.lane.batch.lock().unwrap().retired.len(), 1);
     next.write(0, &[9; 4]).unwrap();
     let mut bytes = [0; 4];
     next.read(0, &mut bytes).unwrap();
     assert_eq!(bytes, [9; 4]);
     gpu.discard_batch();
-    assert!(gpu.batch.lock().unwrap().retired.is_empty());
+    assert!(gpu.lane.batch.lock().unwrap().retired.is_empty());
 }
 
 fn framebuffer_key() -> preparation::FramebufferKey {
@@ -834,7 +845,7 @@ fn framebuffer_cancellation_invalidates_recycled_views_before_owner_destruction(
     let gpu = gpu();
     let key = framebuffer_key();
     let first = {
-        let mut batch = gpu.batch.lock().unwrap();
+        let mut batch = gpu.lane.batch.lock().unwrap();
         let first = gpu.depth_framebuffer(&mut batch, key).unwrap().1;
         assert_eq!(gpu.depth_framebuffer(&mut batch, key).unwrap().1, first);
         first
@@ -844,7 +855,7 @@ fn framebuffer_cancellation_invalidates_recycled_views_before_owner_destruction(
     gpu.discard_unfinished_draw();
     assert!(events().is_empty());
     let second = gpu
-        .depth_framebuffer(&mut gpu.batch.lock().unwrap(), key)
+        .depth_framebuffer(&mut gpu.lane.batch.lock().unwrap(), key)
         .unwrap()
         .1;
     assert_ne!(
@@ -870,7 +881,7 @@ fn framebuffer_cancellation_invalidates_recycled_views_before_owner_destruction(
 fn framebuffer_and_renderpass_evictions_retain_owners_through_recovery_fences() {
     let gpu = gpu();
     {
-        let mut batch = gpu.batch.lock().unwrap();
+        let mut batch = gpu.lane.batch.lock().unwrap();
         for width in 1..=65 {
             gpu.depth_framebuffer(
                 &mut batch,
@@ -898,7 +909,7 @@ fn framebuffer_and_renderpass_evictions_retain_owners_through_recovery_fences() 
         "evicted D16 pass still has framebuffer owners"
     );
     let owners = {
-        let mut batch = gpu.batch.lock().unwrap();
+        let mut batch = gpu.lane.batch.lock().unwrap();
         batch.framebuffers.clear();
         std::mem::take(&mut batch.owners)
     };
@@ -1110,12 +1121,12 @@ fn raw(mut buffer: Buffer<'_>) -> CachedBuffer {
 #[test]
 fn scratch_profile_separates_checkout_misses_from_idle_eviction_causes() {
     let gpu = gpu();
-    gpu.preparation_profile.set_enabled(true);
+    gpu.lane.preparation_profile.set_enabled(true);
     let now = std::sync::Arc::new(std::sync::Mutex::new(std::time::Instant::now()));
     let clock = now.clone();
     *gpu.buffer_pool.lock().unwrap() =
         reuse::Pool::with_clock(32, 1, move || *clock.lock().unwrap());
-    let before = gpu.preparation_profile.stats();
+    let before = gpu.lane.preparation_profile.stats();
     let usage = vk::BufferUsageFlags::TRANSFER_SRC;
     let a = Buffer::scratch(&gpu, 16, usage).unwrap();
     let b = Buffer::scratch(&gpu, 16, usage).unwrap();
@@ -1127,7 +1138,7 @@ fn scratch_profile_separates_checkout_misses_from_idle_eviction_causes() {
     assert!(Buffer::scratch(&gpu, reuse::MAX_BUFFER_BYTES as usize + 1, usage).is_err());
     *now.lock().unwrap() += std::time::Duration::from_secs(3);
     gpu.end_submit(); // the one remaining idle buffer expires
-    let fields = gpu.preparation_profile.stats().fields_since(before, 0);
+    let fields = gpu.lane.preparation_profile.stats().fields_since(before, 0);
     for field in [
         "prep_buffer_pool_misses=4",
         "prep_buffer_pool_miss_no_key=3",
@@ -1178,7 +1189,7 @@ fn scratch_retirement_waits_for_both_fences_and_release_of_recovery_owners() {
     drop(a);
     assert_eq!(gpu.buffer_pool.lock().unwrap().len(), 0);
     let owners = {
-        let mut b = gpu.batch.lock().unwrap();
+        let mut b = gpu.lane.batch.lock().unwrap();
         (
             std::mem::take(&mut b.commands),
             std::mem::take(&mut b.retired),
@@ -1580,7 +1591,7 @@ fn recovery_ownership(context_eviction: bool) {
         });
     }
     // Recovery uses the cached front to select the completed-prefix image.
-    *gpu.target_cache.lock().unwrap() = Some(CachedTarget {
+    *gpu.lane.target_cache.lock().unwrap() = Some(CachedTarget {
         front: CachedImage::take(&mut Objects::new(&gpu)),
         scratch: CachedImage::take(&mut Objects::new(&gpu)),
         width: 1,
@@ -1588,17 +1599,17 @@ fn recovery_ownership(context_eviction: bool) {
         initialized: true,
     });
     gpu.set_deferred(true);
-    gpu.batch.lock().unwrap().commands = commands;
+    gpu.lane.batch.lock().unwrap().commands = commands;
     if context_eviction {
         gpu.retain_context_heaps(&[3, 2]);
         heap.recycle = true;
-        heap.context_slot = Some((2, gpu.context_heaps.lock().unwrap().take(2).unwrap().0));
+        heap.context_slot = Some((2, gpu.lane.context_heaps.lock().unwrap().take(2).unwrap().0));
     }
     drop(heap); // production retirement, with no test-held recovery owner
     if context_eviction {
         gpu.retain_context_heaps(&[3, 4]);
     }
-    assert_eq!(gpu.batch.lock().unwrap().retired.len(), 1);
+    assert_eq!(gpu.lane.batch.lock().unwrap().retired.len(), 1);
     let result = gpu
         .finish_batch_publishing(&mut [0; 4], [None, None], None)
         .unwrap();
@@ -1638,7 +1649,7 @@ fn recovery_ownership(context_eviction: bool) {
     assert!(gpu.buffer_pool.lock().unwrap().stats.trims > 0);
     assert_eq!(gpu.descriptor_pool.lock().unwrap().stats.trims, 2);
     assert!(ALLOCATIONS.with(|a| a.borrow().is_empty()));
-    gpu.target_cache.lock().unwrap().take(); // synthetic images own no memory
+    gpu.lane.target_cache.lock().unwrap().take(); // synthetic images own no memory
     texture::tests::drain_descriptors(&gpu);
 }
 
@@ -1695,4 +1706,53 @@ fn refused_planning_releases_pins_even_when_no_commands_were_discarded() {
         .is_err());
     drain_buffers(&gpu);
     assert!(ALLOCATIONS.with(|a| a.borrow().is_empty()));
+}
+
+#[test]
+fn shared_device_outlives_the_first_lane_and_destroys_only_after_the_last() {
+    let mut a = gpu();
+    let mut b = ManuallyDrop::new(Vk {
+        shared: std::sync::Arc::clone(&a.shared),
+        lane: Lane::default(),
+    });
+    assert_eq!(std::sync::Arc::strong_count(&a.shared), 2);
+    // SAFETY: both fake-driver facades are dropped exactly once. The second
+    // facade retains the shared device while the first lane tears down.
+    unsafe { ManuallyDrop::drop(&mut a) };
+    assert_events(&[]);
+    b.set_deferred(true);
+    assert!(b.deferred());
+    unsafe { ManuallyDrop::drop(&mut b) };
+    assert_events(&[Event::Object("device", 1), Event::Object("instance", 1)]);
+}
+
+#[test]
+fn shared_device_keeps_surface_token_authority_local_to_each_lane() {
+    let a = gpu();
+    let b = ManuallyDrop::new(Vk {
+        shared: std::sync::Arc::clone(&a.shared),
+        lane: Lane::default(),
+    });
+    let retain = |lane: &Vk| {
+        let usage = vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
+        let mut baseline = Buffer::scratch(lane, 4, usage).unwrap();
+        let mut output = Buffer::scratch(lane, 4, usage).unwrap();
+        lane.retain_surface(&mut baseline, &mut output)
+    };
+    let first = retain(&a);
+    let second = retain(&b);
+    assert_ne!(first, second);
+    assert_eq!(a.surface_source_len(SurfaceSource::Retained(first)), Ok(4));
+    assert_eq!(b.surface_source_len(SurfaceSource::Retained(second)), Ok(4));
+    assert_eq!(
+        b.surface_source_len(SurfaceSource::Retained(first)),
+        Err("foreign surface result".into())
+    );
+    assert_eq!(
+        a.surface_source_len(SurfaceSource::Retained(second)),
+        Err("foreign surface result".into())
+    );
+    a.discard_surface(first);
+    b.discard_surface(second);
+    a.destroy_resource_pools();
 }

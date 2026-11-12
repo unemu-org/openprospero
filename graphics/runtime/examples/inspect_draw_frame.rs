@@ -42,6 +42,7 @@ fn main() {
         let shader = d.shader(stage).unwrap();
         let mut b = vec![0; 256];
         runtime
+            .device
             .mappings
             .read(&pages, ctx, shader.addr, &mut b)
             .unwrap();
