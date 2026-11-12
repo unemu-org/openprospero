@@ -202,3 +202,29 @@ pub(super) fn depth_cpu_load() -> Dump {
     dump.records.push(submit);
     dump
 }
+
+// Two native versions of one attachment precede a real shader Memory fault.
+// Additive blending makes the second colour differ from the first; repeating
+// identical opaque output would conceal a stale-prefix publication.
+pub(super) fn resident_fault_prefix(stencil: bool) -> Dump {
+    let mut dump = super::super::draw_coverage::depth_fault_prefix_fixtures(stencil)[2].clone();
+    edit_register(&mut dump, reg::CB_TARGET_MASK, 15);
+    edit_register(&mut dump, reg::CB_BLEND0_CONTROL, 0x40000101);
+    edit_fixture_ib(&mut dump, |words| {
+        let at = words
+            .iter()
+            .position(|&w| w == pkt3(opcode::DRAW_INDEX_AUTO, 1, false))
+            .unwrap();
+        let draw = words[at..at + 3].to_vec();
+        let mut extra = Vec::new();
+        acquire(&mut extra);
+        context(&mut extra, reg::PA_CL_VPORT_ZSCALE, 0.0f32.to_bits());
+        context(&mut extra, reg::PA_CL_VPORT_ZOFFSET, 0.25f32.to_bits());
+        context(&mut extra, reg::DB_STENCILREFMASK, 0x01ff_ff3f);
+        context(&mut extra, reg::DB_STENCILREFMASK_BF, 0x01ff_ff3f);
+        extra.extend(draw);
+        acquire(&mut extra);
+        words.splice(at + 3..at + 3, extra);
+    });
+    dump
+}

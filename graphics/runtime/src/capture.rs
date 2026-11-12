@@ -1440,12 +1440,25 @@ fn snapshot_seed(
     maps: &[crate::Map],
     emit: &mut impl FnMut(crate::dump::Record) -> Result<(), &'static str>,
 ) -> Result<(), &'static str> {
+    snapshot_seed_state(
+        runtime.state(submit.ctx).ok_or("missing_context")?,
+        submit,
+        maps,
+        emit,
+    )
+}
+
+pub(crate) fn snapshot_seed_state(
+    initial: &crate::executor::State,
+    submit: &crate::Submit,
+    maps: &[crate::Map],
+    emit: &mut impl FnMut(crate::dump::Record) -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
     use crate::{
         dump::{self, Record},
         Ib, Map, Submit, GPU_READ,
     };
     use opgpu_pm4::{header::pkt3, opcode, words::to_bytes, Window};
-    let initial = runtime.state(submit.ctx).ok_or("missing_context")?;
     let mut seed = Vec::new();
     for window in Window::ALL {
         let (op, base) = match window {

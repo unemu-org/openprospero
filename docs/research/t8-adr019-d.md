@@ -74,3 +74,38 @@ findings:
 
 All four are `review-debt` beads in the backend draw path. Their fix round started right after
 the merge.
+
+## Debt round 1 (2026-11-12)
+
+The first debt round fixed three things:
+
+- The resident fault-recovery colour order (op-1y2.15.13). Within one attachment, the newest
+  committed version now wins.
+- Checkpoint pruning (op-1y2.15.14). The cost is now O(1) amortized per draw and per barrier.
+- A depth-suppression allocation leak, introduced and caught inside the round.
+
+It also adds the opt-in fault dump `OPGPU_FAULT_DUMP=<dir>`. For each faulting submit the dump
+holds:
+
+- the IB chain as the backend read it, with its extent;
+- the failing draw's state;
+- the descriptors and resource ranges the draw consumed.
+
+The harness refuses GPU byte captures on arm64, so this dump is the only way to capture such a
+fault.
+
+GPU qualification on the Mac (MEASURED):
+
+| Suite | Result |
+|---|---|
+| Public draws GPU tests | 141/141 |
+| Private host-import differentials | 3/3 |
+| Vulkan ignored GPU tests | 9/9 |
+| Golden oracle | 52/52 |
+
+Live Celeste run r116 (MEASURED): guest early-return kernel round 2, this backend, fault dump
+armed. Result: 10.78 fps steady (windows 10.0-10.9), title execute 68.5 ms per frame, zero GPU
+errors.
+
+The two r115 errors (op-1y2.15.15, op-1y2.15.16) did not recur in r116, and no dump was written.
+They stay open until a dump captures them or later runs show they are gone.

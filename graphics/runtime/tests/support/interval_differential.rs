@@ -802,3 +802,198 @@ fn unrelated_resident_texture_is_planned_before_deciding_completion() {
         .wait_origin_summary()
         .contains("resident_draw_boundary"));
 }
+
+#[test]
+fn resident_fault_prefix_has_two_valid_versions_then_a_memory_fault_draw() {
+    use opgpu_drawstate::state::Stage;
+    for stencil in [false, true] {
+        let dump = super::interval_regression_fixtures::resident_fault_prefix(stencil);
+        let states = rectangle_capture_states(&dump).2;
+        assert_eq!(states.len(), 3);
+        assert_eq!(states[0].targets[0].write_mask, 15);
+        assert_eq!(states[0].targets[0].blend, 0x40000101);
+        assert_eq!(
+            states[1].shader(Stage::Ps).unwrap().addr,
+            states[0].shader(Stage::Ps).unwrap().addr
+        );
+        assert_eq!(
+            states[2].shader(Stage::Ps).unwrap().user_data[0],
+            0xdead0000
+        );
+    }
+}
+#[test]
+#[ignore = "requires Vulkan host import; newest resident colour/Z/S version before a fault must survive"]
+fn resident_fault_prefix_publishes_the_newest_committed_attachment_version() {
+    assert!(capability());
+    for stencil in [false, true] {
+        let dump = super::interval_regression_fixtures::resident_fault_prefix(stencil);
+        let (reference, expected, a, fa) = execute_mode(
+            &dump,
+            true,
+            opgpu_runtime::draw::GpuMode::Resident,
+            u64::MAX,
+        );
+        let (combined, actual, b, fb) = execute_mode(
+            &dump,
+            false,
+            opgpu_runtime::draw::GpuMode::Resident,
+            u64::MAX,
+        );
+        assert!(matches!(&fb, Some(Fault::BadPacket { reason, .. }) if reason.contains("Memory")));
+        assert_eq!(fb, fa);
+        assert_eq!(
+            actual, expected,
+            "newest valid colour, depth, stencil, padding"
+        );
+        assert_eq!(b.events, a.events);
+        assert_eq!(b.labels, a.labels);
+        assert_eq!(combined.last_summary, reference.last_summary);
+        assert_eq!(combined.last_summary.executed_draws, 2);
+        assert_eq!(
+            format!("{:?}", combined.state(fixture::CTX)),
+            format!("{:?}", reference.state(fixture::CTX))
+        );
+        assert_eq!(combined.draws.as_ref().unwrap().resident_stats.bytes, 0);
+    }
+}
+
+fn retained_depth_fault_prefix() -> Dump {
+    let mut dump = super::interval_regression_fixtures::resident_fault_prefix(true);
+    let mut prefix = dump.clone();
+    edit_fixture_ib(&mut prefix, |words| {
+        let first = words
+            .iter()
+            .position(|&w| w == pkt3(opcode::DRAW_INDEX_AUTO, 1, false))
+            .unwrap();
+        let eop = words
+            .iter()
+            .position(|&w| w == pkt3(opcode::EVENT_WRITE_EOP, 4, false))
+            .unwrap();
+        words.drain(first + 3..eop);
+    });
+    let prefix_ib = page_mut(&mut prefix, 1).clone();
+    let Record::Message(submit) = dump.records.pop().unwrap() else {
+        panic!("submit")
+    };
+    let prefix_va = 0x1_0090_0000;
+    dump.records.extend([
+        Record::Message(dump::map_message(
+            fixture::CTX,
+            &opgpu_runtime::Map {
+                va: prefix_va,
+                size: prefix_ib.len() as u64,
+                attr: opgpu_runtime::GPU_READ,
+                backing: 9,
+                backing_offset: 0,
+            },
+            2,
+        )),
+        Record::Page {
+            id: 9,
+            offset: 0,
+            bytes: prefix_ib,
+        },
+        Record::Message(dump::submit_message(
+            &opgpu_runtime::Submit {
+                ctx: fixture::CTX,
+                queue: 0,
+                submit_id: 0,
+                flip_token: 0,
+                flags: 0,
+                ibs: vec![opgpu_runtime::Ib {
+                    va: prefix_va,
+                    dwords: {
+                        let Record::Message(m) = prefix.records.last().unwrap() else {
+                            panic!("submit")
+                        };
+                        let Some(Ok((_, opgpu_vhost::proto::Message::Submit { packets, .. }))) =
+                            opgpu_vhost::proto::Message::parse(m)
+                        else {
+                            panic!("submit")
+                        };
+                        packets[0].dwords
+                    },
+                    kind: 0,
+                }],
+            },
+            3,
+        )),
+        Record::Message(submit),
+    ]);
+    dump
+}
+
+#[test]
+fn retained_depth_fault_stream_has_an_earlier_submit_and_two_valid_replacements() {
+    let dump = retained_depth_fault_prefix();
+    let (_, _, states) = rectangle_capture_states(&dump);
+    assert_eq!(states.len(), 4);
+    assert_eq!(states[0].depth.target, states[1].depth.target);
+    assert_eq!(states[1].depth.target, states[2].depth.target);
+    assert_eq!(
+        dump.records
+            .iter()
+            .filter(|r| matches!(r, Record::Message(m) if m[6..8] == 0x30u16.to_le_bytes()))
+            .count(),
+        2
+    );
+}
+
+#[test]
+#[ignore = "requires Vulkan host import; superseded retained depth input must retire after a fault"]
+fn resident_fault_prefix_retires_depth_retained_by_an_earlier_submit() {
+    assert!(capability());
+    let dump = retained_depth_fault_prefix();
+    let mut pages = memory(&dump);
+    let mut runtime = Runtime::default();
+    let mut engine = opgpu_runtime::draw::DrawEngine::default();
+    engine.mode = opgpu_runtime::draw::GpuMode::Resident;
+    runtime.draws = Some(engine);
+    let mut observer = Output::default();
+    let mut submits = 0;
+    let mut fault = None;
+    for record in &dump.records {
+        if let Record::Message(message) = record {
+            let result =
+                dump::execute_message(&mut runtime, &mut pages, message, &mut Time, &mut observer);
+            if message[6..8] == 0x30u16.to_le_bytes() {
+                submits += 1;
+                if submits == 1 {
+                    result.unwrap();
+                    let engine = runtime.draws.as_ref().unwrap();
+                    assert_eq!(runtime.last_summary.executed_draws, 1);
+                    assert!(engine.resident_stats.bytes > 0, "retain D0 across submits");
+                    assert_eq!(engine.resident_stats.versions, 2, "native colour and depth");
+                    continue;
+                }
+            }
+            if let Err(e) = result {
+                fault = Some(e);
+                break;
+            }
+        }
+    }
+    assert_eq!(submits, 2);
+    assert!(matches!(&fault, Some(Fault::BadPacket { reason, .. }) if reason.contains("Memory")));
+    assert_eq!(runtime.last_summary.executed_draws, 2);
+    let engine = runtime.draws.as_mut().unwrap();
+    assert!(
+        engine.resident_stats.hits >= 2,
+        "reuse retained colour and D0"
+    );
+    engine
+        .flush_for("byte_capture", &runtime.mappings, &mut pages)
+        .unwrap();
+    assert_eq!(
+        engine.resident_stats.bytes, 0,
+        "all committed inputs and speculative outputs must be retired"
+    );
+    // Verify the newest valid Z/S values as well as retiring the old storage.
+    super::super::draw_coverage::assert_depth_fixture_samples(
+        &dump,
+        &bytes(&pages, &regions(&dump)),
+        0.25,
+        Some(63),
+    );
+}

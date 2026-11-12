@@ -11,7 +11,7 @@ use opgpu_pm4::{
     Applied, Item, ShadowRegs, Walker,
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     sync::{
         atomic::{fence, Ordering},
         Arc,
@@ -206,6 +206,7 @@ pub struct Runtime {
     pub last_summary: Summary,
     /// None is the synchronization-only mode; Some enables faithful draw admission.
     pub draws: Option<crate::draw::DrawEngine>,
+    pub(crate) fault_dump: crate::fault_dump::FaultDump,
 }
 impl Runtime {
     pub fn create(&mut self, ctx: u32) -> Result<(), Fault> {
@@ -253,6 +254,10 @@ impl Runtime {
         clock: &mut impl Clock,
         sink: &mut impl Sink,
     ) -> Result<Summary, Fault> {
+        let trace = self.fault_dump.begin();
+        if let Some(trace) = &trace {
+            trace.borrow_mut().initial = self.states.get(&submit.ctx).cloned();
+        }
         self.display.failed_or_started(submit.ctx);
         if let Some(draws) = &mut self.draws {
             draws.begin_submit();
@@ -277,6 +282,7 @@ impl Runtime {
             // EOP/WRITE_DATA can release their producer's command-ring storage.
             // Shader/resource memory is still read at its ordered use point.
             let mut commands = CommandBacking::new(&self.mappings, backing, submit, self.limits);
+            commands.trace = trace.as_ref();
             let mut run = Run {
                 maps: &self.mappings,
                 state,
@@ -293,8 +299,9 @@ impl Runtime {
                     .draws
                     .as_ref()
                     .map_or(0, |d| d.refusals.values().sum::<u64>()),
-                checkpoints: Vec::new(),
+                checkpoints: VecDeque::new(),
                 reported_shader_fault: None,
+                trace: trace.as_ref(),
                 other_skipped_draws: 0,
                 draws: &mut self.draws,
             };
@@ -326,6 +333,9 @@ impl Runtime {
                     // Retain snapshots until ordered draw publication finishes.
                     run.flush_command_dependency(ib)?;
                     let bytes = run.backing.roots[index].bytes.take().unwrap();
+                    if let Some(trace) = run.trace {
+                        trace.borrow_mut().root_index = index;
+                    }
                     stacks[index].push(run.load(ib, 0, Some(bytes))?);
                 }
                 let before = run.sum.packets;
@@ -374,6 +384,22 @@ impl Runtime {
                     engine.discard_pending();
                     engine.end_submit();
                 }
+                if let Some(trace) = trace {
+                    let interval = self
+                        .draws
+                        .as_ref()
+                        .map(|d| d.fault_dump_state())
+                        .unwrap_or_default();
+                    self.fault_dump.finish(
+                        trace.into_inner(),
+                        submit,
+                        self.states.get(&submit.ctx),
+                        &self.mappings,
+                        backing,
+                        &fault,
+                        &interval,
+                    );
+                }
                 sum.faults += 1;
                 self.last_summary = sum;
                 sink.event(Event::Error {
@@ -412,6 +438,7 @@ struct RootCommands {
 struct CommandBacking<'a, B> {
     inner: &'a mut B,
     roots: Vec<RootCommands>,
+    trace: Option<&'a std::cell::RefCell<crate::fault_dump::Trace>>,
 }
 impl<'a, B: Backing> CommandBacking<'a, B> {
     fn new(maps: &Mappings, inner: &'a mut B, submit: &Submit, limits: Limits) -> Self {
@@ -443,7 +470,11 @@ impl<'a, B: Backing> CommandBacking<'a, B> {
                 }
             })
             .collect();
-        Self { inner, roots }
+        Self {
+            inner,
+            roots,
+            trace: None,
+        }
     }
 }
 impl<B> CommandBacking<'_, B> {
@@ -484,7 +515,18 @@ impl<B: Backing> Backing for CommandBacking<'_, B> {
         offset: u64,
         len: usize,
     ) -> Option<opgpu_vulkan::SharedRegion> {
-        self.inner.shared_region(id, offset, len)
+        let region = self.inner.shared_region(id, offset, len);
+        if let Some(trace) = self.trace {
+            trace.borrow_mut().access(
+                "import",
+                id,
+                offset,
+                len,
+                None,
+                region.is_none().then(|| "import_unavailable".into()),
+            );
+        }
+        region
     }
     fn shared_write_region(
         &self,
@@ -521,14 +563,36 @@ impl<B: Backing> Backing for CommandBacking<'_, B> {
         self.inner.generation(id, offset, len)
     }
     fn read_changed(&self, id: u32, offset: u64, out: &mut [u8]) -> Result<bool, String> {
-        self.inner.read_changed(id, offset, out)
+        let result = self.inner.read_changed(id, offset, out);
+        if let Some(trace) = self.trace {
+            trace.borrow_mut().access(
+                "read_changed",
+                id,
+                offset,
+                out.len(),
+                result.as_ref().ok().map(|_| &*out),
+                result.as_ref().err().cloned(),
+            );
+        }
+        result
     }
 
     fn check(&self, id: u32, offset: u64, len: usize, write: bool) -> Result<(), String> {
         self.inner.check(id, offset, len, write)
     }
     fn read(&self, id: u32, offset: u64, out: &mut [u8]) -> Result<(), String> {
-        self.inner.read(id, offset, out)
+        let result = self.inner.read(id, offset, out);
+        if let Some(trace) = self.trace {
+            trace.borrow_mut().access(
+                "read",
+                id,
+                offset,
+                out.len(),
+                result.as_ref().ok().map(|_| &*out),
+                result.as_ref().err().cloned(),
+            );
+        }
+        result
     }
     fn write(&mut self, id: u32, offset: u64, data: &[u8]) -> Result<(), String> {
         self.inner.write(id, offset, data)?;
@@ -550,6 +614,11 @@ impl<B: Backing> Backing for CommandBacking<'_, B> {
         self.inner.publish()
     }
 }
+#[cfg(test)]
+thread_local! {
+    pub(crate) static CHECKPOINT_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 struct DrawCheckpoint {
     serial: u64,
     state: State,
@@ -573,10 +642,44 @@ struct Run<'a, B, C, S> {
     draw_base: u64,
     refusal_base: u64,
     other_skipped_draws: u64,
-    checkpoints: Vec<DrawCheckpoint>,
+    checkpoints: VecDeque<DrawCheckpoint>,
     reported_shader_fault: Option<u64>,
+    trace: Option<&'a std::cell::RefCell<crate::fault_dump::Trace>>,
 }
+// Checkpoints arrive in serial order. Skipped/immediate draws are removed at
+// the tail on that draw; completed prefixes leave at the head. Each prune has
+// constant overhead plus the checkpoints removed exactly once.
+fn prune_serials<T>(
+    queue: &mut VecDeque<T>,
+    pending: Option<(u64, u64)>,
+    serial: impl Fn(&T) -> u64,
+) {
+    let Some((first, last)) = pending else {
+        queue.clear();
+        return;
+    };
+    while queue.front().is_some_and(|c| serial(c) < first) {
+        queue.pop_front();
+    }
+    while queue.back().is_some_and(|c| serial(c) > last) {
+        queue.pop_back();
+    }
+}
+
 impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
+    fn prune_checkpoints(&mut self) {
+        prune_serials(
+            &mut self.checkpoints,
+            self.draws
+                .as_ref()
+                .and_then(|engine| engine.pending_serial_bounds()),
+            |c| {
+                #[cfg(test)]
+                CHECKPOINT_WORK.with(|n| n.set(n.get() + 1));
+                c.serial
+            },
+        );
+    }
     fn update_draw_summary(&mut self) {
         if let Some(engine) = self.draws.as_ref() {
             self.sum.executed_draws = engine.executed - self.draw_base;
@@ -617,6 +720,11 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
                                 .unwrap_or_default(),
                         });
                     }
+                    if let Some(trace) = self.trace {
+                        let mut trace = trace.borrow_mut();
+                        trace.serial = serial;
+                        trace.packet_va = checkpoint.log.packet_va;
+                    }
                     self.reported_shader_fault = Some(serial);
                 }
             }
@@ -625,16 +733,15 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
     }
     fn flush_draws(&mut self, reason: &'static str) -> Result<(), Fault> {
         if let Some(engine) = self.draws.as_mut() {
+            if let Some(trace) = self.trace {
+                trace.borrow_mut().interval_state = engine.fault_dump_state();
+            }
             let result = engine.flush_for(reason, self.maps, self.backing);
             self.restore_fault_state();
             result?;
             // A recorded visibility boundary has not resolved GPU status yet.
             // Retain checkpoints until that serial actually completes.
-            self.checkpoints.retain(|c| {
-                self.draws
-                    .as_ref()
-                    .is_some_and(|engine| engine.has_pending_serial(c.serial))
-            });
+            self.prune_checkpoints();
         }
         Ok(())
     }
@@ -668,13 +775,19 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
                 )
             })?;
         let bytes = if let Some(bytes) = prepared {
-            bytes?
+            bytes
         } else {
             let mut bytes = vec![0; ib.dwords as usize * 4];
             self.maps
-                .read(self.backing, self.submit.ctx, ib.va, &mut bytes)?;
-            bytes
+                .read(self.backing, self.submit.ctx, ib.va, &mut bytes)
+                .map(|()| bytes)
         };
+        if let Some(trace) = self.trace {
+            trace
+                .borrow_mut()
+                .ib(ib, depth, bytes.as_ref().map(Vec::as_slice));
+        }
+        let bytes = bytes?;
         Ok(Frame {
             bytes,
             ib,
@@ -688,6 +801,9 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
         stack: &mut Vec<Frame>,
         yield_wait: bool,
     ) -> Result<bool, Fault> {
+        if let Some(trace) = self.trace {
+            trace.borrow_mut().root_index = index;
+        }
         while let Some(top) = stack.last_mut() {
             let mut walker = Walker::at(&top.bytes, top.ib.va, top.resume);
             let mut jump = None;
@@ -820,13 +936,13 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
     }
     fn barrier(&mut self, reason: &'static str) -> Result<(), Fault> {
         if let Some(engine) = self.draws.as_mut() {
+            if let Some(trace) = self.trace {
+                trace.borrow_mut().interval_state = engine.fault_dump_state();
+            }
             let result = engine.flush_for(reason, self.maps, self.backing);
             self.restore_fault_state();
             result?;
-            if let Some(engine) = &self.draws {
-                self.checkpoints
-                    .retain(|c| engine.has_pending_serial(c.serial));
-            }
+            self.prune_checkpoints();
         }
         if !self
             .draws
@@ -1445,7 +1561,13 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
                             num_instances: self.state.instances,
                             indirect_base: self.state.bases.get(&1).copied(),
                         };
-                        self.checkpoints.push(DrawCheckpoint {
+                        if let Some(trace) = self.trace {
+                            let mut trace = trace.borrow_mut();
+                            trace.serial = engine.next_serial();
+                            trace.packet_va = at;
+                            trace.interval_state = engine.fault_dump_state();
+                        }
+                        self.checkpoints.push_back(DrawCheckpoint {
                             serial: engine.next_serial(),
                             state: self.state.clone(),
                             summary: *self.sum,
@@ -1463,10 +1585,7 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
                         );
                         self.restore_fault_state();
                         log.action = outcome?;
-                        if let Some(engine) = &self.draws {
-                            self.checkpoints
-                                .retain(|c| engine.has_pending_serial(c.serial));
-                        }
+                        self.prune_checkpoints();
                         return Ok(());
                     }
                     log.action = "skipped_compute_executor";
@@ -1496,6 +1615,125 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
 mod import_capability_tests {
     use super::*;
     use std::{os::fd::IntoRawFd, sync::Arc};
+    #[test]
+    fn checkpoint_pruning_inspects_linear_work_across_a_long_submit() {
+        use std::cell::Cell;
+        const N: u64 = 65536;
+        let mut checkpoints = VecDeque::new();
+        let comparisons = Cell::new(0usize);
+        let serial = |s: &u64| {
+            comparisons.set(comparisons.get() + 1);
+            assert!(
+                comparisons.get() < 5 * N as usize,
+                "nonlinear checkpoint pruning"
+            );
+            *s
+        };
+        for next in 1..=N {
+            checkpoints.push_back(next);
+            // One draw per acquired interval; all preceding versions remain
+            // pending. Barriers also prune without completing those intervals.
+            prune_serials(&mut checkpoints, Some((1, next)), serial);
+            prune_serials(&mut checkpoints, Some((1, next)), serial);
+            assert_eq!(checkpoints.len(), next as usize);
+        }
+        assert!(comparisons.get() <= 4 * N as usize);
+        // Complete a prefix, skip a new draw, then queue another interval.
+        checkpoints.push_back(N + 1);
+        prune_serials(&mut checkpoints, Some((N / 2, N)), serial);
+        assert_eq!(checkpoints.front(), Some(&(N / 2)));
+        assert_eq!(checkpoints.back(), Some(&N));
+        checkpoints.push_back(N + 2);
+        prune_serials(&mut checkpoints, Some((N / 2, N + 2)), serial);
+        assert_eq!(checkpoints.back(), Some(&(N + 2)));
+        prune_serials(&mut checkpoints, None, serial);
+        assert!(checkpoints.is_empty());
+        assert!(comparisons.get() < 5 * N as usize);
+    }
+
+    #[test]
+    fn executor_prunes_one_checkpoint_per_interval_with_linear_serial_work() {
+        struct NullSink;
+        impl Sink for NullSink {
+            fn event(&mut self, _: Event) {}
+            fn log(&mut self, _: Log) {}
+        }
+        let maps = Mappings::default();
+        let mut state = State::default();
+        let mut backing = crate::PageImages::default();
+        let mut clock = clock::HostClock::default();
+        let mut sink = NullSink;
+        let submit = Submit {
+            ctx: 1,
+            queue: 0,
+            submit_id: 1,
+            flip_token: 0,
+            flags: 0,
+            ibs: vec![],
+        };
+        let mut sum = Summary::default();
+        let mut last_ns = None;
+        let mut draws = Some(crate::draw::DrawEngine::default());
+        let mut run = Run {
+            maps: &maps,
+            state: &mut state,
+            backing: &mut backing,
+            clock: &mut clock,
+            sink: &mut sink,
+            submit: &submit,
+            sum: &mut sum,
+            limits: Limits::default(),
+            budget: 0,
+            last_ns: &mut last_ns,
+            draws: &mut draws,
+            draw_base: 0,
+            refusal_base: 0,
+            other_skipped_draws: 0,
+            checkpoints: Default::default(),
+            reported_shader_fault: None,
+            trace: None,
+        };
+        CHECKPOINT_WORK.with(|n| n.set(0));
+        for serial in 1..=512 {
+            run.draws
+                .as_mut()
+                .unwrap()
+                .test_seal_checkpoint_interval(serial);
+            run.checkpoints.push_back(DrawCheckpoint {
+                serial,
+                state: run.state.clone(),
+                summary: *run.sum,
+                log: Log {
+                    ctx: 1,
+                    submit_id: 1,
+                    ib_index: 0,
+                    kind: 0,
+                    depth: 0,
+                    packet_va: 0,
+                    opcode: None,
+                    action: "draw",
+                    selectors: None,
+                },
+                ib: Ib {
+                    va: 0,
+                    dwords: 3,
+                    kind: 0,
+                },
+                consumed: None,
+            });
+            run.prune_checkpoints();
+            run.prune_checkpoints(); // the acquire following each draw
+            assert_eq!(run.checkpoints.len(), serial as usize);
+            assert!(
+                CHECKPOINT_WORK.with(|n| n.get()) <= 4 * serial as usize,
+                "checkpoint pruning repeatedly scans completed/retained prefixes"
+            );
+        }
+        *run.draws = None;
+        run.prune_checkpoints();
+        assert!(run.checkpoints.is_empty());
+    }
+
     #[test]
     fn command_snapshot_wrapper_forwards_shared_reads_and_guards_ordered_stores() {
         let path =

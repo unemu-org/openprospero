@@ -331,6 +331,19 @@ impl Resident {
     }
 }
 impl DrawEngine {
+    pub(crate) fn fault_dump_state(&self) -> String {
+        // Used only by opt-in diagnostics. Bound formatting independently of
+        // the number of sealed intervals; never complete or mutate GPU work.
+        format!("mode={:?} serial={} fault_serial={:?} pending={} intervals={} resident={:?} depth={:?} residency={:?} interval_prefix={:?}",
+            self.mode, self.serial, self.fault_serial, self.pending.len(), self.intervals.len(),
+            self.resident.as_ref().map(|r| (r.ctx, r.surface.base, r.result)),
+            self.depth_resident.as_ref().map(|r| (r.ctx, r.frame.result)),
+            self.resident_stats,
+            self.intervals.iter().take(64).map(|i| (i.reason, i.keep_native, i.outputs,
+                i.pending.first().map(|p| p.serial), i.pending.last().map(|p| p.serial),
+                i.spans.len(), i.spans.iter().take(16).collect::<Vec<_>>()))
+                .collect::<Vec<_>>())
+    }
     pub(crate) fn forget_context(&mut self, ctx: u32) {
         self.forget_resident_context(ctx);
         self.mirrors.remove(ctx);
@@ -829,11 +842,21 @@ impl DrawEngine {
             self.needs_memory_read(maps, ctx, va, len)
         })
     }
-    pub(crate) fn has_pending_serial(&self, serial: u64) -> bool {
-        self.pending
-            .iter()
-            .chain(self.intervals.iter().flat_map(|i| &i.pending))
-            .any(|p| p.serial == serial)
+    pub(crate) fn pending_serial_bounds(&self) -> Option<(u64, u64)> {
+        // Sealing moves a nonempty pending prefix into an immutable interval.
+        // Resolution drains all intervals before recording resumes. Skipped
+        // serials are pruned at the executor's tail on the draw that skips them.
+        // Bounds therefore suffice without a scan of the retained draw lists.
+        let first = self
+            .intervals
+            .first()
+            .and_then(|i| i.pending.first())
+            .or_else(|| self.pending.first())?;
+        let last = self
+            .pending
+            .last()
+            .or_else(|| self.intervals.last().and_then(|i| i.pending.last()))?;
+        Some((first.serial, last.serial))
     }
     pub(crate) fn next_serial(&self) -> u64 {
         self.serial + 1
@@ -1688,11 +1711,36 @@ impl DrawEngine {
                 .collect();
             self.forget_speculative_versions(&tokens);
         }
+        // Native successors inherit the original RAM baseline and the complete
+        // preceding image. Publishing an intermediate version would make its
+        // GPU bytes look like CPU edits to the successor's CPU-wins merge.
+        // A non-cancelled successor (including a recovered fault prefix) owns
+        // that publication obligation. Cancelled suffixes own no valid output.
+        let mut superseded: Vec<_> = if native_fault {
+            intervals
+                .iter()
+                .zip(&completed)
+                .filter(|(_, c)| !c.cancelled)
+                .flat_map(|(i, _)| {
+                    [
+                        i.target.result,
+                        i.depth.as_ref().and_then(|d| d.frame.result),
+                    ]
+                })
+                .flatten()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        // Token membership is indexed once at this completion boundary, rather
+        // than scanning the entire interval list for each valid predecessor.
+        superseded.sort_unstable();
+        superseded.dedup();
         self.resolving_intervals = true;
         let mut remaining = intervals.into_iter().zip(completed);
         let mut validated_native = Vec::new();
         let result = (|| {
-            for (interval, completed) in remaining.by_ref() {
+            for (mut interval, mut completed) in remaining.by_ref() {
                 if completed.cancelled {
                     self.restore_cancelled_inputs(&interval, &speculative, maps, backing)?;
                     // An earlier GPU refusal/fault suppressed this boundary.
@@ -1729,6 +1777,30 @@ impl DrawEngine {
                     }
                     self.resident_stats.publications_avoided += 1;
                 } else {
+                    if interval.keep_native && completed.result.first_bad.is_none() {
+                        if interval.outputs[0].is_some_and(|t| superseded.binary_search(&t).is_ok())
+                        {
+                            interval.target.colour = false;
+                            completed.result.colour_gpu = None;
+                        }
+                        if interval.outputs[1].is_some_and(|t| superseded.binary_search(&t).is_ok())
+                        {
+                            // Suppressing the output also removes flush_inner's
+                            // owner of the input. Retire it here, including a
+                            // committed LOAD retained by an earlier submit.
+                            // Completion pins keep it alive until final cleanup.
+                            if let Some(old) = interval.depth.take().and_then(|d| d.frame.result) {
+                                self.gpu.as_ref().unwrap().discard_surface(old);
+                            }
+                            completed.result.depth_gpu = None;
+                            completed.result.depth = None;
+                            for p in &mut interval.pending {
+                                p.depth_write = false;
+                                p.z_write = false;
+                                p.stencil_write = false;
+                            }
+                        }
+                    }
                     self.resident = Some(interval.target);
                     self.depth_resident = interval.depth;
                     self.pending = interval.pending;
@@ -6338,3 +6410,38 @@ fn import_range_inner(
 #[cfg(test)]
 #[path = "draw_interval_read_tests.rs"]
 mod interval_read_tests;
+
+#[cfg(test)]
+impl DrawEngine {
+    pub(crate) fn test_seal_checkpoint_interval(&mut self, serial: u64) {
+        let mut target = host_tests::resident_fixture(1);
+        target.baseline.clear();
+        target.baseline_pixels.clear();
+        self.intervals.push(DrawInterval {
+            target,
+            depth: None,
+            pending: vec![Pending {
+                serial,
+                ctx: 1,
+                regs: Default::default(),
+                packets: Default::default(),
+                packet: DrawPacket {
+                    kind: DrawKind::Auto,
+                    count: 3,
+                    initiator: 2,
+                    predicate: false,
+                },
+                key: (1, "auto", 4, 3, 1),
+                textured: false,
+                refusals: Default::default(),
+                depth_write: false,
+                z_write: false,
+                stencil_write: false,
+            }],
+            reason: "acquire_mem",
+            keep_native: false,
+            outputs: [None, None],
+            spans: vec![],
+        });
+    }
+}

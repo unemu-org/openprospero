@@ -5,6 +5,55 @@ use crate::PageImages;
 use std::cell::Cell;
 
 #[test]
+fn pending_serial_bounds_cover_sealed_prefixes_active_tails_and_skipped_gaps() {
+    let (_, _, states) = crate::capture_states::rectangle_capture_states(&fixture::fixture());
+    let d = &states[0];
+    let pending = |serial| Pending {
+        serial,
+        ctx: fixture::CTX,
+        regs: Default::default(),
+        packets: PacketState::default(),
+        packet: DrawPacket {
+            kind: d.draw.kind,
+            count: d.draw.count,
+            initiator: d.draw.initiator,
+            predicate: d.draw.predicate,
+        },
+        key: (fixture::CTX, "auto", 4, 3, 1),
+        textured: false,
+        refusals: Default::default(),
+        depth_write: false,
+        z_write: false,
+        stencil_write: false,
+    };
+    let target = resident_fixture(0);
+    let mut engine = DrawEngine::default();
+    assert_eq!(engine.pending_serial_bounds(), None);
+    engine.pending.push(pending(2));
+    assert_eq!(engine.pending_serial_bounds(), Some((2, 2)));
+    for serial in [2, 4, 7] {
+        engine.intervals.push(DrawInterval {
+            target: target.clone(),
+            depth: None,
+            pending: std::mem::take(&mut engine.pending),
+            reason: "acquire_mem",
+            keep_native: false,
+            outputs: [None, None],
+            spans: Vec::new(),
+        });
+        assert_eq!(engine.pending_serial_bounds(), Some((2, serial)));
+        engine
+            .pending
+            .push(pending(serial + if serial == 2 { 2 } else { 3 }));
+    }
+    assert_eq!(engine.pending_serial_bounds(), Some((2, 10)));
+    engine.intervals.clear();
+    assert_eq!(engine.pending_serial_bounds(), Some((10, 10)));
+    engine.pending.clear();
+    assert_eq!(engine.pending_serial_bounds(), None);
+}
+
+#[test]
 fn wait_attribution_preserves_exact_code_pointer_and_index_dependency_cuts() {
     let (maps, mut backing, engine, mut d) = shader_host_read_fixture(false, true);
     write_shader_words(&mut backing, 0, &[0xbf81_0000]);

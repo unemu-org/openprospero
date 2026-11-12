@@ -1405,7 +1405,9 @@ impl<C: Clock + Send> Backend for Session<C> {
             capture.reset_contexts();
         }
         let draws_enabled = self.runtime.draws.is_some();
+        let fault_dump = std::mem::take(&mut self.runtime.fault_dump);
         self.runtime = Runtime::default();
+        self.runtime.fault_dump = fault_dump;
         if draws_enabled {
             self.runtime.draws = Some(Default::default());
         }

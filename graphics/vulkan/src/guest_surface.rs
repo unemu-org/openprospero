@@ -2,7 +2,7 @@
 //! Private device snapshots and post-validation publication to imported RAM.
 use super::*;
 use std::collections::BTreeMap;
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct SurfaceResult {
     owner: u64,
     id: u64,

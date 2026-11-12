@@ -37,6 +37,7 @@ mod display_scheduler;
 pub mod draw;
 pub mod dump;
 pub mod executor;
+mod fault_dump;
 mod feedback;
 pub mod fixture;
 pub mod memory;
