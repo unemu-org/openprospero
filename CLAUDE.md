@@ -168,6 +168,22 @@ unemups4 checkout from a merged build; `graphics/third_party/` links are for spi
   remote). No other remote: a public mirror is the owner's step, and `.git/embargo-check` blocks
   material under a security embargo everywhere except the allowed `origin`. Never push or merge
   from a task branch yourself.
+- Merge threshold and review debt (owner decision 2026-11-12). Review findings have one of two
+  severities:
+  - **P1**: wrong results, a hang, a crash, data loss, a leak of memory or device authority, or a
+    regression on a common path. Every P1 blocks the merge, and so does a measured frame-rate
+    regression.
+  - **P2**: a rare race or an edge case with bounded impact. A change may merge with open P2s
+    when the full gate passes.
+
+  An open P2 is review debt and is handled as follows:
+  - At the merge, the supervisor files each open P2 as a bead with label `review-debt`, priority
+    P1, and a `discovered-from` link to the merged task.
+  - The debt round starts right after the merge, in its own worktree and in parallel with other
+    work.
+  - At most one debt batch per area may be open, for example the guest GC/DCE kernel or the
+    backend draw path. A merge that touches an area with open debt waits until that debt is
+    closed.
 - Everything in the repository is English: code, comments, identifiers, commit messages,
   documentation, file names and beads text (owner decision 2026-10-21), whatever language the user
   speaks to the agent.
