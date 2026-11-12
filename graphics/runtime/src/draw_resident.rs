@@ -451,7 +451,11 @@ impl DrawEngine {
         }
         let mut index = 0;
         while index < self.residency.entries.len() {
-            let guarded = DrawBacking::new(backing, self.pending_physical(maps)?);
+            let guarded = DrawBacking::new(
+                backing,
+                self.pending_physical(maps)?,
+                self.in_flight_physical(),
+            );
             let unchanged = self.residency.entries[index]
                 .checks
                 .iter()
@@ -1179,7 +1183,7 @@ mod tests {
             let entry = &engine.residency.entries[0];
             assert_eq!(entry.version, 17);
             assert!(entry.checks[0]
-                .unchanged(&maps, &DrawBacking::new(&mut pages, vec![]))
+                .unchanged(&maps, &DrawBacking::new(&mut pages, vec![], vec![]))
                 .unwrap());
             assert!(matches!(&entry.image, Image::Colour(r) if r.surface == surface));
         }
@@ -1522,18 +1526,21 @@ mod tests {
         let (maps, mut pages) = memory();
         let check = Check::new(&maps, 1, 0x4000, &[17; 4096]).unwrap();
         assert!(check
-            .unchanged(&maps, &DrawBacking::new(&mut pages, vec![]))
+            .unchanged(&maps, &DrawBacking::new(&mut pages, vec![], vec![]))
             .unwrap());
         maps.write(&mut pages, 2, 0x8000 + 31, &[99]).unwrap();
         assert!(!check
-            .unchanged(&maps, &DrawBacking::new(&mut pages, vec![]))
+            .unchanged(&maps, &DrawBacking::new(&mut pages, vec![], vec![]))
             .unwrap());
     }
     #[test]
     fn resident_baseline_comparison_is_boolean_only_under_pending_publication() {
         let (maps, mut pages) = memory();
         let check = Check::new(&maps, 1, 0x4000, &[17; 4096]).unwrap();
-        let guarded = DrawBacking::new(&mut pages, vec![(3, 0, 4096)]);
+        let mut guarded = DrawBacking::new(&mut pages, vec![(3, 0, 4096)], vec![(3, 0, 4096)]);
+        assert!(check.unchanged(&maps, &guarded).is_err());
+        assert_eq!(guarded.blocked_consumer(), "baseline_in_flight");
+        guarded.reset(vec![(3, 0, 4096)], vec![]);
         assert!(check.unchanged(&maps, &guarded).unwrap());
         assert!(!guarded.blocked());
         maps.write(guarded.inner, 2, 0x8000 + 31, &[99]).unwrap();
@@ -1562,7 +1569,7 @@ mod tests {
         .unwrap();
         pages.insert(4, 0, vec![17; 4096]).unwrap();
         assert!(!check
-            .unchanged(&maps, &DrawBacking::new(&mut pages, vec![]))
+            .unchanged(&maps, &DrawBacking::new(&mut pages, vec![], vec![]))
             .unwrap());
     }
     #[test]

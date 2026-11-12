@@ -39,6 +39,7 @@ fn pending_serial_bounds_cover_sealed_prefixes_active_tails_and_skipped_gaps() {
             reason: "acquire_mem",
             keep_native: false,
             outputs: [None, None],
+            submitted: false,
             spans: Vec::new(),
         });
         assert_eq!(engine.pending_serial_bounds(), Some((2, serial)));
@@ -1423,7 +1424,7 @@ fn sampled_counter_fixture_reaches_late_index_admission_without_vulkan() {
     }
 }
 
-fn retained_untracked_colour_preparation(textured: bool) {
+fn retained_untracked_colour_preparation(textured: bool, submitted: bool) {
     let (mut runtime, pages, mut regs, mut d) = sampled_counter_fixture();
     if !textured {
         let (plain, _, draws) =
@@ -1449,6 +1450,22 @@ fn retained_untracked_colour_preparation(textured: bool) {
     resident.colour_alias_count = resident.aliases.len();
     let mut engine = DrawEngine::default();
     engine.batching = true;
+    if submitted {
+        let spans = runtime
+            .mappings
+            .write_segments(fixture::CTX, resident.surface.base, resident.baseline.len())
+            .unwrap();
+        engine.intervals.push(DrawInterval {
+            target: resident.clone(),
+            depth: None,
+            pending: vec![],
+            reason: "acquire_mem",
+            keep_native: false,
+            outputs: [None, None],
+            spans,
+            submitted: true,
+        });
+    }
     engine.resident = Some(resident);
     // Model a queued owner whose baseline would be stale as draw input. Stop
     // each following preparation at index admission, before allocating Vulkan.
@@ -1476,11 +1493,43 @@ fn retained_untracked_colour_preparation(textured: bool) {
         max_size: 2,
     };
     let maps = &runtime.mappings;
-    let mut guarded = DrawBacking::new(&mut backing, engine.pending_physical(maps).unwrap());
+    let mut guarded = DrawBacking::new(
+        &mut backing,
+        engine.pending_physical(maps).unwrap(),
+        engine.in_flight_physical(),
+    );
     let source = 0x1_0000_4000; // The READ_TAGS regression's non-attachment source.
     assert!(!engine.needs_host_read(source, 92));
     maps.read(&guarded, fixture::CTX, source, &mut [0; 92])
         .unwrap();
+    if submitted {
+        let result = engine.run_inner(
+            maps,
+            &mut guarded,
+            fixture::CTX,
+            &regs,
+            &d,
+            engine.preparation_epoch.begin(),
+        );
+        assert!(matches!(result, Err(DrawError::Fault(_))));
+        assert!(guarded.blocked());
+        assert_eq!(guarded.blocked_consumer(), "baseline_in_flight");
+        assert!(
+            engine.gpu.is_none(),
+            "baseline must unwind before GPU admission"
+        );
+        engine.cancel_failed_draw(maps, guarded.inner).unwrap();
+        assert!(
+            engine.intervals[0].submitted,
+            "cancellation must preserve the prior prefix"
+        );
+        // A completed join refreshes the same guard before preparation retries.
+        engine.intervals.clear();
+        guarded.reset(
+            engine.pending_physical(maps).unwrap(),
+            engine.in_flight_physical(),
+        );
+    }
     for _ in 0..2 {
         assert!(matches!(
             engine.run_inner(
@@ -1500,7 +1549,11 @@ fn retained_untracked_colour_preparation(textured: bool) {
     }
     assert_eq!(
         engine.native_texture_stats().native_sites,
-        if textured { 2 } else { 0 }
+        if textured {
+            2 + u64::from(submitted)
+        } else {
+            0
+        }
     );
     assert!(guarded.inner.writes.is_empty());
     assert_eq!(guarded.inner.publishes, 0);
@@ -1513,12 +1566,12 @@ fn retained_untracked_colour_preparation(textured: bool) {
 
 #[test]
 fn retained_untracked_colour_comparison_keeps_nonattachment_read_tags_preparation_batched() {
-    retained_untracked_colour_preparation(false);
+    retained_untracked_colour_preparation(false, false);
 }
 
 #[test]
 fn retained_untracked_colour_comparison_does_not_repeat_texture_planning() {
-    retained_untracked_colour_preparation(true);
+    retained_untracked_colour_preparation(true, false);
 }
 
 #[test]
@@ -1531,7 +1584,7 @@ fn pending_baseline_comparison_detects_cpu_edits_and_preserves_snapshot_and_perm
         .into_iter()
         .map(|(id, off, len)| (id, off, off + len as u64))
         .collect();
-    let guarded = DrawBacking::new(&mut backing, pending);
+    let guarded = DrawBacking::new(&mut backing, pending, vec![]);
     assert!(guarded
         .baseline_unchanged(&maps, fixture::CTX, fixture::TARGET, &resident.baseline)
         .unwrap());
@@ -3101,7 +3154,7 @@ fn physical_draw_read_barrier_covers_both_pending_owners_and_cross_context_alias
         .generation(99, SHADER_TEST_DIRTY, 4)
         .unwrap()
         .is_some());
-    let guarded = DrawBacking::new(&mut backing, physical);
+    let guarded = DrawBacking::new(&mut backing, physical, vec![]);
     assert_eq!(
         guarded.generation(99, SHADER_TEST_DIRTY, 4).unwrap(),
         None,
@@ -3134,7 +3187,7 @@ fn mirror_omits_pending_physical_bytes_then_refreshes_them_after_publication() {
     let (maps, mut backing, engine, _) = shader_host_read_fixture(true, true);
     backing.tracked = false;
     let physical = engine.pending_physical(&maps).unwrap();
-    let mut guarded = DrawBacking::new(&mut backing, physical);
+    let mut guarded = DrawBacking::new(&mut backing, physical, vec![]);
     let mut bytes = vec![0x5a; 0x120];
     guarded
         .mirror()
@@ -3166,7 +3219,7 @@ fn mirror_omits_pending_physical_bytes_then_refreshes_them_after_publication() {
         .pages
         .write(99, SHADER_TEST_DIRTY, &[1, 2, 3, 4])
         .unwrap();
-    guarded.reset(vec![]);
+    guarded.reset(vec![], vec![]);
     Mirror::refresh_cached(
         &mut cache,
         &maps,
@@ -3212,7 +3265,7 @@ fn physical_barrier_tracks_later_depth_writes_after_a_read_only_load() {
         stencil_write: false,
     });
     let physical = engine.pending_physical(&maps).unwrap();
-    let guarded = DrawBacking::new(&mut backing, physical);
+    let guarded = DrawBacking::new(&mut backing, physical, vec![]);
     assert!(maps
         .read(
             &guarded,
@@ -3257,7 +3310,11 @@ fn completed_resident_shader_extent_and_reads_use_physical_pending_bytes() {
         let offset = SHADER_TEST_DIRTY - 12;
         write_shader_words(&mut backing, offset, &[0xbf800000, 0xbf800000, 0xbf810000]);
         d.shaders[0].addr = 0x10000 + offset;
-        let guarded = DrawBacking::new(&mut backing, engine.pending_physical(&maps).unwrap());
+        let guarded = DrawBacking::new(
+            &mut backing,
+            engine.pending_physical(&maps).unwrap(),
+            engine.in_flight_physical(),
+        );
         assert!(!engine.needs_draw_host_read(&maps, &guarded, 3, &d));
         assert_eq!(
             engine
@@ -3383,5 +3440,79 @@ fn completed_depth_barrier_tracks_write_destinations_and_only_written_planes() {
         }
         expected.sort_unstable();
         assert_eq!(engine.pending_physical(&maps).unwrap(), expected);
+    }
+}
+
+#[test]
+fn colour_baseline_alias_unwinds_before_device_admission_then_retries_after_join() {
+    retained_untracked_colour_preparation(false, true);
+    retained_untracked_colour_preparation(true, true);
+}
+
+#[test]
+fn texture_snapshot_baselines_block_in_flight_colour_depth_and_stencil_before_gpu_access() {
+    use opgpu_gcn_spirv::image::{Bindings, Resource};
+    for plane in 0..3 {
+        let depth = plane != 0;
+        let (maps, mut backing, mut engine, _) = shader_host_read_fixture(depth, true);
+        let base = SHADER_TEST_VA + SHADER_TEST_DIRTY + if plane == 2 { 0x1000 } else { 0 };
+        if plane == 2 {
+            // Z is disjoint and may be compared before the blocked S8 plane.
+            backing.forbidden_read = None;
+        }
+        let resource = Resource::new(&[
+            (base >> 8) as u32,
+            10 << 20,
+            0,
+            0xfac | 8 << 20 | 9 << 28,
+            63 << 13,
+            0,
+            0,
+            0,
+        ])
+        .unwrap();
+        let bindings = [(
+            0,
+            Bindings {
+                resources: vec![resource],
+                samplers: vec![],
+            },
+        )]
+        .into_iter()
+        .collect();
+        if depth {
+            let (mut retained, _) = engine.held_depth.take().unwrap();
+            retained.frame.gpu_tiled = true;
+            retained.frame.tiled = vec![0; 0x100];
+            if plane == 2 {
+                let mut surface = retained.frame.surface.clone();
+                surface.base = base;
+                retained.frame.stencil = Some(StencilFrame {
+                    surface,
+                    read_base: base,
+                    tiled: vec![0; 0x100],
+                });
+                retained.frame.write_stencil = true;
+            }
+            engine.depth_resident = Some(retained);
+        } else {
+            let retained = engine.resident.as_mut().unwrap();
+            retained.deferred = true;
+            retained.gpu_tiled = true;
+            retained.baseline = vec![0; 0x100];
+        }
+        let flight = maps
+            .read_segments(fixture::CTX, base, 0x100)
+            .unwrap()
+            .into_iter()
+            .map(|(id, off, n)| (id, off, off + n as u64))
+            .collect::<Vec<_>>();
+        let guard = DrawBacking::new(&mut backing, flight.clone(), flight);
+        assert!(engine
+            .snapshot_texture_sources(&maps, &guard, fixture::CTX, &bindings)
+            .is_err());
+        assert!(guard.blocked());
+        assert_eq!(guard.blocked_consumer(), "baseline_in_flight");
+        assert!(engine.gpu.is_none());
     }
 }

@@ -6,6 +6,27 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+/// Stable attribution for waits moved by the ownership refactor. Existing
+/// consumers compare these identifiers across revisions.
+#[derive(Clone, Copy)]
+pub(crate) struct Site {
+    file: &'static str,
+    line: u32,
+}
+impl Site {
+    pub(crate) const fn new(file: &'static str, line: u32) -> Self {
+        Self { file, line }
+    }
+}
+impl From<&'static Location<'static>> for Site {
+    fn from(site: &'static Location<'static>) -> Self {
+        Self {
+            file: site.file(),
+            line: site.line(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Context {
     reason: &'static str,
@@ -43,6 +64,7 @@ pub(crate) struct Attribution {
     context: Context,
     interval: u64,
     origins: BTreeMap<Origin, u64>,
+    joins: Vec<(Context, u64, usize, Vec<(usize, usize)>)>,
 }
 
 /// Owns only diagnostic state, so callers can continue mutating their renderer.
@@ -62,6 +84,7 @@ impl Attribution {
         self.context = Context::default();
         self.interval = 0;
         self.origins.clear();
+        self.joins.clear();
     }
     pub(crate) fn advance_interval(&mut self) {
         self.interval += 1;
@@ -73,13 +96,14 @@ impl Attribution {
             ..Context::default()
         };
     }
-    pub(crate) fn record(&mut self, site: &'static Location<'static>) {
+    pub(crate) fn record(&mut self, site: impl Into<Site>) {
+        let site = site.into();
         let c = self.context;
         *self
             .origins
             .entry(Origin {
-                file: site.file(),
-                line: site.line(),
+                file: site.file,
+                line: site.line,
                 reason: c.reason,
                 interval: self.interval,
                 draw: c.draw,
@@ -114,6 +138,26 @@ impl Attribution {
     }
     pub(crate) fn count(&self) -> u64 {
         self.origins.values().sum()
+    }
+    pub(crate) fn join(&mut self, submitted: usize, outstanding: Vec<(usize, usize)>) {
+        self.joins
+            .push((self.context, self.interval, submitted, outstanding));
+    }
+    pub(crate) fn join_summary(&self) -> String {
+        let entries = self
+            .joins
+            .iter()
+            .map(|(c, interval, submitted, ranges)| {
+                let outstanding: usize = ranges.iter().map(|(first, end)| end - first).sum();
+                let ranges = ranges.iter().map(|(first, end)| format!("{first}..{end}")).collect::<Vec<_>>().join("+");
+                format!(
+                    "{}/{}/i{interval}/d{}:prefix[0..{submitted}]/outstanding={outstanding}/ranges[{ranges}]/overlap={}/recovery={}",
+                    c.reason, c.host_read, c.draw, c.overlap, c.recovery
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        format!("[{entries}]")
     }
 }
 

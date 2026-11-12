@@ -238,7 +238,7 @@ impl Vk {
         Ok(self.retain_native_surface(&mut baseline, image, native_plan, format))
     }
     /// The sealed interval owns this allocation through completion and replay.
-    /// The wrapper borrows handles only; its ManuallyDrop caller never frees it.
+    /// The wrapper borrows handles only; its BufferView caller never frees it.
     pub(super) fn borrow_surface_baseline(
         &self,
         result: SurfaceResult,
@@ -987,7 +987,11 @@ impl Vk {
         })
     }
 }
-impl Publication<'_> {
+impl<'a> Publication<'a> {
+    pub(super) fn into_scratch(self) -> Buffer<'a> {
+        self.changed
+    }
+
     pub(super) unsafe fn record(&self, d: &ash::Device, cmd: vk::CommandBuffer) {
         let Self {
             changed,

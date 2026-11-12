@@ -153,6 +153,8 @@ pub struct DrawEngine {
     /// Differential control: complete each interval as the pre-(d) path did.
     pub separate_dependency_intervals: bool,
     intervals: Vec<DrawInterval>,
+    pub eager_submit: opgpu_vulkan::EagerSubmit,
+    eager_pins: Vec<opgpu_vulkan::SurfaceResult>,
     preparation_epoch: draw_backing::PreparationEpoch,
     resolved_interval: Option<opgpu_vulkan::CompletedInterval>,
     resolving_intervals: bool,
@@ -163,6 +165,8 @@ pub struct DrawEngine {
     pub immediate_draws: u64,
     // Launch/fault-read and plane-store timers overlap the corresponding host phases.
     pub immediate_us: u64,
+    /// Conservative overlap: preparation attempts wholly covered by one outstanding fence.
+    pub overlap_us: u64,
     pub immediate_store_us: u64,
     pub reloads_same_surface: u64,
     last_dropped_surface: Option<(u32, opgpu_surface::resolve::Resolved, u32)>,
@@ -268,6 +272,40 @@ struct DrawInterval {
     keep_native: bool,
     outputs: [Option<opgpu_vulkan::SurfaceResult>; 2],
     spans: Vec<(u32, u64, usize)>,
+    submitted: bool,
+}
+impl DrawInterval {
+    fn tokens(&self) -> impl Iterator<Item = opgpu_vulkan::SurfaceResult> + '_ {
+        self.outputs
+            .into_iter()
+            .flatten()
+            .chain(self.target.result)
+            .chain(self.depth.as_ref().and_then(|d| d.frame.result))
+    }
+}
+// Pins are counted. Roll back only this attempt's new pins on failure; the
+// earlier submitted prefix keeps its ownership until the join.
+fn with_submission_pins<T: Copy + Eq>(
+    existing: &[T],
+    tokens: impl Iterator<Item = T>,
+    mut pin: impl FnMut(T) -> Result<(), String>,
+    mut unpin: impl FnMut(T),
+    submit: impl FnOnce() -> usize,
+) -> Option<(usize, Vec<T>)> {
+    let mut pins = Vec::new();
+    for token in tokens {
+        if existing.contains(&token) || pins.contains(&token) {
+            continue;
+        }
+        if pin(token).is_err() {
+            for token in pins {
+                unpin(token);
+            }
+            return None;
+        }
+        pins.push(token);
+    }
+    Some((submit(), pins))
 }
 fn depth_write_spans(
     maps: &Mappings,
@@ -495,6 +533,10 @@ impl DrawEngine {
             .unwrap_or_default()
     }
     pub fn begin_submit(&mut self) {
+        debug_assert!(
+            self.intervals.is_empty(),
+            "interval crossed submit boundary"
+        );
         self.preparation_epoch.clear();
         self.mirror_normalized_ranges_per_draw.clear();
         self.preparation_profile.set_enabled(self.profile_sync);
@@ -520,6 +562,10 @@ impl DrawEngine {
         }
     }
     pub fn end_submit(&mut self) {
+        debug_assert!(
+            self.intervals.is_empty(),
+            "submit ended before interval join"
+        );
         self.preparation_epoch.clear();
         let prep = self.prep_mark();
         let trim_started = self.profile_sync.then(std::time::Instant::now);
@@ -697,7 +743,7 @@ impl DrawEngine {
         backing: &mut DrawBacking<'_, impl Backing>,
         hold_depth: bool,
     ) -> Result<(), Fault> {
-        let before = self.phase_stats().fence_waits;
+        let before = self.phase_stats();
         // Publication reads compare CPU baselines and merge the authoritative
         // GPU result. They are the barrier itself, never draw-input reads.
         if self.mode == GpuMode::Faithful || hold_depth {
@@ -711,11 +757,71 @@ impl DrawEngine {
         } else {
             self.flush_for(reason, maps, backing.inner)?;
         }
-        if self.phase_stats().fence_waits != before {
-            self.preparation_epoch.completed();
-        }
-        backing.reset(self.pending_physical(maps)?);
+        self.preparation_epoch.joined(before, self.phase_stats());
+        backing.reset(self.pending_physical(maps)?, self.in_flight_physical());
         Ok(())
+    }
+    fn in_flight_physical(&self) -> Vec<(u32, u64, u64)> {
+        self.intervals
+            .iter()
+            .filter(|i| i.submitted && !i.keep_native)
+            .flat_map(|i| {
+                i.spans
+                    .iter()
+                    .map(|&(id, off, n)| (id, off, off + n as u64))
+            })
+            .collect()
+    }
+    fn eager_submission_allowed(&self) -> bool {
+        self.mode == GpuMode::Faithful
+            && self.batching
+            && !self.resolving_intervals
+            && self.eager_submit != opgpu_vulkan::EagerSubmit::Off
+    }
+    fn try_submit_sealed(&mut self) {
+        if !self.eager_submission_allowed() {
+            return;
+        }
+        let Some(gpu) = &self.gpu else { return };
+        if !gpu.eager_submission_ready(self.eager_submit) {
+            return;
+        }
+        let Some((prefix, pins)) = with_submission_pins(
+            &self.eager_pins,
+            self.intervals
+                .iter()
+                .filter(|i| !i.submitted)
+                .flat_map(DrawInterval::tokens),
+            |token| gpu.pin_surface(token),
+            |token| gpu.unpin_surface(token),
+            || gpu.submit_sealed(self.eager_submit),
+        ) else {
+            return;
+        };
+        for interval in self.intervals.iter_mut().take(prefix) {
+            interval.submitted = true;
+        }
+        // A failed recording may leave only the old submitted prefix. Retain
+        // exactly its tokens; no unsubmitted work needs an eager pin.
+        for token in pins {
+            if self
+                .intervals
+                .iter()
+                .filter(|i| i.submitted)
+                .any(|i| i.tokens().any(|t| t == token))
+            {
+                self.eager_pins.push(token);
+            } else {
+                gpu.unpin_surface(token);
+            }
+        }
+    }
+    fn release_eager_pins(&mut self) {
+        if let Some(gpu) = &self.gpu {
+            for token in self.eager_pins.drain(..) {
+                gpu.unpin_surface(token);
+            }
+        }
     }
     /// Whole current dwords before the first pending physical/VA alias.
     /// Never inspect pending bytes to decide where the program ends.
@@ -882,6 +988,11 @@ impl DrawEngine {
         self.gpu
             .as_ref()
             .map_or_else(|| "{}".into(), |g| g.wait_origin_summary())
+    }
+    pub fn join_origin_summary(&self) -> String {
+        self.gpu
+            .as_ref()
+            .map_or_else(|| "[]".into(), |g| g.join_origin_summary())
     }
     pub fn attributed_waits(&self) -> u64 {
         self.gpu.as_ref().map_or(0, |g| g.attributed_waits())
@@ -1421,7 +1532,9 @@ impl DrawEngine {
                     keep_native,
                     outputs,
                     spans,
+                    submitted: false,
                 });
+                self.try_submit_sealed();
                 if let Some(mut depth) = native_depth {
                     depth.frame.result = outputs[1];
                     if depth.frame.result.is_some() {
@@ -1633,8 +1746,17 @@ impl DrawEngine {
     ) -> Result<(), Fault> {
         // Status/publication failures are real prefix faults, not preparation
         // dependencies that a retry may discard.
-        self.preparation_epoch.completed();
+        if !self.intervals.is_empty() {
+            self.preparation_epoch.completed();
+        }
         let result = self.complete_intervals_inner(maps, backing);
+        if self
+            .gpu
+            .as_ref()
+            .is_some_and(|g| g.submitted_interval_count() == 0)
+        {
+            self.release_eager_pins();
+        }
         if let Err(fault) = &result {
             self.preparation_epoch.failed(fault);
         }
@@ -1647,13 +1769,7 @@ impl DrawEngine {
     ) -> Result<(), Fault> {
         let mut retained = Vec::new();
         for interval in &self.intervals {
-            for token in interval
-                .outputs
-                .into_iter()
-                .flatten()
-                .chain(interval.target.result)
-                .chain(interval.depth.as_ref().and_then(|d| d.frame.result))
-            {
+            for token in interval.tokens() {
                 if !retained.contains(&token) {
                     retained.push(token);
                 }
@@ -1924,12 +2040,10 @@ impl DrawEngine {
         maps: &Mappings,
         backing: &mut DrawBacking<'_, impl Backing>,
     ) -> Result<(), Fault> {
-        let before = self.phase_stats().fence_waits;
+        let before = self.phase_stats();
         let result = self.flush_for_consumer(reason, consumer, maps, backing.inner);
-        if self.phase_stats().fence_waits != before {
-            self.preparation_epoch.completed();
-        }
-        backing.reset(self.pending_physical(maps)?);
+        self.preparation_epoch.joined(before, self.phase_stats());
+        backing.reset(self.pending_physical(maps)?, self.in_flight_physical());
         result
     }
     fn publish_target(
@@ -2104,6 +2218,7 @@ impl DrawEngine {
                 gpu.discard_surface(result);
             }
         }
+        self.release_eager_pins();
         self.update_resident_bytes();
     }
     /// Check effective fixed-function state without creating a Vulkan device.
@@ -2385,9 +2500,31 @@ impl DrawEngine {
             let pending = self.pending_physical(maps)?;
             let epoch = self.preparation_epoch.begin();
             let pin_base = self.planning_sources.len();
-            let mut guarded = DrawBacking::new(backing, pending);
+            let mut guarded = DrawBacking::new(backing, pending, self.in_flight_physical());
+            let overlap = self
+                .profile_sync
+                .then(|| {
+                    self.gpu.as_ref().and_then(|g| {
+                        (g.outstanding_intervals() != 0)
+                            .then(|| (std::time::Instant::now(), g.phase_stats()))
+                    })
+                })
+                .flatten();
             let result = self.run_inner(maps, &mut guarded, ctx, regs, d, epoch);
+            if let Some((start, before)) = overlap {
+                let gpu = self.gpu.as_ref().unwrap();
+                let after = gpu.phase_stats();
+                // With the same newest fence still outstanding, this entire
+                // attempt ran concurrently. Partial attempts are omitted.
+                if before.queue_submissions == after.queue_submissions
+                    && before.resolved_intervals == after.resolved_intervals
+                    && gpu.outstanding_intervals() != 0
+                {
+                    self.overlap_us += start.elapsed().as_micros() as u64;
+                }
+            }
             let blocked = guarded.blocked();
+            let consumer = guarded.blocked_consumer();
             let retry = blocked
                 || self.preparation_epoch.invalidated(epoch)
                 || matches!(result, Err(DrawError::Skip("retry_preparation")));
@@ -2411,12 +2548,7 @@ impl DrawEngine {
                 return result;
             }
             if blocked {
-                self.flush_for_consumer(
-                    "host_read_alias",
-                    "cpu_preparation_read",
-                    maps,
-                    guarded.inner,
-                )?;
+                self.flush_for_consumer("host_read_alias", consumer, maps, guarded.inner)?;
             }
         }
     }
@@ -2504,7 +2636,7 @@ impl DrawEngine {
             // Boolean baseline checks and publication/CPU-byte merges are the
             // barrier's resolution path. They never supply prepared draw input.
             self.invalidate_cpu_residents(maps, backing.inner)?;
-            backing.reset(self.pending_physical(maps)?);
+            backing.reset(self.pending_physical(maps)?, self.in_flight_physical());
         }
         // Host-side shader/IB/index fetches must also observe resident writes.
         // Discover code only from current bytes; faithful retains user-pointer windows;
@@ -2822,7 +2954,7 @@ impl DrawEngine {
                             backing,
                         )?;
                         self.invalidate_cpu_residents(maps, backing.inner)?;
-                        backing.reset(self.pending_physical(maps)?);
+                        backing.reset(self.pending_physical(maps)?, self.in_flight_physical());
                         Vec::new()
                     }
                 }
@@ -3086,8 +3218,8 @@ impl DrawEngine {
             self.flush_draw("resource_budget", maps, backing, false)?;
             return skip("retry_preparation");
         }
-        if self.mode == GpuMode::Resident
-            && (!defer || self.cpu_tiling || self.cpu_depth_stencil_tiling)
+        if !defer
+            || self.mode == GpuMode::Resident && (self.cpu_tiling || self.cpu_depth_stencil_tiling)
         {
             self.flush_draw("immediate_or_cpu_tiling", maps, backing, false)?;
         }
@@ -3157,7 +3289,7 @@ impl DrawEngine {
                 t.map_or(1, |t| t.comp_swap()),
                 t.is_some(),
             )?;
-            backing.reset(self.pending_physical(maps)?);
+            backing.reset(self.pending_physical(maps)?, self.in_flight_physical());
         }
         let colour_check = self.prep_mark();
         if let Some(old) = &self.resident {
@@ -3197,7 +3329,7 @@ impl DrawEngine {
                         level.pitch,
                         level.height,
                     )?;
-                    backing.reset(self.pending_physical(maps)?);
+                    backing.reset(self.pending_physical(maps)?, self.in_flight_physical());
                 }
                 if let Some(old) = &self.depth_resident {
                     let changed_layout = old.ctx != ctx
@@ -3284,7 +3416,7 @@ impl DrawEngine {
                                 level.pitch,
                                 level.height,
                             )?;
-                            backing.reset(self.pending_physical(maps)?);
+                            backing.reset(self.pending_physical(maps)?, self.in_flight_physical());
                         }
                     }
                 }
@@ -3436,7 +3568,7 @@ impl DrawEngine {
                 t.map_or(1, |t| t.comp_swap()),
                 t.is_some(),
             )?;
-            backing.reset(self.pending_physical(maps)?);
+            backing.reset(self.pending_physical(maps)?, self.in_flight_physical());
         }
         self.finish_other(mark, 1);
         self.prep_finish(prep, PrepPhase::Attachment);
@@ -4154,6 +4286,11 @@ impl DrawEngine {
         if let Some(pixels) = depth_output {
             let store_start = (!defer).then(std::time::Instant::now);
             let frame = depth_frame.as_mut().unwrap();
+            debug_assert_eq!(
+                gpu.submitted_interval_count(),
+                0,
+                "immediate store before join"
+            );
             frame.store(maps, backing.inner, ctx, &pixels, &mut self.host, Some(gpu))?;
             // DB/HTILE is already stored, but colour remains retained until a
             // dependency. Match deferred draws' attachment dependency tracking:
@@ -6456,6 +6593,7 @@ impl DrawEngine {
             keep_native: false,
             outputs: [None, None],
             spans: vec![],
+            submitted: false,
         });
     }
 }

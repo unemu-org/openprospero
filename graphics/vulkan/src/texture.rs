@@ -468,6 +468,14 @@ impl Drop for Descriptors {
     }
 }
 impl Descriptors {
+    pub(super) fn references_buffer(&self, buffer: vk::Buffer) -> bool {
+        self.images.iter().any(|i| {
+            i.staging.buffer == buffer
+                || i.gpu
+                    .as_ref()
+                    .is_some_and(|g| g.linear.buffer == buffer || g.lookup.buffer == buffer)
+        })
+    }
     pub(super) fn retained_sources(&self) -> impl Iterator<Item = SurfaceResult> + '_ {
         self.images
             .iter()
@@ -819,6 +827,14 @@ impl Vk {
                     unique.regions = copy_region(data.width, data.height).to_vec();
                     unique.uploaded_raw = 0;
                     if tiled.imported.is_none() && tiled.retained.is_none() {
+                        debug_assert!(
+                            !self
+                                .batch
+                                .lock()
+                                .unwrap()
+                                .submitted_references_buffer(unique.staging.buffer),
+                            "CPU texture staging write with submitted users"
+                        );
                         unsafe {
                             let ptr = self
                                 .device
@@ -856,6 +872,14 @@ impl Vk {
                     // Reused staging is also unreferenced. Preserve whole-row
                     // offsets so Vulkan can copy just the changed row intervals.
                     if !unique.regions.is_empty() {
+                        debug_assert!(
+                            !self
+                                .batch
+                                .lock()
+                                .unwrap()
+                                .submitted_references_buffer(unique.staging.buffer),
+                            "CPU texture staging write with submitted users"
+                        );
                         unsafe {
                             let ptr = self
                                 .device

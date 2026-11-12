@@ -156,13 +156,14 @@ fn run(recovery: bool, poison: Option<u8>, large: bool) -> (Vec<u8>, Vec<u32>, O
     let staging_size = plan.tiled_bytes() + launch_sizes.iter().sum::<usize>();
     let linear_size = plan.linear_bytes().next_multiple_of(4);
     let requests = [
-        // Production consumers: launch/payload, per-draw status, tiled output,
+        // Production consumers: launch/payload, group status, tiled output,
         // LOAD detile output, final linear image readback. Distinct logical
         // requests share the same capacity, usage and memory type as consumers.
         // Shared staging also receives GPU depth clears, even though this
         // colour-only batch does not issue one (execute_batch in batch.rs).
         (staging_size, staging_size + 8, src | dst | compute),
-        (12, 16, dst | compute),
+        // The interval group reserves 64 * 1024 status words (256 KiB).
+        (256 * 1024, 256 * 1024 - 4, dst | compute),
         (
             plan.tiled_bytes(),
             plan.tiled_bytes() - 4,
@@ -266,7 +267,7 @@ fn run(recovery: bool, poison: Option<u8>, large: bool) -> (Vec<u8>, Vec<u32>, O
     if poison.is_some() {
         // The full batch consumes all five seeds. Prefix recovery reuses four
         // of them: staging shrinks but stays in the same class (2048 bytes or
-        // 128 MiB); only status moves from the 16-byte to 4-byte class.
+        // 128 MiB); only status moves from the 256 KiB to 4-byte class.
         let expected_hits = requests.len() as u64 + 4 * u64::from(recovery);
         assert_eq!(
             hits, expected_hits,
@@ -337,7 +338,12 @@ fn dirty_large_pool_consumers_match_fresh_allocations() {
 fn dirty_pool_consumer_fixture_has_padding_and_same_capacity_requests() {
     let p = plan();
     assert_eq!((p.tiled_bytes(), p.linear_bytes()), (1024, 364));
-    for (a, b) in [(1072, 1080), (12, 16), (1024, 1020), (364, 372)] {
+    for (a, b) in [
+        (1072, 1080),
+        (256 * 1024, 256 * 1024 - 4),
+        (1024, 1020),
+        (364, 372),
+    ] {
         assert_ne!(a, b);
         assert_eq!(reuse::capacity(a), reuse::capacity(b));
     }

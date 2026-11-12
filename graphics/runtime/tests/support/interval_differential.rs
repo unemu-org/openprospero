@@ -18,11 +18,29 @@ fn execute_mode_policy(
     max_labels: u64,
     copied: Option<u32>,
 ) -> (Runtime, Vec<Vec<u8>>, Observer, Option<Fault>) {
+    execute_mode_eager(
+        dump,
+        separate,
+        mode,
+        max_labels,
+        copied,
+        opgpu_vulkan::EagerSubmit::default(),
+    )
+}
+fn execute_mode_eager(
+    dump: &Dump,
+    separate: bool,
+    mode: opgpu_runtime::draw::GpuMode,
+    max_labels: u64,
+    copied: Option<u32>,
+    eager: opgpu_vulkan::EagerSubmit,
+) -> (Runtime, Vec<Vec<u8>>, Observer, Option<Fault>) {
     let mut pages = memory(dump);
     pages.1 = copied;
     let mut runtime = Runtime::default();
     let mut engine = opgpu_runtime::draw::DrawEngine::default();
     engine.mode = mode;
+    engine.eager_submit = eager;
     runtime.limits.max_labels = max_labels;
     engine.separate_dependency_intervals = separate;
     runtime.draws = Some(engine);
@@ -94,6 +112,29 @@ fn compare_policy(dump: &Dump, copied: Option<u32>) -> (Runtime, Runtime) {
     }
     (reference, combined)
 }
+// S2 may find a fence already signalled, but keeps the same join/release
+// boundaries. Legacy mode continues to assert the exact S1 wait counts.
+fn assert_clean_join_waits(engine: &opgpu_runtime::draw::DrawEngine, legacy: u64) {
+    if engine.mode == opgpu_runtime::draw::GpuMode::Resident
+        || engine.eager_submit == opgpu_vulkan::EagerSubmit::Off
+    {
+        assert_eq!(engine.phase_stats().fence_waits, legacy);
+    } else {
+        assert!(
+            engine.phase_stats().fence_waits <= legacy,
+            "{}",
+            engine.join_origin_summary()
+        );
+        assert!(engine.phase_stats().queue_submissions >= legacy);
+    }
+}
+fn completion_origins(engine: &opgpu_runtime::draw::DrawEngine) -> String {
+    format!(
+        "{} {}",
+        engine.wait_origin_summary(),
+        engine.join_origin_summary()
+    )
+}
 fn repeated_acquires() -> Dump {
     let mut dump = fixture::fixture();
     edit_fixture_ib(&mut dump, |words| {
@@ -131,11 +172,14 @@ fn imported_acquires_share_terminal_wait_and_preserve_every_release() {
     assert_eq!(combined.last_summary.skipped_draws, 0);
     assert!(reference.draws.as_ref().unwrap().phase_stats().fence_waits >= 4);
     let engine = combined.draws.as_ref().unwrap();
-    assert_eq!(
-        engine.phase_stats().fence_waits,
-        1,
-        "eligible acquired intervals must actually combine"
-    );
+    assert_clean_join_waits(engine, 1);
+    if engine.eager_submit == opgpu_vulkan::EagerSubmit::Off {
+        assert_eq!(
+            engine.phase_stats().queue_submissions,
+            1,
+            "legacy intervals must combine"
+        );
+    }
     assert!(engine.host_import_stats().published_bytes >= 4 * 16384);
 }
 #[test]
@@ -233,11 +277,7 @@ fn imported_interval_release_widths_and_event_budgets_match() {
         });
         let (_, combined) = compare(&dump);
         assert_eq!(combined.last_summary.labels, 2);
-        assert_eq!(
-            combined.draws.as_ref().unwrap().phase_stats().fence_waits,
-            2,
-            "an intermediate host release divides the two GPU runs"
-        );
+        assert_clean_join_waits(combined.draws.as_ref().unwrap(), 2);
         for budget in [0, 1] {
             let (a, ba, oa, fa) =
                 execute_mode(&dump, true, opgpu_runtime::draw::GpuMode::Faithful, budget);
@@ -399,9 +439,7 @@ fn acquired_colour_cpu_load_completes_the_physical_producer() {
     assert!(engine
         .host_import_fallbacks()
         .contains_key("admitted_root_overlap"));
-    assert!(engine
-        .wait_origin_summary()
-        .contains("cpu_preparation_read"));
+    assert!(completion_origins(engine).contains("cpu_preparation_read"));
 }
 #[test]
 #[ignore = "requires Vulkan host import; D32/S8 CPU LOAD observes acquired Z before evaluating LESS"]
@@ -418,12 +456,7 @@ fn acquired_depth_cpu_load_completes_the_physical_producer() {
         ),
         (2, 0)
     );
-    assert!(combined
-        .draws
-        .as_ref()
-        .unwrap()
-        .wait_origin_summary()
-        .contains("cpu_preparation_read"));
+    assert!(completion_origins(combined.draws.as_ref().unwrap()).contains("cpu_preparation_read"));
 }
 #[test]
 #[ignore = "requires Vulkan host import; copied shader payload completion must rebuild prepared rejecting depth attachment"]
@@ -442,13 +475,15 @@ fn copied_payload_completion_rebuilds_depth_before_recording_the_draw() {
     );
     let engine = combined.draws.as_ref().unwrap();
     assert!(
-        engine
-            .wait_origin_summary()
-            .contains("host_copied_shader_payload"),
+        completion_origins(engine).contains("host_copied_shader_payload"),
         "{}",
         engine.wait_origin_summary()
     );
-    assert!(engine.phase_stats().fence_waits >= 2);
+    if engine.eager_submit == opgpu_vulkan::EagerSubmit::Off {
+        assert!(engine.phase_stats().fence_waits >= 2);
+    } else {
+        assert!(engine.phase_stats().queue_submissions >= 2);
+    }
 }
 #[test]
 #[ignore = "requires Vulkan host import; acquired stencil-only output must not require an unmapped unused Z write base"]
@@ -706,12 +741,7 @@ fn acquired_imported_depth_planes_share_the_terminal_wait() {
     assert_eq!(combined.last_summary.executed_draws, 2);
     assert_eq!(combined.last_summary.skipped_draws, 0);
     let engine = combined.draws.as_ref().unwrap();
-    assert_eq!(
-        engine.phase_stats().fence_waits,
-        1,
-        "{}",
-        engine.wait_origin_summary()
-    );
+    assert_clean_join_waits(engine, 1);
     assert!(!engine
         .wait_origin_summary()
         .contains("cpu_preparation_read"));
@@ -725,12 +755,7 @@ fn acquired_imported_depth_planes_share_the_terminal_wait() {
     assert_eq!(a.events, b.events);
     assert_eq!(reference.last_summary, combined.last_summary);
     let engine = combined.draws.as_ref().unwrap();
-    assert_eq!(
-        engine.phase_stats().fence_waits,
-        1,
-        "{}",
-        engine.wait_origin_summary()
-    );
+    assert_clean_join_waits(engine, 1);
 }
 
 fn unrelated_resident_texture_fixture() -> Dump {
@@ -792,12 +817,7 @@ fn unrelated_resident_texture_is_planned_before_deciding_completion() {
     assert_eq!(combined.last_summary, reference.last_summary);
     assert_eq!(combined.last_summary.executed_draws, 2);
     let engine = combined.draws.as_ref().unwrap();
-    assert_eq!(
-        engine.phase_stats().fence_waits,
-        1,
-        "{}",
-        engine.wait_origin_summary()
-    );
+    assert_clean_join_waits(engine, 1);
     assert!(!engine
         .wait_origin_summary()
         .contains("resident_draw_boundary"));
@@ -996,4 +1016,64 @@ fn resident_fault_prefix_retires_depth_retained_by_an_earlier_submit() {
         0.25,
         Some(63),
     );
+}
+
+#[test]
+#[ignore = "requires Vulkan host import; S2 policy arms preserve every byte, release, fault and register state"]
+fn eager_arms_match_publication_fault_alias_metadata_and_preparation_observables() {
+    if !capability() {
+        return;
+    }
+    use super::super::draw_coverage::htile_deferred;
+    use opgpu_runtime::draw::GpuMode;
+    use opgpu_vulkan::EagerSubmit;
+    let fixtures = [
+        (repeated_acquires(), None),
+        (
+            super::interval_regression_fixtures::copied_payload_with_depth(),
+            Some(2),
+        ),
+        (htile_deferred::metadata_copy(true), None),
+        (htile_deferred::two_draws(false, true), None),
+        (
+            super::interval_regression_fixtures::resident_fault_prefix(true),
+            None,
+        ),
+    ];
+    for (case, (dump, copied)) in fixtures.into_iter().enumerate() {
+        let (reference, bytes, events, fault) = execute_mode_eager(
+            &dump,
+            false,
+            GpuMode::Faithful,
+            u64::MAX,
+            copied,
+            EagerSubmit::Off,
+        );
+        for policy in [EagerSubmit::Idle, EagerSubmit::All] {
+            let (actual, output, observed, error) =
+                execute_mode_eager(&dump, false, GpuMode::Faithful, u64::MAX, copied, policy);
+            assert_eq!(error, fault, "{policy:?}: fault and committed prefix");
+            assert_eq!(output, bytes, "{policy:?}: backing bytes");
+            assert_eq!(observed.labels, events.labels, "{policy:?}: release bytes");
+            assert_eq!(observed.events, events.events, "{policy:?}: event order");
+            assert_eq!(actual.last_summary, reference.last_summary);
+            assert_eq!(
+                format!("{:?}", actual.state(fixture::CTX)),
+                format!("{:?}", reference.state(fixture::CTX))
+            );
+            let engine = actual.draws.as_ref().unwrap();
+            assert_eq!(engine.attributed_waits(), engine.phase_stats().fence_waits);
+            assert!(engine.phase_stats().queue_submissions != 0);
+            if case == 0 {
+                assert!(
+                    engine
+                        .join_origin_summary()
+                        .split("prefix[0..")
+                        .skip(1)
+                        .any(|entry| !entry.starts_with("0]")),
+                    "the acquire fixture must exercise an eager submitted prefix"
+                );
+            }
+        }
+    }
 }

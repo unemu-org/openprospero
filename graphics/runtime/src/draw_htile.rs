@@ -687,7 +687,13 @@ mod deferred_host_tests {
         .unwrap_or_else(|_| panic!("LOAD"));
         let h = frame.htile.as_ref().unwrap();
         let pending = vec![(101, 0, layout.bytes as u64), (100, 0, surface.bytes)];
-        let mut guarded = DrawBacking::new(&mut pages, pending);
+        let mut guarded = DrawBacking::new(&mut pages, pending.clone(), vec![]);
+        assert!(h.unchanged(&maps, &guarded, fixture::CTX).unwrap_or(false));
+        guarded.reset(pending.clone(), vec![(101, 0, layout.bytes as u64)]);
+        assert!(h.unchanged(&maps, &guarded, fixture::CTX).is_err());
+        assert!(guarded.blocked());
+        assert_eq!(guarded.blocked_consumer(), "baseline_in_flight");
+        guarded.reset(pending, vec![]);
         assert!(h.unchanged(&maps, &guarded, fixture::CTX).unwrap_or(false));
         assert!(!guarded.blocked());
         // An unsynchronized CPU re-clear has no visibility-time contract, but
@@ -718,7 +724,40 @@ mod deferred_host_tests {
 
     #[test]
     fn retained_depth_and_htile_baselines_keep_preparation_batched_after_planned_expansion() {
-        let (maps, mut pages, mut d, surface, layout) = super::tests::setup(true);
+        retained_plane_baselines(false);
+    }
+
+    #[test]
+    fn in_flight_stencil_baseline_unwinds_and_retries_preparation() {
+        retained_plane_baselines(true);
+    }
+
+    fn retained_plane_baselines(stencil: bool) {
+        let (mut maps, mut pages, mut d, surface, layout) = super::tests::setup(true);
+        let mut flights = vec![
+            vec![(100, 0, surface.bytes)],
+            vec![(101, 0, layout.bytes as u64)],
+        ];
+        if stencil {
+            d.depth.depth_control |= 1;
+            let target = d.depth.target.as_mut().unwrap();
+            target.stencil_read_base = 0x40000;
+            target.stencil_write_base = 0x40000;
+            let s = resolve_stencil(&d).unwrap_or_else(|_| panic!("stencil plane"));
+            maps.map(
+                fixture::CTX,
+                crate::Map {
+                    va: s.base,
+                    size: s.bytes,
+                    attr: crate::GPU_READ | crate::GPU_WRITE,
+                    backing: 102,
+                    backing_offset: 0,
+                },
+            )
+            .unwrap();
+            pages.insert(102, 0, vec![17; s.bytes as usize]).unwrap();
+            flights.push(vec![(102, 0, s.bytes)]);
+        }
         let (runtime, _, _) = crate::capture_states::rectangle_capture_states(&fixture::fixture());
         let mut regs = runtime.state(fixture::CTX).unwrap().regs.clone();
         regs.write(reg::DB_HTILE_SURFACE, [8]).unwrap();
@@ -802,7 +841,11 @@ mod deferred_host_tests {
             index_addr: 0xdead0000,
             max_size: 2,
         };
-        let mut guarded = DrawBacking::new(&mut pages, engine.pending_physical(&maps).unwrap());
+        let mut guarded = DrawBacking::new(
+            &mut pages,
+            engine.pending_physical(&maps).unwrap(),
+            engine.in_flight_physical(),
+        );
         assert!(matches!(
             engine.run_inner(
                 &maps,
@@ -817,6 +860,38 @@ mod deferred_host_tests {
         assert!(!guarded.blocked());
         assert_eq!(engine.sync_points, 0);
         assert_eq!(engine.pending.len(), 1);
+        // Each comparison bypass must unwind when the corresponding physical
+        // plane belongs to an eagerly submitted publication. Exercise the real
+        // preparation path, then retry with the post-join range lists.
+        for flight in flights {
+            guarded.reset(engine.pending_physical(&maps).unwrap(), flight);
+            assert!(matches!(
+                engine.run_inner(
+                    &maps,
+                    &mut guarded,
+                    fixture::CTX,
+                    &regs,
+                    &d,
+                    engine.preparation_epoch.begin(),
+                ),
+                Err(DrawError::Fault(_))
+            ));
+            assert!(guarded.blocked());
+            assert_eq!(guarded.blocked_consumer(), "baseline_in_flight");
+            assert!(engine.gpu.is_none());
+            guarded.reset(engine.pending_physical(&maps).unwrap(), vec![]);
+            assert!(matches!(
+                engine.run_inner(
+                    &maps,
+                    &mut guarded,
+                    fixture::CTX,
+                    &regs,
+                    &d,
+                    engine.preparation_epoch.begin(),
+                ),
+                Err(DrawError::Skip("skipped_index_extent"))
+            ));
+        }
         assert!(
             engine
                 .depth_resident

@@ -128,12 +128,13 @@ fn gpu_imported_depth_reuse_matches_cpu_at_labels_in_both_modes() {
                 );
                 assert!(engine.surface_stats().depth_detile_bytes > 0);
                 if mode == GpuMode::Faithful {
-                    assert_eq!(
-                        engine.phase_stats().fence_waits,
-                        1,
-                        "{}",
-                        engine.wait_origin_summary()
-                    );
+                    if engine.eager_submit == opgpu_vulkan::EagerSubmit::Off {
+                        assert_eq!(engine.phase_stats().fence_waits, 1);
+                    } else {
+                        assert!(engine.phase_stats().fence_waits <= 1);
+                        assert!(engine.phase_stats().resolved_intervals > 0);
+                        assert!(engine.phase_stats().queue_submissions > 0);
+                    }
                 }
             }
         }

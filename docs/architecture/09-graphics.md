@@ -701,6 +701,17 @@ Strategy: S10 (`op-5ry.14`).
     maximum-size texture.
   - On the Mac this removes per-frame texture recreation: title execute falls by about 6 ms
     per frame.
+- **Amendment 2026-11-12 (eager submission of sealed intervals, ADR-019 decision 1,
+  op-1y2.15.19, `docs/research/t8-overlap.md`):**
+  - In faithful mode a sealed dependency interval is submitted to the GPU as soon as it is
+    sealed and the queue has drained (`OPGPU_EAGER_SUBMIT=idle`, the default; `0` restores the
+    old behaviour). Every wait stays where it is.
+  - The join keeps the recovery order: observe all fences, restore the cancelled suffix
+    backward, recover the failing prefix, resolve forward, then release labels and EOP.
+  - A preparation read that may see bytes of an in-flight publication joins first. Faithful
+    observables stay byte-identical.
+  - Measured on the Mac: the title's typical frame falls from four display ticks to three,
+    15.4 fps instead of 13.1.
 
 ## Elements
 

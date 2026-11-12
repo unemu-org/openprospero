@@ -7,15 +7,23 @@ use std::cell::Cell;
 pub(super) struct DrawBacking<'a, B> {
     pub inner: &'a mut B,
     pub pending: Vec<(u32, u64, u64)>,
+    in_flight: Vec<(u32, u64, u64)>,
     blocked: Cell<bool>,
+    baseline_blocked: Cell<bool>,
 }
 
 impl<'a, B: Backing> DrawBacking<'a, B> {
-    pub fn new(inner: &'a mut B, pending: Vec<(u32, u64, u64)>) -> Self {
+    pub fn new(
+        inner: &'a mut B,
+        pending: Vec<(u32, u64, u64)>,
+        in_flight: Vec<(u32, u64, u64)>,
+    ) -> Self {
         Self {
             inner,
             pending,
+            in_flight,
             blocked: Cell::new(false),
+            baseline_blocked: Cell::new(false),
         }
     }
     pub fn overlaps(&self, id: u32, off: u64, len: usize) -> bool {
@@ -33,9 +41,18 @@ impl<'a, B: Backing> DrawBacking<'a, B> {
     pub fn blocked(&self) -> bool {
         self.blocked.get()
     }
-    pub fn reset(&mut self, pending: Vec<(u32, u64, u64)>) {
+    pub fn blocked_consumer(&self) -> &'static str {
+        if self.baseline_blocked.get() {
+            "baseline_in_flight"
+        } else {
+            "cpu_preparation_read"
+        }
+    }
+    pub fn reset(&mut self, pending: Vec<(u32, u64, u64)>, in_flight: Vec<(u32, u64, u64)>) {
         self.pending = pending;
+        self.in_flight = in_flight;
         self.blocked.set(false);
+        self.baseline_blocked.set(false);
     }
     pub fn aliases(&self, maps: &Mappings, ctx: u32) -> Result<Vec<(u64, u64)>, Fault> {
         let mut aliases = Vec::new();
@@ -67,7 +84,8 @@ impl<'a, B: Backing> DrawBacking<'a, B> {
     }
 
     /// Detect CPU changes to a retained attachment, without supplying draw input.
-    /// Guest RAM still holds the LOAD baseline while its GPU owner is pending.
+    /// Unsubmitted owners leave the LOAD baseline in RAM. Submitted owners may
+    /// already be publishing; unwind and join before comparing any of their bytes.
     /// Equality permits reuse of that owner; inequality requires publication and
     /// a new LOAD. Returning only a boolean prevents the unpublished RAM snapshot
     /// from becoming pixels, descriptors, or any other prepared draw input.
@@ -78,6 +96,23 @@ impl<'a, B: Backing> DrawBacking<'a, B> {
         va: u64,
         baseline: &[u8],
     ) -> Result<bool, Fault> {
+        // Preflight every physical fragment before reading even a disjoint prefix.
+        if !self.in_flight.is_empty() {
+            for (id, off, len) in maps.read_segments(ctx, va, baseline.len())? {
+                if self
+                    .in_flight
+                    .iter()
+                    .any(|&(p, lo, hi)| p == id && off < hi && lo < off.saturating_add(len as u64))
+                {
+                    self.blocked.set(true);
+                    self.baseline_blocked.set(true);
+                    return Err(Fault::packet(
+                        va,
+                        "draw host read requires pending GPU publication",
+                    ));
+                }
+            }
+        }
         let mut current = vec![0; baseline.len()];
         maps.read(self.inner, ctx, va, &mut current)?;
         Ok(current == baseline)
@@ -216,6 +251,13 @@ pub(super) struct PreparationEpoch {
     attempts: std::cell::RefCell<Vec<Option<Fault>>>,
 }
 impl PreparationEpoch {
+    pub fn joined(&self, before: opgpu_vulkan::PhaseStats, after: opgpu_vulkan::PhaseStats) {
+        if after.fence_waits != before.fence_waits
+            || after.resolved_intervals != before.resolved_intervals
+        {
+            self.completed();
+        }
+    }
     pub fn begin(&self) -> u64 {
         self.attempts.borrow_mut().push(None);
         self.epoch.get()

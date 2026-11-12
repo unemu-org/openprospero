@@ -25,7 +25,7 @@ pub use preparation::PreparationCacheStats;
 mod texture;
 mod tiling;
 use batch::{Batch, Command, Prepared, VertexPrepass};
-pub use batch::{BatchResult, CompletedInterval, LaunchSnapshot, PhaseStats};
+pub use batch::{BatchResult, CompletedInterval, EagerSubmit, LaunchSnapshot, PhaseStats};
 pub use pipeline::{PipelineCompilation, PipelineKeyStats, PipelineShaderInput, PipelineStats};
 use pipeline::{PipelineKey, PipelineStore};
 pub use texture::{
@@ -158,6 +158,7 @@ impl Vk {
             || (self.sampler_anisotropy && ratio as f32 <= self.limits.max_sampler_anisotropy)
     }
     pub fn begin_submit(&self) {
+        self.discard_intervals_at_boundary();
         self.batch.lock().expect("batch poisoned").completed = None;
         self.wait_attribution.lock().unwrap().begin_submit();
         self.textures
@@ -188,6 +189,9 @@ impl Vk {
     pub fn wait_origin_summary(&self) -> String {
         self.wait_attribution.lock().unwrap().summary()
     }
+    pub fn join_origin_summary(&self) -> String {
+        self.wait_attribution.lock().unwrap().join_summary()
+    }
 
     /// Sum of the current SUBMIT's origin counters, including recovery waits.
     pub fn attributed_waits(&self) -> u64 {
@@ -208,6 +212,7 @@ impl Vk {
     }
 
     pub fn end_submit(&self) {
+        self.discard_intervals_at_boundary();
         // READ: idle image destruction never waits on a fence. Trim once here,
         // after completion releases draw owners, outside per-draw preparation.
         self.textures
@@ -1423,7 +1428,11 @@ impl Vk {
             // Move every local submission owner into the completion boundary.
             // The caller retains the device-address heap throughout this call.
             let mut objects = finish_submission(objects, |objects| {
-                self.submit_and_wait(&submit, objects.fence)
+                self.submit_and_wait_at(
+                    &submit,
+                    objects.fence,
+                    wait_attribution::Site::new(file!(), 1426),
+                )
             });
             objects.in_flight = false;
             let immediate_release = self.preparation_profile.mark();
@@ -1558,50 +1567,53 @@ impl Vk {
         }
         let mut upload = Buffer::scratch(self, pixels.len(), vk::BufferUsageFlags::TRANSFER_SRC)?;
         upload.write(0, pixels)?;
-        self.commands(|d, cmd| unsafe {
-            let old = if target.initialized {
-                vk::ImageLayout::GENERAL
-            } else {
-                vk::ImageLayout::UNDEFINED
-            };
-            image_barrier(
-                d,
-                cmd,
-                target.front.image,
-                old,
-                vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
-                vk::AccessFlags::TRANSFER_WRITE,
-            );
-            if !target.initialized {
+        self.commands_at(
+            wait_attribution::Site::new(file!(), 1561),
+            |d, cmd| unsafe {
+                let old = if target.initialized {
+                    vk::ImageLayout::GENERAL
+                } else {
+                    vk::ImageLayout::UNDEFINED
+                };
                 image_barrier(
                     d,
                     cmd,
-                    target.scratch.image,
-                    vk::ImageLayout::UNDEFINED,
-                    vk::AccessFlags::empty(),
-                    vk::AccessFlags::MEMORY_WRITE,
+                    target.front.image,
+                    old,
+                    vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
+                    vk::AccessFlags::TRANSFER_WRITE,
                 );
-            }
-            let host = [vk::MemoryBarrier::default()
-                .src_access_mask(vk::AccessFlags::HOST_WRITE)
-                .dst_access_mask(vk::AccessFlags::TRANSFER_READ)];
-            d.cmd_pipeline_barrier(
-                cmd,
-                vk::PipelineStageFlags::HOST,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::DependencyFlags::empty(),
-                &host,
-                &[],
-                &[],
-            );
-            d.cmd_copy_buffer_to_image(
-                cmd,
-                upload.buffer,
-                target.front.image,
-                vk::ImageLayout::GENERAL,
-                &copy_region(width, height),
-            );
-        })?;
+                if !target.initialized {
+                    image_barrier(
+                        d,
+                        cmd,
+                        target.scratch.image,
+                        vk::ImageLayout::UNDEFINED,
+                        vk::AccessFlags::empty(),
+                        vk::AccessFlags::MEMORY_WRITE,
+                    );
+                }
+                let host = [vk::MemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::HOST_WRITE)
+                    .dst_access_mask(vk::AccessFlags::TRANSFER_READ)];
+                d.cmd_pipeline_barrier(
+                    cmd,
+                    vk::PipelineStageFlags::HOST,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::DependencyFlags::empty(),
+                    &host,
+                    &[],
+                    &[],
+                );
+                d.cmd_copy_buffer_to_image(
+                    cmd,
+                    upload.buffer,
+                    target.front.image,
+                    vk::ImageLayout::GENERAL,
+                    &copy_region(width, height),
+                );
+            },
+        )?;
         target.initialized = true;
         Ok(())
     }
@@ -1625,39 +1637,43 @@ impl Vk {
             return Err("target readback extent".into());
         }
         let mut readback = Buffer::scratch(self, pixels.len(), vk::BufferUsageFlags::TRANSFER_DST)?;
-        self.commands(|d, cmd| unsafe {
-            image_barrier(
-                d,
-                cmd,
-                target.front.image,
-                vk::ImageLayout::GENERAL,
-                vk::AccessFlags::MEMORY_WRITE,
-                vk::AccessFlags::TRANSFER_READ,
-            );
-            d.cmd_copy_image_to_buffer(
-                cmd,
-                target.front.image,
-                vk::ImageLayout::GENERAL,
-                readback.buffer,
-                &copy_region(target.width, target.height),
-            );
-            let host = [vk::MemoryBarrier::default()
-                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                .dst_access_mask(vk::AccessFlags::HOST_READ)];
-            d.cmd_pipeline_barrier(
-                cmd,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::PipelineStageFlags::HOST,
-                vk::DependencyFlags::empty(),
-                &host,
-                &[],
-                &[],
-            );
-        })?;
+        self.commands_at(
+            wait_attribution::Site::new(file!(), 1628),
+            |d, cmd| unsafe {
+                image_barrier(
+                    d,
+                    cmd,
+                    target.front.image,
+                    vk::ImageLayout::GENERAL,
+                    vk::AccessFlags::MEMORY_WRITE,
+                    vk::AccessFlags::TRANSFER_READ,
+                );
+                d.cmd_copy_image_to_buffer(
+                    cmd,
+                    target.front.image,
+                    vk::ImageLayout::GENERAL,
+                    readback.buffer,
+                    &copy_region(target.width, target.height),
+                );
+                let host = [vk::MemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::HOST_READ)];
+                d.cmd_pipeline_barrier(
+                    cmd,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::HOST,
+                    vk::DependencyFlags::empty(),
+                    &host,
+                    &[],
+                    &[],
+                );
+            },
+        )?;
         readback.read(0, pixels)
     }
     // Called only inside finish_submission, which fail-stops without dropping
     // in-flight resource owners on any unconfirmed completion.
+    #[cfg(test)]
     #[track_caller]
     fn submit_and_wait(
         &self,
@@ -1670,8 +1686,16 @@ impl Vk {
         &self,
         submit: &[vk::SubmitInfo<'_>],
         fence: vk::Fence,
-        site: &'static std::panic::Location<'static>,
+        site: impl Into<wait_attribution::Site>,
     ) -> Result<(), vk::Result> {
+        let timing = self.enqueue_commands(submit, fence)?;
+        self.observe_commands(fence, timing, site)
+    }
+    fn enqueue_commands(
+        &self,
+        submit: &[vk::SubmitInfo<'_>],
+        fence: vk::Fence,
+    ) -> Result<(std::time::Instant, u64), vk::Result> {
         let started = std::time::Instant::now();
         {
             let mut batch = self.batch.lock().unwrap();
@@ -1685,6 +1709,18 @@ impl Vk {
         }
         let waiting = std::time::Instant::now();
         let submit_us = waiting.duration_since(started).as_micros() as u64;
+        let mut batch = self.batch.lock().unwrap();
+        batch.stats.queue_submit_us += submit_us;
+        batch.stats.queue_submissions += 1;
+        Ok((waiting, submit_us))
+    }
+    fn observe_commands(
+        &self,
+        fence: vk::Fence,
+        _timing: (std::time::Instant, u64),
+        site: impl Into<wait_attribution::Site>,
+    ) -> Result<(), vk::Result> {
+        let waiting = std::time::Instant::now();
         unsafe {
             // No diagnostics on failure: finish_submission must reach _exit(70)
             // without allocating, blocking on stdio, or unwinding GPU owners.
@@ -1696,26 +1732,39 @@ impl Vk {
         let mut batch = self.batch.lock().unwrap();
         batch.stats.fence_waits += 1;
         batch.stats.wait_us += completed.duration_since(waiting).as_micros() as u64;
-        batch.stats.queue_submit_us += submit_us;
         batch.completed = Some(completed);
         Ok(())
     }
     #[track_caller]
     fn commands(&self, record: impl FnOnce(&ash::Device, vk::CommandBuffer)) -> Result<(), String> {
-        let site = std::panic::Location::caller();
+        self.commands_at(std::panic::Location::caller(), record)
+    }
+    fn commands_at(
+        &self,
+        site: impl Into<wait_attribution::Site>,
+        record: impl FnOnce(&ash::Device, vk::CommandBuffer),
+    ) -> Result<(), String> {
         self.chain_commands(&mut Vec::new(), record, |commands| {
             self.complete_commands(commands, site)
         })
     }
-    // Each recursion frame retains its command pool and all caller-owned staging,
-    // snapshots and output buffers. Only the last frame submits the accumulated
-    // command buffers; no borrowed resource escapes into device-owned storage.
+    // Immediate commands retain their owners until observed completion.
     fn chain_commands<R>(
         &self,
         commands: &mut Vec<vk::CommandBuffer>,
         record: impl FnOnce(&ash::Device, vk::CommandBuffer),
         next: impl FnOnce(&mut Vec<vk::CommandBuffer>) -> Result<R, String>,
     ) -> Result<R, String> {
+        let (_objects, cmd) = self.record_commands(record)?;
+        commands.push(cmd);
+        let result = next(commands);
+        commands.pop();
+        result
+    }
+    fn record_commands(
+        &self,
+        record: impl FnOnce(&ash::Device, vk::CommandBuffer),
+    ) -> Result<(Objects, vk::CommandBuffer), String> {
         let d = &self.device;
         self.batch.lock().unwrap().stats.command_buffers += 1;
         let mut objects = Objects::new(self);
@@ -1740,16 +1789,13 @@ impl Vk {
             record(d, cmd);
             d.end_command_buffer(cmd).map_err(err("end transfer"))?;
             self.batch.lock().unwrap().stats.record_us += started.elapsed().as_micros() as u64;
-            commands.push(cmd);
-            let result = next(commands);
-            commands.pop();
-            result
+            Ok((objects, cmd))
         }
     }
     fn complete_commands(
         &self,
         commands: &[vk::CommandBuffer],
-        site: &'static std::panic::Location<'static>,
+        site: impl Into<wait_attribution::Site>,
     ) -> Result<(), String> {
         if commands.is_empty() {
             return Ok(());
@@ -1940,7 +1986,54 @@ pub struct Buffer<'a> {
     context_slot: Option<(u32, u64)>,
     allocation: Option<BufferAllocation>,
 }
+// A temporary handle view must drop its metadata without releasing the GPU
+// allocation. In particular, ManuallyDrop<Buffer> would leak pool Weak handles.
+struct BufferView<'a>(Buffer<'a>);
+impl<'a> std::ops::Deref for BufferView<'a> {
+    type Target = Buffer<'a>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+impl std::ops::DerefMut for BufferView<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+impl Drop for BufferView<'_> {
+    fn drop(&mut self) {
+        self.0.buffer = vk::Buffer::null();
+        self.0.memory = vk::DeviceMemory::null();
+    }
+}
 impl<'a> Buffer<'a> {
+    fn into_cached(mut self) -> CachedBuffer {
+        self.take_cached()
+    }
+    fn take_cached(&mut self) -> CachedBuffer {
+        assert!(!self.recycle && self.context_slot.is_none());
+        CachedBuffer {
+            buffer: std::mem::replace(&mut self.buffer, vk::Buffer::null()),
+            memory: std::mem::replace(&mut self.memory, vk::DeviceMemory::null()),
+            size: self.size,
+            address: self.address,
+            generation: self.generation,
+            allocation: self.allocation.take(),
+        }
+    }
+    fn from_cached(gpu: &'a Vk, raw: CachedBuffer) -> Self {
+        Self {
+            vk: gpu,
+            buffer: raw.buffer,
+            memory: raw.memory,
+            size: raw.size,
+            address: raw.address,
+            generation: raw.generation,
+            allocation: raw.allocation,
+            recycle: false,
+            context_slot: None,
+        }
+    }
     // Only preparation callers use this clock. Buffer allocations inside the
     // existing staging/readback clocks must not be attributed to other_us.
     fn new_preparation(
@@ -2198,6 +2291,15 @@ impl<'a> Buffer<'a> {
             }
             return Ok(());
         }
+        debug_assert!(
+            !self
+                .vk
+                .batch
+                .lock()
+                .unwrap()
+                .submitted_references_buffer(self.buffer),
+            "CPU write to a buffer referenced by a recorded/submitted interval"
+        );
         if self.recycle
             && self
                 .vk
@@ -2299,6 +2401,7 @@ impl Drop for Buffer<'_> {
 }
 impl Drop for Vk {
     fn drop(&mut self) {
+        self.discard_intervals_at_boundary();
         self.guest_surfaces.get_mut().unwrap().destroy(&self.device);
         self.imports.get_mut().unwrap().destroy(&self.device);
         self.compute.get_mut().unwrap().destroy(&self.device);
@@ -2418,6 +2521,20 @@ struct CachedBuffer {
     allocation: Option<BufferAllocation>,
 }
 impl CachedBuffer {
+    fn view<'a>(&self, gpu: &'a Vk) -> BufferView<'a> {
+        BufferView(Buffer::from_cached(
+            gpu,
+            CachedBuffer {
+                buffer: self.buffer,
+                memory: self.memory,
+                size: self.size,
+                address: self.address,
+                generation: self.generation,
+                allocation: self.allocation.clone(),
+            },
+        ))
+    }
+
     fn trace_pool(&self, profile: &PreparationProfile, reason: &str) {
         if profile.enabled() && trace_buffer_pool() {
             if let Some(a) = &self.allocation {

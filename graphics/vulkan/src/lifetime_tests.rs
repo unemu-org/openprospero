@@ -12,12 +12,24 @@ pub(super) enum Event {
     Free(u64),
     Submit,
     FenceComplete,
+    StatusRead,
 }
 thread_local! {
+    static FORBID_RELEASE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static EVENTS: RefCell<Vec<Event>> = const { RefCell::new(Vec::new()) };
     static ALLOW_NATIVE_IMAGES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 fn record(event: Event) {
+    if FORBID_RELEASE.with(|flag| flag.get())
+        && matches!(
+            event,
+            Event::Destroy(_)
+                | Event::Free(_)
+                | Event::Object("command_pool" | "fence" | "device" | "instance", _)
+        )
+    {
+        unsafe { libc::_exit(99) }
+    }
     EVENTS.with(|events| events.borrow_mut().push(event));
 }
 unsafe extern "system" fn destroy(
@@ -43,6 +55,12 @@ unsafe extern "system" fn map(
     _: vk::MemoryMapFlags,
     out: *mut *mut std::ffi::c_void,
 ) -> vk::Result {
+    if take_failure("map") {
+        return vk::Result::ERROR_MEMORY_MAP_FAILED;
+    }
+    if STATUS_MEMORY.with(|m| m.get() == memory.as_raw()) {
+        record(Event::StatusRead);
+    }
     // Test memory handles name live, exclusively borrowed byte arrays.
     unsafe { *out = memory.as_raw() as *mut _ };
     vk::Result::SUCCESS
@@ -50,11 +68,30 @@ unsafe extern "system" fn map(
 unsafe extern "system" fn unmap(_: vk::Device, _: vk::DeviceMemory) {}
 unsafe extern "system" fn submit(
     _: vk::Queue,
-    _: u32,
-    _: *const vk::SubmitInfo<'_>,
+    count: u32,
+    submits: *const vk::SubmitInfo<'_>,
     _: vk::Fence,
 ) -> vk::Result {
+    if take_failure("submit") {
+        return vk::Result::ERROR_DEVICE_LOST;
+    }
     record(Event::Submit);
+    if DEFER_COMMANDS.with(|d| d.get()) {
+        for submit in unsafe { std::slice::from_raw_parts(submits, count as usize) } {
+            for cmd in unsafe {
+                std::slice::from_raw_parts(
+                    submit.p_command_buffers,
+                    submit.command_buffer_count as usize,
+                )
+            } {
+                let commands = PENDING_COMMANDS
+                    .with(|p| p.borrow_mut().remove(&cmd.as_raw()).unwrap_or_default());
+                for command in commands {
+                    command.execute();
+                }
+            }
+        }
+    }
     vk::Result::SUCCESS
 }
 unsafe extern "system" fn wait(
@@ -64,6 +101,9 @@ unsafe extern "system" fn wait(
     _: vk::Bool32,
     _: u64,
 ) -> vk::Result {
+    if take_failure("wait") {
+        return vk::Result::TIMEOUT;
+    }
     record(Event::FenceComplete);
     vk::Result::SUCCESS
 }
@@ -92,6 +132,16 @@ destroy_object!(
     "descriptor_pool"
 );
 destroy_object!(destroy_sampler, vk::Sampler, "sampler");
+destroy_object!(destroy_pipeline, vk::Pipeline, "pipeline");
+destroy_object!(destroy_layout, vk::PipelineLayout, "pipeline_layout");
+destroy_object!(destroy_cache, vk::PipelineCache, "pipeline_cache");
+destroy_object!(destroy_shader, vk::ShaderModule, "shader");
+unsafe extern "system" fn destroy_device(_: vk::Device, _: *const vk::AllocationCallbacks<'_>) {
+    record(Event::Object("device", 1));
+}
+unsafe extern "system" fn destroy_instance(_: vk::Instance, _: *const vk::AllocationCallbacks<'_>) {
+    record(Event::Object("instance", 1));
+}
 thread_local! {
     static NEXT: std::cell::Cell<u64> = const { std::cell::Cell::new(1000) };
 }
@@ -228,6 +278,9 @@ unsafe extern "system" fn copy_image(
 ) {
     record(Event::Object("native_copy", source.as_raw()));
 }
+pub(super) fn forbid_release() {
+    FORBID_RELEASE.with(|flag| flag.set(true));
+}
 pub(super) fn events() -> Vec<Event> {
     EVENTS.with(|events| events.borrow().clone())
 }
@@ -285,12 +338,26 @@ macro_rules! create_pipelines {
 create_pipelines!(create_compute, vk::ComputePipelineCreateInfo<'_>);
 create_pipelines!(create_graphics, vk::GraphicsPipelineCreateInfo<'_>);
 unsafe extern "system" fn fill_buffer(
-    _: vk::CommandBuffer,
+    cmd: vk::CommandBuffer,
     dst: vk::Buffer,
     offset: u64,
     size: u64,
     value: u32,
 ) {
+    if DEFER_COMMANDS.with(|d| d.get()) {
+        PENDING_COMMANDS.with(|p| {
+            p.borrow_mut()
+                .entry(cmd.as_raw())
+                .or_default()
+                .push(MockCommand::Fill(dst, offset, size, value))
+        });
+    } else {
+        unsafe {
+            fill_buffer_now(dst, offset, size, value);
+        }
+    }
+}
+unsafe fn fill_buffer_now(dst: vk::Buffer, offset: u64, size: u64, value: u32) {
     BINDINGS.with(|bindings| {
         let address = bindings.borrow()[&dst.as_raw()] + offset;
         for i in 0..size / 4 {
@@ -307,6 +374,12 @@ pub(super) fn gpu_with_native_images() -> ManuallyDrop<Vk> {
     gpu
 }
 pub(super) fn gpu() -> ManuallyDrop<Vk> {
+    FORBID_RELEASE.with(|flag| flag.set(false));
+    DEFER_COMMANDS.with(|d| d.set(false));
+    PENDING_COMMANDS.with(|p| p.borrow_mut().clear());
+    STATUS_MEMORY.with(|m| m.set(0));
+    FAILURE_SCRIPT.with(|s| s.borrow_mut().clear());
+    MEMORY_LIMIT.with(|limit| limit.set(usize::MAX));
     ALLOW_NATIVE_IMAGES.with(|allowed| allowed.set(false));
     EVENTS.with(|events| events.borrow_mut().clear());
     let mut gpu = ManuallyDrop::new(tests::teardown_test_device());
@@ -314,6 +387,11 @@ pub(super) fn gpu() -> ManuallyDrop<Vk> {
     gpu.device = unsafe {
         ash::Device::load_with(
             |name| match name.to_bytes() {
+                b"vkDestroyDevice" => destroy_device as *const () as *const _,
+                b"vkDestroyPipeline" => destroy_pipeline as *const () as *const _,
+                b"vkDestroyPipelineLayout" => destroy_layout as *const () as *const _,
+                b"vkDestroyShaderModule" => destroy_shader as *const () as *const _,
+                b"vkDestroyPipelineCache" => destroy_cache as *const () as *const _,
                 b"vkCreateShaderModule" => create_shader as *const () as *const _,
                 b"vkCreatePipelineLayout" => create_layout as *const () as *const _,
                 b"vkCreateDescriptorSetLayout" => create_set_layout as *const () as *const _,
@@ -352,6 +430,7 @@ pub(super) fn gpu() -> ManuallyDrop<Vk> {
                 b"vkUnmapMemory" => unmap as *const () as *const _,
                 b"vkQueueSubmit" => submit as *const () as *const _,
                 b"vkWaitForFences" => wait as *const () as *const _,
+                b"vkGetFenceStatus" => fence_status as *const () as *const _,
                 b"vkCreateRenderPass" => create_pass as *const () as *const _,
                 b"vkDestroyRenderPass" => destroy_pass as *const () as *const _,
                 b"vkCreateFramebuffer" => create_framebuffer as *const () as *const _,
@@ -379,7 +458,9 @@ pub(super) fn gpu() -> ManuallyDrop<Vk> {
     let instance = unsafe {
         ash::Instance::load_with(
             |name| {
-                if name == c"vkGetDeviceProcAddr" {
+                if name == c"vkDestroyInstance" {
+                    destroy_instance as *const () as *const _
+                } else if name == c"vkGetDeviceProcAddr" {
                     recovery_device_proc as *const () as *const _
                 } else {
                     std::ptr::null()
@@ -389,6 +470,7 @@ pub(super) fn gpu() -> ManuallyDrop<Vk> {
         )
     };
     gpu.bda = ash::khr::buffer_device_address::Device::new(&instance, &gpu.device);
+    gpu.instance = instance;
     gpu.limits.max_image_dimension2_d = 4096;
     gpu.limits.max_framebuffer_width = 4096;
     gpu.limits.max_framebuffer_height = 4096;
@@ -407,8 +489,8 @@ pub(super) fn gpu() -> ManuallyDrop<Vk> {
                 | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR,
         );
     }
-    // Fake instance tables deliberately cannot execute whole-device teardown.
-    // Each test explicitly releases every resource it creates.
+    // Typed teardown callbacks also allow ownership tests to exercise Vk::drop.
+    // Most tests explicitly release the resources they create.
     gpu
 }
 fn buffer<'a>(gpu: &'a Vk, bytes: &mut [u8], id: u64, recycle: bool) -> Buffer<'a> {
@@ -866,10 +948,64 @@ thread_local! {
     static ALLOCATIONS: RefCell<std::collections::BTreeMap<u64,Box<[u8]>>> = RefCell::new(Default::default());
     static FAILURE: RefCell<Option<&'static str>> = const { RefCell::new(None) };
 }
+thread_local! {
+    static FAILURE_SCRIPT: RefCell<std::collections::VecDeque<(&'static str, usize)>> = const { RefCell::new(std::collections::VecDeque::new()) };
+    static DEFER_COMMANDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static PENDING_COMMANDS: RefCell<std::collections::BTreeMap<u64, Vec<MockCommand>>> = RefCell::new(Default::default());
+    static STATUS_MEMORY: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static MEMORY_LIMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+}
+pub(super) fn allocated_bytes() -> usize {
+    ALLOCATIONS.with(|a| a.borrow().values().map(|b| b.len()).sum())
+}
+pub(super) fn memory_limit(bytes: usize) {
+    MEMORY_LIMIT.with(|limit| limit.set(bytes));
+}
+pub(super) fn failures(script: &[(&'static str, usize)]) {
+    FAILURE_SCRIPT.with(|s| *s.borrow_mut() = script.iter().copied().collect());
+}
+pub(super) fn defer_commands() {
+    DEFER_COMMANDS.with(|d| d.set(true));
+}
+pub(super) fn watch_status(memory: vk::DeviceMemory) {
+    STATUS_MEMORY.with(|m| m.set(memory.as_raw()));
+}
+enum MockCommand {
+    Copy(vk::Buffer, vk::Buffer, Vec<vk::BufferCopy>),
+    Fill(vk::Buffer, u64, u64, u32),
+}
+impl MockCommand {
+    fn execute(self) {
+        match self {
+            Self::Copy(src, dst, regions) => unsafe {
+                copy_buffer_now(src, dst, &regions);
+            },
+            Self::Fill(dst, offset, size, value) => unsafe {
+                fill_buffer_now(dst, offset, size, value);
+            },
+        }
+    }
+}
 pub(super) fn fail_next(stage: &'static str) {
     FAILURE.with(|s| *s.borrow_mut() = Some(stage));
 }
 fn take_failure(stage: &str) -> bool {
+    let scripted = FAILURE_SCRIPT.with(|s| {
+        let mut s = s.borrow_mut();
+        if let Some((wanted, skip)) = s.front_mut() {
+            if *wanted == stage {
+                if *skip == 0 {
+                    s.pop_front();
+                    return true;
+                }
+                *skip -= 1;
+            }
+        }
+        false
+    });
+    if scripted {
+        return true;
+    }
     FAILURE.with(|s| {
         let mut s = s.borrow_mut();
         if *s == Some(stage) {
@@ -917,6 +1053,12 @@ unsafe extern "system" fn allocate_memory(
     out: *mut vk::DeviceMemory,
 ) -> vk::Result {
     if take_failure("memory") {
+        return vk::Result::ERROR_OUT_OF_DEVICE_MEMORY;
+    }
+    if allocated_bytes().saturating_add(unsafe { (*info).allocation_size } as usize)
+        > MEMORY_LIMIT.with(|limit| limit.get())
+    {
+        record(Event::Object("memory_pressure", 1));
         return vk::Result::ERROR_OUT_OF_DEVICE_MEMORY;
     }
     let mut bytes = vec![0xa5; unsafe { (*info).allocation_size } as usize].into_boxed_slice();
@@ -1175,6 +1317,9 @@ unsafe extern "system" fn create_command_pool(
     _: *const vk::AllocationCallbacks<'_>,
     out: *mut vk::CommandPool,
 ) -> vk::Result {
+    if take_failure("command_pool") {
+        return vk::Result::ERROR_OUT_OF_DEVICE_MEMORY;
+    }
     unsafe {
         *out = vk::CommandPool::from_raw(next());
     }
@@ -1185,6 +1330,9 @@ unsafe extern "system" fn allocate_commands(
     _: *const vk::CommandBufferAllocateInfo<'_>,
     out: *mut vk::CommandBuffer,
 ) -> vk::Result {
+    if take_failure("commands") {
+        return vk::Result::ERROR_OUT_OF_DEVICE_MEMORY;
+    }
     unsafe {
         *out = vk::CommandBuffer::from_raw(next());
     }
@@ -1194,9 +1342,24 @@ unsafe extern "system" fn begin_command(
     _: vk::CommandBuffer,
     _: *const vk::CommandBufferBeginInfo<'_>,
 ) -> vk::Result {
+    if take_failure("begin") {
+        return vk::Result::ERROR_OUT_OF_DEVICE_MEMORY;
+    }
+    vk::Result::SUCCESS
+}
+unsafe extern "system" fn fence_status(_: vk::Device, _: vk::Fence) -> vk::Result {
+    if take_failure("status") {
+        return vk::Result::ERROR_DEVICE_LOST;
+    }
+    if take_failure("not_ready") {
+        return vk::Result::NOT_READY;
+    }
     vk::Result::SUCCESS
 }
 unsafe extern "system" fn end_command(_: vk::CommandBuffer) -> vk::Result {
+    if take_failure("end") {
+        return vk::Result::ERROR_OUT_OF_DEVICE_MEMORY;
+    }
     vk::Result::SUCCESS
 }
 unsafe extern "system" fn create_fence(
@@ -1205,23 +1368,41 @@ unsafe extern "system" fn create_fence(
     _: *const vk::AllocationCallbacks<'_>,
     out: *mut vk::Fence,
 ) -> vk::Result {
+    if take_failure("fence") {
+        return vk::Result::ERROR_OUT_OF_DEVICE_MEMORY;
+    }
     unsafe {
         *out = vk::Fence::from_raw(next());
     }
     vk::Result::SUCCESS
 }
 unsafe extern "system" fn copy_buffer(
-    _: vk::CommandBuffer,
+    cmd: vk::CommandBuffer,
     src: vk::Buffer,
     dst: vk::Buffer,
     count: u32,
     regions: *const vk::BufferCopy,
 ) {
+    let regions = unsafe { std::slice::from_raw_parts(regions, count as usize) };
+    if DEFER_COMMANDS.with(|d| d.get()) {
+        PENDING_COMMANDS.with(|p| {
+            p.borrow_mut()
+                .entry(cmd.as_raw())
+                .or_default()
+                .push(MockCommand::Copy(src, dst, regions.to_vec()))
+        });
+    } else {
+        unsafe {
+            copy_buffer_now(src, dst, regions);
+        }
+    }
+}
+unsafe fn copy_buffer_now(src: vk::Buffer, dst: vk::Buffer, regions: &[vk::BufferCopy]) {
     // Execute only buffer copies in this host driver. Raster/image commands
     // below are inert: this test proves ownership, not GPU byte semantics.
     BINDINGS.with(|bindings| {
         let bindings = bindings.borrow();
-        for r in unsafe { std::slice::from_raw_parts(regions, count as usize) } {
+        for r in regions {
             unsafe {
                 std::ptr::copy_nonoverlapping(
                     (bindings[&src.as_raw()] + r.src_offset) as *const u8,

@@ -632,6 +632,7 @@ impl<C: Clock> Session<C> {
                     d.read_set_attachment_bytes,
                     d.deferred_htile_draws,
                 ],
+                d.overlap_us,
             )
         });
         let old_residency = self
@@ -800,6 +801,7 @@ impl<C: Clock> Session<C> {
                     old_reasons,
                     old_surface,
                     old_counters,
+                    old_overlap,
                 )),
                 Some(d),
             ) = (draw_before, self.runtime.draws.as_ref())
@@ -949,6 +951,9 @@ impl<C: Clock> Session<C> {
                     .as_ref()
                     .map_or_else(String::new, |before| d.resident_stats.fields_since(before));
                 let mode = d.mode;
+                let join_origins = d.join_origin_summary();
+                let eager_submit = d.eager_submit;
+                let overlap_us = d.overlap_us - old_overlap;
                 let wait_origins = if phases.fence_waits != old.fence_waits {
                     d.wait_origin_summary()
                 } else {
@@ -969,13 +974,14 @@ impl<C: Clock> Session<C> {
                 );
                 let summary_log_us = summary_log_started.elapsed().as_micros();
                 println!(
-                    "opgpu: phase=draw_batch ctx={ctx} submit={submit_id} draws={} pipelines_created={} distinct_keys={} pipeline_hits={} compile_us={} fence_waits={} wait_origins={wait_origins} command_buffers={} vertex_prepasses={} render_passes={} merged_draws={} attachment_copies={} sync_points={} resource_drains={} recovery_waits={} mirror_refreshed_bytes={} mirror_uploaded_bytes={} mirror_reused_bytes={} mirror_checked_pieces={} mirror_layout_reused_pieces={layout_reused} mirror_changed_pieces={} mirror_bounded_draws={} mirror_wide_draws={} mirror_rebuilds={} mirror_metadata_bytes={} mirror_copied_payload_bytes={} mirror_launch_bytes={} mirror_residency_checked_pages={} mirror_residency_entered_pages={} mirror_residency_left_pages={} staging_us={} record_us={} wait_us={} queue_submit_us={} queue_idle_us={} gpu_draw_ns={} gpu_batch_ns={} readback_us={} tiling_us={tiling_us} refresh_us={refresh_us} log_us={log_us} writeback_us={writeback_us} other_us={other_us} execute_us={execute_us} phase_overlap_us={phase_overlap_us} summary_log_us={summary_log_us} target_written_bytes={} unchanged_publications={} mode={mode:?} {residency} {heaps} {diagnostics} {range_diagnostics} {preparation}",
+                    "opgpu: phase=draw_batch ctx={ctx} submit={submit_id} draws={} pipelines_created={} distinct_keys={} pipeline_hits={} compile_us={} fence_waits={} wait_origins={wait_origins} join_origins={join_origins} eager_submit={eager_submit:?} overlap_us={overlap_us} queue_submissions={} command_buffers={} vertex_prepasses={} render_passes={} merged_draws={} attachment_copies={} sync_points={} resource_drains={} recovery_waits={} mirror_refreshed_bytes={} mirror_uploaded_bytes={} mirror_reused_bytes={} mirror_checked_pieces={} mirror_layout_reused_pieces={layout_reused} mirror_changed_pieces={} mirror_bounded_draws={} mirror_wide_draws={} mirror_rebuilds={} mirror_metadata_bytes={} mirror_copied_payload_bytes={} mirror_launch_bytes={} mirror_residency_checked_pages={} mirror_residency_entered_pages={} mirror_residency_left_pages={} staging_us={} record_us={} wait_us={} queue_submit_us={} queue_idle_us={} gpu_draw_ns={} gpu_batch_ns={} readback_us={} tiling_us={tiling_us} refresh_us={refresh_us} log_us={log_us} writeback_us={writeback_us} other_us={other_us} execute_us={execute_us} phase_overlap_us={phase_overlap_us} summary_log_us={summary_log_us} target_written_bytes={} unchanged_publications={} mode={mode:?} {residency} {heaps} {diagnostics} {range_diagnostics} {preparation}",
                     d.executed - old_draws,
                     pipelines.pipelines_created - old_p.pipelines_created,
                     pipelines.distinct_keys,
                     pipelines.pipeline_hits - old_p.pipeline_hits,
                     pipelines.compile_us - old_p.compile_us,
                     phases.fence_waits - old.fence_waits,
+                    phases.queue_submissions - old.queue_submissions,
                     phases.command_buffers - old.command_buffers,
                     phases.vertex_prepasses - old.vertex_prepasses,
                     phases.render_passes - old.render_passes,
