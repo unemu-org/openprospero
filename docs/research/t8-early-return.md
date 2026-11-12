@@ -58,8 +58,18 @@ busy 89 % of the time. The frame is now backend-bound.
   - a race between unmap and submit runs in a disposable child;
   - any late EOP after the replacement page exists fails the test.
 
-## Open review debt
+## Review debt (closed 2026-11-12)
 
-- op-1y2.15.18: a copying fork can deadlock against pre-admission graphics-lock reacquisition.
-  This needs a submitter, a copying fork and an RFMEM peer in the same process. Owner decision
-  2026-11-12: P2, fixed in parallel after the merge.
+op-1y2.15.18: a copying fork could deadlock against graphics locks held across the fork gate.
+FreeBSD single-threads a copying fork with SINGLE_BOUNDARY only when the process group is being
+signalled at the same time. Two cycles were reachable:
+
+- graphics sx: a submitter reacquiring it behind an RFMEM peer that held it while waiting for
+  the gate;
+- an image control reservation: a DCE bind held it across the gate wait, while the last close of
+  an inherited DCE file in another process waited for it.
+
+The fix (371f567d): no graphics ioctl sleeps on the gate while holding graphics resources.
+Callers unwind, `graphics_ioctl()` waits for the gate once, holding only the file reference, and
+the syscall restarts. A host harness models FreeBSD's single-threading. Its negative controls
+deadlock on the old sources.
