@@ -25,6 +25,14 @@ static int request(unsigned op,u64 a,u64 b,u64 c) {
     return success(S(54,dce,ORBIS_DCE_REQUEST,&r));
 }
 static int getstatus(struct status *s) {return request(0xa,(u64)s,72,0);}
+static int retired_status(struct status *s) {
+    for(unsigned i=0;i<1000;i++) {
+        if(!getstatus(s))return 0;
+        if(!s->pending)return 1;
+        struct fb_time pause={0,1000000};S(240,&pause,0,0);
+    }
+    return 0;
+}
 static int doflip(u64 index,unsigned mode,u64 argument,unsigned eop) {
     struct orbis_dce_flip f={.handle=handle,.index=index,.mode=mode,.argument=argument,
         .eop=eop,.token_out=(u64)&token,.status_out=(u64)accepted};
@@ -140,11 +148,11 @@ int main(long *ap) {
     struct status s;struct kev e={0};
     check(getstatus(&s)&&s.count==0&&s.pending==0&&s.current==0xffffffff,"dce_exec initial flip status");
     check(doflip(0,1,1,0)&&accepted[0]==0x58&&flip_event(1),"dce_exec ordinary flip completes on actual port preserving udata");
-    check(getstatus(&s)&&s.argument==1&&s.count==1&&s.current==0&&s.pending==0&&s.time&&s.tsc&&s.submitted,
+    check(retired_status(&s)&&s.argument==1&&s.count==1&&s.current==0&&s.pending==0&&s.time&&s.tsc&&s.submitted,
         "dce_exec completion status count time current pending");
     check(doflip(0,3,(u64)-7,0)&&flip_event((u64)-7)&&doflip(0,1,(u64)-7,0)&&flip_event((u64)-7),
         "dce_exec immediate repeated negative arguments");
-    check(doflip((u64)-1,1,0,0)&&flip_event(0)&&getstatus(&s)&&s.current==0xffffffff&&s.count==4,
+    check(doflip((u64)-1,1,0,0)&&flip_event(0)&&retired_status(&s)&&s.current==0xffffffff&&s.count==4,
         "dce_exec blank minus one requires no registered surface");
     check(wait_event(vkq,&e,100000000)==1&&!failed&&e.ident==((7UL<<48)|(1UL<<40))&&e.udata==0x5678&&
         wait_event(vkq,&e,100000000)==1&&!failed,"dce_exec separate paced vblank preserves port and udata");
@@ -174,21 +182,26 @@ int main(long *ap) {
     packets(0);
     check(submit_token(0)&&getstatus(&s)&&s.pending==1&&s.count==4&&wait_event(kq,&e,0)==0,
         "dce_exec token zero submit cannot retire an unpaired pending flip");
+    for(unsigned i=0;labels[1]==0&&i<5000;i++) {
+        struct fb_time pause={0,1000000};S(240,&pause,0,0);
+    }
+    check(labels[1]!=0,"dce_exec silent token-zero submit completes before root reuse");
     labels[0]=0xaaaaaaaa;labels[1]=0;packets(2);
     i64 peer=fork_child(251,0x34,child_stack+sizeof(child_stack),shared_isolated,0);int peer_status=-1;
     check(peer>0&&C(7,peer,&peer_status,0,0,0,0)==peer&&!failed&&peer_status==0,
         "dce_exec RFMEM shared address space preserves process event and token ownership");
     check(child_ok(isolated)&&labels[0]==0xaaaaaaaa&&labels[1]==0&&wait_event(kq,&e,0)==0&&!failed,
         "dce_exec process isolation foreign token and child exit timer cleanup");
-    check(submit_token(token)&&labels[0]==1&&labels[1]!=0,"dce_exec runtime WRITE_DATA and timestamp publish labels");
+    check(submit_token(token),"dce_exec accepts owned submit and flip descriptors");
     check(wait_event(kq,&e,100000000)==1&&!failed&&e.filter==-14&&e.ident==0x40&&
         (e.data&0xffff)==0x40&&e.udata==0x1234&&
-        flip_event(123),"dce_exec LABEL interrupt before dependent FLIP_DONE");
-    check(!submit_token(token)&&getstatus(&s)&&s.pending==0&&s.count==5&&wait_event(kq,&e,0)==0,
+        flip_event(123)&&labels[0]==1&&labels[1]!=0,"dce_exec LABEL interrupt before dependent FLIP_DONE with published payload");
+    check(!submit_token(token)&&retired_status(&s)&&s.pending==0&&s.count==5&&wait_event(kq,&e,0)==0,
         "dce_exec one use token cannot double retire");
     packets(0);
     check(doflip(0,1,124,1)&&submit_token(token)&&flip_event(124)&&wait_event(kq,&e,0)==0,
         "dce_exec int_sel zero stays silent while flip still completes");
+    check(retired_status(&s),"dce_exec previous flip node retired before registration");
     /* Title-style submit-and-flip publishes 1, then the next completed flip
      * releases the superseded slot. Use slot 15 to cover VideoOut's full 16. */
     struct orbis_dce_buffer second={.handle=handle,.index=15,.address=0x220000000UL};
@@ -204,7 +217,7 @@ int main(long *ap) {
     check(child_ok(exec_child)&&wait_event(kq,&e,0)==0&&!failed,"dce_exec Sony exec retires pending token and old display owner");
     check(child_ok(native_exec_child)&&wait_event(kq,&e,0)==0&&!failed,
         "dce_exec native exec retires old timer and pending token");
-    check(request(1,0,0,0),"dce_exec drained port closes and stops vblank timer");
+    check(retired_status(&s)&&request(1,0,0,0),"dce_exec drained port closes and stops vblank timer");
     close_fd(vkq);close_fd(kq);close_fd(gc);close_fd(dce);
     return failures;
 }

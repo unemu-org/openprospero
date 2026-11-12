@@ -66,14 +66,15 @@ _Static_assert(sizeof(struct orbis_dce_buffer) == 48, "buffer");
 _Static_assert(sizeof(struct orbis_dce_flip) == 72, "flip");
 _Static_assert(sizeof(struct orbis_dce_event_page) == 88, "event page");
 #ifdef _KERNEL
-/* All mutable file/platform state is protected by graphics sx. Lock order:
- * graphics sx -> aspace sx -> VM map. Both sx acquisitions must be
- * interruptible for fork1's SINGLE_BOUNDARY. mmap reads immutable fields.
- * GC reserves its export snapshot with aspace.gpu_busy, then releases both
- * sx locks across MAP/SUBMIT transport. It restores graphics sx for file state
- * and display retirement; GPU mutators wait without retaining aspace sx. */
+/* File/queue metadata uses graphics sx; lock order graphics -> aspace -> VM.
+ * Admission reserves preparing/queued/running ownership in aspace.gpu_busy,
+ * copies descriptors and retains an immutable export plan and image reference.
+ * Workers and synchronous controls drop graphics/aspace sx across transport.
+ * VM revocation closes admission and drains ownership without these locks;
+ * accepted workers must remain runnable through that drain. */
 enum orbis_graphics_kind { ORBIS_GC, ORBIS_GBASE, ORBIS_DCE };
 struct file;
+struct thread;
 struct sce_proc;
 struct orbis_dce_live;
 struct orbis_graphics_port {
@@ -115,20 +116,35 @@ int orbis_gpu_scanout(struct thread *, uint64_t, uint64_t);
 int orbis_gpu_scanout_revoke(struct sce_proc *, uint64_t, uint64_t);
 int orbis_gpu_send(uint64_t, uint32_t, uint16_t, const void *, size_t, uint64_t,
     void (*)(void *, const void *, size_t), void *);
+/* Accepted FIFO work retries unpublished C0 capacity refusals through detach. */
+int orbis_gpu_send_owned(struct sce_proc *, uint64_t, uint32_t, uint16_t,
+    const void *, size_t, uint64_t, void (*)(void *, const void *, size_t), void *);
 int orbis_dce_live_open(struct orbis_graphics_file *, struct thread *, unsigned);
 void orbis_dce_live_close(struct orbis_graphics_port *);
 void orbis_dce_destroy(struct orbis_graphics_file *);
 void orbis_dce_detach(struct sce_proc *);
+/* Graphics sx held; release unclaimed tokens without retiring live ports. */
+void orbis_dce_cancel_unclaimed(struct sce_proc *);
+int orbis_dce_bind(struct orbis_graphics_port *, struct thread *, uint64_t);
 int orbis_dce_access(struct orbis_graphics_port *, struct thread *);
 uint32_t orbis_dce_label_map(struct sce_proc *, uint64_t, uint64_t);
 int orbis_dce_unregister(struct orbis_graphics_port *, unsigned);
 int orbis_dce_register(struct orbis_graphics_port *, struct thread *, const struct orbis_dce_buffer *);
 int orbis_dce_flip(struct orbis_graphics_port *, struct thread *, const struct orbis_dce_flip *);
 int orbis_dce_take(struct thread *, uint64_t);
-int orbis_dce_surface(struct thread *, uint64_t, uint64_t *, uint64_t *);
-int orbis_dce_finish(struct thread *, uint64_t, uint64_t, bool);
+int orbis_dce_surface(struct thread *, uint64_t, uint64_t *, uint64_t *,
+    uint64_t *, uint64_t *);
+int orbis_dce_take_flip(struct thread *, uint64_t);
 void orbis_dce_status(struct orbis_graphics_port *, uint8_t *);
 void orbis_dce_vblank_status(struct orbis_graphics_port *, uint8_t *);
+/* Called with graphics sx; controls close admission and drain outside it. */
+void orbis_gpu_control_begin(struct sce_proc *);
+void orbis_gpu_control_end(struct sce_proc *);
+void orbis_graphics_wait(void *);
+int orbis_gpu_flip(struct thread *, uint64_t);
+int orbis_gc_service_load(void);
+void orbis_gc_service_unload(void);
+int orbis_dce_finish_image(struct sce_proc *, uint64_t, uint64_t, bool);
 void orbis_gc_detach(struct sce_proc *);
 bool orbis_gc_pinned(void);
 int orbis_gbase_ioctl(u_long, void *);

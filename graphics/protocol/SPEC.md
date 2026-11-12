@@ -32,6 +32,44 @@ measured on a console. Changes from draft 0 are listed at the end.
   event (chapter 06) when the PM4 asked for an interrupt.
 - **Display**: VideoOut buffers are registered once; a **flip** names one of them, or −1 (blank).
 
+### Guest acceptance and ordered execution (ADR-019 decision 1)
+
+A successful submit or ordinary-flip ioctl means durable **kernel acceptance**:
+local validation, bounded capacity reservation, descriptor copying, retained image
+and memory authority, and commitment to that context's guest FIFO. It is separate
+from wire descriptor retirement and from GPU/display completion. It is neither a
+host admission ACK nor a snapshot of command/resource contents. Command roots are
+acquired at ordered execution; other resource reads retain their existing live
+read semantics. Acceptance alone never authorizes memory reuse.
+
+The kernel publishes at most one wire SUBMIT per context. A v1 LABEL belongs to
+that sole published submit and retains its original ioctl queue's event identity.
+A submit-associated flip occupies the same FIFO operation: successful terminal
+SUBMIT, then POLICY and FLIP, then actual FLIP_DONE, before younger same-context
+work or authority-changing controls. A failed submit cancels its dependent flip;
+completed prefix effects remain, without fabricated success or display events.
+Other contexts can progress during display pacing.
+
+Queued ownership participates in VM revocation, exec/exit and close. Mutations
+close new admission, drain accepted work without holding locks needed by workers,
+and confirm UNMAP retirement before releasing backing. Uncertain publication or
+revocation retains/quarantines pins. The adapter bounds requests to 64 per context
+and 256 globally (with separate DCE node bounds of 64 per image and 256 globally,
+including unclaimed EOP tokens), plans to 4096 cached extents per request, and page holds to both
+the context's profile/physical guard and half the guest's managed pages globally
+(conservatively counting aliases). Saturation is EAGAIN before commitment; plan
+or page limits are E2BIG. Accepted work is never dropped for lack of continuation
+capacity.
+
+**ASSUMED adapter error policy:** copyin, local validation, token and capacity
+failures remain ioctl errors. Recoverable BAD_PACKET preserves its prefix, cancels
+the dependent flip and keeps the context available. Deferred MAP/address/transport
+failures diagnose the exact context/request and notify its held image through the
+existing provisional GPU-exception convention; that image refuses younger work.
+Protocol error numbers are diagnostic values, not measured Sony exception payloads.
+Queue delay is measured separately from the unchanged 60-second submit execution
+transport budget. No message, field, version or HELLO negotiation changes.
+
 All integers little-endian. Every message starts with the same header.
 
 ```

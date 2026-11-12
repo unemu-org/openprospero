@@ -35,6 +35,7 @@ SX_SYSINIT(orbis_graphics, &graphics_lock, "orbis graphics");
 
 void orbis_graphics_enter(void) { sx_xlock(&graphics_lock); }
 void orbis_graphics_leave(void) { sx_xunlock(&graphics_lock); }
+void orbis_graphics_wait(void *chan) { (void)sx_sleep(chan, &graphics_lock, 0, "gpuctrl", 0); }
 static struct cdev *graphics_nodes[3];
 static const char *const graphics_names[] = {"gc", "gbase", "dce"};
 static u_int graphics_refs;
@@ -294,6 +295,7 @@ orbis_graphics_unload(void)
 	unsigned i;
 
 	KASSERT(!orbis_graphics_busy(), ("graphics files still live"));
+	orbis_gc_service_unload();
 	for (i = 0; i < nitems(graphics_nodes); i++) {
 		if (graphics_nodes[i] != NULL)
 			destroy_dev(graphics_nodes[i]);
@@ -312,6 +314,8 @@ orbis_graphics_load(void)
 	bzero(graphics_saturated, sizeof(graphics_saturated));
 	bzero(graphics_warned, sizeof(graphics_warned));
 	orbis_gbase_reset();
+	error = orbis_gc_service_load();
+	if (error != 0) return (error);
 	for (i = 0; i < nitems(graphics_nodes); i++) {
 		make_dev_args_init(&args);
 		args.mda_devsw = &graphics_cdevsw;

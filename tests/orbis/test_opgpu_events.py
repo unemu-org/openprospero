@@ -31,7 +31,7 @@ def program():
     gc = (REPO / 'kernel/sys/compat/orbis/dev/gc/gc_exec.c').read_text()
     result = gc[gc.index('static int\ngc_submit_result('):gc.index('static int\ngc_send(')]
     target = gc[gc.index('struct gc_target {'):gc.index('/* S01 admits')]
-    sender = gc[gc.index('int\norbis_gpu_send('):gc.index('/* GPU-W and CPU-writable')]
+    sender = gc[gc.index('static int\ngc_transfer_owned('):gc.index('/* GPU-W and CPU-writable')]
     return r'''
 #include <assert.h>
 #include <stdbool.h>
@@ -47,20 +47,20 @@ def program():
 #define OPGPU_FRAME_MAX 4096
 #define MAX(a,b) ((a)>(b)?(a):(b))
 #define OPGPU_MAGIC 0x5047504f
+#define atomic_load_acq_int(p) (*(p))
 #define atomic_thread_fence_acq() ((void)0)
-struct sce_proc {int image;};
+struct sce_proc {int image;unsigned gpu_retired;};
 struct proc {void *p_sysent;struct sce_proc *p_emuldata;};
 
-static int sysvec;
-static void *sce_exec_sysvec=&sysvec;
-static struct proc *posted;
+
+static struct sce_proc *posted;
 static uint64_t posted_data,posted_ident;
 static int posts, flips;
 static void flip_callback(void *arg,const void *frame,size_t size) {
  (void)arg;(void)frame;assert(size==36);flips++;
 }
 static void microuptime(struct timeval *tv){tv->tv_sec=123;tv->tv_usec=456;}
-static int sce_event_post(struct proc *p,int filter,uint64_t ident,int64_t data){
+static int sce_event_post_table(struct sce_proc *p,int filter,uint64_t ident,int64_t data){
  assert(filter==-14);posted=p;posted_ident=ident;posted_data=data;posts++;return 1;
 }
 ''' + (REPO / 'graphics/protocol/errors.h').read_text() + wire + transfer + records + r'''
@@ -70,6 +70,11 @@ struct opgpu_softc {
 };
 ''' + target + result + callback + rx + r'''
 static int opgpu_transfer(struct opgpu_transfer *x);
+#define hz 100
+static unsigned capacity_pauses;
+static struct sce_proc *retire_on_pause;
+static void pause(const char *why,int ticks){assert(!strcmp(why,"gcpcredit")&&ticks>0);capacity_pauses++;if(retire_on_pause)retire_on_pause->gpu_retired=1;}
+int orbis_gpu_send_owned(struct sce_proc *,uint64_t,uint32_t,uint16_t,const void *,size_t,uint64_t,void (*)(void *,const void *,size_t),void *);
 #define malloc(n,t,f) calloc(1,n)
 #define free(p,t) free(p)
 ''' + sender + r'''
@@ -85,8 +90,9 @@ static void frame(unsigned char *b,uint16_t type,uint32_t seq,uint32_t ctx,uint6
  * mock delivered callbacks regardless of wait_flip, hiding the 48-byte bug. */
 static const void *expected_body;
 static size_t expected_size;
-static bool drop_flip_done;
+static bool drop_flip_done,retry_published;static unsigned capacity_refusals;
 static int opgpu_transfer(struct opgpu_transfer *x) {
+ if(capacity_refusals){capacity_refusals--;x->published=retry_published;return EBUSY;}
  const struct opgpu_header *h=x->frame;
  assert(x->epoch==5&&x->ctx==17&&x->submit_id==0);
  assert(x->size==sizeof(*h)+expected_size);
@@ -135,20 +141,39 @@ static void check_flip_send_layouts(void) {
  assert(!orbis_gpu_send(5,17,0x42,policy,sizeof(policy),0,NULL,NULL));
 }
 int main(void){
- struct sce_proc a={1},replacement={2};struct proc owner={sce_exec_sysvec,&a};
- struct gc_target target={.process=&owner,.state=&a,.eop_ident=0x41};
+ struct sce_proc a={.image=1},replacement={.image=2};struct proc owner={NULL,&a};(void)owner;
+ struct gc_target target={.state=&a,.eop_ident=0x41};
+ struct sce_proc retained={0};
+ for(unsigned i=0;i<4;i++) {
+  static unsigned char payload[48];uint16_t type=i==0?0x20:i==1?0x30:i==2?0x42:0x31;
+  expected_body=payload;expected_size=i==0?36:i==1?48:i==2?20:32;
+  capacity_refusals=2;unsigned before=capacity_pauses;
+  assert(!orbis_gpu_send_owned(&retained,5,17,type,payload,expected_size,0,i==3?flip_callback:NULL,NULL));
+  assert(capacity_pauses==before+2&&!capacity_refusals);
+  retry_published=true;capacity_refusals=1;
+  assert(orbis_gpu_send_owned(&retained,5,17,type,payload,expected_size,0,i==3?flip_callback:NULL,NULL)==EBUSY);
+  assert(capacity_pauses==before+2&&!capacity_refusals);retry_published=false;
+ }
+ capacity_refusals=2;retire_on_pause=&retained;
+ assert(orbis_gpu_send_owned(&retained,5,17,0x20,expected_body,expected_size,0,NULL,NULL)==ECANCELED);
+ assert(capacity_refusals==1&&retained.gpu_retired);retire_on_pause=NULL;
+ struct opgpu_transfer cancelled={.published=true};
+ assert(gc_transfer_owned(&retained,&cancelled)==ECANCELED&&!cancelled.published);
+ retained.gpu_retired=1;capacity_refusals=2;
+ assert(orbis_gpu_send_owned(&retained,5,17,0x20,expected_body,expected_size,0,NULL,NULL)==ECANCELED);
+ assert(capacity_refusals==2);capacity_refusals=0;flips=0;
  struct opgpu_transfer x={.ctx=17,.submit_id=91,.epoch=5,.receive=gc_event,.arg=&target};
  struct opgpu_softc sc={.outstanding={{.transfer=&x,.first_seq=50,.published=true}},.epoch=5};unsigned char b[44];
  frame(b,0x50,1,17,0);opgpu_receive(&sc,b,43);assert(posts==0);
- opgpu_receive(&sc,b,44);assert(posts==1&&posted==&owner);
+ opgpu_receive(&sc,b,44);assert(posts==1&&posted==&a);
  assert(posted_ident==0x41 && posted_data==((123000456ULL<<16)|0x41));
  opgpu_receive(&sc,b,44);assert(posts==1&&sc.stale==1); /* duplicate */
  frame(b,0x50,2,99,0);opgpu_receive(&sc,b,44);assert(posts==1); /* other context */
  frame(b,0x50,3,17,0);uint32_t silent=0;memcpy(b+40,&silent,4);
  opgpu_receive(&sc,b,44);assert(posts==1); /* no interrupt requested */
- frame(b,0x50,4,17,0);owner.p_emuldata=&replacement;
+ frame(b,0x50,4,17,0);owner.p_emuldata=&replacement;a.gpu_retired=1;
  opgpu_receive(&sc,b,44);assert(posts==1); /* exec changed image */
- owner.p_emuldata=&a;sc.epoch=6;frame(b,0x50,5,17,0);
+ owner.p_emuldata=&a;a.gpu_retired=0;sc.epoch=6;frame(b,0x50,5,17,0);
  opgpu_receive(&sc,b,44);assert(posts==1); /* old connection */
  sc.epoch=5;sc.outstanding[0].transfer=NULL;frame(b,0x50,6,17,0);
  opgpu_receive(&sc,b,44);assert(posts==1); /* retired/exit */
@@ -179,9 +204,9 @@ int main(void){
  assert(sc.outstanding[0].completed&&target.execution_fault==0&&gc_submit_result(x.error,0)==EINVAL);
  sc.outstanding[0].completed=false;frame(b,0x5f,50,17,91);code=OPGPU_E_BAD_MESSAGE;memcpy(b+28,&code,4);
  opgpu_receive(&sc,b,32);assert(sc.outstanding[0].completed&&target.execution_fault==0&&x.error==EIO);
- owner.p_emuldata=&replacement;sc.outstanding[0].completed=false;code=OPGPU_E_BAD_PACKET;memcpy(b+28,&code,4);
+ owner.p_emuldata=&replacement;a.gpu_retired=1;sc.outstanding[0].completed=false;code=OPGPU_E_BAD_PACKET;memcpy(b+28,&code,4);
  opgpu_receive(&sc,b,32);assert(sc.outstanding[0].completed&&target.execution_fault==0);
- owner.p_emuldata=&a;
+ owner.p_emuldata=&a;a.gpu_retired=0;
  target.execution_fault=0;x.error=0;x.submit_id=92;sc.outstanding[0].completed=false;
  frame(b,0x51,9,17,92);opgpu_receive(&sc,b,28);
  assert(sc.outstanding[0].completed&&x.error==0&&target.execution_fault==0&&posts==1);
@@ -223,12 +248,12 @@ int main(void){
   assert(!sc.outstanding[0].completed&&posts==before+(i==5));
  }
  frame(b,0x51,106,17,91);opgpu_receive(&sc,b,28);
- assert(sc.outstanding[0].completed&&posts==before+1&&posted==&owner);
+ assert(sc.outstanding[0].completed&&posts==before+1&&posted==&a);
  /* The title queue's EOP must reach 0x40, never the compositor's 0x41.
   * Keep the same owner and transport context to exclude PID/profile heuristics. */
  target.eop_ident=0x40;sc.outstanding[0].completed=false;sc.event_seen=false;before=posts;
  frame(b,0x50,107,17,0);opgpu_receive(&sc,b,44);
- assert(posts==before+1 && posted==&owner && posted_ident==0x40 &&
+ assert(posts==before+1 && posted==&a && posted_ident==0x40 &&
   posted_data==((123000456ULL<<16)|0x40) && !sc.outstanding[0].completed);
  opgpu_receive(&sc,b,44);assert(posts==before+1); /* duplicate stays silent */
  frame(b,0x51,108,17,91);opgpu_receive(&sc,b,28);assert(sc.outstanding[0].completed);

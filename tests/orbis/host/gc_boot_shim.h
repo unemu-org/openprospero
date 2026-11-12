@@ -67,3 +67,10 @@ int orbis_dce_flip(struct orbis_graphics_port *p,struct thread *t,const struct o
 bool orbis_gpu_attached(void) {return gc_attached;}
 
 int orbis_dce_access(struct orbis_graphics_port *p,struct thread *t) {(void)p;(void)t;return 0;}
+
+int orbis_gc_service_load(void) {return 0;}
+void orbis_gc_service_unload(void) {}
+int orbis_dce_bind(struct orbis_graphics_port *p,struct thread *td,uint64_t base) {
+ int error=orbis_graphics_range(td,base,16*8,0x30,false);
+ if(!error){p->labels=true;p->label_base=base;}return error;
+}

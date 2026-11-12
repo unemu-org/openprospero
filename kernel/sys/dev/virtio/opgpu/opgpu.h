@@ -24,6 +24,7 @@ struct opgpu_header {
  * ordered within a context, with one executing request (and one port FIFO head).
  * Waiting capacity admission is FIFO across contexts. Capacity is bounded;
  * EBUSY before publication does not kill the transport.
+ * The caller may be a retained guest FIFO worker after its ioctl returned.
  * The callback runs synchronously during this call, never after it returns. */
 struct opgpu_transfer {
 	void *frame;

@@ -19,6 +19,9 @@ def program():
         (REPO/'kernel/sys/compat/orbis/dev/dce/dce.c').read_text(),flags=re.M)
     gc=(REPO/'kernel/sys/compat/orbis/dev/gc/gc_exec.c').read_text()
     context=gc[gc.index('int\norbis_gpu_context('):gc.index('int\norbis_gc_forward(')]
+    request=gc[gc.index('struct gc_submit {'):gc.index('struct gc_queue {')]
+    result=gc[gc.index('static int\ngc_submit_result('):gc.index('static int\ngc_send(')]
+    execute=gc[gc.index('static int\ngc_execute('):gc.index('static void\ngc_worker(')]
     hid=(REPO/'kernel/sys/compat/sce/sce_hid.c').read_text()
     snapshot=hid[hid.index('void\nsce_hid_app_focus('):hid.index('static uint64_t\nsce_hid_time_us(')]
     setter=hid[hid.index('\n\tif (cmd == SCE_HID_FOCUS) {'):hid.index('\n\t/* MEASURED installed title') ]
@@ -29,6 +32,7 @@ def program():
 #include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <inttypes.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdarg.h>
@@ -43,6 +47,7 @@ typedef int64_t sbintime_t;
 #define _KERNEL
 #include <compat/orbis/dev/gc/graphics.h>
 #include <compat/orbis/dev/uvd/codec.h>
+#include "errors.h"
 #define __packed __attribute__((packed))
 #define SBT_1S (1LL<<32)
 #define C_ABSOLUTE 1
@@ -78,7 +83,9 @@ struct sce_hid_domain {struct mtx lock;struct sce_hid_focus focus[2][4];};
 static struct sce_hid_domain jail_focus,foreign_focus;
 static struct sce_hid_domain *sce_hid_domain(struct prison *p) {return p==&jail?&jail_focus:&foreign_focus;}
 /* SNAPSHOT */
-struct sce_proc {unsigned refs;uint32_t gpu_context;uint64_t gpu_epoch, gpu_submit;struct sx lock;bool title;};
+struct sce_aspace {unsigned gpu_busy;};
+struct sce_proc {unsigned refs,gpu_controls,gpu_retired,gpu_flips;uint32_t gpu_context;uint64_t gpu_epoch, gpu_submit;struct sx lock;bool title,gpu_faulted;struct sce_aspace *aspace;};
+struct gc_target {struct sce_proc *state;uint32_t execution_fault,eop_ident;};
 struct proc {struct sce_proc *state;int p_pid;};
 struct ucred {struct prison *cr_prison;};
 static struct ucred cred={&jail},other_cred={&other_jail};
@@ -112,15 +119,23 @@ static int posts,filter;static uint64_t ident,payload;static struct sce_proc *po
 static int sce_event_post_table(struct sce_proc *p,int f,uint64_t i,int64_t d) {
  posted=p;filter=f;ident=i;payload=d;posts++;return 1;
 }
-static struct proc *curproc;
+
 struct opgpu_transfer {bool present;uint64_t epoch;};
 static bool attached=true;
 static int opgpu_transfer(struct opgpu_transfer *x) {x->present=attached;x->epoch=9;return attached?0:ENXIO;}
 static uint64_t next_context=15;
 static int create_error,creates;
+static int execute_error,publish_error;static uint32_t execute_fault;
+static void (*during_execute)(void);
 static int gc_send(uint64_t epoch,uint32_t ctx,uint16_t type,const void *body,size_t size,
  uint64_t submit,void *target) {
- (void)body;assert(epoch==9&&ctx&&type==0x10&&size==12&&!submit&&!target);
+ (void)body;assert(epoch==9&&ctx);
+ if(type==0x30) {
+  assert(size==48&&submit&&target);
+  if(during_execute)during_execute();
+  ((struct gc_target *)target)->execution_fault=execute_fault;return execute_error;
+ }
+ assert(type==0x10&&size==12&&!submit&&!target);
  creates++;return create_error;
 }
 /* CONTEXT */
@@ -153,6 +168,28 @@ static void host_free(void *p) {free(p);}
 #define malloc(n,t,f) calloc(1,n)
 #define free(p,t) host_free(p)
 '''.replace('/* CONTEXT */',context).replace('/* LIMITER */',limiter).replace('/* SNAPSHOT */',snapshot).replace('/* SETTER */',setter) +source+r'''
+static bool defer_flips;
+static uint64_t queued_tokens[64];static struct sce_proc *queued_images[64];
+static unsigned queued_flips,drained_flips;
+static void drain_flips(void) {
+ while(drained_flips<queued_flips) {
+  unsigned i=drained_flips++;
+  assert(!orbis_dce_finish_image(queued_images[i],queued_tokens[i],0,true));
+ }
+}
+void orbis_graphics_enter(void) {}
+void orbis_graphics_leave(void) {}
+void orbis_gpu_control_begin(struct sce_proc *sp) {assert(!sp->gpu_controls);sp->gpu_controls=1;drain_flips();}
+void orbis_gpu_control_end(struct sce_proc *sp) {assert(sp->gpu_controls==1);sp->gpu_controls=0;}
+int orbis_gpu_flip(struct thread *td,uint64_t token) {
+ int error=orbis_dce_take_flip(td,token);
+ if(!error&&defer_flips) {
+  assert(queued_flips<64);queued_tokens[queued_flips]=token;
+  queued_images[queued_flips++]=sce_proc_get(td->td_proc);return 0;
+ }
+ if(!error) error=orbis_dce_finish_image(sce_proc_get(td->td_proc),token,0,true);
+ return error;
+}
 static uint32_t policy[5];
 static bool reply=true,duplicate,wrong;static int sends,transport_error=EIO,policy_error;
 int orbis_gpu_send(uint64_t epoch,uint32_t ctx,uint16_t type,const void *body,size_t size,
@@ -186,9 +223,108 @@ int orbis_gpu_send(uint64_t epoch,uint32_t ctx,uint16_t type,const void *body,si
  if(wrong)frame[20]^=1;
  receive(arg,frame,35);receive(arg,frame,36);if(duplicate)receive(arg,frame,36);return 0;
 }
+int orbis_gpu_send_owned(struct sce_proc *sp,uint64_t epoch,uint32_t ctx,uint16_t type,
+ const void *body,size_t size,uint64_t submit,void (*receive)(void *,const void *,size_t),void *arg) {
+ assert(sp&&sp->gpu_context==ctx&&(type==0x42||type==0x31));
+ return orbis_gpu_send(epoch,ctx,type,body,size,submit,receive,arg);
+}
+/* Production GC execution/classification with real DCE nodes. Only MAP/wire
+ * completion and VM retirement are modeled by this display host harness. */
+struct gc_export;
+static int gc_publish_plan(struct sce_proc *sp,struct gc_export **plan,unsigned n) {
+ assert(sp->aspace->gpu_busy&&!plan&&!n);
+ if(publish_error&&during_execute)during_execute();
+ return publish_error;
+}
+static int gc_submit_result(int error,uint32_t fault);
+static int gc_retire_submit(struct sce_aspace *sa,uint32_t ctx,int error,uint32_t fault) {
+ (void)ctx;assert(sa->gpu_busy);sa->gpu_busy--;return gc_submit_result(error,fault);
+}
+static void gc_phase(const char *name,uint64_t id,sbintime_t start) {(void)name;(void)id;(void)start;}
+#define atomic_load_acq_int(p) (*(p))
+/* GC_EXEC */
+static struct orbis_graphics_port *reserve_ports[3];
+static struct thread *reserve_callers[3];
+static uint64_t reserved_tokens[3];
+static void reserve_while_executing(void) {
+ uint64_t status[2];
+ for(unsigned i=0;i<3;i++) {
+  struct orbis_dce_flip flip={.index=UINT32_MAX,.mode=1,.eop=1,
+   .token_out=(uintptr_t)&reserved_tokens[i],.status_out=(uintptr_t)status};
+  assert(!orbis_dce_flip(reserve_ports[i],reserve_callers[i],&flip));
+ }
+}
+static void poisoned_tokens(void) {
+ for(unsigned kind=0;kind<4;kind++) {
+  struct sce_aspace sa={.gpu_busy=2};
+  struct sce_proc image={.refs=1,.aspace=&sa},other={.refs=1};
+  struct proc proc={&image,301},foreign={&other,302};
+  struct thread caller={&proc,&cred},outsider={&foreign,&cred};
+  struct orbis_graphics_file file={0},second_file={0},foreign_file={0};
+  struct orbis_graphics_port *port=&file.port[0],*second=&second_file.port[1],*peer=&foreign_file.port[0];
+  assert(!orbis_dce_live_open(&file,&caller,0)&&!orbis_dce_live_open(&second_file,&caller,1));
+  assert(!orbis_dce_live_open(&foreign_file,&outsider,0));
+  port->open=second->open=peer->open=true;
+  uint32_t attr[12]={2,0,0,0x80000000,2,2048,1920,1080};
+  memcpy(port->attribute_data[0],attr,48);port->attributes=1;
+  struct orbis_dce_buffer buffer={.index=0,.attribute=0,.address=0x200000000ULL};
+  assert(!orbis_dce_register(port,&caller,&buffer));port->buffers=1;port->buffer_data[0]=buffer;
+  uint64_t token,status[2],claimed[2];
+  struct orbis_dce_flip flip={.index=UINT32_MAX,.mode=1,.eop=1,
+   .token_out=(uintptr_t)&token,.status_out=(uintptr_t)status};
+  for(unsigned i=0;i<2;i++) {
+   assert(!orbis_dce_flip(port,&caller,&flip)&&!orbis_dce_take(&caller,token));claimed[i]=token;
+  }
+  reserve_ports[0]=port;reserve_ports[1]=second;reserve_ports[2]=peer;
+  reserve_callers[0]=reserve_callers[1]=&caller;reserve_callers[2]=&outsider;
+  /* Model the title reserving its next EOPs while the older wire submit
+   * executes. Neither new token has a GC request to retire it. */
+  during_execute=reserve_while_executing;execute_error=kind==0?EINVAL:EIO;
+  execute_fault=kind==0?OPGPU_E_BAD_PACKET:kind==1?OPGPU_E_BAD_ADDRESS:0;
+  publish_error=kind==2?EIO:0;
+  struct gc_request request={.image=&image,.target={.state=&image},
+   .submit={.ctx=image.gpu_context,.count=1,.id=1,.flip=claimed[0]}};
+  int before=posts,sent=sends;
+  assert(gc_execute(&request)==(kind==0?0:execute_error));during_execute=NULL;
+  assert(sends==sent); /* failure/cancellation never sends a successful flip */
+  if(kind==0) {
+   assert(!image.gpu_faulted&&posts==before&&image.gpu_flips==3);
+   assert(port->pending==2&&second->pending==1); /* BAD_PACKET preserves availability */
+   execute_error=EIO;execute_fault=OPGPU_E_BAD_ADDRESS;
+  } else {
+   assert(image.gpu_faulted&&posts==before+1&&filter==-20&&posted==&image);
+   assert(port->pending==1&&!second->pending&&image.gpu_flips==1);
+  }
+  /* The already claimed younger request still owns its node. Poisoned
+   * execution cancels it once; after BAD_PACKET it executes and faults. */
+  publish_error=kind==2?EIO:0;request.submit.id=2;request.submit.flip=claimed[1];
+  assert(gc_execute(&request)==EIO&&image.gpu_faulted&&!sa.gpu_busy);
+  assert(!port->pending&&!second->pending&&!image.gpu_flips);
+  assert(TAILQ_EMPTY(&port->live->pending)&&TAILQ_EMPTY(&second->live->pending));
+  assert(peer->pending==1&&other.gpu_flips==1&&dce_pending_count==1);
+  assert(port->live->active&&second->live->active&&!port->live->context_retired);
+  assert(orbis_dce_take(&caller,reserved_tokens[0])==EINVAL&&orbis_dce_take(&caller,reserved_tokens[1])==EINVAL);
+  assert(orbis_dce_finish_image(&image,claimed[1],2,false)==EINVAL);
+  orbis_dce_cancel_unclaimed(&image);assert(dce_pending_count==1); /* idempotent */
+  token=0xabcdef;status[0]=0x123456;status[1]=0x654321;
+  uint64_t next=next_token;
+  assert(orbis_dce_flip(port,&caller,&flip)==EIO&&token==0xabcdef&&next_token==next);
+  assert(status[0]==0x123456&&status[1]==0x654321);
+  struct orbis_dce_request q={.op=4,.handle=1,.a=0};
+  assert(!orbis_dce_ioctl(&file,ORBIS_DCE_REQUEST,&q,&caller));
+  q.op=5;assert(!orbis_dce_ioctl(&file,ORBIS_DCE_REQUEST,&q,&caller));
+  q.op=1;assert(!orbis_dce_ioctl(&file,ORBIS_DCE_REQUEST,&q,&caller)&&!port->live&&!port->open);
+  q.handle=2;assert(!orbis_dce_ioctl(&second_file,ORBIS_DCE_REQUEST,&q,&caller)&&!second->live);
+  assert(!orbis_dce_take(&outsider,reserved_tokens[2]));
+  assert(!orbis_dce_finish_image(&other,reserved_tokens[2],0,false));
+  orbis_dce_destroy(&foreign_file);assert(image.refs==1&&other.refs==1&&!dce_pending_count);
+ }
+ execute_error=publish_error=0;execute_fault=0;
+ puts("GC poisoning cancels real unclaimed DCE tokens across ports; claimed and foreign ownership PASS");
+}
 int main(void) {
  struct sce_proc a={.refs=1},b={.refs=1};struct proc pa={&a,100},pb={&b,200};struct thread ta={&pa,&cred},tb={&pb,&cred};
- curproc=&pa;
+
  struct orbis_graphics_file file={0};struct orbis_graphics_port *p=&file.port[1];
  attached=false;assert(!orbis_dce_live_open(&file,&ta,1)&&p->live==NULL&&posts==0);attached=true;
  /* CPU-only VideoOut starts without a GC file, context or submit. */
@@ -230,21 +366,35 @@ int main(void) {
  uint8_t status[72]={0};uint64_t count,arg;orbis_dce_status(p,status);memcpy(&arg,status,8);memcpy(&count,status+16,8);
  assert(arg==UINT64_MAX&&count==1);
  assert(orbis_dce_flip(p,&tb,&f)==EPERM&&posts==1); /* RFMEM's same fd cannot steal image routing */
+ /* A deferred fatal GC fault poisons admission before copyout/token/quota.
+  * Both EOP and ordinary paths leave output sentinels and pending state alone. */
+ a.gpu_faulted=true;token=0xabcdef;result[0]=0x123456;result[1]=0x654321;
+ uint64_t token_before=next_token;unsigned nodes_before=dce_pending_count;
+ for(unsigned eop=0;eop<2;eop++) {
+  f.eop=eop;
+  assert(orbis_dce_flip(p,&ta,&f)==EIO&&token==0xabcdef&&result[0]==0x123456&&result[1]==0x654321);
+  assert(next_token==token_before&&dce_pending_count==nodes_before&&!p->pending&&!a.gpu_flips);
+ }
+ assert(!orbis_dce_unregister(p,0)); /* no orphan token blocking mutation */
+ assert(!orbis_dce_register(p,&ta,&buffer));p->buffers=1;
+ a.gpu_faulted=false;
  f.eop=1;assert(!orbis_dce_flip(p,&ta,&f)&&token!=0&&p->pending==1&&posts==1);uint64_t first=token;
  assert(!orbis_dce_flip(p,&ta,&f)&&token!=first&&p->pending==2);uint64_t second=token;
  assert(orbis_dce_take(&ta,second)==EINVAL&&orbis_dce_take(&tb,first)==EINVAL);
  assert(!orbis_dce_take(&ta,first)&&orbis_dce_take(&ta,first)==EINVAL);
- uint64_t surface_va,surface_size;
- assert(!orbis_dce_surface(&ta,first,&surface_va,&surface_size)&&surface_va==export_va&&surface_size==export_size);
- assert(orbis_dce_surface(&tb,first,&surface_va,&surface_size)==EINVAL);
- assert(!orbis_dce_finish(&ta,first,55,true)&&p->pending==1&&posts==2);
- assert(orbis_dce_take(&ta,first)==EINVAL&&orbis_dce_finish(&ta,first,55,true)==EINVAL);
- assert(!orbis_dce_take(&ta,second));int before=posts,sent_before=sends;
- assert(!orbis_dce_finish(&ta,second,56,false)&&p->pending==0&&posts==before&&sends==sent_before);
- assert(orbis_dce_finish(&ta,second,56,false)==EINVAL); /* retired once */
+ assert(!orbis_dce_take(&ta,second)); /* successive claims before first retires */
+ uint64_t surface_va,surface_size,label_va,label_size;
+ assert(!orbis_dce_surface(&ta,first,&surface_va,&surface_size,&label_va,&label_size)&&surface_va==export_va&&surface_size==export_size);
+ assert(label_va==0x12340&&label_size==128);
+ assert(orbis_dce_surface(&tb,first,&surface_va,&surface_size,&label_va,&label_size)==EINVAL);
+ assert(!orbis_dce_finish_image(&a,first,55,true)&&p->pending==1&&posts==2);
+ assert(orbis_dce_take(&ta,first)==EINVAL&&orbis_dce_finish_image(&a,first,55,true)==EINVAL);
+ assert(orbis_dce_take(&ta,second)==EINVAL);int before=posts,sent_before=sends;
+ assert(!orbis_dce_finish_image(&a,second,56,false)&&p->pending==0&&posts==before&&sends==sent_before);
+ assert(orbis_dce_finish_image(&a,second,56,false)==EINVAL); /* retired once */
  assert(!orbis_dce_flip(p,&ta,&f)&&!orbis_dce_take(&ta,token));
  p->live->active=false;
- assert(orbis_dce_finish(&ta,token,57,true)==EIO&&p->pending==0&&posts==before&&sends==sent_before);
+ assert(orbis_dce_finish_image(&a,token,57,true)==EIO&&p->pending==0&&posts==before&&sends==sent_before);
  p->live->active=true;
  /* No successful flip on wrong tuple, short frame or transport error. */
  f.eop=0;wrong=true;assert(orbis_dce_flip(p,&ta,&f)==EIO&&p->pending==0&&posts==before);wrong=false;
@@ -283,8 +433,8 @@ int main(void) {
  assert(!orbis_dce_flip(p,&tb,&f)&&posted==&b);
  reply=false;transport_error=ENXIO;before=posts;
  assert(orbis_dce_flip(p,&tb,&f)==ENXIO&&p->pending==0&&!p->live->active);
- assert(posts==before+1&&posted==&b&&filter==-20&&ident==0);
- now=p->live->next;dce_vblank(p->live);assert(posts==before+1);
+ assert(posts==before); /* terminal GPU exception belongs to the GC worker */
+ now=p->live->next;dce_vblank(p->live);assert(posts==before);
  orbis_dce_destroy(&file);assert(b.refs==1);
  /* Policy is based on exact-jail focus, not last flip or registration. */
  reply=true;jail_focus.focus[1][3]=(struct sce_hid_focus){1,{200}};a.title=false;b.title=true;
@@ -392,21 +542,65 @@ int main(void) {
  p->live->active=false;sent_before=sends;revoked_before=revokes;
  orbis_dce_destroy(&file);
  assert(sends==sent_before+1&&revokes==revoked_before+1);
+ assert(!orbis_dce_live_open(&file,&ta,1));p->open=true;
+ memcpy(p->attribute_data[0],attr,48);assert(!orbis_dce_register(p,&ta,&buffer));p->buffers=1;
+ p->labels=true;p->label_base=0x12340;f=(struct orbis_dce_flip){.index=0,.mode=1,.argument=77,.status_out=(uint64_t)result};
+ defer_flips=true;before=posts;sent_before=sends;
+ assert(!orbis_dce_flip(p,&ta,&f)&&!orbis_dce_flip(p,&ta,&f));
+ assert(p->pending==2&&posts==before&&sends==sent_before);
+ assert(queued_tokens[0]!=queued_tokens[1]); /* repeated tuples still have unique owned nodes */
+ q=(struct orbis_dce_request){.op=0x1f,.handle=2,.a=12,.b=0x22340};
+ assert(orbis_dce_ioctl(&file,ORBIS_DCE_REQUEST,&q,&ta)==EBUSY&&p->label_base==0x12340);
+ assert(orbis_dce_register(p,&ta,&buffer)==EBUSY&&orbis_dce_unregister(p,0)==EBUSY);
+ drain_flips();assert(posts==before+2&&p->pending==0&&p->live->count==2);
+ assert(!orbis_dce_flip(p,&ta,&f)&&p->pending==1);
+ orbis_dce_destroy(&file); /* marks retirement, drains live queue before freeing */
+ assert(posts==before+3&&!p->live&&a.refs==1&&drained_flips==queued_flips);
+ defer_flips=false;
+ assert(a.gpu_flips==0&&b.gpu_flips==0&&dce_pending_count==0);
+ poisoned_tokens();
+ /* All accepted DCE nodes count, including tokens not paired with a GC yet. */
+ struct sce_proc owners[5];struct proc processes[5];struct thread callers[5];
+ struct orbis_graphics_file bounded[5]={0};
+ f=(struct orbis_dce_flip){.index=UINT32_MAX,.mode=1,.eop=1,.token_out=(uint64_t)&token,.status_out=(uint64_t)result};
+ for(unsigned i=0;i<5;i++) {
+  owners[i]=(struct sce_proc){.refs=1};processes[i]=(struct proc){&owners[i],300+(int)i};
+  callers[i]=(struct thread){&processes[i],&cred};
+  assert(!orbis_dce_live_open(&bounded[i],&callers[i],0));
+  for(unsigned n=0;i<4&&n<64;n++)assert(!orbis_dce_flip(&bounded[i].port[0],&callers[i],&f));
+  assert(orbis_dce_flip(&bounded[i].port[0],&callers[i],&f)==EAGAIN);
+ }
+ assert(dce_pending_count==256);
+ orbis_dce_detach(&owners[0]);
+ assert(!owners[0].gpu_flips&&!bounded[0].port[0].pending&&dce_pending_count==192);
+ assert(!orbis_dce_flip(&bounded[4].port[0],&callers[4],&f)); /* quota reclaimed before inherited fd close */
+ for(unsigned i=0;i<5;i++){orbis_dce_destroy(&bounded[i]);assert(owners[i].refs==1&&!owners[i].gpu_flips);}
+ assert(!dce_pending_count);
  assert(jail.refs==0&&other_jail.refs==0);
  puts("DCE completion duplicate FIFO failure timer detach isolation PASS");return 0;
 }
-'''
+'''.replace('/* GC_EXEC */',request+result+execute)
 
 
 class DisplayExecution(unittest.TestCase):
+    def test_vm_probe_cross_compiles(self):
+        import build
+        with tempfile.TemporaryDirectory(prefix='dce-guest-') as directory:
+            build.build_image(os.environ.get('CC') or shutil.which('clang'),
+                shutil.which('ld.lld') or '/opt/homebrew/opt/lld/bin/ld.lld', 'dce_exec',
+                [str(Path(build.IMAGES, name)) for name in ('sce_crt.S', 'fork_child.S', 'dce_exec.c')],
+                directory)
+
     def test_production_display_callbacks_tokens_and_lifetime(self):
         with tempfile.TemporaryDirectory(prefix='dce-live-host-') as tmp:
             source,exe=Path(tmp,'test.c'),Path(tmp,'test');source.write_text(program())
             result=subprocess.run([os.environ.get('CC') or shutil.which('clang'),'-O1','-g',
                 *KERNEL_WARNINGS,'-Wno-unused-function','-Wno-missing-prototypes',
-                '-fsanitize=address,undefined','-I',str(REPO/'kernel/sys'),str(source),'-o',str(exe)],
+                '-fsanitize=address,undefined','-I',str(REPO/'kernel/sys'),
+                '-I',str(REPO/'graphics/protocol'),str(source),'-o',str(exe)],
                 text=True,capture_output=True)
             self.assertEqual(result.returncode,0,result.stderr)
             result=subprocess.run([str(exe)],text=True,capture_output=True,timeout=20)
             self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+            self.assertIn('GC poisoning cancels real unclaimed DCE tokens across ports; claimed and foreign ownership PASS',result.stdout)
             self.assertIn('DCE completion duplicate FIFO failure timer detach isolation PASS',result.stdout)

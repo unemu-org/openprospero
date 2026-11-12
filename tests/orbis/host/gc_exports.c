@@ -19,7 +19,7 @@ struct sce_aspace {
     struct sx lock;
     struct gc_export *gpu_exports, *gpu_revoking;
     uint64_t gpu_revoke_drops;
-    bool gpu_busy, gpu_failed;
+    unsigned gpu_busy; bool gpu_failed;
     void *gpu_changing;
 };
 static _Thread_local int locked;
@@ -127,11 +127,13 @@ int main(void) {
     assert(sce_gpu_revoke_object(&space,&object,0,UINT64_MAX)==0);
     assert(!held_exports && !object.refs);sx_xunlock(&space.lock);
 
-    populate();space.gpu_busy=true;pthread_t revoker, overlap;
+    populate();space.gpu_busy=2;pthread_t revoker, overlap;
     pthread_create(&revoker,NULL,revoke_middle,NULL);await(&sleeping);
+    assert(gc_retire_submit(&space,1,0,0)==0&&space.gpu_busy==1&&sends==0&&held_exports==1);
     sx_xlock(&space.lock);
     assert(sce_gpu_revoke(&space,0x40000,0x41000)==0); /* unrelated mmap */
-    assert(sends==0);space.gpu_busy=false;wakeup(&space);sx_xunlock(&space.lock);
+    assert(sends==0);sx_xunlock(&space.lock);
+    assert(gc_retire_submit(&space,1,0,0)==0);
     pthread_join(revoker,NULL);
     sx_xlock(&space.lock);assert(sce_gpu_revoke(&space,0,UINT64_MAX)==0);sx_xunlock(&space.lock);
 

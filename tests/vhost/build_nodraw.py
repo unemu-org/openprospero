@@ -39,18 +39,31 @@ def build(out):
             command = entry['arguments'] + ['-I' + str(REPO / 'kernel/sys'), '-o', str(obj)]
             commands.append(dict(directory=entry['directory'], arguments=command))
             objects.append(str(obj))
+        first = commands[-1]['arguments']
+        # CTF exactly as the gate's buildkernel makes it (OPENPROSPERO sets
+        # DEBUG=-g and WITH_CTF=1; sys/conf/kmod.mk): ctfconvert -L VERSION -g
+        # per object, ctfmerge after the -r link. DTrace resolves the S24
+        # trace's private module types (e.g. sce_ipmi.c's struct ipmi_request)
+        # only from this CTF. The pinned flags already carry -g -gdwarf-4; the
+        # tools are the gate's host binaries in its -B toolchain directory.
+        if '-g' not in first:
+            raise RuntimeError('pinned module flags lack -g: ctfconvert needs DWARF')
+        ctf_bin = Path(next(a[2:] for a in first if a.startswith('-B')))
+
         def compile_one(entry):
             result = subprocess.run(entry['arguments'], cwd=entry['directory'], capture_output=True, text=True)
             if result.returncode:
                 raise RuntimeError(result.stdout + result.stderr)
+            subprocess.run([str(ctf_bin / 'ctfconvert'), '-L', 'VERSION', '-g',
+                            entry['arguments'][-1]], check=True)
         with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
             list(pool.map(compile_one, commands[-len(objects):]))
-        first = commands[-1]['arguments']
         sysdir = next(a[2:] for a in first if a.startswith('-I') and a.endswith('/freebsd-src/sys'))
         lld = '/opt/homebrew/opt/lld@21/bin/ld.lld'
         target = directory / (module + '.ko')
         subprocess.run([lld, '-m', 'elf_x86_64_fbsd', '-warn-common', '--build-id=sha1', '-T',
                         str(Path(sysdir) / 'conf/ldscript.kmod.amd64'), '-r', '-o', str(target), *objects], check=True)
+        subprocess.run([str(ctf_bin / 'ctfmerge'), '-L', 'VERSION', '-g', '-o', str(target), *objects], check=True)
     (out / 'commands.json').write_text(json.dumps(commands, indent=2) + '\n')
     return out / 'orbis/orbis.ko', out / 'opgpu/opgpu.ko'
 

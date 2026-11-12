@@ -27,11 +27,12 @@ struct sce_mmap_attr {
     bool committed;
 };
 struct sce_aspace {
+    int lock;
     TAILQ_HEAD(, sce_mmap_attr) mmap_attrs;
     struct gc_export *gpu_exports;
     const struct sce_mem_profile *mem;
 };
-struct sce_proc { struct sce_aspace *aspace; uint32_t gpu_context; uint64_t gpu_epoch; };
+struct sce_proc { struct sce_aspace *aspace; uint32_t gpu_context; uint64_t gpu_epoch;unsigned gpu_retired; };
 struct vmspace { struct vm_map vm_map; };
 struct proc { struct vmspace *p_vmspace; struct sce_proc *state; };
 struct thread { struct proc *td_proc; };
@@ -52,7 +53,7 @@ static struct sce_proc *sce_proc_get(struct proc *p) { return p->state; }
 #define SDT_PROBE3(a,b,c,d,e,f,g) ((void)0)
 #define __packed __attribute__((packed))
 #define OPGPU_MAP_BATCH 2
-static unsigned held_exports, faults, removals, wire_maps;
+static unsigned held_exports, held_pages, faults, removals, wire_maps;
 static unsigned cpu_protection = 3, fault_protection;
 static bool fault_error;
 /* The VM double holds only page metadata, never GiB of host data. Repeated
@@ -98,6 +99,10 @@ static void pmap_remove(void *p, uint64_t a, uint64_t b) {
 static uint32_t orbis_dce_label_map(struct sce_proc *sp,uint64_t va,uint64_t size) {
     (void)sp;(void)va;(void)size;return 0;
 }
+#define atomic_load_acq_int(p) (*(p))
+#define atomic_fetchadd_int(p,n) __atomic_fetch_add(p,n,__ATOMIC_SEQ_CST)
+static void sx_xlock(int *p) {assert(!*p);*p=1;}
+static void sx_xunlock(int *p) {assert(*p);*p=0;}
 #define atomic_add_int(p,n) (*(p)+=(n))
 #define atomic_subtract_int(p,n) (*(p)-=(n))
 #define malloc(n,t,f) calloc(1,n)
@@ -122,15 +127,19 @@ static int opgpu_transfer(struct opgpu_transfer *x) {
     x->published=true;
     return 0;
 }
+/* Pin/publication tests never refuse capacity. Exercise the real retry body. */
+#define hz 100
+#define pause(n,t) assert(!"unexpected capacity wait")
+/* CREDIT */
 /* PUBLISH */
 static void release(struct sce_aspace *sa) {
     gc_unpin(sa->gpu_exports);sa->gpu_exports=NULL;
-    assert(!held_exports&&!object.refs);
+    assert(!held_exports&&!held_pages&&!object.refs);
     for(unsigned i=0;i<16;i++)assert(!pages[i].holds);
 }
 static void budget_checks(void) {
     struct sce_aspace sa={.mem=&sce_mem_title};TAILQ_INIT(&sa.mmap_attrs);
-    struct sce_proc sp={&sa,7,1};struct vmspace vm={0};struct proc p={&vm,&sp};struct thread td={&p};
+    struct sce_proc sp={&sa,7,1,0};struct vmspace vm={0};struct proc p={&vm,&sp};struct thread td={&p};
     struct sce_mmap_attr direct={.start=0x200000000ULL,.kind=SCE_MMAP_DIRECT,.gpu_prot=0x10};
     TAILQ_INSERT_TAIL(&sa.mmap_attrs,&direct,link);
     cpu_protection=VM_PROT_READ;large_export=true;export_start=direct.start;
@@ -184,7 +193,7 @@ static void budget_checks(void) {
 }
 int main(void) {
     struct sce_aspace sa={.mem=&sce_mem_service};TAILQ_INIT(&sa.mmap_attrs);
-    struct sce_proc sp={&sa,7,1};struct vmspace vm={0};struct proc p={&vm,&sp};struct thread td={&p};
+    struct sce_proc sp={&sa,7,1,0};struct vmspace vm={0};struct proc p={&vm,&sp};struct thread td={&p};
     struct sce_mmap_attr direct={.start=0x10000,.end=0x100000,.kind=SCE_MMAP_DIRECT};
     TAILQ_INSERT_TAIL(&sa.mmap_attrs,&direct,link);
     assert(!gc_pin(&td,&sa.gpu_exports,0x12000,0x14000));
@@ -195,6 +204,12 @@ int main(void) {
     assert(!gc_publish(&sp)&&wire_maps==2); /* cached MAP, no refault or resend */
     assert(!gc_pin(&td,&sa.gpu_exports,0,UINT64_MAX)&&faults==1); /* no GPU rights => no heap export */
     release(&sa);
+    /* Another context can exhaust the global budget before this context's
+     * profile cap. Failed reservation returns its entire charge. */
+    held_pages=vm_cnt.v_page_count/2-1;unsigned charge=held_pages,prior_faults=faults;
+    assert(gc_pin(&td,&sa.gpu_exports,0x12000,0x14000)==E2BIG);
+    assert(held_pages==charge&&faults==prior_faults&&!sa.gpu_exports&&!object.refs);
+    held_pages=0;
     direct.kind=SCE_MMAP_FLEXIBLE;direct.end=0x13000;
     struct sce_mmap_attr flexible={.start=0x13000,.end=0x20000,.kind=SCE_MMAP_FLEXIBLE};
     TAILQ_INSERT_TAIL(&sa.mmap_attrs,&flexible,link);

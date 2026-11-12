@@ -158,8 +158,9 @@ def main():
     (stage / 'root/orbis/budget.d').write_text(r'''
 #pragma D option quiet
 BEGIN { maps = 0; submits = 0; }
-sce:::gpu-wire /pid == $target && arg1 == 0x20/ { maps++; }
-sce:::gpu-wire /pid == $target && arg1 == 0x30/ { submits++; }
+sce:::gpu-wire /pid == $target && arg1 == 0x10/ { owner_ctx = arg0; }
+sce:::gpu-wire /owner_ctx != 0 && arg0 == owner_ctx && arg1 == 0x20/ { maps++; }
+sce:::gpu-wire /owner_ctx != 0 && arg0 == owner_ctx && arg1 == 0x30/ { submits++; }
 END { printf("BUDGET-WIRE maps %d submits %d\n", maps, submits); }
 ''')
     if a.lifetime_tests:
@@ -172,8 +173,9 @@ END { printf("BUDGET-WIRE maps %d submits %d\n", maps, submits); }
             'BEGIN { t0=timestamp; printf("LIFETIME-READY\\n"); }\n' +
             gpu_ipc_trace.GPU + gpu_ipc_trace.CAPTURE + r'''
 BEGIN { runtime_capture = 1; }
+sce:::gpu-wire /arg1 == 0x10/ { context_pid[arg0] = pid; }
 sce:::gpu-wire {
- printf("wire pid %d ctx %d type 0x%x\n", pid, arg0, arg1);
+ printf("wire pid %d ctx %d type 0x%x\n", context_pid[arg0], arg0, arg1);
 }
 ''')
     obj = Path.home() / 'src/orbkit-dev/obj' / Path.home().relative_to('/') / 'src/orbkit-dev/freebsd-src/amd64.amd64'
@@ -258,8 +260,8 @@ sce:::gpu-wire {
             shell(c, 'kldload /boot/kernel/opgpu.ko && sysctl dev.opgpu.0.ping=8 && sysctl -n dev.opgpu.0.result')
             if a.lifetime_tests:
                 shell(c, 'sysctl dev.opgpu.0.timeout_ms=30000 && kldload -n sdt dtraceall && '
-                      'dtrace -e -Z -s /root/orbis/full-trace-0.d $(sysctl -n hw.ncpu) && '
-                      'dtrace -e -Z -s /root/orbis/full-trace-1.d $(sysctl -n hw.ncpu)')
+                      'dtrace -e -Z -s /root/orbis/full-trace-0.d $(sysctl -n hw.ncpu) $(jls -j sony jid) && '
+                      'dtrace -e -Z -s /root/orbis/full-trace-1.d $(sysctl -n hw.ncpu) $(jls -j sony jid)')
                 shell(c, 'dtrace -Z -s /root/orbis/lifetime.d -o /tmp/lifetime.trace $(sysctl -n hw.ncpu) '
                       '2>/tmp/lifetime.err & echo $! >/tmp/lifetime.pid; '
                       'i=0; until grep -q LIFETIME-READY /tmp/lifetime.trace; do '
@@ -279,6 +281,7 @@ sce:::gpu-wire {
                 raise RuntimeError('budget child did not pass: ' + budget[-6000:])
             validate_budget_wire(observed)
             if a.lifetime_tests:
+                shell(c, 'jexec sony /root/orbis/gc_exec early', 240)
                 shell(c, 'jexec sony /root/orbis/gc_exec lifetime', 240)
             shell(c, 'jexec sony /root/orbis/dce_exec', 240)
             shell(c, 'jexec sony /root/orbis/dce_exec', 240)

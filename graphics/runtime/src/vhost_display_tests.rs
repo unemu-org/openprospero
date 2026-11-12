@@ -698,3 +698,134 @@ fn deadline_released_between_policy_invalidation_and_job_update_cannot_present_o
     assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap().ctx, 8);
     assert_eq!(u16at(&ram, 0x51006), 0x52);
 }
+
+#[test]
+fn guest_fifo_fault_keeps_prefix_cancels_dependency_and_allows_later_submit() {
+    use opgpu_pm4::{header::pkt3, opcode};
+    let eop = |value| {
+        [
+            pkt3(opcode::EVENT_WRITE_EOP, 4, false),
+            0x514,
+            0x500000,
+            1 << 29,
+            value,
+            0,
+        ]
+    };
+    let mut words = eop(41).to_vec();
+    words.extend([pkt3(0xff, 0, false), 0]);
+    words.extend(eop(99));
+    let (ram, mut s, submit) = event_budget_fixture(&words);
+    let events = s.command(&ram, &submit);
+    assert_eq!(
+        events
+            .iter()
+            .map(|e| Header::parse(e).unwrap().ty)
+            .collect::<Vec<_>>(),
+        [0x50, 0x5f]
+    );
+    assert_eq!(u32at(&ram, 0x8000), 41);
+    let rejected = s.command(&ram, &blank(1, 2, 3, 55, 1));
+    assert_eq!(Header::parse(&rejected[0]).unwrap().ty, 0x5f);
+    assert!(s.flips.is_empty());
+    // Retrying the failed sequence must replay its prefix events without
+    // executing either its stores or the unexecuted suffix again.
+    ram.write(0x8000, &77u32.to_le_bytes()).unwrap();
+    assert_eq!(s.command(&ram, &submit), events);
+    assert_eq!(u32at(&ram, 0x8000), 77);
+    ram.write(0x10000, &opgpu_pm4::words::to_bytes(&eop(99)))
+        .unwrap();
+    let mut next = submit;
+    next[12..16].copy_from_slice(&3u32.to_le_bytes());
+    next[24..32].copy_from_slice(&2u64.to_le_bytes());
+    next[56..60].copy_from_slice(&6u32.to_le_bytes());
+    let completed = s.command(&ram, &next);
+    assert_eq!(Header::parse(completed.last().unwrap()).unwrap().ty, 0x51);
+    assert_eq!(u32at(&ram, 0x8000), 99);
+}
+
+#[test]
+fn guest_fifo_acquires_younger_root_after_preceding_submit_and_flip() {
+    use opgpu_pm4::{header::pkt3, opcode};
+    // Submit 1 writes the immediate word of submit 2's root. Guest admission
+    // must retain descriptors/authority without snapshotting these bytes.
+    let words = [
+        pkt3(opcode::EVENT_WRITE_EOP, 4, false),
+        0x514,
+        0x400028,
+        1 << 29,
+        73,
+        0,
+        pkt3(opcode::EVENT_WRITE_EOP, 4, false),
+        0x514,
+        0x500000,
+        1 << 29,
+        9,
+        0,
+    ];
+    let (ram, mut s, mut first) = event_budget_fixture(&words);
+    first[56..60].copy_from_slice(&6u32.to_le_bytes());
+    let mut next = first.clone();
+    next[12..16].copy_from_slice(&3u32.to_le_bytes());
+    next[24..32].copy_from_slice(&2u64.to_le_bytes());
+    next[48..56].copy_from_slice(&0x400018u64.to_le_bytes());
+    let completed = s.command(&ram, &first);
+    assert_eq!(Header::parse(completed.last().unwrap()).unwrap().ty, 0x51);
+    assert_eq!(u32at(&ram, 0x10028), 73);
+    s.display.hold(true);
+    let mut q = queue(&ram);
+    command_on_ring(&ram, 0, &blank(1, 2, 1, 55, 1));
+    post(&ram, 1, 0x50000, 36, true);
+    s.process(&ram, &mut q);
+    assert!(s.flips.contains_key(&1));
+    finish(&mut s, &ram, &mut q);
+    assert_eq!(u16at(&ram, 0x50006), 0x52);
+    let completed = s.command(&ram, &next);
+    assert_eq!(Header::parse(completed.last().unwrap()).unwrap().ty, 0x51);
+    assert_eq!(u32at(&ram, 0x8000), 73);
+}
+
+#[test]
+fn guest_fifo_composite_display_wait_yields_to_independent_submit() {
+    let (ram, mut s, mut submit) = event_budget_fixture(&[opgpu_pm4::header::PKT3_NOP_PAD]);
+    let completed = s.command(&ram, &submit);
+    assert_eq!(Header::parse(completed.last().unwrap()).unwrap().ty, 0x51);
+    s.runtime.create(8).unwrap();
+    s.runtime
+        .mappings
+        .map(
+            8,
+            crate::Map {
+                va: 0x400000,
+                size: 4,
+                attr: crate::GPU_READ,
+                backing: 0,
+                backing_offset: 0x10000,
+            },
+        )
+        .unwrap();
+    s.display.hold(true);
+    let mut q = queue(&ram);
+    command_on_ring(&ram, 0, &blank(1, 2, 1, 901, 1));
+    submit[12..16].copy_from_slice(&3u32.to_le_bytes());
+    submit[24..32].copy_from_slice(&2u64.to_le_bytes());
+    command_on_ring(&ram, 1, &submit); // same context remains suspended
+    submit[12..16].copy_from_slice(&4u32.to_le_bytes());
+    submit[16..20].copy_from_slice(&8u32.to_le_bytes());
+    command_on_ring(&ram, 2, &submit);
+    post(&ram, 3, 0x50000, 44, true);
+    post(&ram, 4, 0x51000, 44, true);
+    post(&ram, 5, 0x52000, 44, true);
+    s.process(&ram, &mut q);
+    assert!(s.flips.contains_key(&1));
+    assert_eq!(s.commands.len(), 1);
+    assert_eq!(u16at(&ram, 0x50006), 0x51);
+    assert_eq!(u32at(&ram, 0x50010), 8);
+    assert_eq!(q.used_idx, 2); // independent SUBMIT_COMPLETE + command head
+    finish(&mut s, &ram, &mut q);
+    assert_eq!(u16at(&ram, 0x51006), 0x52);
+    assert_eq!(u32at(&ram, 0x51010), 1);
+    assert_eq!(u16at(&ram, 0x52006), 0x51);
+    assert_eq!(u32at(&ram, 0x52010), 1);
+    assert!(s.commands.is_empty());
+}

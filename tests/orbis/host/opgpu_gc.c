@@ -12,12 +12,13 @@ typedef void *vm_object_t;
 struct sce_aspace {
  pthread_mutex_t lock;
  struct gc_export *gpu_exports,*gpu_revoking;
- bool gpu_busy,gpu_failed;
+ unsigned gpu_busy; bool gpu_failed;
  void *gpu_changing;
  unsigned gpu_revoke_drops;
 };
-struct sce_proc {struct sce_aspace *aspace;uint32_t gpu_context;uint64_t gpu_epoch;};
-static unsigned held_exports,quarantined,unmaps;
+struct sce_proc {struct sce_aspace *aspace;uint32_t gpu_context;uint64_t gpu_epoch;unsigned gpu_retired;};
+#define atomic_load_acq_int(p) (*(p))
+static unsigned held_exports,held_pages,quarantined,unmaps;
 static bool mapped_pages[64];
 static void sx_xlock(pthread_mutex_t *m){mtx_lock(m);}
 static void sx_xunlock(pthread_mutex_t *m){mtx_unlock(m);}
@@ -52,6 +53,13 @@ static struct opgpu_softc *gc_transport;
 static int opgpu_transfer(struct opgpu_transfer *x){
  opgpu_transport_call(gc_transport,x);return x->error;
 }
+static unsigned capacity_retries;
+static void pause(const char *why,int ticks){
+ assert(!strcmp(why,"gcpcredit")&&ticks>0);
+ mtx_lock(&gc_transport->mtx);capacity_retries++;wakeup(gc_transport);
+ msleep(gc_transport,&gc_transport->mtx,0,why,ticks);mtx_unlock(&gc_transport->mtx);
+}
+/* CREDIT */
 #define malloc(n,t,f) calloc(1,n)
 #define free(p,t) free(p)
 /* UNPIN */
@@ -86,11 +94,11 @@ static void retire_maps(struct opgpu_softc *s,unsigned first,unsigned count){
  }
 }
 static void gc_scenario(unsigned mode){
- /* 0: full MAP batch times out unpublished behind a cold submit.
+ /* 0: accepted full MAP batch retries unpublished refusal behind a cold submit.
   * 1: batch reserves capacity ahead of younger small requests, then succeeds.
   * 2: a confirmed first batch survives an unpublished failing tail batch.
   * 3: partial publication remains uncertain and fails closed on cleanup. */
- atomic_store(&clock_bias,0);held_exports=quarantined=unmaps=0;
+ capacity_retries=0;atomic_store(&clock_bias,0);held_exports=quarantined=unmaps=0;
  memset(mapped_pages,0,sizeof(mapped_pages));
  struct ring q={0};struct opgpu_softc s={.vq=&q,.epoch=7,.timeout_ms=1000,.submit_timeout_ms=60000};
  assert(!pthread_mutex_init(&s.mtx,NULL));assert(!pthread_rwlock_init(&s.run,NULL));
@@ -106,7 +114,7 @@ static void gc_scenario(unsigned mode){
  mtx_lock(&s.mtx);wait_published(&s,1);mtx_unlock(&s.mtx);
  struct sce_aspace sa={.gpu_busy=true};assert(!pthread_mutex_init(&sa.lock,NULL));
  struct gc_export *r=calloc(1,sizeof(*r));assert(r);held_exports++;
- r->count=mode==2?19:16;r->size=r->count*PAGE_SIZE;r->va=16*PAGE_SIZE;r->ctx=9;r->epoch=7;
+ r->count=mode==2?19:16;held_pages=r->count;r->size=r->count*PAGE_SIZE;r->va=16*PAGE_SIZE;r->ctx=9;r->epoch=7;
  r->pages=calloc(r->count,sizeof(*r->pages));assert(r->pages);
  /* Discontiguous physical pages force a full 16-frame MAP batch. */
  for(unsigned i=0;i<r->count;i++)r->pages[i]=(100+2*i)*PAGE_SIZE;
@@ -120,6 +128,11 @@ static void gc_scenario(unsigned mode){
  assert(q.published_count==1); /* 15 free slots cannot let young bypass MAP16. */
  if(mode==0){
   atomic_store(&clock_bias,2000000000ULL);wakeup(&s);
+  uint64_t limit=get_cyclecount()+2000000000;
+  while(!capacity_retries){assert(get_cyclecount()<limit);msleep(&s,&s.mtx,0,"test",1);}
+  assert(!gc.done&&!cold.done&&!s.dead&&held_exports==1&&held_pages==16&&!unmaps);
+  event(&s,0x51,1,8,91);used(&s,0);wait_done(&cold);
+  wait_published(&s,17);retire_maps(&s,1,16);
  }else{
   if(mode==2)q.fail_after=17; /* next batch's first enqueue fails */
   if(mode==3)q.fail_after=6; /* five MAPs reached the ring */
@@ -136,9 +149,8 @@ static void gc_scenario(unsigned mode){
  uint64_t until=get_cyclecount()+2000000000;
  while(!gc.done){assert(get_cyclecount()<until);msleep(&s,&s.mtx,0,"test",1);}
  if(mode==0){
-  assert(gc.error==EBUSY&&!cold.done&&!s.dead&&!sa.gpu_failed);
-  assert(!unmaps&&!held_exports&&!sa.gpu_exports&&!quarantined);
-  event(&s,0x51,1,8,91);used(&s,0);wait_done(&cold);
+  assert(gc.error==0&&capacity_retries&&!s.dead&&!sa.gpu_failed);
+  assert(!unmaps&&held_exports==1&&r->exported==r->size&&!quarantined);
  }else if(mode==1){
   assert(gc.error==0&&!sa.gpu_busy&&!sa.gpu_failed&&r->exported==r->size);
   wait_published(&s,18);used(&s,17);
@@ -161,7 +173,7 @@ static void gc_scenario(unsigned mode){
  mtx_unlock(&s.mtx);
  assert(!pthread_join(cold_thread,NULL));assert(!pthread_join(gc_thread,NULL));
  if(mode!=0)assert(!pthread_join(young_thread,NULL));
- if(mode==1){
+ if(mode<=1){
   mtx_lock(&sa.lock);assert(gc_revoke(&sa,0,UINT64_MAX,9,NULL)==0);mtx_unlock(&sa.lock);
   assert(unmaps==1&&!held_exports&&!quarantined);
  }

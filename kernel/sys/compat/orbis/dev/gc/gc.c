@@ -172,8 +172,9 @@ orbis_gc_ioctl(struct orbis_graphics_file *file, u_long command, void *data,
 		error = orbis_gc_forward(td, snapshot, submit->count, submit->queue);
 	if (error != 0)
 		goto out;
-	/* Latest sanitized snapshot plus saturating totals; failed batches change
-	 * nothing. No pointers or DCB/CCB content are retained or dereferenced. */
+	/* Admission counters, not execution/completion counters. The queue owns
+	 * descriptors and memory authority before success; it acquires command
+	 * bytes only at ordered execution. Failed admission changes no counters. */
 	memcpy(file->last, snapshot, submit->count * sizeof(snapshot[0]));
 	file->last_count = submit->count;
 	file->submits = gc_add(file->submits, 1);

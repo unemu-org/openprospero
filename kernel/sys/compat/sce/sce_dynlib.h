@@ -295,7 +295,8 @@ struct sce_aspace {
 	struct sx	lock;
 	struct gc_export *gpu_exports, *gpu_revoking; /* confirmed per-context exports; lock */
 	uint64_t gpu_revoke_drops; /* lock drops in gc_revoke; sa->lock */
-	bool gpu_busy, gpu_failed;
+	u_int gpu_busy; /* preparing + queued + running ownership; aspace sx */
+	bool gpu_failed;
 	bool gc_status_mapped; /* 811b process-lifetime native mapping; sa->lock */
 	struct thread *gpu_changing; /* excludes admission across revoke RTT */
 	u_int		fork_copies;	/* copying forks; lock protects gate */
@@ -341,6 +342,11 @@ struct sce_launch_record {
 struct sce_proc {
 	/* Optional runtime context, fresh on fork/exec; graphics/aspace locks. */
 	uint32_t gpu_context;
+	bool gpu_faulted; /* graphics sx; deferred fatal adapter failure */
+	u_int gpu_retired; /* atomic; detach excludes new admission/events */
+	unsigned gpu_flips; /* accepted DCE nodes, including unclaimed tokens; graphics sx */
+	unsigned gpu_controls; /* graphics sx; synchronous authority barrier */
+	struct gc_queue *gpu_queue; /* graphics sx; drained before image release */
 	uint64_t gpu_epoch, gpu_submit;
 	uint64_t	dmem_identity; /* unique process-image epoch, even for RFMEM */
 	bool		dmem_live; /* registry lock; process owner, independent of refs */

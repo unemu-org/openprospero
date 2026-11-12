@@ -172,7 +172,11 @@ orbis_dce_ioctl(struct orbis_graphics_file *file, u_long command, void *data,
 			return (EBUSY);
 		handle = request->a + 1; /* ASSUMED per-file handles 1..4. */
 		error = dce_out(request->c, &handle, sizeof(handle));
-		if (error == 0) error = orbis_dce_live_open(file, td, request->a);
+		if (error == 0) {
+			port->retiring = true;
+			error = orbis_dce_live_open(file, td, request->a);
+			port->retiring = false;
+		}
 		if (error == 0) port->open = true;
 		return (error);
 	}
@@ -263,21 +267,19 @@ orbis_dce_ioctl(struct orbis_graphics_file *file, u_long command, void *data,
 				port->pipe = request->c; /* ASSUMED virtual pipe mode. */
 				return (0);
 			case 12:
+				if (port->pending != 0) return (EBUSY);
 				if ((request->b & 7) != 0)
 					return (EINVAL);
 				/* READ libSceVideoOut +0xbbd4: 16 eight-byte slots.
 				 * Full-width CPU VA, not a 40-bit IB; retain admission
 				 * only, never a writable pointer. */
-				error = orbis_graphics_range(td, request->b, 16 * 8, 0x30, false);
-				if (error == 0) {
-					port->labels = true; port->label_base = request->b;
-				}
-				return (error);
+				return (orbis_dce_bind(port, td, request->b));
 			}
 		}
 		return (ENOTTY);
 	}
 	if (command == ORBIS_DCE_ATTRIBUTE) {
+		if (port->pending != 0) return (EBUSY);
 		/* READ slot is byte +8, NOT the full word (caller uses its high
 		 * bit). Format payload is recorded admission, not interpreted. */
 		slot = ((const uint8_t *)data)[8];

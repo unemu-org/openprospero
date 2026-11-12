@@ -115,6 +115,18 @@ full correctness", 2026-11-10); the owner accepted the text, including decision 
 - Title and compositor GPU work stays above the frame budget after the host floors are gone: the
   next decision concerns shader translation or a native Metal backend (the M5.6 question).
 
+## Amendments
+
+**Amendment 2026-11-12 (guest early return, op-1y2.15.12):** decision 1 now also applies in the
+guest kernel. A GC submit or an ordinary flip returns to the title once the kernel's
+per-context FIFO owns it. A guest worker then executes it in order over the unchanged v1 wire
+transport (C0, synchronous per request). The title's next frame no longer waits for the backend.
+That was the largest single gain measured: 4.43 to 8.51 fps on the same backend.
+
+This does not replace the host-side completion service or the v2 tickets of decision 10. Those
+remain the path to overlapping GPU execution with host preparation. Details: chapter 09
+amendment 2026-11-12 and `docs/research/t8-early-return.md`.
+
 ## Sources
 
 - `docs/architecture/09-graphics.md` (publication rules, host import, S33 decision).

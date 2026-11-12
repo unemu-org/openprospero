@@ -8,6 +8,19 @@ impl Backend for Probe {
         self.0.runtime.limits.wait_polls = 100_000_000;
         self.0.process(ram, queue)
     }
+    // Preserve C5's wakeup and memory-retirement hooks through this test-only
+    // WAIT-budget wrapper; a paced flip must progress without another kick.
+    fn completion_wakeup(
+        &self,
+    ) -> Option<(
+        std::os::fd::RawFd,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+    )> {
+        self.0.completion_wakeup()
+    }
+    fn memory_changed(&mut self) {
+        self.0.memory_changed();
+    }
     fn reset(&mut self) {
         self.0.reset();
     }

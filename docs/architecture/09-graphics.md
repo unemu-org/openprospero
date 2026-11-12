@@ -660,6 +660,26 @@ Strategy: S10 (`op-5ry.14`).
   - Faithful mode stays byte-identical to the base revision on the golden corpus.
   - Merged with open review debt under the merge rule in CLAUDE.md (owner decision 2026-11-12):
     two live-run GPU errors and two review findings, filed as `review-debt` beads.
+- **Amendment 2026-11-12 (guest early return, ADR-019 decision 1 amendment, op-1y2.15.12,
+  `docs/research/t8-early-return.md`): a GC submit or an ordinary flip returns at durable
+  acceptance in the guest kernel.**
+  - The ioctl returns when the kernel's per-context FIFO owns the request: validated metadata,
+    bounded capacity, and memory, image and token authority. Return is not GPU completion and
+    not a host acknowledgement.
+  - A sleepable worker per context executes the FIFO in order. For each request it publishes
+    the request's fixed MAP plan, then sends a synchronous C0 SUBMIT and waits for the terminal
+    response. A submit with a flip is one ordered operation through POLICY, FLIP and the real
+    FLIP_DONE. Labels, EOP and flip events appear only on real completion.
+  - VM changes (UNMAP, protect, fork) close admission, drain the accepted prefix, and confirm
+    UNMAP before backing is freed. Exec, exit and close retire old authority first.
+  - Accepted work never needs new credit. Capacity limits refuse new work before acceptance; an
+    unpublished C0 capacity refusal of accepted work is retried, never turned into a fault.
+  - A fault found after the ioctl returned is delivered as a GPU exception. The image is
+    poisoned, and later submits on it fail with EIO.
+  - The wire protocol stays v1 (SPEC.md amendment of the same date). The backend is unchanged.
+  - Measured on the Mac: the title's frame rate doubles (4.43 to 8.51 fps on the same backend).
+  - Merged with open review debt (owner decision 2026-11-12): a copying-fork deadlock in
+    pre-admission lock reacquisition (op-1y2.15.18).
 
 ## Elements
 

@@ -1189,6 +1189,14 @@ impl<C: Clock> Session<C> {
                 done.stats.released, done.stats.skipped, labels.released, labels.skipped);
         }
         self.event_seq = self.event_seq.wrapping_add(1);
+        // --verbose is the complete diagnostic event stream, in the same form
+        // as events published by the execution path (run_nodraw's order check).
+        if self.verbose {
+            println!(
+                "opgpu: request_seq={seq} event_seq={} {:?}",
+                self.event_seq, done.event
+            );
+        }
         let frames = vec![dump::event_message(&done.event, self.event_seq)];
         trace::fields("event_ready", || {
             format!("event_seq={} event_type=0x52", self.event_seq)

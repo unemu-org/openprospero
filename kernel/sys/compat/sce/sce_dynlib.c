@@ -380,7 +380,8 @@ sce_proc_free(struct proc *p)
 	PROC_UNLOCK(p);
 	if (sp == NULL)
 		return;
-	/* Process authority ends now, even while readers/devices retain state. */
+	/* Retire GPU admission and drain retained workers/callbacks before VM
+	 * and event authority can be dismantled or reused by a new image. */
 	orbis_gc_detach(sp);
 	sce_dmem_detach(sp);
 	sx_xlock(&sp->lock);

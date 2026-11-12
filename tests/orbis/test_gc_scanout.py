@@ -15,7 +15,7 @@ class ScanoutExports(unittest.TestCase):
         source = (REPO / 'kernel/sys/compat/orbis/dev/gc/gc_exec.c').read_text()
         structure = re.search(r'struct gc_export \{.*?\n\};', source, re.S)[0]
         pin = source[source.index('static void\ngc_unpin('):source.index('bool\norbis_gpu_attached(')]
-        publish = source[source.index('static int\ngc_publish('):source.index('/* Bounded CPU scanout')]
+        publish = source[source.index('static int\ngc_publish_plan('):source.index('/* Called without graphics sx or a preparation')]
         header = (REPO / 'kernel/sys/compat/sce/sce_dmem.h').read_text()
         dmem = (REPO / 'kernel/sys/compat/sce/sce_dmem.c').read_text()
         # Use the production profile definitions, including their direct units.
@@ -31,6 +31,7 @@ class ScanoutExports(unittest.TestCase):
             path, executable = Path(tmp, 'test.c'), Path(tmp, 'test')
             path.write_text(shim.replace('/* STRUCTURE */', structure)
                             .replace('/* PROFILES */', profiles)
+                            .replace('/* CREDIT */', source[source.index('static int\ngc_transfer_owned('):source.index('int\norbis_gpu_send(')])
                             .replace('/* PIN */', pin).replace('/* PUBLISH */', publish))
             result = subprocess.run([os.environ.get('CC') or shutil.which('clang'),
                                      '-Wall', '-Wextra', '-Werror', '-O1', '-g',

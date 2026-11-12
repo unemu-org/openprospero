@@ -41,12 +41,13 @@ class MapBatch(unittest.TestCase):
         shim = (REPO / 'tests/orbis/host/opgpu_concurrent.c').read_text()
         gc = (REPO / 'kernel/sys/compat/orbis/dev/gc/gc_exec.c').read_text()
         cleanup = (REPO / 'tests/orbis/host/opgpu_gc.c').read_text()
-        cleanup = (cleanup.replace('/* EXPORT */', gc[gc.index('struct gc_export {'):gc.index('SDT_PROVIDER_DECLARE')])
+        cleanup = (cleanup.replace('/* CREDIT */', gc[gc.index('static int\ngc_transfer_owned('):gc.index('int\norbis_gpu_send(')])
+                   .replace('/* EXPORT */', gc[gc.index('struct gc_export {'):gc.index('SDT_PROVIDER_DECLARE')])
                    .replace('/* UNPIN */', gc[gc.index('static void\ngc_unpin('):gc.index('static uint64_t\ngc_page_limit(')])
                    .replace('/* SPLIT_REVOKE */', gc[gc.index('static struct gc_export *\ngc_split('):gc.index('int\nsce_gpu_revoke(')])
                    .replace('/* RESULT */', gc[gc.index('static int\ngc_submit_result('):gc.index('static int\ngc_send(')])
                    .replace('/* RETIRE */', gc[gc.index('static int\ngc_retire_submit('):gc.index('/* gpu_busy reserves')])
-                   .replace('/* PUBLISH */', gc[gc.index('static int\ngc_publish('):gc.index('/* Bounded CPU scanout')]))
+                   .replace('/* PUBLISH */', gc[gc.index('static int\ngc_publish_plan('):gc.index('/* Called without graphics sx or a preparation')]))
         program = (shim.replace('/* WIRE */', (REPO / 'graphics/protocol/errors.h').read_text() + wire + transfer)
                    .replace('/* RECORDS */', records).replace('/* RX */', rx)
                    .replace('/* REAP */', reap).replace('/* CALL */', call).replace('/* GC */', cleanup))
@@ -70,6 +71,8 @@ class MapBatch(unittest.TestCase):
                               'dev/virtio/virtio_if.m', 'dev/virtio/virtio_bus_if.m'):
                 subprocess.run(['awk', '-f', str(freebsd / 'sys/tools/makeobjops.awk'),
                                 str(freebsd / 'sys' / interface), '-h'], cwd=tmp, check=True)
+            subprocess.run(['awk', '-f', str(freebsd / 'sys/tools/vnode_if.awk'),
+                            str(freebsd / 'sys/kern/vnode_if.src'), '-h', '-p', '-q'], cwd=tmp, check=True)
             flags = [os.environ.get('CC') or shutil.which('clang'),
                      '-ffreestanding', '-fsyntax-only', '-std=gnu17',
                      '-nostdinc', *KERNEL_WARNINGS, '-I', tmp, '-I', str(REPO / 'kernel/sys'),
@@ -85,7 +88,8 @@ class MapBatch(unittest.TestCase):
                 if arch == 'amd64':
                     (includes / 'x86').symlink_to(freebsd / 'sys/x86/include')
                 for path in ('dev/virtio/opgpu/opgpu.c', 'compat/orbis/dev/gc/gc_exec.c',
-                             'compat/orbis/dev/dce/dce_exec.c'):
+                             'compat/orbis/dev/dce/dce_exec.c', 'compat/orbis/dev/dce/dce.c',
+                             'compat/orbis/dev/gc/gc.c', 'compat/orbis/dev/gc/graphics.c'):
                     with self.subTest(arch=arch, source=path):
                         result = subprocess.run([*flags, '-target', f'{target}-unknown-freebsd15',
                                                  '-I', str(includes), str(REPO / 'kernel/sys' / path)],
