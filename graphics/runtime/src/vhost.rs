@@ -17,7 +17,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{
         atomic::{fence, Ordering},
-        Mutex,
+        Arc, Mutex, OnceLock,
     },
 };
 
@@ -134,11 +134,30 @@ impl Backing for RamBacking<'_> {
         Ok(())
     }
 }
+type Frames = Arc<Vec<Vec<u8>>>;
+type SharedResult = Arc<OnceLock<Frames>>;
 struct Executed {
     seq: u32,
     command: Vec<u8>,
-    frames: Vec<Vec<u8>>,
+    frames: SharedResult,
 }
+enum Admission {
+    Execute,
+    Reply(Vec<Vec<u8>>),
+    Replay(Frames),
+    Waiting(SharedResult),
+}
+struct Command {
+    head: u16,
+    bytes: Vec<u8>,
+    request: Option<Request>,
+    admission: Admission,
+}
+struct PendingFlip {
+    head: u16,
+    bytes: Vec<u8>,
+}
+
 // Counters replace per-packet I/O on the queue worker. Error details have a
 // connection-wide budget; --verbose restores the diagnostic event stream.
 #[derive(Default, Debug)]
@@ -152,6 +171,8 @@ struct Diagnostics {
     execute_max_us: u128,
     execute_hist: [u64; 8], // <= 50,100,250,500,1000,5000,10000 us, then overflow
     queue_high: usize,
+    display_wait_us: u128,
+    display_flips: u64,
 }
 impl Diagnostics {
     fn execution(&mut self, us: u128) {
@@ -213,6 +234,8 @@ impl Sink for Events {
 pub const PIPELINE_COMPILE_WARN_THRESHOLD: u64 = 8;
 
 pub struct Session<C = HostClock> {
+    // Drop/join the display writer before runtime authority and the presenter.
+    display: crate::display_scheduler::Scheduler,
     pub runtime: Runtime,
     pub capture: Option<crate::capture::Capture>,
     pub verbose: bool,
@@ -230,8 +253,12 @@ pub struct Session<C = HostClock> {
     history: VecDeque<Executed>,
     pending: VecDeque<Vec<u8>>,
     receives: VecDeque<(u16, Vec<Buf>)>,
-    commands: VecDeque<(u16, Vec<u8>, Option<Request>)>,
+    commands: VecDeque<Command>,
+    flips: BTreeMap<u32, PendingFlip>,
+    display_completions: VecDeque<crate::display_scheduler::Completion>,
     pending_head: Option<u16>,
+    #[cfg(test)]
+    policy_interleave: Option<Box<dyn FnOnce() + Send>>,
     lifecycle: Option<std::sync::Arc<Connection>>,
     pending_trace: Option<Request>,
 }
@@ -263,9 +290,14 @@ impl<C: Clock> Session<C> {
             pending: VecDeque::new(),
             receives: VecDeque::new(),
             commands: VecDeque::new(),
+            display: crate::display_scheduler::Scheduler::new(),
+            flips: BTreeMap::new(),
+            display_completions: VecDeque::new(),
             lifecycle: Connection::new(std::env::var_os("OPGPU_PROFILE_LIFECYCLE").is_some()),
             pending_trace: None,
             pending_head: None,
+            #[cfg(test)]
+            policy_interleave: None,
         }
     }
     pub fn pending_events(&self) -> usize {
@@ -284,24 +316,27 @@ impl<C: Clock> Session<C> {
         if let Some(r) = &request {
             r.emit("ingress", "");
         }
-        self.command_traced(ram, bytes, request)
+        self.command_traced(ram, bytes, request, None, None)
     }
     fn command_traced(
         &mut self,
         ram: &GuestRam,
         bytes: &[u8],
         request: Option<Request>,
+        admission: Option<Admission>,
+        async_head: Option<u16>,
     ) -> Vec<Vec<u8>> {
         let _scope = request.clone().map(Scope::enter);
         let mut completion = Some((0, false)); // Rejections perform no execution.
-        let frames = self.command_frames(ram, bytes, &mut completion);
+        let frames = self.command_frames(ram, bytes, &mut completion, admission, async_head);
         if self.profile_sync && !self.profiled.contains(bytes) {
             if let Some((elapsed_us, ok)) = completion {
                 let ty = bytes
                     .get(6..8)
                     .map(|b| u16::from_le_bytes(b.try_into().unwrap()));
-                // READ (display.rs:221): Runtime::flip waits before returning.
-                // Both executed and rejected requests use the session clock here.
+                // Live flip_us measures validation/enqueue on this worker.
+                // Display pacing is reported separately at semantic completion.
+                // The synchronous command/replay helper still includes its wait.
                 let line = match ty {
                     Some(0x30) => {
                         submit_profile_line(bytes, self.clock.elapsed_ns() / 1000, elapsed_us, ok)
@@ -338,16 +373,132 @@ impl<C: Clock> Session<C> {
                 }
             }
         }
+        if async_head.is_some() && self.flips.values().any(|f| f.bytes == bytes) {
+            return frames; // The display thread owns semantic completion now.
+        }
         trace::fields("request_end", || {
             format!("events={} replay={}", frames.len(), completion.is_none())
         });
         frames
+    }
+    /// Check fixed fields and variable-array framing before reserving identity.
+    /// Runtime validation still decides field values and authority at dispatch.
+    fn valid_framing(ty: u16, body: &[u8]) -> bool {
+        match ty {
+            0x10 => body.len() == 12 && body[8..12] == 0u32.to_le_bytes(),
+            0x41 => body.len() == 12,
+            0x11 => body.len() == 4,
+            0x20 => body.len() == 36,
+            0x21 | 0x42 => body.len() == 20,
+            0x22 => body.len() == 24,
+            0x40 => body.len() == 40,
+            0x31 => matches!(body.len(), 32 | 48),
+            0x30 => body.get(28..32).is_some_and(|count| {
+                let count = u32::from_le_bytes(count.try_into().unwrap()) as usize;
+                (1..=128).contains(&count) && body.len() == 32 + count * 16
+            }),
+            _ => true, // Unsupported commands retain their ordinary error.
+        }
+    }
+    fn reserve_command(&mut self, bytes: &[u8]) -> Admission {
+        let h = match Header::parse(bytes) {
+            Ok(h) => h,
+            Err(_) => {
+                if bytes.len() >= 16 && bytes[..4] == proto::MAGIC.to_le_bytes() {
+                    return Admission::Reply(Self::error(
+                        u32::from_le_bytes(bytes[12..16].try_into().unwrap()),
+                        0,
+                        0,
+                        proto::E_BAD_MESSAGE,
+                    ));
+                }
+                return Admission::Reply(Vec::new());
+            }
+        };
+        let ctx = bytes
+            .get(16..20)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+            .unwrap_or(0);
+        let submit_id = if h.ty == 0x30 {
+            bytes
+                .get(24..32)
+                .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        if h.version != 1
+            || bytes.len() != 16 + h.length as usize
+            || bytes.len() > MAX_COMMAND
+            || !Self::valid_framing(h.ty, &bytes[16..])
+            || !self.admission.lock().unwrap().admit(h.seq)
+        {
+            return Admission::Reply(Self::error(h.seq, ctx, submit_id, proto::E_BAD_MESSAGE));
+        }
+        if let Some(old) = self.history.iter().find(|old| old.seq == h.seq) {
+            if old.command == bytes {
+                return match old.frames.get() {
+                    Some(frames) => Admission::Replay(frames.clone()),
+                    None => Admission::Waiting(old.frames.clone()),
+                };
+            } else {
+                return Admission::Reply(Self::error(h.seq, ctx, submit_id, proto::E_BAD_MESSAGE));
+            }
+        }
+        if self
+            .history
+            .back()
+            .is_some_and(|old| h.seq.wrapping_sub(old.seq) as i32 <= 0)
+        {
+            return Admission::Reply(Self::error(h.seq, ctx, submit_id, proto::E_STALE));
+        }
+        self.history.push_back(Executed {
+            seq: h.seq,
+            command: bytes.to_vec(),
+            frames: Arc::new(OnceLock::new()),
+        });
+        Admission::Execute
+    }
+    fn trim_history(&mut self) {
+        // In-flight reservations are additionally bounded by owned ring heads.
+        // Malformed queued requests must not evict a completed replay result.
+        while self
+            .history
+            .iter()
+            .filter(|old| old.frames.get().is_some())
+            .count()
+            > 64
+        {
+            let Some(i) = self
+                .history
+                .iter()
+                .position(|old| old.frames.get().is_some())
+            else {
+                break;
+            };
+            self.history.remove(i);
+        }
+    }
+    fn set_frames(&mut self, seq: u32, frames: Vec<Vec<u8>>) {
+        self.history
+            .iter()
+            .find(|old| old.seq == seq)
+            .expect("reserved request")
+            .frames
+            .set(Arc::new(frames))
+            .expect("result completed once");
+    }
+    fn remember_frames(&mut self, seq: u32, frames: Vec<Vec<u8>>) {
+        self.set_frames(seq, frames);
+        self.trim_history();
     }
     fn command_frames(
         &mut self,
         ram: &GuestRam,
         bytes: &[u8],
         completion: &mut Option<(u128, bool)>,
+        admission: Option<Admission>,
+        async_head: Option<u16>,
     ) -> Vec<Vec<u8>> {
         let h = match Header::parse(bytes) {
             Ok(h) => h,
@@ -375,33 +526,22 @@ impl<C: Clock> Session<C> {
         } else {
             0
         };
-        if h.version != 1
-            || bytes.len() != 16 + h.length as usize
-            || bytes.len() > MAX_COMMAND
-            || !self.admission.lock().unwrap().admit(h.seq)
-        {
-            return Self::error(h.seq, ctx, submit_id, proto::E_BAD_MESSAGE);
-        }
-        if let Some(old) = self.history.iter().find(|old| old.seq == h.seq) {
-            return if old.command == bytes {
+        match admission.unwrap_or_else(|| self.reserve_command(bytes)) {
+            Admission::Execute => {}
+            Admission::Reply(frames) => return frames,
+            Admission::Replay(frames) => {
                 *completion = None;
-                old.frames.clone()
-            } else {
-                Self::error(h.seq, ctx, submit_id, proto::E_BAD_MESSAGE)
-            };
+                return (*frames).clone();
+            }
+            Admission::Waiting(result) => {
+                *completion = None;
+                // Queue dispatch waits for publication. The synchronous helper
+                // may also inspect a duplicate while its live flip is pending.
+                return result
+                    .get()
+                    .map_or_else(Vec::new, |frames| frames.as_ref().clone());
+            }
         }
-        if self
-            .history
-            .back()
-            .is_some_and(|old| h.seq.wrapping_sub(old.seq) as i32 <= 0)
-        {
-            return Self::error(h.seq, ctx, submit_id, proto::E_STALE);
-        }
-        self.history.push_back(Executed {
-            seq: h.seq,
-            command: bytes.to_vec(),
-            frames: Vec::new(),
-        });
         self.diagnostics.commands += 1;
         if self.verbose && matches!(h.ty, 0x31 | 0x40) {
             println!(
@@ -427,13 +567,6 @@ impl<C: Clock> Session<C> {
             label_writes: Vec::new(),
             log_us: 0,
         };
-        // Read-only presentation has its own RAM snapshot. Retiring mappings
-        // must drain just the memory read, never disk I/O or window work.
-        if matches!(h.ty, 0x11 | 0x21 | 0x22 | 0x40 | 0x41) {
-            if let Some(presenter) = &mut self.presenter {
-                presenter.invalidate();
-            }
-        }
         let previous_policy = if h.ty == 0x42 {
             Some(self.runtime.scanout_policy_revision())
         } else {
@@ -478,6 +611,27 @@ impl<C: Clock> Session<C> {
         let execute_start = std::time::Instant::now();
         let labels_before = self.runtime.flip_label_stats();
         trace::mark("execution_start", "");
+        if let Some(head) = async_head.filter(|_| h.ty == proto::FLIP) {
+            if self.schedule_flip(ram, bytes, head).is_ok() {
+                trace::mark("execution_end", "result=ok display=pending");
+                *completion = Some((execute_start.elapsed().as_micros(), true));
+                return Vec::new();
+            }
+            // Reuse the ordinary error framing and profiling below. A rejected
+            // FLIP performs no wait or scalar publication on either path.
+        }
+        // Policy mutation, pending-job permissions and presenter invalidation
+        // share the same gate as display completion. Destroy/unregister can also
+        // change selection; revocations use the same lock order.
+        let mut policy_gate = matches!(h.ty, 0x11 | 0x21 | 0x22 | 0x40 | 0x41 | 0x42)
+            .then(|| self.display.policy_gate());
+        // Read-only presentation has its own RAM snapshot. Retiring mappings
+        // must drain just the memory read, never disk I/O or window work.
+        if matches!(h.ty, 0x11 | 0x21 | 0x22 | 0x40 | 0x41) {
+            if let Some(presenter) = &mut self.presenter {
+                presenter.invalidate();
+            }
+        }
         let result = if matches!(
             h.ty,
             0x10 | 0x11 | 0x20 | 0x21 | 0x22 | 0x30 | 0x31 | 0x40 | 0x41 | 0x42
@@ -523,6 +677,16 @@ impl<C: Clock> Session<C> {
                 }
             }
         }
+        #[cfg(test)]
+        if h.ty == 0x42 {
+            if let Some(interleave) = self.policy_interleave.take() {
+                interleave();
+            }
+        }
+        if let Some(gate) = &mut policy_gate {
+            gate.policy(|ctx, port| self.runtime.scanout_allowed(ctx, port));
+        }
+        drop(policy_gate);
         let execute_us = execute_start.elapsed().as_micros();
         if let Some(capture) = &mut self.capture {
             if h.ty == 0x30 {
@@ -830,7 +994,10 @@ impl<C: Clock> Session<C> {
                     0x10 | 0x11 | 0x20 | 0x21 | 0x22 | 0x30 | 0x31 | 0x40 | 0x41 | 0x42
                 )
             {
-                self.history.pop_back();
+                // Already-admitted duplicates retain this terminal result even
+                // though a rejected request does not occupy replay history.
+                self.set_frames(h.seq, frames.clone());
+                self.history.retain(|old| old.seq != h.seq);
                 return frames;
             }
         }
@@ -859,11 +1026,109 @@ impl<C: Clock> Session<C> {
             frames.len() <= MAX_EVENTS,
             "executor exceeded its reserved event bound"
         );
-        self.history.back_mut().unwrap().frames = frames.clone();
-        while self.history.len() > 64 {
-            self.history.pop_front();
-        }
+        self.remember_frames(h.seq, frames.clone());
         frames
+    }
+    fn schedule_flip(&mut self, ram: &GuestRam, bytes: &[u8], head: u16) -> Result<(), Fault> {
+        use crate::display::{Flip, LabelBinding};
+        let Some(Ok((
+            _,
+            proto::Message::Flip {
+                ctx,
+                videoout,
+                buffer_index,
+                flip_mode,
+                flip_arg,
+                submit_id,
+                labels,
+            },
+        ))) = proto::Message::parse(bytes)
+        else {
+            return Err(Fault::BadMessage("FLIP framing".into()));
+        };
+        let prepared = self.runtime.prepare_flip(
+            ctx,
+            Flip {
+                videoout,
+                index: buffer_index,
+                mode: flip_mode,
+                argument: flip_arg,
+                submit_id,
+                labels: labels.map(|(base, slots)| LabelBinding { base, slots }),
+            },
+            &mut self.clock,
+        )?;
+        let now = if prepared.deadline.is_some() {
+            self.clock.elapsed_ns()
+        } else {
+            0
+        };
+        let host_now = self.display.now();
+        let observation = self
+            .presenter
+            .as_ref()
+            .map(|p| p.observation(&self.runtime, ctx, videoout, buffer_index));
+        let request = self.pending_trace.clone();
+        self.display.enqueue(
+            crate::display_scheduler::Job::new(
+                prepared,
+                request,
+                self.runtime.mappings.snapshot(ctx),
+                observation,
+                self.runtime.scanout_allowed(ctx, videoout),
+                now,
+                host_now,
+            ),
+            ram,
+        );
+        assert!(self
+            .flips
+            .insert(
+                ctx,
+                PendingFlip {
+                    head,
+                    bytes: bytes.to_vec()
+                }
+            )
+            .is_none());
+        Ok(())
+    }
+    fn collect_flip(&mut self) -> bool {
+        // Keep a completed job pinned until its event can enter the single
+        // publisher. Event sequences and used-ring delivery have one owner.
+        let Some(done) = self.display_completions.pop_front() else {
+            return false;
+        };
+        let ctx = done.prepared.ctx;
+        let flip = self.flips.remove(&ctx).expect("pending display context");
+        let seq = Header::parse(&flip.bytes).unwrap().seq;
+        let _scope = done.request.clone().map(Scope::enter);
+        self.runtime.retire_flip(done.prepared, done.stats);
+        if self.verbose {
+            let labels = self.runtime.flip_label_stats();
+            println!("opgpu: flip-label ctx={ctx} released={} skipped={} released_total={} skipped_total={}",
+                done.stats.released, done.stats.skipped, labels.released, labels.skipped);
+        }
+        self.event_seq = self.event_seq.wrapping_add(1);
+        let frames = vec![dump::event_message(&done.event, self.event_seq)];
+        trace::fields("event_ready", || {
+            format!("event_seq={} event_type=0x52", self.event_seq)
+        });
+        trace::mark("request_end", "events=1 replay=false");
+        self.diagnostics.events += 1;
+        self.diagnostics.display_flips += 1;
+        self.diagnostics.display_wait_us += done.wait_us;
+        if self.profile_sync {
+            println!(
+                "opgpu: phase=display ctx={ctx} request_seq={seq} display_wait_us={} result=ok",
+                done.wait_us
+            );
+        }
+        self.remember_frames(seq, frames.clone());
+        self.pending = frames.into();
+        self.pending_head = Some(flip.head);
+        self.pending_trace = done.request;
+        true
     }
     fn deliver(&mut self, ram: &GuestRam, q: &mut Queue) -> u64 {
         let mut completed = 0;
@@ -917,11 +1182,16 @@ impl<C: Clock> Session<C> {
 }
 impl<C: Clock + Send> Backend for Session<C> {
     fn process(&mut self, ram: &GuestRam, q: &mut Queue) -> u64 {
+        self.display.resume(ram);
+        self.display_completions.extend(self.display.completions());
         let mut completed = self.deliver(ram, q);
         // One valid split ring can own at most num outstanding heads. Consuming
         // RX even behind commands prevents command traffic starving completions.
         for _ in 0..q.num {
-            if self.receives.len() + self.commands.len() + usize::from(self.pending_head.is_some())
+            if self.receives.len()
+                + self.commands.len()
+                + self.flips.len()
+                + usize::from(self.pending_head.is_some())
                 >= q.num as usize
             {
                 break;
@@ -940,7 +1210,8 @@ impl<C: Clock + Send> Backend for Session<C> {
             // still own must not be queued twice on that resume.
             if self.pending_head == Some(head)
                 || self.receives.iter().any(|(h, _)| *h == head)
-                || self.commands.iter().any(|(h, _, _)| *h == head)
+                || self.commands.iter().any(|c| c.head == head)
+                || self.flips.values().any(|f| f.head == head)
             {
                 continue;
             }
@@ -973,7 +1244,13 @@ impl<C: Clock + Send> Backend for Session<C> {
                     if let Some(r) = &request {
                         r.emit("ingress", "");
                     }
-                    self.commands.push_back((head, bytes, request));
+                    let admission = self.reserve_command(&bytes);
+                    self.commands.push_back(Command {
+                        head,
+                        bytes,
+                        request,
+                        admission,
+                    });
                 } else {
                     q.push(head, 0);
                     completed += 1;
@@ -983,17 +1260,63 @@ impl<C: Clock + Send> Backend for Session<C> {
         self.diagnostics.queue_high = self.diagnostics.queue_high.max(self.commands.len());
         completed += self.deliver(ram, q);
         while self.pending.is_empty() {
-            let Some((head, bytes, request)) = self.commands.pop_front() else {
+            self.display_completions.extend(self.display.completions());
+            if self.collect_flip() {
+                completed += self.deliver(ram, q);
+                continue;
+            }
+            let mut blocked = BTreeSet::new();
+            let next = self.commands.iter().position(|command| {
+                let ctx = command
+                    .bytes
+                    .get(16..20)
+                    .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+                    .unwrap_or(0);
+                let blocked_here = self.flips.contains_key(&ctx)
+                    || blocked.contains(&ctx)
+                    || matches!(&command.admission, Admission::Waiting(result)
+                        if result.get().is_none())
+                    || (Header::parse(&command.bytes).is_ok_and(|h| h.ty == proto::FLIP)
+                        && self.flips.len() >= crate::display_scheduler::MAX_DISPLAY_JOBS);
+                if blocked_here {
+                    blocked.insert(ctx);
+                }
+                !blocked_here
+            });
+            let Some(index) = next else {
                 break;
             };
+            let Command {
+                head,
+                bytes,
+                request,
+                admission,
+            } = self.commands.remove(index).unwrap();
             self.pending_head = Some(head);
             self.pending_trace = request.clone();
-            self.pending = self.command_traced(ram, &bytes, request).into();
+            self.pending = self
+                .command_traced(ram, &bytes, request, Some(admission), Some(head))
+                .into();
+            if self.flips.values().any(|f| f.head == head) {
+                self.pending_head = None;
+                self.pending_trace = None;
+            }
             completed += self.deliver(ram, q);
         }
         completed
     }
+    fn completion_wakeup(
+        &self,
+    ) -> Option<(
+        std::os::fd::RawFd,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+    )> {
+        Some(self.display.wakeup())
+    }
     fn reset(&mut self) {
+        self.display.reset();
+        self.flips.clear();
+        self.display_completions.clear();
         println!("opgpu: reset summary {:?}", self.diagnostics);
         if let Some(presenter) = &mut self.presenter {
             presenter.invalidate();
@@ -1021,9 +1344,10 @@ impl<C: Clock + Send> Backend for Session<C> {
         self.lifecycle = Connection::new(std::env::var_os("OPGPU_PROFILE_LIFECYCLE").is_some());
     }
     fn stopped(&mut self) {
+        self.display.pause();
         if let Some(presenter) = &mut self.presenter {
             presenter.invalidate();
-            println!("opgpu: scanout dropped={}", presenter.dropped);
+            println!("opgpu: scanout dropped={}", presenter.dropped());
         }
         println!("opgpu: stopped summary {:?}", self.diagnostics);
         if let Some(draws) = &self.runtime.draws {
@@ -1069,6 +1393,7 @@ impl<C: Clock + Send> Backend for Session<C> {
         // (a fresh ring/connection epoch) can discard them.
     }
     fn memory_changed(&mut self) {
+        self.display.pause();
         if let Some(presenter) = &mut self.presenter {
             presenter.invalidate();
         }
@@ -1078,6 +1403,11 @@ impl<C: Clock + Send> Backend for Session<C> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod display_scheduler_tests {
+        use super::*;
+        include!("vhost_display_tests.rs");
+    }
 
     #[test]
     fn lifecycle_correlates_ingress_publication_delivery_flip_and_reset() {

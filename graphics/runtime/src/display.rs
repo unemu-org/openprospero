@@ -50,7 +50,7 @@ pub struct LabelStats {
     pub released: u64,
     pub skipped: u64,
 }
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct PortLabels {
     binding: Option<LabelBinding>,
     published: u16,
@@ -234,14 +234,13 @@ impl Runtime {
     pub fn flip_label_stats(&self) -> LabelStats {
         self.display.label_stats
     }
-    pub fn flip(
-        &mut self,
+    /// Validate at dependency readiness, without retaining a borrowed backing.
+    pub(crate) fn prepare_flip(
+        &self,
         ctx: u32,
         f: Flip,
-        backing: &mut impl Backing,
         clock: &mut impl Clock,
-        sink: &mut impl Sink,
-    ) -> Result<(), Fault> {
+    ) -> Result<PreparedFlip, Fault> {
         if self.state(ctx).is_none() {
             return Err(Fault::NoContext(ctx));
         }
@@ -287,14 +286,19 @@ impl Runtime {
                 f.videoout, f.index, f.argument
             )
         });
-        if f.mode != 3 {
+        let (deadline, tick) = if f.mode != 3 {
             let now = ready.unwrap();
             let tick = now
                 .checked_mul(TICK_DEN)
                 .map(|n| n / TICK_NUM + 1)
                 .ok_or_else(|| Fault::BadMessage("display clock overflow".into()))?;
-            let last = self.display.ticks.entry((ctx, f.videoout)).or_default();
-            let tick = tick.max(*last + 1);
+            let last = self
+                .display
+                .ticks
+                .get(&(ctx, f.videoout))
+                .copied()
+                .unwrap_or(0);
+            let tick = tick.max(last + 1);
             let deadline = tick
                 .checked_mul(TICK_NUM)
                 .map(|n| n.div_ceil(TICK_DEN))
@@ -302,19 +306,25 @@ impl Runtime {
             opgpu_vulkan::trace::fields("flip_deadline", || {
                 format!("clock_ns={now} deadline_ns={deadline}")
             });
-            clock.wait_until_ns(deadline)?;
-            *last = tick;
+            (Some(deadline), Some(tick))
         } else {
             opgpu_vulkan::trace::fields("flip_deadline", || {
                 let ready = ready.unwrap();
                 format!("clock_ns={ready} deadline_ns={ready}")
             });
-        }
+            (None, None)
+        };
+        let mut releases = Vec::new();
         // ASSUMED (op-q8o.28; proper path op-q8o.29): a completed flip
         // supersedes every other slot published by this port's earlier flips.
         // Never clear an unflipped slot or the newly displayed buffer. Blanking
         // has no buffer label. A changed binding starts a fresh publication set.
-        let labels = self.display.labels.entry((ctx, f.videoout)).or_default();
+        let mut labels = self
+            .display
+            .labels
+            .get(&(ctx, f.videoout))
+            .cloned()
+            .unwrap_or_default();
         if labels.binding != f.labels {
             labels.binding = f.labels;
             labels.published = 0;
@@ -325,32 +335,83 @@ impl Runtime {
                 if index == f.index || labels.published & (1 << index) == 0 {
                     continue;
                 }
-                // Borrow the current MAP/backing, just like executor labels.
-                // Revoked, protected or unavailable exports never fault a flip,
-                // and no VA, backing pointer or snapshot survives this call.
-                if self
-                    .mappings
-                    .write_release(
-                        backing,
-                        ctx,
-                        binding.base + u64::from(index) * 8,
-                        &0u64.to_le_bytes(),
-                    )
-                    .is_ok()
-                {
-                    self.display.label_stats.released += 1;
-                } else {
-                    self.display.label_stats.skipped += 1;
-                }
+                releases.push(binding.base + u64::from(index) * 8);
+            }
+        }
+        Ok(PreparedFlip {
+            ctx,
+            flip: f,
+            deadline,
+            tick,
+            labels,
+            releases,
+        })
+    }
+    pub(crate) fn retire_flip(&mut self, prepared: PreparedFlip, stats: LabelStats) {
+        let key = (prepared.ctx, prepared.flip.videoout);
+        if let Some(tick) = prepared.tick {
+            self.display.ticks.insert(key, tick);
+        }
+        self.display.labels.insert(key, prepared.labels);
+        self.display.label_stats.released += stats.released;
+        self.display.label_stats.skipped += stats.skipped;
+    }
+    pub fn flip(
+        &mut self,
+        ctx: u32,
+        f: Flip,
+        backing: &mut impl Backing,
+        clock: &mut impl Clock,
+        sink: &mut impl Sink,
+    ) -> Result<(), Fault> {
+        let prepared = self.prepare_flip(ctx, f, clock)?;
+        if let Some(deadline) = prepared.deadline {
+            clock.wait_until_ns(deadline)?;
+        }
+        let (stats, event) = prepared.complete(&self.mappings, backing);
+        self.retire_flip(prepared, stats);
+        sink.event(event);
+        Ok(())
+    }
+}
+
+/// A context stays suspended until this job retires. Its registration, label
+/// binding and MAP authority therefore cannot change underneath this snapshot.
+pub(crate) struct PreparedFlip {
+    pub ctx: u32,
+    pub flip: Flip,
+    pub deadline: Option<u128>,
+    tick: Option<u128>,
+    labels: PortLabels,
+    releases: Vec<u64>,
+}
+impl PreparedFlip {
+    pub fn complete(
+        &self,
+        maps: &crate::Mappings,
+        backing: &mut impl Backing,
+    ) -> (LabelStats, Event) {
+        let mut stats = LabelStats::default();
+        for &va in &self.releases {
+            // Unavailable label exports remain best effort, as on the sync path.
+            if maps
+                .write_release(backing, self.ctx, va, &0u64.to_le_bytes())
+                .is_ok()
+            {
+                stats.released += 1;
+            } else {
+                stats.skipped += 1;
             }
         }
         opgpu_vulkan::trace::mark("flip_completion", "");
-        sink.event(Event::FlipDone {
-            ctx,
-            videoout: f.videoout,
-            buffer_index: f.index,
-            flip_arg: f.argument,
-        });
-        Ok(())
+        (
+            stats,
+            Event::FlipDone {
+                ctx: self.ctx,
+                videoout: self.flip.videoout,
+                buffer_index: self.flip.index,
+                flip_arg: self.flip.argument,
+            },
+        )
     }
 }

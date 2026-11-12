@@ -33,6 +33,7 @@ pub mod buffer_ranges;
 pub mod capture;
 pub mod clock;
 pub mod display;
+mod display_scheduler;
 pub mod draw;
 pub mod dump;
 pub mod executor;

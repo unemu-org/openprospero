@@ -58,6 +58,21 @@ struct Header {          // 16 bytes
   the latest one received is malformed (`BAD_MESSAGE`, not executed and not counted as the latest);
   otherwise one bad `seq` would make every later request look stale. In M5 a `HELLO` exchange will
   also start the sequence (below); v1 has no `HELLO` yet.
+- **Display scheduling (amendment 2026-11-11, ADR-019 step (c), C5).** Live
+  FLIPs validate their successful submit dependency before scheduling the existing
+  display deadline. A dedicated display thread waits, releases rotated buffer
+  labels, hands RAM scanout to the observer and produces `FLIP_DONE`. Mode 3 has
+  no pacing wait; the other modes retain the next ordered 60000/1001 Hz tick.
+  The context stays suspended through `FLIP_DONE` delivery; its later submits,
+  controls and display commands cannot overtake it. Independent contexts may
+  execute during pacing. Request admission remains in ingress sequence order;
+  one publisher assigns event sequences and delivers events. A command head is
+  returned only after all its events, including errors, reach the used ring.
+  Display jobs are bounded to 64, at most one per context; additional flips wait
+  in the bounded command queue. Stop pauses jobs and drains display RAM access;
+  memory-table replacement releases old RAM ownership and resumes with the new
+  table. Reset/disconnect cancels outstanding jobs with the connection epoch.
+  The v1 wire format, exact `FLIP_DONE` tuple and submit dependency rule do not change.
 - **At-least-once delivery and deduplication.** A transport may deliver a request twice: after a
   vhost-user back-end restart QEMU hands the ring back with `last_avail = used`, so requests in
   flight are served again (op-5ry.34, S09). The receiver therefore deduplicates by `seq`, over one

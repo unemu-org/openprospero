@@ -12,6 +12,7 @@ Step (c) lands in slices, each measured on its own:
   backend can trace each request's lifecycle (`OPGPU_PROFILE_LIFECYCLE`). Host execution stays
   serial.
 - C1: one retained device heap per drawing context.
+- C5: flips and their display wait run on a display scheduler thread.
 - Later slices: tickets and asynchronous submission with a completion service, then one execution
   lane per context.
 
@@ -94,3 +95,27 @@ The median ratio is about 1. The spread comes from the compositor's two modes, w
 166 ms of ctx 2 work per title frame in these runs. The title's own work was 119–146 ms per frame
 in both arms. Runs r61 and r62 overlapped light host test jobs. C0 shows no regression beyond this
 noise. The full gate passed.
+
+## C5: flips and their display wait off the execution worker (op-1y2.5.3)
+
+Before C5 each live FLIP held the single execution worker until the next display deadline, about
+11–12 ms per title frame. C5 moves that wait, the label rotation stores and `FLIP_DONE` to a
+display scheduler thread. The flipping context waits behind its pending flip; other contexts run.
+GPU qualification on the Mac: all public draw tests pass (the public suite ran in 10 s instead of
+about 70 s, because flips in the tests no longer wait on the worker).
+
+Paired live runs (image m9a-dev-16 with the C0 driver, x86jit `979ba53` with the membarrier
+patch, 16 GiB, profile on; A = main backend with the larger scratch pool, B = C5), MEASURED:
+
+| Pair | A fps | B fps | ctx 2 exec per frame A / B (ms) |
+|---|---|---|---|
+| r87 / r88 | 3.77 | 3.72 | 60 / 63 |
+| r90 / r89 | 3.58 | 2.98 | 67 / 96 |
+| r91 / r92 | 3.47 | 3.58 | 71 / 68 |
+
+The median is 3.58 fps in both arms. The flip time on the worker fell from 11–12 ms per frame to
+0, but the frame time stayed at 265–335 ms. The flip wait therefore was not on the critical path.
+Run r89 is slower because of the compositor's per-frame cost (96 ms), the known run-to-run noise.
+
+C5 is kept because direct scanout (step (e)) and per-context lanes (C4) need a display scheduler
+off the execution worker.

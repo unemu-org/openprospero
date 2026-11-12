@@ -594,6 +594,27 @@ Strategy: S10 (`op-5ry.14`).
     `graphics/protocol/SPEC.md` does not change.
   - `OPGPU_PROFILE_LIFECYCLE=1` traces each request through ingress, execution, GPU enqueue and
     completion, publication and event delivery. When it is off, it costs nothing.
+- **Amendment 2026-11-12 (ADR-019 step (c) slice C5, op-1y2.5.3, `docs/research/t8-adr019-c.md`):
+  flips and their display wait run off the execution worker.**
+  - A live FLIP is split into preparation (validation, the submit dependency, deadline planning)
+    and completion (label rotation stores, `FLIP_DONE`, retirement).
+  - A display scheduler thread (`opgpu-display`) waits for the earliest deadline, performs the
+    label rotation stores, builds `FLIP_DONE` and hands RAM scanout to the existing scanout worker.
+  - The flipping context waits behind its pending flip until `FLIP_DONE` is delivered. Its later
+    submits, controls and display commands cannot overtake the flip. Other contexts execute during
+    the wait.
+  - Mode 3 completes without a pacing wait. The other modes keep the next ordered 60000/1001 Hz
+    tick.
+  - Requests are still admitted in ingress order, and one publisher assigns event sequences.
+  - At most 64 display jobs exist, one per context.
+  - Stop, memory-table replacement, reset and disconnect drain or cancel display jobs with the
+    connection epoch.
+  - The synchronous `Runtime::flip` path (replay) uses the same operations.
+  - The v1 wire format and the exact `FLIP_DONE` tuple do not change. The `SPEC.md` session rules
+    gain a "Display scheduling" paragraph.
+  - Measured on the Mac: the backend no longer spends 11–12 ms per title frame in the flip. The
+    frame rate did not change, so that wait was not on the critical path. C5 is kept for direct
+    scanout and per-context lanes.
 
 ## Elements
 

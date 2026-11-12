@@ -158,13 +158,40 @@ enum Work {
 
 /// Single in-flight frame, bounded metadata queue, and per-output sampling rate.
 /// try_send never waits for the consumer. Busy/rate-limited flips are dropped.
-pub struct Presenter {
+struct PresenterInner {
     tx: SyncSender<Work>,
     epoch: Arc<Epoch>,
     busy: Arc<AtomicBool>,
     last: BTreeMap<(u32, u32), Instant>,
     interval: Duration,
-    pub dropped: u64,
+    dropped: u64,
+}
+
+pub struct Presenter {
+    inner: Arc<Mutex<PresenterInner>>,
+}
+
+pub(crate) struct Observation {
+    inner: Arc<Mutex<PresenterInner>>,
+    ctx: u32,
+    videoout: u32,
+    index: u32,
+    registration: Option<Registration>,
+    maps: Mappings,
+}
+impl Observation {
+    pub fn present(self, ram: &GuestRam, allowed: bool) {
+        if allowed {
+            self.inner.lock().unwrap().flip_snapshot(
+                ram,
+                self.ctx,
+                self.videoout,
+                self.index,
+                self.registration,
+                self.maps,
+            );
+        }
+    }
 }
 impl Presenter {
     pub fn new(
@@ -194,23 +221,42 @@ impl Presenter {
             .name("opgpu-scanout".into())
             .spawn(move || worker(rx, output, window, worker_epoch, worker_busy))?;
         Ok(Self {
-            tx,
-            epoch,
-            busy,
-            last: BTreeMap::new(),
-            interval,
-            dropped: 0,
+            inner: Arc::new(Mutex::new(PresenterInner {
+                tx,
+                epoch,
+                busy,
+                last: BTreeMap::new(),
+                interval,
+                dropped: 0,
+            })),
         })
     }
     /// Revocation waits only for an outstanding RAM read, so after UNMAP returns
     /// no reader uses retired guest pages. EOP/SUBMIT/FLIP never call this.
     pub fn invalidate(&mut self) {
-        self.epoch.generation.fetch_add(1, Ordering::AcqRel);
-        drop(self.epoch.reading.lock().unwrap());
+        self.inner.lock().unwrap().invalidate();
+    }
+    pub fn dropped(&self) -> u64 {
+        self.inner.lock().unwrap().dropped
     }
     pub fn register(&mut self, ctx: u32, pid: u32, r: Registration) {
-        if self.tx.try_send(Work::Register(ctx, pid, r)).is_err() {
-            self.dropped += 1;
+        let mut inner = self.inner.lock().unwrap();
+        inner.register(ctx, pid, r);
+    }
+    pub(crate) fn observation(
+        &self,
+        runtime: &crate::Runtime,
+        ctx: u32,
+        videoout: u32,
+        index: u32,
+    ) -> Observation {
+        Observation {
+            inner: self.inner.clone(),
+            ctx,
+            videoout,
+            index,
+            registration: runtime.registration(ctx, videoout, index),
+            maps: runtime.mappings.snapshot(ctx),
         }
     }
     pub fn flip(
@@ -221,9 +267,29 @@ impl Presenter {
         videoout: u32,
         index: u32,
     ) {
-        if !runtime.scanout_allowed(ctx, videoout) {
-            return;
+        self.observation(runtime, ctx, videoout, index)
+            .present(ram, runtime.scanout_allowed(ctx, videoout));
+    }
+}
+impl PresenterInner {
+    pub fn invalidate(&mut self) {
+        self.epoch.generation.fetch_add(1, Ordering::AcqRel);
+        drop(self.epoch.reading.lock().unwrap());
+    }
+    pub fn register(&mut self, ctx: u32, pid: u32, r: Registration) {
+        if self.tx.try_send(Work::Register(ctx, pid, r)).is_err() {
+            self.dropped += 1;
         }
+    }
+    fn flip_snapshot(
+        &mut self,
+        ram: &GuestRam,
+        ctx: u32,
+        videoout: u32,
+        index: u32,
+        registration: Option<Registration>,
+        maps: Mappings,
+    ) {
         if index == u32::MAX {
             if self
                 .tx
@@ -238,7 +304,7 @@ impl Presenter {
             }
             return;
         }
-        let Some(r) = runtime.registration(ctx, videoout, index) else {
+        let Some(r) = registration else {
             return;
         };
         let now = Instant::now();
@@ -257,7 +323,7 @@ impl Presenter {
         let job = Job {
             ctx,
             r,
-            maps: runtime.mappings.snapshot(ctx),
+            maps,
             ram: ram.clone(),
             generation: self.epoch.generation.load(Ordering::Acquire),
         };
@@ -524,12 +590,14 @@ mod tests {
             reading: Mutex::new(()),
         });
         let mut p = Presenter {
-            tx,
-            epoch,
-            busy: Arc::new(AtomicBool::new(true)),
-            last: BTreeMap::new(),
-            interval: Duration::from_secs(1),
-            dropped: 0,
+            inner: Arc::new(Mutex::new(PresenterInner {
+                tx,
+                epoch,
+                busy: Arc::new(AtomicBool::new(true)),
+                last: BTreeMap::new(),
+                interval: Duration::from_secs(1),
+                dropped: 0,
+            })),
         };
         let mut runtime = crate::Runtime::default();
         runtime.create(7).unwrap();
@@ -538,11 +606,11 @@ mod tests {
             .unwrap();
         // No RAM and no MAPs: busy/rate-limited calls cannot touch either.
         p.flip(&runtime, &GuestRam::default(), 7, 1, 0);
-        p.busy.store(false, Ordering::Release);
-        p.last.insert((7, 1), Instant::now());
+        p.inner.lock().unwrap().busy.store(false, Ordering::Release);
+        p.inner.lock().unwrap().last.insert((7, 1), Instant::now());
         p.flip(&runtime, &GuestRam::default(), 7, 1, 0);
-        assert_eq!(p.dropped, 2);
-        assert!(!p.busy.load(Ordering::Acquire));
+        assert_eq!(p.dropped(), 2);
+        assert!(!p.inner.lock().unwrap().busy.load(Ordering::Acquire));
     }
     #[test]
     fn focus_change_cancels_a_queued_blank() {
@@ -553,12 +621,14 @@ mod tests {
         });
         let busy = Arc::new(AtomicBool::new(false));
         let mut p = Presenter {
-            tx,
-            epoch: epoch.clone(),
-            busy: busy.clone(),
-            last: BTreeMap::new(),
-            interval: Duration::ZERO,
-            dropped: 0,
+            inner: Arc::new(Mutex::new(PresenterInner {
+                tx,
+                epoch: epoch.clone(),
+                busy: busy.clone(),
+                last: BTreeMap::new(),
+                interval: Duration::ZERO,
+                dropped: 0,
+            })),
         };
         let mut runtime = crate::Runtime::default();
         runtime.create(7).unwrap();
@@ -577,12 +647,14 @@ mod tests {
             reading: Mutex::new(()),
         });
         let mut p = Presenter {
-            tx,
-            epoch: epoch.clone(),
-            busy: Arc::new(AtomicBool::new(false)),
-            last: BTreeMap::new(),
-            interval: Duration::ZERO,
-            dropped: 0,
+            inner: Arc::new(Mutex::new(PresenterInner {
+                tx,
+                epoch: epoch.clone(),
+                busy: Arc::new(AtomicBool::new(false)),
+                last: BTreeMap::new(),
+                interval: Duration::ZERO,
+                dropped: 0,
+            })),
         };
         let mut runtime = crate::Runtime::default();
         runtime.create(7).unwrap();
