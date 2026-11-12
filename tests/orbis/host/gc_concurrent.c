@@ -5,6 +5,9 @@
  * GC_CONCURRENT_REAL_DCE also links production dce_exec.c/dce.c (no DCE
  * stubs): real ioctl admission of ordinary flips, token claim/retirement,
  * FLIP_DONE matching and explicit port close race with real GC retirement. */
+#if defined(GC_CONCURRENT_REAL_DCE) || defined(GC_CONCURRENT_FORK_GATE)
+#define GC_CONCURRENT_DCE 1 /* production dce_exec.c and dce.c linked */
+#endif
 #include <assert.h>
 #include <errno.h>
 #include <inttypes.h>
@@ -16,10 +19,17 @@
 #include <string.h>
 #include <stdatomic.h>
 #include <time.h>
-#ifdef GC_CONCURRENT_REAL_DCE
+#ifdef GC_CONCURRENT_DCE
 #include <strings.h>
 #include <sys/queue.h>
 #include <sys/time.h>
+#endif
+#ifdef GC_CONCURRENT_FORK_GATE
+#include <stddef.h>
+#include <sys/queue.h>
+#endif
+#ifndef ERESTART
+#define ERESTART (-1)
 #endif
 typedef unsigned u_int;
 typedef unsigned long u_long;
@@ -56,19 +66,40 @@ typedef uint64_t vm_page_t;
 #define atomic_store_rel_int(p,n) __atomic_store_n(p,n,__ATOMIC_RELEASE)
 struct sx {pthread_mutex_t mutex;pthread_cond_t changed;};
 /* EXPORT */
+#ifdef GC_CONCURRENT_FORK_GATE
+/* Only what production orbis_graphics_range() reads: Sony attributes, then
+ * one VM entry. */
+struct sce_mmap_attr {TAILQ_ENTRY(sce_mmap_attr) link;uint64_t start,end;int gpu_prot,kind;bool committed;};
+#define SCE_MMAP_RESERVATION 1
+#define SCE_MMAP_POOL 2
+#define MAP_ENTRY_GUARD 1
+#define MAP_ENTRY_IS_SUB_MAP 2
+struct vm_map_entry {uint64_t start,end;unsigned eflags;};
+typedef struct vm_map_entry *vm_map_entry_t;
+struct vm_map {struct vm_map_entry header,entry;};
+typedef struct vm_map *vm_map_t;
+struct vmspace {struct vm_map vm_map;};
+#endif
 struct sce_aspace {
  struct sx lock;unsigned gpu_busy,fork_copies,gpu_revoke_drops;bool gpu_failed;
  void *gpu_changing;struct gc_export *gpu_exports,*gpu_revoking;
+#ifdef GC_CONCURRENT_FORK_GATE
+ TAILQ_HEAD(,sce_mmap_attr) mmap_attrs;
+#endif
 };
 struct sce_proc {
  struct sce_aspace *aspace;uint32_t gpu_context;uint64_t gpu_epoch,gpu_submit;
  unsigned refs,gpu_retired,gpu_controls;bool gpu_faulted;struct gc_queue *gpu_queue;
-#ifdef GC_CONCURRENT_REAL_DCE
+#ifdef GC_CONCURRENT_DCE
  struct sx lock;unsigned gpu_flips;bool title;
 #endif
 };
-struct proc {struct sce_proc *sp;int p_pid;};
-#ifdef GC_CONCURRENT_REAL_DCE
+struct proc {struct sce_proc *sp;int p_pid;
+#ifdef GC_CONCURRENT_FORK_GATE
+ struct vmspace *p_vmspace;
+#endif
+};
+#ifdef GC_CONCURRENT_DCE
 struct prison {int pr_id;unsigned refs;};
 struct ucred {struct prison *cr_prison;};
 #else
@@ -102,9 +133,63 @@ static bool close_gap,close_done;
 #endif
 static void lock(pthread_mutex_t *m){assert(!pthread_mutex_lock(m));}
 static void unlock(pthread_mutex_t *m){assert(!pthread_mutex_unlock(m));}
-static void sx_xlock(struct sx *s){assert(!held_sx);lock(&s->mutex);held_sx=s;}
-static void sx_xunlock(struct sx *s){assert(held_sx==s);held_sx=NULL;unlock(&s->mutex);}
-static int sx_xlock_sig(struct sx *s){sx_xlock(s);return 0;}
+#ifdef GC_CONCURRENT_FORK_GATE
+/* fork1()'s thread_single(SINGLE_BOUNDARY), as FreeBSD's weed_inhib() does
+ * it: interruptible sleeps (sx_sleep PCATCH, a contended sx_xlock_sig) of a
+ * sibling are aborted with ERESTART, and stay aborted until
+ * thread_single_end. Uninterruptible waits (orbis_graphics_enter, sx_xlock)
+ * cannot be aborted. graphics_lock names graphics sx, i.e. graphics_mutex. */
+static struct sx graphics_lock;
+static _Thread_local atomic_bool *single_abort;
+static atomic_bool p_abort; /* the forking process P's pending single-threading */
+static _Thread_local bool fork_submitter,fork_peer,fork_binder,binder_paused,binder_control;
+static _Thread_local unsigned fork_entries;
+static bool fork_window,peer_parked,gate_closed,at_boundary,single_ended;
+static bool binder_holds_control,close_started,gate_closed2;
+static atomic_uint gate_sleeps_holding_graphics,gate_sleeps_holding_control;
+static struct sce_proc *q_image; /* the other process Q's image */
+static bool aborted(void){return single_abort!=NULL&&atomic_load(single_abort);}
+static void wait_flag(bool *flag){
+ lock(&race_mutex);while(!*flag)assert(!pthread_cond_wait(&race_changed,&race_mutex));unlock(&race_mutex);
+}
+static void set_flag(bool *flag){
+ lock(&race_mutex);*flag=true;assert(!pthread_cond_broadcast(&race_changed));unlock(&race_mutex);
+}
+#define sx_xlocked(s) ((s)==&graphics_lock?graphics:held_sx==(s))
+#endif
+static void sx_xlock(struct sx *s){
+#ifdef GC_CONCURRENT_FORK_GATE
+ if(s==&graphics_lock){orbis_graphics_enter();return;}
+#endif
+ assert(!held_sx);lock(&s->mutex);held_sx=s;
+}
+static void sx_xunlock(struct sx *s){
+#ifdef GC_CONCURRENT_FORK_GATE
+ if(s==&graphics_lock){orbis_graphics_leave();return;}
+#endif
+ assert(held_sx==s);held_sx=NULL;unlock(&s->mutex);
+}
+static int sx_xlock_sig(struct sx *s){
+#ifdef GC_CONCURRENT_FORK_GATE
+ /* An uncontended acquisition succeeds even when aborted, as in FreeBSD.
+  * graphics_ioctl's acquisition of graphics sx is the interruptible one. */
+ pthread_mutex_t *m=s==&graphics_lock?&graphics_mutex:&s->mutex;
+ assert(!held_sx&&(s!=&graphics_lock||!graphics));
+ if(s!=&graphics_lock&&fork_binder&&!binder_paused){
+  /* Q's bind holds graphics sx and Q's control, about to meet the gate. */
+  binder_paused=binder_control=true; /* inside orbis_dce_bind after control_begin */
+  set_flag(&binder_holds_control);wait_flag(&gate_closed2);
+ }
+ while(pthread_mutex_trylock(m)){
+  if(aborted())return ERESTART;
+  nanosleep(&(struct timespec){0,100000},NULL);
+ }
+ if(s==&graphics_lock)graphics=true;else held_sx=s;
+ return 0;
+#else
+ sx_xlock(s);return 0;
+#endif
+}
 /* Kernel malloc(9)/free(9). Like INVARIANTS trashing of freed items, free
  * overwrites the whole allocation, so a stale pointer traversal faults under
  * every sanitizer (ThreadSanitizer included), not only under ASan. */
@@ -115,6 +200,15 @@ static void kernel_free(void *p){
 }
 void orbis_graphics_enter(void){
  assert(!graphics&&!held_sx);
+#ifdef GC_CONCURRENT_FORK_GATE
+ /* The submitter's reacquisition after gc_prepare_lock's aspace wait, before
+  * gpu_busy (graphics_ioctl took graphics sx with sx_xlock_sig): hold it
+  * until the peer sleeps on the closed fork gate. */
+ if(fork_submitter&&++fork_entries==1){
+  lock(&race_mutex);fork_window=true;assert(!pthread_cond_broadcast(&race_changed));
+  while(!peer_parked)assert(!pthread_cond_wait(&race_changed,&race_mutex));unlock(&race_mutex);
+ }
+#endif
 #ifdef GC_CONCURRENT_REAL_DCE
  admission_resume();
 #endif
@@ -130,14 +224,34 @@ void orbis_graphics_wait(void *p){
  graphics=false;assert(!pthread_cond_wait(&graphics_changed,&graphics_mutex));graphics=true;
 }
 static void wakeup(void *p){
+#ifdef GC_CONCURRENT_FORK_GATE
+ if(fork_binder&&p==q_image)binder_control=false; /* orbis_gpu_control_end(Q) */
+#endif
  (void)p;assert(!pthread_cond_broadcast(&space.lock.changed));
  assert(!pthread_cond_broadcast(&graphics_changed));
 }
 static int sx_sleep(void *p,struct sx *s,int flags,const char *why,int ticks){
- (void)p;(void)flags;(void)ticks;assert(!graphics&&held_sx==s);
+ (void)p;(void)flags;(void)ticks;
+#ifdef GC_CONCURRENT_FORK_GATE
+ /* Without the fix a graphics sx holder sleeps here: let it, so the
+  * negative control shows the real hang rather than this assertion. */
+ assert(held_sx==s);
+ if(!strcmp(why,"scefork")){
+  if(graphics)atomic_fetch_add(&gate_sleeps_holding_graphics,1);
+  if(fork_binder&&binder_control)atomic_fetch_add(&gate_sleeps_holding_control,1);
+  if(fork_peer){lock(&race_mutex);peer_parked=true;assert(!pthread_cond_broadcast(&race_changed));unlock(&race_mutex);}
+ }
+ if((flags&PCATCH)&&aborted())return ERESTART;
+#else
+ assert(!graphics&&held_sx==s);
+#endif
  if(!strcmp(why,"gcrevoke"))atomic_fetch_add(&revoke_waits,1);
  if(!strcmp(why,"gcchange"))atomic_fetch_add(&change_waits,1);
- held_sx=NULL;assert(!pthread_cond_wait(&s->changed,&s->mutex));held_sx=s;return 0;
+ held_sx=NULL;assert(!pthread_cond_wait(&s->changed,&s->mutex));held_sx=s;
+#ifdef GC_CONCURRENT_FORK_GATE
+ if((flags&PCATCH)&&aborted())return ERESTART;
+#endif
+ return 0;
 }
 static struct sce_proc *sce_proc_get(struct proc *p){return p->sp;}
 /* GATE */
@@ -196,7 +310,7 @@ static int gc_pin(struct thread *td,struct gc_export **list,uint64_t lo,uint64_t
  return 0;
 }
 int orbis_gpu_context(struct thread *t){assert(graphics);return t->td_proc->sp->gpu_context?0:ENXIO;}
-#ifndef GC_CONCURRENT_REAL_DCE
+#ifndef GC_CONCURRENT_DCE
 int orbis_dce_take(struct thread *t,uint64_t token){(void)t;(void)token;return 0;}
 int orbis_dce_take_flip(struct thread *t,uint64_t token){return orbis_dce_take(t,token);}
 int orbis_dce_surface(struct thread *t,uint64_t token,uint64_t *va,uint64_t *size,uint64_t *label,uint64_t *lsize){
@@ -255,7 +369,7 @@ static void taskqueue_free(struct taskqueue *q){
  assert(q==&service);lock(&tasks_mutex);stopping=true;assert(!pthread_cond_broadcast(&tasks_changed));unlock(&tasks_mutex);
  for(unsigned i=0;i<2;i++)assert(!pthread_join(workers[i],NULL));
 }
-#ifdef GC_CONCURRENT_REAL_DCE
+#ifdef GC_CONCURRENT_DCE
 #include <compat/orbis/dev/uvd/codec.h>
 #include <compat/sce/sce_hid.h>
 #define M_DCE_EXEC 0
@@ -289,9 +403,11 @@ static void getmicrouptime(struct timeval *tv){microuptime(tv);}
 static uint64_t cpu_ticks(void){static _Atomic uint64_t t;return ++t;}
 static int copyout(const void *s,void *d,size_t n){if(!d)return EFAULT;memcpy(d,s,n);return 0;}
 int orbis_codec_scanin(struct thread *td,struct orbis_codec_scanin *s){(void)td;(void)s;return ENOTTY;}
+#ifndef GC_CONCURRENT_FORK_GATE
 int orbis_graphics_range(struct thread *td,uint64_t va,uint64_t size,int prot,bool ib){
  (void)td;assert(graphics&&va&&size==16*8&&prot==0x30&&!ib);return 0;
 }
+#endif
 int orbis_gpu_scanout(struct thread *td,uint64_t va,uint64_t size){
  (void)td;(void)va;(void)size;assert(!"no registered scanout");return EIO;
 }
@@ -369,7 +485,174 @@ static void scanout_race(struct sce_proc *sp,struct thread *td){
  race_mode=false;entered[1]=released[1]=flips[1]=unmaps=0;
  puts("GC concurrent scanout rechecks competing write-only admission PASS");
 }
-#ifndef GC_CONCURRENT_REAL_DCE
+#if defined(GC_CONCURRENT_FORK_GATE)
+/* graphics.c's real ioctl and last-close entry points. File plumbing is
+ * modeled: each thread names the file its descriptor resolves to. gc.c is
+ * stood in for by an adapter calling the same admission and range checks;
+ * DCE ioctls are production dce.c/dce_exec.c. */
+#define IOC_IN 0x80000000UL
+#define IOC_DIRMASK 0xe0000000UL
+#define IOCPARM_LEN(c) (((c)>>16)&0x1fff)
+#define M_ORBIS_GRAPHICS 0
+#define HARNESS_SUBMIT 1UL
+#define HARNESS_RANGE 2UL
+struct cdev;
+typedef char *caddr_t;
+static _Thread_local struct orbis_graphics_file *ioctl_file;
+static u_int graphics_refs;
+static void atomic_subtract_rel_int(u_int *p,u_int n){__atomic_fetch_sub(p,n,__ATOMIC_RELEASE);}
+static void sce_aspace_release(struct sce_aspace *sa){(void)sa;}
+static int graphics_file(struct thread *td,struct orbis_graphics_file **file){(void)td;*file=ioctl_file;return 0;}
+static void graphics_diagnostic(struct thread *td,unsigned kind,u_long command){
+ (void)td;(void)kind;(void)command;assert(!"unexpected ENOTTY");
+}
+void orbis_graphics_trace(enum orbis_graphics_kind kind,const char *phase,uint64_t command,uint64_t *words){
+ (void)kind;(void)phase;(void)command;(void)words;
+}
+int orbis_gbase_ioctl(u_long command,void *data){(void)command;(void)data;return ENOTTY;}
+int orbis_gc_ioctl(struct orbis_graphics_file *file,u_long command,void *data,struct thread *td){
+ struct orbis_gc_ib ib={.low=0x10000,.words=1};(void)file;(void)data;
+ if(command==HARNESS_SUBMIT)return orbis_gc_forward_flip(td,&ib,1,0,0);
+ assert(command==HARNESS_RANGE);return orbis_graphics_range(td,0x10000,4,0x10,true);
+}
+static void vm_map_lock_read(vm_map_t m){(void)m;}
+static void vm_map_unlock_read(vm_map_t m){(void)m;}
+static bool vm_map_range_valid(vm_map_t m,uint64_t a,uint64_t e){(void)m;return a<e;}
+static bool vm_map_lookup_entry(vm_map_t m,uint64_t a,vm_map_entry_t *e){
+ *e=&m->entry;return m->entry.start<=a&&a<m->entry.end;
+}
+static vm_map_entry_t vm_map_entry_succ(vm_map_entry_t e){
+ return &((struct vm_map *)((char *)e-offsetof(struct vm_map,entry)))->header;
+}
+#define free(p,t) kernel_free(p)
+/* GRAPHICS_DESTROY */
+/* GRAPHICS_IOCTL */
+/* GRAPHICS_RANGE */
+#undef free
+static unsigned submitter_restarts,peer_restarts,binder_restarts;
+/* One ioctl as the syscall layer runs it: ERESTART returns to the user
+ * boundary, where a thread being single-threaded stays suspended until
+ * thread_single_end; then the syscall is reissued. */
+static int syscall_restarting(u_long command,void *data,struct thread *td,unsigned *restarts){
+ int error;
+ while((error=graphics_ioctl(NULL,command,data,0,td))==ERESTART){
+  (*restarts)++;
+  if(aborted()){set_flag(&at_boundary);wait_flag(&single_ended);}
+ }
+ return error;
+}
+/* sce_fork() of a copying fork whose fork1() single-threads (a process-group
+ * signal makes the pg_killsx try-lock fail, kern_fork.c): revoke, close the
+ * gate, abort P's interruptible sleeps (weed_inhib), wait until P's other
+ * thread is at the user boundary, end single-threading, reopen the gate. */
+struct fork_schedule {bool *start,*closed;};
+static void *forker(void *p){
+ struct fork_schedule *f=p;wait_flag(f->start);
+ assert(!sx_xlock_sig(&space.lock));assert(!gc_revoke(&space,0,UINT64_MAX,0,NULL));
+ space.fork_copies++;sx_xunlock(&space.lock);set_flag(f->closed);
+ lock(&space.lock.mutex);atomic_store(&p_abort,true);
+ assert(!pthread_cond_broadcast(&space.lock.changed));unlock(&space.lock.mutex);
+ for(unsigned i=0;;i++){
+  lock(&race_mutex);bool suspended=at_boundary;unlock(&race_mutex);
+  if(suspended)break;
+  if(i==3000){
+   fprintf(stderr,"DEADLOCK: fork1 SINGLE_BOUNDARY cannot suspend the forking process's sibling "
+    "(gate sleeps holding graphics sx %u, holding Q's image control %u; control waits %u)\n",
+    atomic_load(&gate_sleeps_holding_graphics),atomic_load(&gate_sleeps_holding_control),
+    atomic_load(&control_waits));
+   _Exit(3);
+  }
+  nanosleep(&(struct timespec){0,1000000},NULL);
+ }
+ lock(&race_mutex);atomic_store(&p_abort,false);single_ended=true;
+ assert(!pthread_cond_broadcast(&race_changed));unlock(&race_mutex);
+ sx_xlock(&space.lock);space.fork_copies--;wakeup(&space);sx_xunlock(&space.lock);
+ return NULL;
+}
+static struct orbis_graphics_file gc_file={.owner=&space,.kind=ORBIS_GC};
+/* Schedule 1 (review 5): P's submitter reacquires graphics sx before gpu_busy
+ * while an RFMEM peer validates a range under graphics sx. */
+static void *submitter(void *p){
+ single_abort=&p_abort;fork_submitter=true;ioctl_file=&gc_file;
+ assert(!syscall_restarting(HARNESS_SUBMIT,NULL,p,&submitter_restarts));
+ set_flag(&at_boundary);return NULL;
+}
+static void *peer(void *p){
+ fork_peer=true;ioctl_file=&gc_file;wait_flag(&gate_closed);
+ assert(!syscall_restarting(HARNESS_RANGE,NULL,p,&peer_restarts));return NULL;
+}
+/* Schedule 2 (review debt 1): Q binds labels through its file B, holding Q's
+ * image control, while P's thread S drops the last reference to Q's file A
+ * (inherited through RFMEM with a copied descriptor table). */
+static struct orbis_graphics_file *file_a,*file_b;
+static void *binder(void *p){
+ struct orbis_dce_request bind={.op=0x1f,.handle=1,.a=12,.b=0x40000};
+ fork_binder=true;ioctl_file=file_b;
+ assert(!syscall_restarting(ORBIS_DCE_REQUEST,&bind,p,&binder_restarts));return NULL;
+}
+static void *closer(void *p){
+ (void)p;single_abort=&p_abort;wait_flag(&binder_holds_control);
+ set_flag(&close_started);graphics_destroy(file_a);
+ set_flag(&at_boundary);if(aborted())wait_flag(&single_ended);
+ return NULL;
+}
+static struct orbis_graphics_file *dce_file(void){
+ struct orbis_graphics_file *f=kernel_alloc(sizeof(*f));f->owner=&space;f->kind=ORBIS_DCE;
+ graphics_refs++;return f;
+}
+int main(void){
+ assert(!pthread_mutex_init(&space.lock.mutex,NULL));assert(!pthread_cond_init(&space.lock.changed,NULL));
+ static struct sce_mmap_attr root={.start=0x10000,.end=0x11000,.gpu_prot=0x10};
+ static struct sce_mmap_attr label_page={.start=0x40000,.end=0x44000,.gpu_prot=0x30};
+ static struct vmspace vm={.vm_map={.entry={0x10000,0x50000,0}}};
+ TAILQ_INIT(&space.mmap_attrs);TAILQ_INSERT_TAIL(&space.mmap_attrs,&root,link);
+ TAILQ_INSERT_TAIL(&space.mmap_attrs,&label_page,link);
+ static struct prison jail={.pr_id=7};struct ucred cred={&jail};
+ static struct sce_proc a={.aspace=&space,.gpu_context=1,.gpu_epoch=1,.refs=1};
+ static struct sce_proc q={.aspace=&space,.gpu_context=2,.gpu_epoch=1,.refs=1,.title=true};
+ assert(!pthread_mutex_init(&a.lock.mutex,NULL));assert(!pthread_mutex_init(&q.lock.mutex,NULL));
+ q_image=&q;
+ struct proc pa={.sp=&a,.p_pid=100,.p_vmspace=&vm},pq={.sp=&q,.p_pid=101,.p_vmspace=&vm};
+ struct thread tp={.td_proc=&pa,.td_ucred=&cred},tq={.td_proc=&pq,.td_ucred=&cred};
+ pthread_t sub,fork,other;struct fork_schedule f1={&fork_window,&gate_closed},f2={&close_started,&gate_closed2};
+ released[1]=100;assert(!orbis_gc_service_load());
+ assert(!pthread_create(&fork,NULL,forker,&f1));assert(!pthread_create(&other,NULL,peer,&tq));
+ assert(!pthread_create(&sub,NULL,submitter,&tp));
+ assert(!pthread_join(sub,NULL));assert(!pthread_join(other,NULL));assert(!pthread_join(fork,NULL));
+ taskqueue_drain(gc_tasks,&a.gpu_queue->task);
+ orbis_graphics_enter();
+ assert(submitter_restarts>=1&&peer_restarts==1&&!atomic_load(&gate_sleeps_holding_graphics));
+ assert(entered[1]==1&&!space.fork_copies&&!space.gpu_busy&&!gc_requests&&!a.gpu_faulted&&a.refs==1);
+ orbis_graphics_leave();
+ puts("GC copying fork SINGLE_BOUNDARY suspends a submitter reacquiring graphics sx PASS");
+ fflush(stdout); /* a later deadlock exits with _Exit */
+ at_boundary=single_ended=false;
+ /* Q opens a display port on each of its files A and B. */
+ file_a=dce_file();file_b=dce_file();uint64_t handle=0;
+ struct orbis_dce_request open={.op=0,.a=0,.c=(uintptr_t)&handle};
+ ioctl_file=file_a;assert(!graphics_ioctl(NULL,ORBIS_DCE_REQUEST,(caddr_t)&open,0,&tq)&&handle==1);
+ ioctl_file=file_b;assert(!graphics_ioctl(NULL,ORBIS_DCE_REQUEST,(caddr_t)&open,0,&tq)&&handle==1);
+ assert(file_a->port[0].live&&file_b->port[0].live&&q.refs==3);
+ assert(!pthread_create(&fork,NULL,forker,&f2));assert(!pthread_create(&other,NULL,binder,&tq));
+ assert(!pthread_create(&sub,NULL,closer,&tp));
+ assert(!pthread_join(sub,NULL));assert(!pthread_join(other,NULL));assert(!pthread_join(fork,NULL));
+ orbis_graphics_enter();
+ assert(binder_restarts==1&&!atomic_load(&gate_sleeps_holding_graphics));
+ assert(!atomic_load(&gate_sleeps_holding_control));
+ assert(!q.gpu_controls&&q.refs==2&&graphics_refs==1&&!space.fork_copies);
+ assert(file_b->port[0].labels&&file_b->port[0].label_base==0x40000&&!file_b->port[0].retiring);
+ orbis_graphics_leave();
+ graphics_destroy(file_b);assert(q.refs==1&&!graphics_refs&&!jail.refs&&!q.gpu_flips&&!dce_pending_count);
+ orbis_graphics_enter();assert(TAILQ_EMPTY(&displays));orbis_graphics_leave();
+ sx_xlock(&space.lock);assert(!gc_revoke(&space,0,UINT64_MAX,1,NULL));sx_xunlock(&space.lock);
+ orbis_gc_detach(&a);orbis_gc_detach(&q);orbis_gc_service_unload();
+ assert(!held_exports&&!held_pages&&!quarantined&&unmaps==1&&destroyed[1]==1&&destroyed[2]==1);
+ assert(!capacity_retries&&!display_events&&callout_drains==2&&!policy_sends&&!flip_sends&&!label_flips);
+ assert(!pthread_mutex_destroy(&space.lock.mutex));assert(!pthread_cond_destroy(&space.lock.changed));
+ puts("GC copying fork SINGLE_BOUNDARY suspends a last close waiting for another process's control PASS");
+ return 0;
+}
+#elif !defined(GC_CONCURRENT_REAL_DCE)
 int main(void){
  assert(!pthread_mutex_init(&space.lock.mutex,NULL));assert(!pthread_cond_init(&space.lock.changed,NULL));
  struct sce_proc a={.aspace=&space,.gpu_context=1,.gpu_epoch=1,.refs=1},b={.aspace=&space,.gpu_context=2,.gpu_epoch=1,.refs=1};

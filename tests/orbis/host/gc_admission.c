@@ -25,6 +25,7 @@ typedef int64_t sbintime_t;
 #define PCATCH 1
 #define SA_XLOCKED 1
 #define sx_assert(s,f) assert((s)->locked)
+#define ERESTART 85 /* FreeBSD's -1 would read as a normal error here */
 #define MIN(a,b) ((a)<(b)?(a):(b))
 #define MAX(a,b) ((a)>(b)?(a):(b))
 #define trunc_page(n) ((n)&~4095ULL)
@@ -64,11 +65,20 @@ static uint64_t sent_ids[1024],sent_tokens[1024],finish_ids[1024],finish_tokens[
 static bool finish_ok[1024];static unsigned sent_ident[1024],plan_sizes[1024];
 static struct gc_export *first_plan[1024];
 static struct sce_proc *sce_proc_get(struct proc *p) {return p->sp;}
-static void sx_xlock(struct sx *s) {assert(!s->locked);s->locked=true;}
-static void sx_xunlock(struct sx *s) {assert(s->locked);s->locked=false;}
-static int sx_xlock_sig(struct sx *s) {if(interrupted)return interrupted;sx_xlock(s);return 0;}
+/* graphics_lock names the modeled graphics sx (the graphics flag). */
+static struct sx graphics_lock;
+#define sx_xlocked(s) ((s)==&graphics_lock?graphics:(s)->locked)
 void orbis_graphics_enter(void) {assert(!graphics);graphics=true;}
 void orbis_graphics_leave(void) {assert(graphics);graphics=false;}
+static void sx_xlock(struct sx *s) {
+ if(s==&graphics_lock){orbis_graphics_enter();return;}
+ assert(!s->locked);s->locked=true;
+}
+static void sx_xunlock(struct sx *s) {
+ if(s==&graphics_lock){orbis_graphics_leave();return;}
+ assert(s->locked);s->locked=false;
+}
+static int sx_xlock_sig(struct sx *s) {if(interrupted)return interrupted;sx_xlock(s);return 0;}
 void orbis_graphics_wait(void *p) {(void)p;assert(!"unexpected control contention");}
 static int sx_sleep(void *chan,struct sx *s,int flags,const char *name,int ticks) {
  assert(chan==&space&&flags==PCATCH&&!ticks&&!graphics);sx_xunlock(s);
@@ -78,6 +88,7 @@ static int sx_sleep(void *chan,struct sx *s,int flags,const char *name,int ticks
 }
 static void wakeup(void *p) {(void)p;}
 /* GATE */
+/* GRAPHICS_LOCK */
 static int opgpu_transfer(struct opgpu_transfer *p) {p->present=true;p->epoch=1;return 0;}
 int orbis_gpu_context(struct thread *t) {assert(graphics);return t->td_proc->sp->gpu_context?0:ENXIO;}
 static struct gc_export roots[1024];static unsigned root_used;
@@ -190,16 +201,31 @@ static void admit_while_running(void) {
 }
 int main(void) {
  assert(!orbis_gc_service_load());
- /* Restore production scanout's revoke/fork schedules, including interruptions.
-  * A fork repins write-only authority while the first revoke drops sx. */
- repin=(struct gc_export){.ctx=1,.va=0x10000,.size=0x4000,.attr=0x20};
- const int fork_errors[]={0,EINTR,85};
- for(unsigned i=0;i<3;i++) {
-  space.gpu_exports=&repin;scanout_race=true;gate_error=fork_errors[i];
-  assert(orbis_gpu_scanout(&td,0x10000,0x4000)==fork_errors[i]);
-  assert(revokes==(i?1:2)&&fork_sleeps==1&&pins==(i?0:1));
-  assert(!space.gpu_busy&&!space.lock.locked&&graphics);reset();
+ /* Nothing below graphics_ioctl sleeps on a closed copying-fork gate (here
+  * production scanout runs under an image control): it returns ERESTART at
+  * once, owning nothing; graphics_ioctl awaits the gate. Interruption of the
+  * aspace acquisition itself still propagates. */
+ space.fork_copies=1;
+ assert(orbis_gpu_scanout(&td,0x10000,0x4000)==ERESTART);
+ assert(!fork_sleeps&&!revokes&&!pins&&space.fork_copies&&!space.gpu_busy&&!space.lock.locked&&graphics);
+ reset();space.fork_copies=0;
+ const int interruptions[]={EINTR,ERESTART};
+ for(unsigned i=0;i<2;i++) {
+  interrupted=interruptions[i];
+  assert(orbis_gpu_scanout(&td,0x10000,0x4000)==interruptions[i]);
+  assert(!fork_sleeps&&!revokes&&!pins&&!space.gpu_busy&&!space.lock.locked&&graphics);reset();
  }
+ /* Production scanout's revoke/fork schedule: a fork closes its gate while
+  * the upgrade revoke drops sx. The request restarts instead of sleeping on
+  * the gate. After that fork repinned write-only authority, the restarted
+  * request revokes again before pinning readable authority. */
+ repin=(struct gc_export){.ctx=1,.va=0x10000,.size=0x4000,.attr=0x20};
+ space.gpu_exports=&repin;scanout_race=true;
+ assert(orbis_gpu_scanout(&td,0x10000,0x4000)==ERESTART);
+ assert(revokes==1&&!fork_sleeps&&!pins&&space.fork_copies&&!space.gpu_busy&&!space.lock.locked&&graphics);
+ space.fork_copies=0;space.gpu_exports=&repin;
+ assert(!orbis_gpu_scanout(&td,0x10000,0x4000)&&revokes==2&&pins==1&&!fork_sleeps);
+ assert(!space.gpu_busy&&!space.lock.locked&&graphics);reset();
  space.gpu_exports=&repin;revoke_error=EIO;
  assert(orbis_gpu_scanout(&td,0x10000,0x4000)==EIO&&!pins);reset();
  /* A GC write-only export is upgraded before ordinary-flip reservation.
@@ -208,15 +234,14 @@ int main(void) {
  assert(!orbis_gpu_flip(&td,71)&&revokes==1&&pins==1&&!sends&&!finishes);
  assert(state.gpu_queue->head->nplan==1&&(state.gpu_queue->head->plan[0]->attr&0x10));
  run_all();assert(finishes==1&&finish_ok[0]);reset();
- /* The same upgrade wait in queued admission rechecks a copying fork,
-  * and interruption never claims/commits the token or a preparation owner. */
- for(unsigned i=0;i<3;i++) {
-  space.gpu_exports=&repin;scanout_race=true;gate_error=fork_errors[i];
-  assert(orbis_gpu_flip(&td,75)==fork_errors[i]);
-  assert(revokes==(i?1:2)&&fork_sleeps==1&&pins==(i?0:1)&&!finishes);
-  if(!i)run_all();
-  assert(!space.gpu_busy&&!gc_requests&&!space.lock.locked&&graphics);reset();
- }
+ /* The same upgrade in queued admission restarts on a copying fork, never
+  * claiming/committing the token or keeping a preparation owner. */
+ space.gpu_exports=&repin;scanout_race=true;
+ assert(orbis_gpu_flip(&td,75)==ERESTART);
+ assert(revokes==1&&!fork_sleeps&&!pins&&!finishes&&!gc_requests&&!space.gpu_busy);
+ space.fork_copies=0;space.gpu_exports=&repin;
+ assert(!orbis_gpu_flip(&td,75)&&revokes==2&&pins==1);run_all();
+ assert(finishes==1&&!space.gpu_busy&&!gc_requests&&!space.lock.locked&&graphics);reset();
  /* Blank flips need no surface. A huge unrelated GPU allocation must not
   * be pinned or even included in the bounded plan (including >4096 extents). */
  struct gc_export *unrelated=calloc(4097,sizeof(*unrelated));assert(unrelated);
@@ -255,15 +280,17 @@ int main(void) {
  assert(!gc_admit(&td,&ib,1,0,21,false,false));during_send=admit_while_running;
  run_all();assert(sends==2&&finishes==2&&sent_tokens[0]==21&&sent_tokens[1]==22);
  assert(finish_ids[0]==1&&finish_ids[1]==2&&!space.gpu_busy);reset();
- /* Fork gate is rechecked after a revoke's dropped-lock wait. */
+ /* Fork gate is rechecked after a revoke's dropped-lock wait: restart. */
  space.gpu_changing=&space;
- assert(!gc_admit(&td,&ib,1,0,0,false,false)&&submit_sleeps==1&&fork_sleeps==1);
+ assert(gc_admit(&td,&ib,1,0,0,false,false)==ERESTART&&submit_sleeps==1&&!fork_sleeps);
+ assert(space.fork_copies&&!gc_requests&&!space.gpu_busy&&!space.lock.locked&&graphics);
+ space.fork_copies=0;assert(!gc_admit(&td,&ib,1,0,0,false,false));
  run_all();reset();
  const int errors[]={EINTR,85};
  for(unsigned i=0;i<2;i++) {
   interrupted=errors[i];assert(gc_admit(&td,&ib,1,0,0,false,false)==errors[i]);
   interrupted=0;gate_error=errors[i];space.fork_copies=1;
-  assert(gc_admit(&td,&ib,1,0,0,false,false)==errors[i]);
+  assert(gc_admit(&td,&ib,1,0,0,false,false)==ERESTART&&!fork_sleeps);space.fork_copies=0;
   assert(!pins&&!sends&&!gc_requests&&!space.gpu_busy&&graphics&&!space.lock.locked);reset();
  }
  /* Bounded context/global capacity: reject before claiming or executing. */

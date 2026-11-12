@@ -153,15 +153,17 @@ graphics_ioctl(struct cdev *dev __unused, u_long command, caddr_t data,
 {
 	struct orbis_graphics_file *file;
 	uint64_t words[8] = {IOCPARM_LEN(command), command & IOC_DIRMASK};
-	int error;
+	int error, restart;
 
 	error = graphics_file(td, &file);
 	if (error != 0)
 		return (error);
 	if (command & IOC_IN)
 		memcpy(words + 4, data, MIN(IOCPARM_LEN(command), 32));
-	/* A peer can hold graphics sx while waiting for fork_copies. fork1's
-	 * SINGLE_BOUNDARY must be able to suspend a sibling waiting here. */
+	/* Interruptible, so fork1's SINGLE_BOUNDARY can always suspend a caller
+	 * here. Nothing below sleeps on the copying-fork gate while holding
+	 * graphics sx or a reservation (orbis_graphics_aspace_xlock), so later
+	 * reacquisitions and control waits need not be interruptible. */
 	error = sx_xlock_sig(&graphics_lock);
 	if (error != 0)
 		return (error);
@@ -183,6 +185,16 @@ graphics_ioctl(struct cdev *dev __unused, u_long command, caddr_t data,
 	words[2] = error;
 	orbis_graphics_trace(file->kind, "ioctl", command, words);
 	sx_xunlock(&graphics_lock);
+	/* A closed copying-fork gate unwound the request. Await the gate here,
+	 * owning nothing, so the restart does not spin until the fork is done.
+	 * An interruption of this wait replaces ERESTART (SA_RESTART rules). */
+	if (error == ERESTART) {
+		restart = sce_aspace_xlock(file->owner);
+		if (restart == 0)
+			sx_xunlock(&file->owner->lock);
+		else
+			error = restart;
+	}
 	return (error);
 }
 
@@ -209,6 +221,29 @@ graphics_mmap(struct cdev *dev __unused, vm_ooffset_t *offset, vm_size_t size,
 	return (0);
 }
 
+/* Exclusive aspace sx for graphics code, with or without graphics sx held.
+ * Below graphics_ioctl() nothing sleeps on the copying-fork gate. fork1()
+ * single-threads the forking process at SINGLE_BOUNDARY when a process-group
+ * signal races it (kern_fork.c), which aborts only interruptible sleeps. A
+ * sibling waiting uninterruptibly for something a gate sleeper holds (graphics
+ * sx, an image control in orbis_gpu_control_begin(), possibly from another
+ * process's last close) would never reach the boundary: fork1, the gate and
+ * that reservation would wait on each other forever. With graphics sx held a
+ * closed gate therefore returns ERESTART at once: callers unwind every
+ * reservation, as for any interruption, and graphics_ioctl() awaits the gate
+ * owning nothing before the request restarts. On success the caller owns sa,
+ * gate open; on error it owns no aspace lock. */
+int
+orbis_graphics_aspace_xlock(struct sce_aspace *sa)
+{
+	int error;
+
+	if (!sx_xlocked(&graphics_lock))
+		return (sce_aspace_xlock(sa));
+	error = sce_aspace_xlock_nowait(sa);
+	return (error == EWOULDBLOCK ? ERESTART : error);
+}
+
 /* A snapshot validation, not a pin or a promise of future execution. Check
  * BOTH Sony GPU attributes and live VM coverage; CPU PROT_NONE is valid. */
 int
@@ -226,7 +261,7 @@ orbis_graphics_range(struct thread *td, uint64_t address, uint64_t size,
 	    (ib && (address >= (1ULL << 40) || size > (1ULL << 40) - address)))
 		return (EINVAL);
 	end = address + size;
-	error = sce_aspace_xlock(space);
+	error = orbis_graphics_aspace_xlock(space);
 	if (error != 0)
 		return (error);
 	cursor = address;

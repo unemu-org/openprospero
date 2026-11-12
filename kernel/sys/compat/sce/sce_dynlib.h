@@ -389,6 +389,8 @@ struct sce_proc {
 struct sce_aspace *sce_aspace_alloc(void);
 struct sce_proc *sce_proc_alloc(struct sce_aspace *sa);
 int	sce_aspace_xlock(struct sce_aspace *sa);
+/* EWOULDBLOCK, owning no lock, instead of waiting for a copying fork. */
+int	sce_aspace_xlock_nowait(struct sce_aspace *sa);
 /* May sleep; returns xlocked, including on error. Repeat revoke after success. */
 int	sce_aspace_fork_wait(struct sce_aspace *sa);
 int	sce_fork_load(void);

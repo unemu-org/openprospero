@@ -36,7 +36,7 @@ gc_submit_status(struct orbis_graphics_file *file, void *data, struct thread *td
 	 * ASSUMED: 16 KiB extent, maximum R, no later submit throttling, and
 	 * ENOMEM for an occupied slot before creation. Never replace that slot.
 	 * Userspace must retain this process-lifetime mapping, like Gnm does. */
-	error = sce_aspace_xlock(file->owner);
+	error = orbis_graphics_aspace_xlock(file->owner);
 	if (error != 0)
 		return (error);
 	if (!file->owner->gc_status_mapped) {
@@ -106,7 +106,7 @@ orbis_gc_ioctl(struct orbis_graphics_file *file, u_long command, void *data,
 		 * The virtual client remains open after a recoverable packet fault;
 		 * only a quarantined address space has lost its execution authority.
 		 * Cross-title closure notifications are outside this client model. */
-		error = sce_aspace_xlock(file->owner);
+		error = orbis_graphics_aspace_xlock(file->owner);
 		if (error != 0) return (error);
 		*(uint32_t *)data = file->owner->gpu_failed ? 1 : 0;
 		sx_xunlock(&file->owner->lock);

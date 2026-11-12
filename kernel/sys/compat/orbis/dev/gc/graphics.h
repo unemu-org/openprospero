@@ -71,11 +71,18 @@ _Static_assert(sizeof(struct orbis_dce_event_page) == 88, "event page");
  * copies descriptors and retains an immutable export plan and image reference.
  * Workers and synchronous controls drop graphics/aspace sx across transport.
  * VM revocation closes admission and drains ownership without these locks;
- * accepted workers must remain runnable through that drain. */
+ * accepted workers must remain runnable through that drain.
+ * Nothing below graphics_ioctl() sleeps on the copying-fork gate: graphics
+ * code takes aspace sx only through orbis_graphics_aspace_xlock() or
+ * sce_aspace_xlock_nowait() and unwinds with ERESTART; graphics_ioctl()
+ * awaits the gate owning nothing. Graphics sx, image controls, gpu_busy and
+ * DCE nodes are thus never held across a gate wait, and uninterruptible
+ * reacquisitions and control waits never wait for a fork in progress. */
 enum orbis_graphics_kind { ORBIS_GC, ORBIS_GBASE, ORBIS_DCE };
 struct file;
 struct thread;
 struct sce_proc;
+struct sce_aspace;
 struct orbis_dce_live;
 struct orbis_graphics_port {
 	bool open, labels, blank, retiring;
@@ -106,6 +113,8 @@ void orbis_graphics_unload(void);
 bool orbis_graphics_busy(void);
 bool orbis_graphics_device(struct file *);
 int orbis_graphics_range(struct thread *, uint64_t, uint64_t, int, bool);
+/* ERESTART, without waiting, on a closed gate while graphics sx is held. */
+int orbis_graphics_aspace_xlock(struct sce_aspace *);
 void orbis_graphics_trace(enum orbis_graphics_kind, const char *, uint64_t, uint64_t *);
 int orbis_gc_ioctl(struct orbis_graphics_file *, u_long, void *, struct thread *);
 int orbis_gc_forward(struct thread *, const struct orbis_gc_ib *, unsigned, unsigned);

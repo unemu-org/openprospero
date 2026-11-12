@@ -399,6 +399,8 @@ orbis_gpu_context(struct thread *td)
 	else if (++next_context > UINT32_MAX) error = EOVERFLOW;
 	else {
 		create.ctx = next_context; create.pid = td->td_proc->p_pid; create.platform = 0;
+		/* Uninterruptible reacquisition is fork-safe: graphics sx holders
+		 * never wait for a copying fork (orbis_graphics_aspace_xlock). */
 		orbis_graphics_leave();
 		error = gc_send(probe.epoch, create.ctx, 0x10, &create, sizeof(create), 0, NULL);
 		orbis_graphics_enter();
@@ -652,8 +654,9 @@ gc_publish(struct sce_proc *sp)
 
 /* Called without graphics sx or a preparation reservation. Revocation drains
  * the accepted prefix, including other contexts sharing this aspace. A copying
- * fork can drop the lock and allow a new write-only export: repeat the revoke
- * and gate checks before reserving the bounded readable mapping. */
+ * fork can close its gate while the revoke drops the lock: then restart
+ * (ERESTART) rather than sleep on the gate, since a caller may hold an image
+ * control (scanout registration). graphics_ioctl() awaits the gate. */
 static int
 gc_scanout_upgrade(struct sce_aspace *sa, uint32_t ctx, uint64_t va, uint64_t size)
 {
@@ -661,8 +664,7 @@ gc_scanout_upgrade(struct sce_aspace *sa, uint32_t ctx, uint64_t va, uint64_t si
 	int error;
 
 	for (;;) {
-		error = sce_aspace_fork_wait(sa);
-		if (error != 0) return (error);
+		if (sa->fork_copies != 0) return (ERESTART);
 		if (sa->gpu_failed) return (EIO);
 		if (sa->gpu_changing != NULL) {
 			error = sx_sleep(sa, &sa->lock, PCATCH, "gcsubmit", 0);
@@ -683,7 +685,13 @@ gc_scanout_upgrade(struct sce_aspace *sa, uint32_t ctx, uint64_t va, uint64_t si
  * sleeping upgrade must release graphics sx. Recheck after reacquiring both
  * locks: another admission may have cached write-only authority in that gap.
  * Pinning follows without dropping either lock, so that check and pin are
- * atomic with respect to admissions. Never revoke behind our own owner. */
+ * atomic with respect to admissions. Never revoke behind our own owner.
+ * Graphics sx is reacquired before gpu_busy is reserved, so a copying fork can
+ * close its gate in that gap. Never sleep on the gate here: a closed gate
+ * returns ERESTART (the scanout caller holds an image control) and
+ * graphics_ioctl() awaits it owning nothing. The reacquisition need not be
+ * interruptible: nothing holding graphics sx or a reservation waits for a fork
+ * (orbis_graphics_aspace_xlock). */
 static int
 gc_prepare_lock(struct sce_proc *sp, uint64_t va, uint64_t size)
 {
@@ -694,13 +702,13 @@ gc_prepare_lock(struct sce_proc *sp, uint64_t va, uint64_t size)
 
 	for (;;) {
 		orbis_graphics_leave();
-		error = sce_aspace_xlock(sa);
+		error = sce_aspace_xlock_nowait(sa);
 		if (error == 0) {
 			error = gc_scanout_upgrade(sa, ctx, va, size);
 			sx_xunlock(&sa->lock);
 		}
 		orbis_graphics_enter();
-		if (error != 0) return (error);
+		if (error != 0) return (error == EWOULDBLOCK ? ERESTART : error);
 		if (sp->gpu_retired || sp->gpu_context != ctx) return (ENXIO);
 		sx_xlock(&sa->lock);
 		if (sa->gpu_failed) { sx_xunlock(&sa->lock); return (EIO); }
@@ -728,7 +736,7 @@ orbis_gpu_scanout(struct thread *td, uint64_t va, uint64_t size)
 
 	if (size == 0 || size > 128ULL * 1024 * 1024 || va >= (1ULL << 40) ||
 	    size > (1ULL << 40) - va) return (EINVAL);
-	error = sce_aspace_xlock(sa);
+	error = orbis_graphics_aspace_xlock(sa);
 	if (error != 0) return (error);
 	if (sa->gpu_failed || sa->gpu_busy || sa->gpu_changing != NULL) {
 		error = sa->gpu_failed ? EIO : EBUSY;

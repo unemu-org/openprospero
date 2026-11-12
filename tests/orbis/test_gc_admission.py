@@ -10,14 +10,40 @@ import unittest
 REPO = Path(__file__).resolve().parents[2]
 
 
-def concurrent_source(real_dce=False, dce_exec=None):
+def graphics_pieces(graphics=None):
+    """Production graphics.c: last close, ioctl entry, aspace helper and range.
+
+    graphics overrides the graphics.c text (an older revision for a negative
+    control; before round 1 there is no helper and the piece starts at the
+    range check).
+    """
+    text = graphics if graphics is not None else \
+        (REPO / 'kernel/sys/compat/orbis/dev/gc/graphics.c').read_text()
+    starts = [i for i in (text.find('/* Exclusive aspace sx for graphics code'),
+                          text.find('/* A snapshot validation')) if i >= 0]
+    return {
+        'GRAPHICS_DESTROY': text[text.index('static void\ngraphics_destroy('):
+                                 text.index('static int\ngraphics_open(')],
+        'GRAPHICS_IOCTL': text[text.index('static int\ngraphics_ioctl('):
+                               text.index('static int\ngraphics_mmap(')],
+        'GRAPHICS_RANGE': text[min(starts):text.index('static struct cdevsw graphics_cdevsw')],
+    }
+
+
+def concurrent_source(real_dce=False, dce_exec=None, fork_gate=False, graphics=None,
+                      gc_exec=None, sce_fork=None):
     """host/gc_concurrent.c with production gc_exec.c pieces spliced in.
 
     real_dce also splices production dce_exec.c and dce.c (dce_exec overrides
     the dce_exec.c text, e.g. for a negative control) and selects that main.
+    fork_gate splices those DCE sources and production graphics.c entry points
+    (graphics, gc_exec and sce_fork override the texts) and selects the
+    copying-fork SINGLE_BOUNDARY schedules.
     """
-    gc = (REPO / 'kernel/sys/compat/orbis/dev/gc/gc_exec.c').read_text()
-    fork = (REPO / 'kernel/sys/compat/sce/sce_fork.c').read_text()
+    gc = gc_exec if gc_exec is not None else \
+        (REPO / 'kernel/sys/compat/orbis/dev/gc/gc_exec.c').read_text()
+    fork = sce_fork if sce_fork is not None else \
+        (REPO / 'kernel/sys/compat/sce/sce_fork.c').read_text()
     pieces = {
         'EXPORT': gc[gc.index('struct gc_export {'):gc.index('SDT_PROVIDER_DECLARE')],
         'GATE': fork[fork.index('int\nsce_aspace_fork_wait('):fork.index('/* All non-NULL')],
@@ -30,19 +56,43 @@ def concurrent_source(real_dce=False, dce_exec=None):
         'UPGRADE': gc[gc.index('/* Called without graphics sx or a preparation'):gc.index('/* Bounded CPU scanout')],
         'QUEUE': gc[gc.index('#define GC_CONTEXT_REQUESTS'):],
     }
-    if real_dce:
+    if real_dce or fork_gate:
         display = ((dce_exec if dce_exec is not None else
                     (REPO / 'kernel/sys/compat/orbis/dev/dce/dce_exec.c').read_text()) +
                    (REPO / 'kernel/sys/compat/orbis/dev/dce/dce.c').read_text())
         display = re.sub(r'^#include .*\n', '', display, flags=re.M)
         pieces['DCE_REAL'] = re.sub(r'^static MALLOC_DEFINE.*\n', '', display, flags=re.M)
+    if fork_gate:
+        pieces.update(graphics_pieces(graphics))
     source = ((REPO / 'graphics/protocol/errors.h').read_text() +
               (REPO / 'tests/orbis/host/gc_concurrent.c').read_text())
     if real_dce:
         source = '#define GC_CONCURRENT_REAL_DCE 1\n' + source
+    if fork_gate:
+        source = '#define GC_CONCURRENT_FORK_GATE 1\n' + source
     for name, body in pieces.items():
         source = source.replace('/* ' + name + ' */', body)
     return source
+
+
+def admission_source(gc_text=None):
+    """host/gc_admission.c with production gc_exec.c, the fork gate and the
+    graphics.c aspace helper. gc_text overrides gc_exec.c (negative control)."""
+    gc = gc_text if gc_text is not None else \
+        (REPO / 'kernel/sys/compat/orbis/dev/gc/gc_exec.c').read_text()
+    fork = (REPO / 'kernel/sys/compat/sce/sce_fork.c').read_text()
+    gate = fork[fork.index('int\nsce_aspace_fork_wait('):fork.index('/* All non-NULL')]
+    plan = gc[gc.index('#define GC_PLAN_MAX'):gc.index('static int\ngc_publish(')]
+    scanout = gc[gc.index('/* Called without graphics sx or a preparation'):gc.index('/* The caller has retired its port')]
+    queue = gc[gc.index('#define GC_CONTEXT_REQUESTS'):]
+    shim = (REPO / 'tests/orbis/host/gc_admission.c').read_text()
+    graphics = (REPO / 'kernel/sys/compat/orbis/dev/gc/graphics.c').read_text()
+    helper = graphics[graphics.index('/* Exclusive aspace sx for graphics code'):
+                      graphics.index('/* A snapshot validation')]
+    return ((REPO / 'graphics/protocol/errors.h').read_text() + shim
+            .replace('/* GATE */', gate).replace('/* GRAPHICS_LOCK */', helper)
+            .replace('/* PLAN */', plan)
+            .replace('/* SCANOUT */', scanout).replace('/* QUEUE */', queue))
 
 
 def run_concurrent(source, runs=10):
@@ -138,6 +188,20 @@ int main(void) {
             self.assertIn('GC pthread two workers revoke contended control teardown PASS', result.stdout)
             self.assertIn('GC concurrent scanout rechecks competing write-only admission PASS', result.stdout)
 
+    def test_pthread_copying_fork_single_boundary_reacquisition(self):
+        # Review 5: a submitter reacquires graphics sx before reserving
+        # gpu_busy while a copying fork closes its gate and an RFMEM peer
+        # validates a range under graphics sx. fork1's SINGLE_BOUNDARY must
+        # still suspend the submitter (no graphics sx holder sleeps on the gate).
+        compiled, runs = run_concurrent(concurrent_source(fork_gate=True))
+        self.assertEqual(compiled.returncode, 0, compiled.stderr)
+        for result in runs:
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn('GC copying fork SINGLE_BOUNDARY suspends a submitter reacquiring graphics sx PASS',
+                          result.stdout)
+            self.assertIn('GC copying fork SINGLE_BOUNDARY suspends a last close waiting for another '
+                          "process's control PASS", result.stdout)
+
     def test_pthread_real_dce_failed_flip_concurrent_close(self):
         # Review 4: production DCE ioctl admission plus production GC
         # admission/worker/retirement, no DCE or retirement stubs. A sibling
@@ -150,16 +214,7 @@ int main(void) {
                           result.stdout)
 
     def test_owned_admission_fifo_capacity_fork_and_teardown(self):
-        gc = (REPO / 'kernel/sys/compat/orbis/dev/gc/gc_exec.c').read_text()
-        fork = (REPO / 'kernel/sys/compat/sce/sce_fork.c').read_text()
-        gate = fork[fork.index('int\nsce_aspace_fork_wait('):fork.index('/* All non-NULL')]
-        plan = gc[gc.index('#define GC_PLAN_MAX'):gc.index('static int\ngc_publish(')]
-        scanout = gc[gc.index('/* Called without graphics sx or a preparation'):gc.index('/* The caller has retired its port')]
-        queue = gc[gc.index('#define GC_CONTEXT_REQUESTS'):]
-        shim = (REPO / 'tests/orbis/host/gc_admission.c').read_text()
-        source = ((REPO / 'graphics/protocol/errors.h').read_text() + shim
-                  .replace('/* GATE */', gate).replace('/* PLAN */', plan)
-                  .replace('/* SCANOUT */', scanout).replace('/* QUEUE */', queue))
+        source = admission_source()
         with tempfile.TemporaryDirectory(prefix='gc-admission-') as tmp:
             path, exe = Path(tmp, 'test.c'), Path(tmp, 'test')
             path.write_text(source)

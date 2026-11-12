@@ -16,6 +16,7 @@
 #include <machine/atomic.h>
 #include <compat/sce/sce.h>
 #include <compat/sce/sce_dynlib.h>
+#include <compat/orbis/dev/gc/graphics.h>
 #include <compat/orbis/dev/uvd/codec.h>
 
 static MALLOC_DEFINE(M_ORBIS_CODEC, "orbis codec", "inert codec files");
@@ -160,7 +161,7 @@ orbis_codec_scanin(struct thread *td, struct orbis_codec_scanin *reply)
 	uint64_t offset;
 	int error;
 
-	error = sce_aspace_xlock(space);
+	error = orbis_graphics_aspace_xlock(space);
 	if (error != 0)
 		return (error);
 	TAILQ_FOREACH(allocation, &pool->allocations, link)

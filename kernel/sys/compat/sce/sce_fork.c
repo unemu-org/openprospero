@@ -68,6 +68,22 @@ sce_aspace_xlock(struct sce_aspace *sa)
 	return (error);
 }
 
+/* As sce_aspace_xlock(), but never sleeps on a closed copying-fork gate: it
+ * then returns EWOULDBLOCK owning no lock. For callers that hold a lock a
+ * sibling of the forking thread may need to reach SINGLE_BOUNDARY. */
+int
+sce_aspace_xlock_nowait(struct sce_aspace *sa)
+{
+	int error;
+
+	error = sx_xlock_sig(&sa->lock);
+	if (error == 0 && sa->fork_copies != 0) {
+		sx_xunlock(&sa->lock);
+		error = EWOULDBLOCK;
+	}
+	return (error);
+}
+
 /* All non-NULL table/name pointers belong to dynlib, except the static
  * executable's literal empty module name (its dynlib is NULL).
  */
