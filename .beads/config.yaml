@@ -74,4 +74,3 @@
 sync:
     remote: "git+ssh://git@git-ssh.lab.mikolajczyk.org/unemu-org/openprospero.git"
 
-# remote: "git+ssh://git@git-ssh.lab.mikolajczyk.org/orbkit-dev/openprospero.git"
