@@ -229,13 +229,14 @@ impl ImageBudget {
     fn working_set_bytes(&self) -> usize {
         self.bytes.max(self.peak_bytes)
     }
-    fn idle_bytes(&self) -> usize {
-        // One maximum-sized image of headroom, bounded to 128..512 MiB.
-        // READ: MAX_NATIVE_TEXTURE_BYTES admits 64 MiB atlases. This budgets
-        // all retained image storage; pinned draws have a separate lifetime.
+    fn idle_bytes(&self, limit: usize) -> usize {
+        // One maximum-sized image of headroom and a two-image warm cache.
+        // The device/allocation bound takes precedence even over that floor.
+        // Charge all retained storage; pinned draws have a separate lifetime.
         self.working_set_bytes()
             .saturating_add(MAX_NATIVE_TEXTURE_BYTES)
-            .clamp(2 * MAX_NATIVE_TEXTURE_BYTES, 8 * MAX_NATIVE_TEXTURE_BYTES)
+            .max(2 * MAX_NATIVE_TEXTURE_BYTES)
+            .min(limit)
     }
 }
 impl Textures {
@@ -245,7 +246,7 @@ impl Textures {
     /// Runs once per submit end on the draw engine's thread. ASSUMED: draws that
     /// hold image references complete or cancel on that same serialized path, so
     /// no reference drops between the idle sum and candidate selection below.
-    pub(super) fn evict_idle(&mut self) {
+    pub(super) fn evict_idle(&mut self, limit: usize) {
         self.stats.image_trims += 1;
         let total = self.images.values().map(|i| i.bytes).sum::<usize>();
         let retained = self
@@ -265,7 +266,7 @@ impl Textures {
             .filter(|i| Arc::strong_count(i) == 1)
             .map(|i| i.retained_bytes())
             .sum::<usize>();
-        let budget = self.budget.idle_bytes();
+        let budget = self.budget.idle_bytes(limit);
         let mut evicted = 0;
         let mut evicted_retained = 0;
         while idle_bytes > budget {
@@ -564,6 +565,18 @@ impl Descriptors {
     }
 }
 impl Vk {
+    pub(super) fn texture_idle_limit(&self) -> usize {
+        let allocation_budget = self.recording_budget_bytes();
+        // Use the same device budget as recording admission, without its
+        // portable floor overriding a known small heap. When no heap budget
+        // is available, retain recording admission's bounded fallback.
+        if self.recording_heap_bytes == 0 {
+            allocation_budget
+        } else {
+            (self.recording_heap_bytes / 4).min(allocation_budget as u64) as usize
+        }
+    }
+
     pub fn texture_stats(&self) -> TextureStats {
         self.textures.lock().unwrap().stats
     }
@@ -1407,7 +1420,7 @@ pub(super) mod tests {
             cache.images.insert(id, Arc::new(image));
         }
         let held = cache.images[&0].clone();
-        cache.evict_idle();
+        cache.evict_idle(8 * atlas);
         assert_eq!(cache.stats.image_idle_budget_bytes, (8 * atlas) as u64);
         assert_eq!(cache.stats.image_evictions, 1);
         assert!(!cache.images.contains_key(&1));
@@ -1500,36 +1513,148 @@ pub(super) mod tests {
         budget.touch(2, m);
         // 3M was live before the recharge; the budget must not drop below it.
         assert_eq!(budget.working_set_bytes(), 3 * m);
-        assert_eq!(budget.idle_bytes(), 4 * m);
+        assert_eq!(budget.idle_bytes(16 * MAX_NATIVE_TEXTURE_BYTES), 4 * m);
+    }
+
+    #[test]
+    fn idle_bound_follows_device_and_allocation_budgets() {
+        let mut gpu = crate::lifetime_tests::gpu();
+        let mib = 1024 * 1024;
+        let mut budget = ImageBudget::default();
+        budget.touch(1, 8 * 1024 * mib);
+        for (heap, expected) in [
+            (0, 768 * mib),
+            (256 * mib, 64 * mib), // A known heap overrides the warm-cache floor.
+            (2 * 1024 * mib, 512 * mib),
+            (3 * 1024 * mib, 768 * mib),
+            (4 * 1024 * mib, 1024 * mib),
+            (64 * 1024 * mib, 1024 * mib), // Recording allocation ceiling.
+        ] {
+            gpu.recording_heap_bytes = heap as u64;
+            let limit = gpu.texture_idle_limit();
+            assert_eq!(limit, expected);
+            assert!(limit <= gpu.recording_budget_bytes());
+            assert_eq!(budget.idle_bytes(limit), expected);
+            if heap != 0 {
+                assert!(limit <= heap / 4);
+            }
+        }
+        assert_eq!(budget.idle_bytes(0), 0);
+    }
+
+    #[test]
+    fn fitting_working_set_reuses_images_across_submits_without_recreation() {
+        let mut gpu = crate::lifetime_tests::gpu_with_native_images();
+        gpu.recording_heap_bytes = 4 * 1024 * 1024 * 1024;
+        let layouts = [vk::DescriptorSetLayout::null(); 2];
+        gpu.textures.lock().unwrap().samplers.insert(
+            binding(0, 0).sampler,
+            Arc::new(Sampler {
+                device: gpu.device.clone(),
+                handle: vk::Sampler::null(),
+            }),
+        );
+        // Create through production preparation, then charge capacity-only
+        // image storage: a 960 MiB set without allocating it on the host.
+        for allocation in 0..15 {
+            drop(
+                gpu.texture_descriptors([&[binding(allocation, allocation)], &[]], layouts)
+                    .unwrap(),
+            );
+            let mut cache = gpu.textures.lock().unwrap();
+            let image = Arc::get_mut(cache.images.get_mut(&allocation).unwrap()).unwrap();
+            image.objects.memory_bytes = MAX_NATIVE_TEXTURE_BYTES;
+            image.ready.store(true, Ordering::Release);
+        }
+        let created = gpu.texture_stats().images_created;
+        assert_eq!(created, 15);
+        for frame in 1..=4 {
+            gpu.begin_submit();
+            for allocation in 0..15 {
+                // New immutable content IDs use the existing logical allocation.
+                // Unchanged pixels avoid any real transfer in this host test.
+                let b = binding(frame * 15 + allocation, allocation);
+                drop(gpu.texture_descriptors([&[b], &[]], layouts).unwrap());
+            }
+            gpu.end_submit();
+            let stats = gpu.texture_stats();
+            assert_eq!(stats.images_created, created);
+            assert_eq!(stats.images_updated, frame * 15);
+            assert_eq!(stats.image_evictions, 0);
+            assert!(stats.image_working_set_bytes > (8 * MAX_NATIVE_TEXTURE_BYTES) as u64);
+            assert!(stats.image_idle_retained_bytes <= stats.image_idle_budget_bytes);
+            // An intervening smaller context must not erase the high-water mark.
+            gpu.begin_submit();
+            gpu.end_submit();
+            assert_eq!(gpu.texture_stats().image_evictions, 0);
+        }
+        assert!(
+            !crate::lifetime_tests::events().contains(&crate::lifetime_tests::Event::FenceComplete)
+        );
+        drain_descriptors(&gpu);
+    }
+
+    #[test]
+    fn reduced_device_budget_evicts_idle_images_but_preserves_draw_owners() {
+        let mut gpu = crate::lifetime_tests::gpu();
+        gpu.recording_heap_bytes = 4 * 1024 * 1024 * 1024;
+        let atlas = MAX_NATIVE_TEXTURE_BYTES;
+        {
+            let mut cache = gpu.textures.lock().unwrap();
+            for id in 0..7 {
+                cache.images.insert(id, Arc::new(image(&gpu, id, atlas)));
+                cache.used.insert(id, id);
+                cache.budget.touch(id, atlas);
+            }
+        }
+        gpu.end_submit();
+        assert_eq!(gpu.texture_stats().image_evictions, 0);
+        let held = gpu.textures.lock().unwrap().images[&0].clone();
+        gpu.recording_heap_bytes = 1024 * 1024 * 1024;
+        gpu.end_submit();
+        {
+            let cache = gpu.textures.lock().unwrap();
+            assert_eq!(cache.stats.image_idle_budget_bytes, (4 * atlas) as u64);
+            assert_eq!(cache.stats.image_idle_retained_bytes, (4 * atlas) as u64);
+            assert_eq!(cache.stats.image_evictions, 2);
+            assert!(cache.images.contains_key(&0));
+            assert!(!cache.images.contains_key(&1));
+            assert!(!cache.images.contains_key(&2));
+        }
+        drop(held);
+        gpu.end_submit();
+        assert_eq!(gpu.texture_stats().image_evictions, 3);
+        assert!(!gpu.textures.lock().unwrap().images.contains_key(&0));
+        drain_descriptors(&gpu);
     }
 
     #[test]
     fn idle_budget_retains_atlas_working_set_and_is_bounded() {
         let atlas = MAX_NATIVE_TEXTURE_BYTES;
         let mut budget = ImageBudget::default();
-        assert_eq!(budget.idle_bytes(), 2 * atlas);
+        assert_eq!(budget.idle_bytes(16 * MAX_NATIVE_TEXTURE_BYTES), 2 * atlas);
         for id in 0..5 {
             budget.touch(id, atlas);
         }
         assert_eq!(budget.working_set_bytes(), 5 * atlas);
-        assert_eq!(budget.idle_bytes(), 6 * atlas);
+        assert_eq!(budget.idle_bytes(16 * MAX_NATIVE_TEXTURE_BYTES), 6 * atlas);
         // Fresh untracked versions of a surface do not inflate the working set.
         budget.touch(0, atlas);
-        assert_eq!(budget.idle_bytes(), 6 * atlas);
+        assert_eq!(budget.idle_bytes(16 * MAX_NATIVE_TEXTURE_BYTES), 6 * atlas);
         budget.begin_submit();
-        assert_eq!(budget.idle_bytes(), 6 * atlas);
+        assert_eq!(budget.idle_bytes(16 * MAX_NATIVE_TEXTURE_BYTES), 6 * atlas);
         budget.touch(0, atlas);
-        assert_eq!(budget.idle_bytes(), 6 * atlas);
+        assert_eq!(budget.idle_bytes(16 * MAX_NATIVE_TEXTURE_BYTES), 6 * atlas);
         budget.begin_submit();
-        assert_eq!(budget.idle_bytes(), 6 * atlas);
+        assert_eq!(budget.idle_bytes(16 * MAX_NATIVE_TEXTURE_BYTES), 6 * atlas);
         for id in 0..256 {
             budget.touch(id, atlas);
         }
-        assert_eq!(budget.idle_bytes(), 8 * atlas);
+        assert_eq!(budget.idle_bytes(16 * MAX_NATIVE_TEXTURE_BYTES), 16 * atlas);
         budget.begin_submit();
-        assert_eq!(budget.idle_bytes(), 8 * atlas);
+        assert_eq!(budget.idle_bytes(16 * MAX_NATIVE_TEXTURE_BYTES), 16 * atlas);
         budget.begin_submit();
-        assert_eq!(budget.idle_bytes(), 8 * atlas);
+        assert_eq!(budget.idle_bytes(16 * MAX_NATIVE_TEXTURE_BYTES), 16 * atlas);
     }
 
     #[test]
@@ -1570,7 +1695,7 @@ pub(super) mod tests {
             cache.budget.touch(id, atlas);
         }
         let retained = cache.images[&0].clone();
-        cache.evict_idle();
+        cache.evict_idle(gpu.texture_idle_limit());
         assert_eq!(cache.stats.image_idle_budget_bytes, (4 * atlas) as u64);
         assert_eq!(cache.stats.image_referenced_bytes, atlas as u64);
         assert_eq!(cache.stats.image_cached_bytes, (5 * atlas) as u64);
@@ -1582,7 +1707,7 @@ pub(super) mod tests {
         assert_eq!(cache.stats.image_evictions, 1);
         assert_eq!(cache.stats.image_evicted_bytes, atlas as u64);
         drop(retained);
-        cache.evict_idle();
+        cache.evict_idle(gpu.texture_idle_limit());
         assert!(!cache.images.contains_key(&0));
         assert_eq!(cache.stats.image_evictions, 2);
         cache.begin_submit();

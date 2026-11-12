@@ -213,7 +213,7 @@ impl Vk {
         self.textures
             .lock()
             .expect("texture cache poisoned")
-            .evict_idle();
+            .evict_idle(self.texture_idle_limit());
         let (buffers, before, after, idle_count) = {
             let mut pool = self.buffer_pool.lock().unwrap();
             let before = pool.stats;

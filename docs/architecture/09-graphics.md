@@ -694,6 +694,13 @@ Strategy: S10 (`op-5ry.14`).
     never skips a needed completion.
   - Measured on the Mac in paired runs: title execute falls by about 20 ms per frame, and the
     title reaches about 12 fps instead of 8-10.
+- **Amendment 2026-11-12 (texture idle budget, op-1y2.15.19, `docs/research/t8-overlap.md`):**
+  - The idle texture cache's retention ceiling now comes from the device: the minimum of a
+    quarter of the device-local heap budget and the recording budget, at most 1 GiB.
+  - Within that ceiling the cache keeps the measured working-set high water plus one
+    maximum-size texture.
+  - On the Mac this removes per-frame texture recreation: title execute falls by about 6 ms
+    per frame.
 
 ## Elements
 
