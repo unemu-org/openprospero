@@ -54,8 +54,11 @@ pub struct PhaseStats {
 #[derive(Default)]
 pub(super) struct Batch {
     pub enabled: bool,
+    pub executing_intervals: bool,
     pub heap: Option<(vk::Buffer, u64, usize)>,
     pub commands: Vec<Command>,
+    recording: RecordingCharge,
+    pub(super) sealed: Vec<SealedInterval>,
     pub depth: Option<Objects>,
     pub owners: Vec<Objects>,
     pub framebuffers: preparation::Cache<
@@ -72,16 +75,38 @@ pub(super) struct Batch {
     pub completed: Option<std::time::Instant>,
 }
 impl Batch {
+    pub(super) fn recorded_commands(&self) -> impl Iterator<Item = &Command> {
+        self.commands
+            .iter()
+            .chain(self.sealed.iter().flat_map(|i| &i.commands))
+    }
+    pub(super) fn references_targets(&self) -> bool {
+        self.recorded_commands()
+            .any(|c| matches!(c, Command::Load { .. } | Command::Draw { .. }))
+    }
     pub(super) fn references_buffer(&self, buffer: vk::Buffer) -> bool {
-        self.commands.iter().any(|c| match c {
+        self.recorded_commands().any(|c| match c {
             Command::Upload { buffer: used, .. } | Command::Clear { buffer: used, .. } => {
                 *used == buffer
             }
-            // The status word and guest translation root share the draw heap.
             Command::Draw { status, .. } => status.0 == buffer,
+            Command::SurfaceConversion(work) => work.references_buffer(buffer),
             _ => false,
         })
     }
+}
+
+// Pending commands remain owned by the submit, including their CPU LOAD/upload
+// snapshots and publication capabilities. Retirement consults these references
+// even after the active recording interval has been replaced.
+pub(super) struct SealedInterval {
+    commands: Vec<Command>,
+    pixels: usize,
+    destinations: [Option<ImportedRange>; 2],
+    depth_planes: Vec<(usize, ImportedRange, bool)>,
+    held_depth: Option<(SurfaceResult, ImportedRange)>,
+    retaining: bool,
+    native: [Option<SurfaceResult>; 2],
 }
 pub struct BatchResult {
     pub flags: Vec<u32>,
@@ -92,7 +117,51 @@ pub struct BatchResult {
     pub colour_published: bool,
     pub depth_published: bool,
 }
+pub struct CompletedInterval {
+    pub result: BatchResult,
+    pub pixels: Vec<u8>,
+    pub cancelled: bool,
+}
+fn empty_result() -> BatchResult {
+    BatchResult {
+        flags: vec![],
+        first_bad: None,
+        depth: None,
+        colour_gpu: None,
+        depth_gpu: None,
+        colour_published: false,
+        depth_published: false,
+    }
+}
+enum SnapshotBuffer<'a> {
+    Owned(Buffer<'a>),
+    Borrowed(std::mem::ManuallyDrop<Buffer<'a>>),
+}
+impl<'a> std::ops::Deref for SnapshotBuffer<'a> {
+    type Target = Buffer<'a>;
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Owned(b) => b,
+            Self::Borrowed(b) => b,
+        }
+    }
+}
+impl std::ops::DerefMut for SnapshotBuffer<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self {
+            Self::Owned(b) => b,
+            Self::Borrowed(b) => b,
+        }
+    }
+}
+struct Chained<'a, 'v> {
+    status: &'a std::cell::RefCell<Buffer<'v>>,
+    offset: usize,
+    recordings: &'a mut Vec<vk::CommandBuffer>,
+    next: &'a mut dyn FnMut(&mut Vec<vk::CommandBuffer>) -> Result<(), String>,
+}
 struct Execution<'a> {
+    earlier_failed: bool,
     flags: Vec<u32>,
     depth: Option<Vec<u8>>,
     colour_gpu: Option<Buffer<'a>>,
@@ -250,6 +319,7 @@ impl Prepared {
     }
 }
 pub(super) enum Command {
+    SurfaceConversion(guest_surface::Conversion),
     Clear {
         buffer: vk::Buffer,
         offset: u64,
@@ -417,62 +487,245 @@ fn render_groups(commands: &[Command], redundant: &[bool]) -> Vec<Vec<usize>> {
 // Only bytes first overwritten after a draw need an initial-value snapshot.
 // Prefix uploads and fills restore everything they initialized before draw 0.
 fn backup_ranges(commands: &[Command]) -> Vec<(vk::Buffer, u64, u64)> {
-    let mut initialized: Vec<(vk::Buffer, u64, u64)> = Vec::new();
-    let mut ranges = Vec::new();
+    let mut initialized = RecordingSpans::default();
+    let mut ranges = RecordingSpans::default();
     let mut drawn = false;
     for c in commands {
-        if matches!(c, Command::Draw { .. }) {
-            drawn = true;
-        }
-        let Some((buffer, offset, len)) = c.written_range() else {
-            continue;
-        };
-        if len == 0 {
-            continue;
-        }
-        let span = (buffer, offset, offset + len as u64);
-        if !drawn {
-            initialized.push(span);
-            continue;
-        }
-        let mut uncovered = vec![(span.1, span.2)];
-        for &(b, lo, hi) in &initialized {
-            if b != buffer {
-                continue;
+        drawn |= matches!(c, Command::Draw { .. });
+        if let Some((buffer, offset, len)) = c.written_range() {
+            if drawn {
+                ranges.insert_uninitialized(&initialized, buffer, offset, offset + len as u64);
+            } else {
+                initialized.insert(buffer, offset, offset + len as u64);
             }
-            uncovered = uncovered
-                .into_iter()
-                .flat_map(|(a, z)| {
-                    let mut out = Vec::new();
-                    if z <= lo || a >= hi {
-                        out.push((a, z));
-                    } else {
-                        if a < lo {
-                            out.push((a, lo));
-                        }
-                        if z > hi {
-                            out.push((hi, z));
-                        }
-                    }
-                    out
-                })
-                .collect();
         }
-        ranges.extend(uncovered.into_iter().map(|(a, z)| (buffer, a, z)));
     }
-    use ash::vk::Handle;
-    ranges.sort_by_key(|(b, a, _)| (b.as_raw(), *a));
-    let mut merged: Vec<(vk::Buffer, u64, u64)> = Vec::new();
-    for (b, a, z) in ranges {
-        if let Some(last) = merged.last_mut().filter(|s| s.0 == b && a <= s.2) {
-            last.2 = last.2.max(z);
+    ranges
+        .spans
+        .into_iter()
+        .map(|((b, lo), hi)| (b, lo, hi))
+        .collect()
+}
+// A cancelled interval never replays its initial uploads. Preserve every write,
+// including its initial prefix, so reverse cancellation restores its entry state.
+fn interval_backup_ranges(commands: &[Command]) -> Vec<(vk::Buffer, u64, u64)> {
+    let mut ranges = RecordingSpans::default();
+    for (buffer, offset, len) in commands.iter().filter_map(Command::written_range) {
+        ranges.insert(buffer, offset, offset + len as u64);
+    }
+    ranges
+        .spans
+        .into_iter()
+        .map(|((b, lo), hi)| (b, lo, hi))
+        .collect()
+}
+// The interval budget bounds simultaneously live work, independent of whether
+// a scratch allocation is supplied by the idle pool or newly created.
+fn scratch_bytes(bytes: usize) -> usize {
+    reuse::buffer_capacity(bytes).unwrap_or(bytes.max(4))
+}
+fn recording_limit(heap: u64) -> usize {
+    (heap / 4).clamp(768 * 1024 * 1024, 1024 * 1024 * 1024) as usize
+}
+#[derive(Clone, Default)]
+struct RecordingOwners {
+    images: std::collections::HashSet<vk::Image>,
+    buffers: std::collections::HashSet<vk::Buffer>,
+    textures: std::collections::HashSet<usize>,
+}
+impl RecordingOwners {
+    fn image(&mut self, image: vk::Image, bytes: usize) -> usize {
+        if image != vk::Image::null() && self.images.insert(image) {
+            bytes
         } else {
-            merged.push((b, a, z));
+            0
         }
     }
-    merged
+}
+// Disjoint indexed spans. Each insertion visits only intersecting spans, never
+// every initial upload. The union length is maintained as writes are appended.
+#[derive(Default)]
+struct RecordingSpans {
+    spans: std::collections::BTreeMap<(vk::Buffer, u64), u64>,
+    bytes: usize,
+}
+impl RecordingSpans {
+    fn insert(&mut self, buffer: vk::Buffer, mut lo: u64, mut hi: u64) {
+        if lo == hi {
+            return;
+        }
+        if let Some((&(b, a), &z)) = self.spans.range(..=(buffer, lo)).next_back() {
+            if b == buffer && z >= lo {
+                self.spans.remove(&(b, a));
+                self.bytes -= (z - a) as usize;
+                lo = a;
+                hi = hi.max(z);
+            }
+        }
+        while let Some((&(b, a), &z)) = self.spans.range((buffer, lo)..).next() {
+            if b != buffer || a > hi {
+                break;
+            }
+            self.spans.remove(&(b, a));
+            self.bytes -= (z - a) as usize;
+            hi = hi.max(z);
+        }
+        self.bytes += (hi - lo) as usize;
+        self.spans.insert((buffer, lo), hi);
+    }
+    fn insert_uninitialized(&mut self, initial: &Self, buffer: vk::Buffer, mut lo: u64, hi: u64) {
+        if let Some((&(b, _), &z)) = initial.spans.range(..=(buffer, lo)).next_back() {
+            if b == buffer {
+                lo = lo.max(z).min(hi);
+            }
+        }
+        for (&(_, a), &z) in initial.spans.range((buffer, lo)..(buffer, hi)) {
+            if lo < a {
+                self.insert(buffer, lo, a);
+            }
+            lo = lo.max(z).min(hi);
+        }
+        if lo < hi {
+            self.insert(buffer, lo, hi);
+        }
+    }
+}
+#[derive(Default)]
+struct ActiveCharge {
+    scanned: usize,
+    bytes: usize,
+    loads: [usize; 2], // faithful / retaining, selected once at sealing
+    staging: usize,
+    launches: usize,
+    drawn: bool,
+    initial: RecordingSpans,
+    rollback: RecordingSpans,
+}
+impl ActiveCharge {
+    fn total(&self, retaining: bool) -> usize {
+        if self.scanned == 0 {
+            return 0;
+        }
+        self.bytes
+            .saturating_add(self.loads[usize::from(retaining)])
+            .saturating_add(scratch_bytes(self.rollback.bytes))
+            .saturating_add(scratch_bytes(
+                self.staging
+                    .next_multiple_of(8)
+                    .saturating_add(self.launches),
+            ))
+    }
+}
+#[derive(Default)]
+struct RecordingCharge {
+    sealed_bytes: usize,
+    seen: RecordingOwners,
+    sealed_seen: RecordingOwners,
+    active: ActiveCharge,
 }
 impl Vk {
+    /// Seal only; queue submission and host completion belong to the consumer.
+    pub fn seal_interval(
+        &self,
+        pixels: usize,
+        destinations: [Option<ImportedRange>; 2],
+        held_depth: Option<(SurfaceResult, ImportedRange)>,
+        retaining: bool,
+    ) -> Result<usize, String> {
+        self.seal_interval_planes(pixels, destinations, Vec::new(), held_depth, retaining)
+    }
+    pub fn seal_interval_planes(
+        &self,
+        pixels: usize,
+        destinations: [Option<ImportedRange>; 2],
+        depth_planes: Vec<(usize, ImportedRange, bool)>,
+        held_depth: Option<(SurfaceResult, ImportedRange)>,
+        retaining: bool,
+    ) -> Result<usize, String> {
+        let batch = self.batch.lock().map_err(|_| "batch poisoned")?;
+        if batch.commands.is_empty() {
+            return Ok(batch.sealed.len());
+        }
+        if batch.sealed.len() >= 64 {
+            return Err("interval recording budget requires completion".into());
+        }
+        let ordinal = batch.sealed.len();
+        let plans: Vec<_> = if retaining {
+            batch
+                .commands
+                .iter()
+                .filter_map(|c| match c {
+                    Command::Load {
+                        tiling: Some(p), ..
+                    } => Some((0, p.clone(), None)),
+                    Command::DepthLoad {
+                        tiling: Some(p),
+                        format,
+                        ..
+                    } => Some((1, p.clone(), Some(*format))),
+                    _ => None,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        drop(batch);
+        let mut native = [None, None];
+        let mut native_estimate = 0usize;
+        for (plane, plan, format) in plans {
+            match self.reserve_native_surface(&plan, format) {
+                Ok(token) => {
+                    native[plane] = Some(token);
+                    native_estimate += scratch_bytes(plan.tiled_bytes()) + plan.linear_bytes();
+                }
+                Err(error) => {
+                    for token in native.into_iter().flatten() {
+                        self.discard_surface(token);
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        // No ownership moves until every fallible native reservation succeeds.
+        let mut batch = self.batch.lock().map_err(|_| "batch poisoned")?;
+        self.update_recording_charge(&mut batch);
+        let seen = &mut batch.recording.seen;
+        let native_bytes: usize = native
+            .iter()
+            .flatten()
+            .map(|&token| self.surface_recording_bytes(token, &mut seen.buffers, &mut seen.images))
+            .sum();
+        let charge = batch
+            .recording
+            .active
+            .total(retaining)
+            .saturating_sub(native_estimate)
+            .saturating_add(native_bytes)
+            .saturating_add(pixels);
+        batch.recording.sealed_bytes = batch.recording.sealed_bytes.saturating_add(charge);
+        batch.recording.sealed_seen = batch.recording.seen.clone();
+        batch.recording.active = ActiveCharge::default();
+        let commands = std::mem::take(&mut batch.commands);
+        if let Some(depth) = batch.depth.take() {
+            batch.owners.push(depth);
+        }
+        batch.framebuffers.clear();
+        batch.sealed.push(SealedInterval {
+            commands,
+            pixels,
+            destinations,
+            depth_planes,
+            held_depth,
+            retaining,
+            native,
+        });
+        Ok(ordinal)
+    }
+
+    pub fn sealed_native_surfaces(&self, ordinal: usize) -> [Option<SurfaceResult>; 2] {
+        self.batch.lock().unwrap().sealed[ordinal].native
+    }
+
     pub(super) unsafe fn retire_buffer(&self, heap: CachedBuffer) {
         let mut batch = self.batch.lock().expect("batch poisoned");
         if batch.references_buffer(heap.buffer) {
@@ -487,30 +740,177 @@ impl Vk {
         }
     }
 
+    /// Imported faithful LOAD: one raw baseline, one raw readback and two
+    /// linear conversion buffers. Empty CPU pixels allocate no upload snapshot.
+    /// Scratch uses power-of-two pool classes; a reused buffer is charged once
+    /// for its live capacity, never again for each reference or pool checkout.
+    pub fn attachment_recording_bytes(tiled: usize, linear: usize) -> usize {
+        scratch_bytes(tiled)
+            .saturating_mul(2)
+            .saturating_add(scratch_bytes(linear).saturating_mul(2))
+    }
+    pub fn recording_budget_bytes(&self) -> usize {
+        recording_limit(self.recording_heap_bytes)
+    }
+    pub fn recording_budget_accepts(&self, additional: usize) -> bool {
+        self.recorded_bytes().saturating_add(additional) <= self.recording_budget_bytes()
+    }
     pub fn recorded_bytes(&self) -> usize {
-        let mut textures = std::collections::HashSet::new();
-        self.batch
-            .lock()
-            .expect("batch poisoned")
-            .commands
-            .iter()
-            .map(|c| match c {
-                Command::Upload { bytes, .. } => bytes.len(),
-                Command::Clear { .. } => 0,
-                Command::Load { pixels, .. } | Command::DepthLoad { pixels, .. } => pixels.len(),
+        let mut batch = self.batch.lock().expect("batch poisoned");
+        self.update_recording_charge(&mut batch);
+        batch
+            .recording
+            .sealed_bytes
+            .saturating_add(batch.recording.active.total(false))
+    }
+    fn update_recording_charge(&self, batch: &mut Batch) {
+        let first = batch.sealed.is_empty();
+        let charge = &mut batch.recording;
+        let seen = &mut charge.seen;
+        let active = &mut charge.active;
+        for c in &batch.commands[active.scanned..] {
+            active.scanned += 1;
+            active.drawn |= matches!(c, Command::Draw { .. });
+            if let Some((buffer, lo, len)) = c.written_range() {
+                let hi = lo + len as u64;
+                if !first {
+                    active.rollback.insert(buffer, lo, hi);
+                } else if active.drawn {
+                    active
+                        .rollback
+                        .insert_uninitialized(&active.initial, buffer, lo, hi);
+                } else {
+                    active.initial.insert(buffer, lo, hi);
+                }
+            }
+            match c {
+                Command::Upload { bytes, .. } => {
+                    active.bytes = active.bytes.saturating_add(bytes.len());
+                    active.staging = active
+                        .staging
+                        .next_multiple_of(4)
+                        .saturating_add(bytes.len());
+                }
+                Command::Load {
+                    pixels,
+                    tiling,
+                    front,
+                    scratch,
+                    width,
+                    height,
+                    ..
+                } => {
+                    let linear = *width as usize * *height as usize * 4;
+                    active.bytes = active
+                        .bytes
+                        .saturating_add(seen.image(*front, linear))
+                        .saturating_add(seen.image(*scratch, linear));
+                    for retaining in [false, true] {
+                        let n = usize::from(retaining);
+                        active.loads[n] = active.loads[n].saturating_add(
+                            self.load_recording_bytes(pixels, tiling.as_ref(), linear, retaining),
+                        );
+                    }
+                    active.staging = active
+                        .staging
+                        .next_multiple_of(4)
+                        .saturating_add(pixels.len());
+                }
+                Command::DepthLoad {
+                    pixels,
+                    tiling,
+                    image,
+                    width,
+                    height,
+                    format,
+                } => {
+                    let linear = *width as usize * *height as usize * format.bytes();
+                    active.bytes = active.bytes.saturating_add(seen.image(*image, linear));
+                    for retaining in [false, true] {
+                        let n = usize::from(retaining);
+                        active.loads[n] = active.loads[n].saturating_add(
+                            self.load_recording_bytes(pixels, tiling.as_ref(), linear, retaining),
+                        );
+                    }
+                    active.staging = active
+                        .staging
+                        .next_multiple_of(4)
+                        .saturating_add(pixels.len());
+                }
                 Command::Draw { prepared, .. } => {
-                    prepared.launch.as_ref().map_or(0, |l| l.bytes.len())
-                        + prepared
-                            .vertex_prepass
-                            .as_ref()
-                            .map_or(0, |p| p.output.size)
-                        + prepared
+                    if let Some(l) = &prepared.launch {
+                        active.bytes = active.bytes.saturating_add(l.bytes.len());
+                        active.launches = active
+                            .launches
+                            .saturating_add(l.bytes.len().next_multiple_of(8));
+                    }
+                    if let Some(p) = &prepared.vertex_prepass {
+                        if seen.buffers.insert(p.output.buffer) {
+                            active.bytes = active.bytes.saturating_add(p.output.size);
+                        }
+                    }
+                    active.bytes = active.bytes.saturating_add(
+                        prepared
                             .textures
                             .as_ref()
-                            .map_or(0, |d| d.pending_bytes(&mut textures))
+                            .map_or(0, |t| t.pending_bytes(&mut seen.textures)),
+                    );
+                    if let Some(textures) = &prepared.textures {
+                        for source in textures.retained_sources() {
+                            active.bytes =
+                                active.bytes.saturating_add(self.surface_recording_bytes(
+                                    source,
+                                    &mut seen.buffers,
+                                    &mut seen.images,
+                                ));
+                        }
+                    }
                 }
-            })
-            .sum()
+                Command::SurfaceConversion(work) => {
+                    active.bytes = active
+                        .bytes
+                        .saturating_add(work.pending_bytes(&mut seen.buffers));
+                }
+                Command::Clear { .. } => (),
+            }
+        }
+    }
+    fn load_recording_bytes(
+        &self,
+        pixels: &[u8],
+        plan: Option<&TransferPlan>,
+        linear: usize,
+        retaining: bool,
+    ) -> usize {
+        let mut bytes = pixels.len();
+        if let Some(p) = plan {
+            let tiled = p.tiled_bytes();
+            let native = p
+                .source
+                .and_then(|s| self.native_image(s).ok().flatten())
+                .is_some();
+            // Native reservation owns the sole baseline and image. Completion
+            // borrows that baseline; it does not allocate another snapshot.
+            if retaining || p.source.is_some() || !p.plane_sources.is_empty() {
+                bytes = bytes.saturating_add(scratch_bytes(tiled));
+            }
+            if !native {
+                bytes = bytes.saturating_add(scratch_bytes(p.linear_bytes()));
+            }
+            if p.depth_clear.is_some() && (!native || !retaining) {
+                bytes = bytes.saturating_add(scratch_bytes(tiled));
+            }
+            if retaining {
+                bytes = bytes.saturating_add(linear); // one private native image
+            } else {
+                bytes = bytes
+                    .saturating_add(scratch_bytes(tiled))
+                    .saturating_add(scratch_bytes(p.linear_bytes()));
+            }
+        } else if !retaining {
+            bytes = bytes.saturating_add(scratch_bytes(linear));
+        }
+        bytes
     }
 
     pub fn discard_unfinished_draw(&self) -> bool {
@@ -533,6 +933,10 @@ impl Vk {
         let removed: Vec<_> = upload_ranges(&batch.commands[keep..]).collect();
         batch.invalid_uploads.extend(removed);
         batch.commands.truncate(keep);
+        if changed {
+            batch.recording.active = ActiveCharge::default();
+            batch.recording.seen = batch.recording.sealed_seen.clone();
+        }
         if !batch
             .commands
             .iter()
@@ -582,9 +986,14 @@ impl Vk {
     }
     pub fn discard_batch(&self) {
         let mut b = self.batch.lock().expect("batch poisoned");
-        let invalid: Vec<_> = upload_ranges(&b.commands).collect();
+        let invalid: Vec<_> = b
+            .recorded_commands()
+            .filter_map(Command::written_range)
+            .collect();
         b.invalid_uploads.extend(invalid);
+        b.recording = RecordingCharge::default();
         b.commands.clear();
+        b.sealed.clear();
         b.framebuffers.clear();
         b.owners.clear();
         b.depth = None;
@@ -625,6 +1034,29 @@ impl Vk {
     ) -> Result<BatchResult, String> {
         self.finish_batch_mode(pixels, destinations, held_depth, false)
     }
+    pub fn finish_batch_planes(
+        &self,
+        pixels: &mut [u8],
+        colour: Option<ImportedRange>,
+        depth_planes: Vec<(usize, ImportedRange, bool)>,
+    ) -> Result<BatchResult, String> {
+        if !self
+            .batch
+            .lock()
+            .map_err(|_| "batch poisoned")?
+            .sealed
+            .is_empty()
+        {
+            return Err("sealed intervals require complete_for_host_consumer".into());
+        }
+        self.seal_interval_planes(pixels.len(), [colour, None], depth_planes, None, false)?;
+        let mut completed = self.complete_for_host_consumer()?;
+        let Some(completed) = completed.pop() else {
+            return Ok(empty_result());
+        };
+        pixels.copy_from_slice(&completed.pixels);
+        Ok(completed.result)
+    }
     /// Complete and validate a prefix, retaining its native attachment versions.
     pub fn finish_batch_retaining(&self) -> Result<BatchResult, String> {
         self.finish_batch_mode(&mut [], [None, None], None, true)
@@ -636,15 +1068,41 @@ impl Vk {
         held_depth: Option<(SurfaceResult, ImportedRange)>,
         retaining: bool,
     ) -> Result<BatchResult, String> {
-        let plan_mark = self.preparation_profile.mark();
+        if !self
+            .batch
+            .lock()
+            .map_err(|_| "batch poisoned")?
+            .sealed
+            .is_empty()
+        {
+            return Err("sealed intervals require complete_for_host_consumer".into());
+        }
+        self.seal_interval(pixels.len(), destinations, held_depth, retaining)?;
+        let mut completed = self.complete_for_host_consumer()?;
+        let Some(completed) = completed.pop() else {
+            return Ok(empty_result());
+        };
+        pixels.copy_from_slice(&completed.pixels);
+        Ok(completed.result)
+    }
+
+    /// Complete all sealed intervals together. Each publication reads the status
+    /// prefix through its own boundary, so an earlier fault suppresses every
+    /// later publication without suppressing a valid earlier boundary.
+    pub fn complete_for_host_consumer(&self) -> Result<Vec<CompletedInterval>, String> {
         let _queue = self.submission.lock().map_err(|_| "queue poisoned")?;
-        let (commands, enabled, _owners, _depth, retired, retired_targets) = {
+        let (intervals, enabled, owners, depth, retired, targets) = {
             let mut batch = self.batch.lock().map_err(|_| "batch poisoned")?;
+            if !batch.commands.is_empty() {
+                return Err("unsealed current interval".into());
+            }
             batch.framebuffers.clear();
             let enabled = batch.enabled;
             batch.enabled = false;
+            batch.executing_intervals = true;
+            batch.recording = RecordingCharge::default();
             (
-                std::mem::take(&mut batch.commands),
+                std::mem::take(&mut batch.sealed),
                 enabled,
                 std::mem::take(&mut batch.owners),
                 batch.depth.take(),
@@ -653,159 +1111,382 @@ impl Vk {
             )
         };
         let result = (|| {
-            if commands.is_empty() {
-                return Ok(BatchResult {
-                    flags: vec![],
-                    first_bad: None,
-                    depth: None,
-                    colour_gpu: None,
-                    depth_gpu: None,
-                    colour_published: false,
-                    depth_published: false,
-                });
+            if intervals.is_empty() {
+                return Ok(Vec::new());
             }
-            if !commands.iter().any(|c| matches!(c, Command::Load { .. })) {
-                return Err("batch missing retained target LOAD".into());
-            }
-            let ranges = backup_ranges(&commands);
-            let size = ranges.iter().map(|(_, a, z)| z - a).sum::<u64>() as usize;
-            let backup = Buffer::scratch_preparation(
-                self,
-                size.max(4),
-                vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
-            )?;
-            // GPU LOAD snapshots are made once and reused unchanged by prefix
-            // recovery. No imported destination is written by speculative draws.
-            let mut snapshots: Vec<Option<Buffer<'_>>> = commands
+            let count = intervals
                 .iter()
-                .map(|c| {
-                    let plan = match c {
-                        Command::Load { tiling, .. } | Command::DepthLoad { tiling, .. } => {
-                            tiling.as_ref()
+                .flat_map(|i| &i.commands)
+                .filter(|c| matches!(c, Command::Draw { .. }))
+                .count();
+            let status = std::cell::RefCell::new(Buffer::scratch(
+                self,
+                (count * 4).max(4),
+                vk::BufferUsageFlags::TRANSFER_DST
+                    | vk::BufferUsageFlags::STORAGE_BUFFER
+                    | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+            )?);
+            let mut completed = Vec::with_capacity(intervals.len());
+            let submitted = std::cell::Cell::new(false);
+            let combined = self.complete_interval_chain(
+                &intervals,
+                &status,
+                0,
+                &mut Vec::new(),
+                &mut completed,
+                &submitted,
+            );
+            if let Err(error) = combined {
+                if submitted.get() {
+                    return Err(error);
+                }
+                // No command escaped. Free the failed combined preparation and
+                // retry bounded single intervals, keeping the ordered prefix.
+                let _scope = self.wait_scope(
+                    "interval_preparation_fallback",
+                    "allocation_budget",
+                    "none",
+                    0,
+                );
+                completed.clear();
+                let mut offset = 0;
+                let mut failed = false;
+                for interval in &intervals {
+                    if failed {
+                        completed.push(CompletedInterval {
+                            result: empty_result(),
+                            pixels: vec![],
+                            cancelled: true,
+                        });
+                    } else {
+                        self.complete_interval_chain(
+                            std::slice::from_ref(interval),
+                            &status,
+                            offset,
+                            &mut Vec::new(),
+                            &mut completed,
+                            &std::cell::Cell::new(false),
+                        )?;
+                        failed = completed
+                            .last()
+                            .is_some_and(|r| r.result.first_bad.is_some());
+                    }
+                    offset += interval
+                        .commands
+                        .iter()
+                        .filter(|c| matches!(c, Command::Draw { .. }))
+                        .count();
+                }
+                completed.reverse(); // the common reversal below restores this order
+            }
+            completed.reverse();
+            Ok(completed)
+        })();
+        let mut batch = self.batch.lock().map_err(|_| "batch poisoned")?;
+        batch.enabled = enabled;
+        batch.executing_intervals = false;
+        if result.is_err() {
+            batch
+                .invalid_uploads
+                .extend(intervals.iter().flat_map(|i| upload_ranges(&i.commands)));
+            if let Some(target) = self.target_cache.lock().unwrap().as_mut() {
+                target.initialized = false;
+            }
+        }
+        for heap in &retired {
+            batch.invalid_uploads.retain(|r| r.0 != heap.buffer);
+        }
+        drop(batch);
+        let release = self.preparation_profile.mark();
+        if result.is_err() {
+            let mut surfaces = self.guest_surfaces.lock().unwrap();
+            for token in intervals
+                .iter()
+                .flat_map(|i| i.native.into_iter().flatten())
+            {
+                surfaces.retire(token);
+            }
+        }
+        drop(intervals);
+        drop(owners);
+        drop(depth);
+        for target in targets {
+            unsafe {
+                target.destroy(&self.device);
+            }
+        }
+        for heap in retired {
+            unsafe {
+                heap.release(&self.device);
+            }
+        }
+        self.collect_published_surfaces();
+        self.preparation_profile
+            .finish(release, PrepPhase::BatchRelease, 0);
+        result
+    }
+
+    fn complete_interval_chain(
+        &self,
+        intervals: &[SealedInterval],
+        status: &std::cell::RefCell<Buffer<'_>>,
+        offset: usize,
+        recordings: &mut Vec<vk::CommandBuffer>,
+        completed: &mut Vec<CompletedInterval>,
+        submitted: &std::cell::Cell<bool>,
+    ) -> Result<(), String> {
+        let Some(interval) = intervals.first() else {
+            submitted.set(true);
+            return self.complete_commands(recordings, std::panic::Location::caller());
+        };
+        let commands = interval.commands.as_slice();
+        let destinations = interval.destinations;
+        let held_depth = interval.held_depth;
+        let retaining = interval.retaining;
+        let mut pixels = vec![0; interval.pixels];
+        let plan_mark = self.preparation_profile.mark();
+        let count = commands
+            .iter()
+            .filter(|c| matches!(c, Command::Draw { .. }))
+            .count();
+        let mut next = |recordings: &mut Vec<vk::CommandBuffer>| {
+            self.complete_interval_chain(
+                &intervals[1..],
+                status,
+                offset + count,
+                recordings,
+                completed,
+                submitted,
+            )
+        };
+        if !commands.iter().any(|c| matches!(c, Command::Load { .. })) {
+            return Err("batch missing retained target LOAD".into());
+        }
+        let ranges = if offset == 0 {
+            backup_ranges(commands)
+        } else {
+            interval_backup_ranges(commands)
+        };
+        let size = ranges.iter().map(|(_, a, z)| z - a).sum::<u64>() as usize;
+        let backup = Buffer::scratch_preparation(
+            self,
+            size.max(4),
+            vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
+        )?;
+        // GPU LOAD snapshots are made once and reused unchanged by prefix
+        // recovery. No imported destination is written by speculative draws.
+        let mut snapshots: Vec<Option<SnapshotBuffer<'_>>> = commands
+            .iter()
+            .map(|c| {
+                let plan = match c {
+                    Command::Load { tiling, .. } | Command::DepthLoad { tiling, .. } => {
+                        tiling.as_ref()
+                    }
+                    _ => None,
+                };
+                plan.filter(|p| p.source.is_some() || !p.plane_sources.is_empty() || retaining)
+                    .map(|p| {
+                        let plane = usize::from(matches!(c, Command::DepthLoad { .. }));
+                        if let Some(result) = interval.native[plane] {
+                            return self
+                                .borrow_surface_baseline(result)
+                                .map(|b| SnapshotBuffer::Borrowed(std::mem::ManuallyDrop::new(b)));
                         }
-                        _ => None,
-                    };
-                    plan.filter(|p| p.source.is_some() || retaining)
-                        .map(|p| {
-                            Buffer::scratch_preparation(
-                                self,
-                                p.tiled_bytes().next_multiple_of(4),
-                                vk::BufferUsageFlags::TRANSFER_SRC
-                                    | vk::BufferUsageFlags::TRANSFER_DST
-                                    | vk::BufferUsageFlags::STORAGE_BUFFER
-                                    | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+                        Buffer::scratch_preparation(
+                            self,
+                            p.tiled_bytes().next_multiple_of(4),
+                            vk::BufferUsageFlags::TRANSFER_SRC
+                                | vk::BufferUsageFlags::TRANSFER_DST
+                                | vk::BufferUsageFlags::STORAGE_BUFFER
+                                | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+                        )
+                        .map(SnapshotBuffer::Owned)
+                    })
+                    .transpose()
+            })
+            .collect::<Result<_, _>>()?;
+        let held_publication = held_depth
+            .map(|(result, destination)| self.retained_publication(result, destination, false))
+            .transpose()?;
+        self.preparation_profile
+            .finish(plan_mark, PrepPhase::BatchPlan, 0);
+        let mut executed = self.execute_batch(
+            &commands,
+            None,
+            &mut pixels,
+            &backup,
+            &ranges,
+            &snapshots,
+            destinations,
+            held_publication.as_ref(),
+            retaining,
+            &interval.depth_planes,
+            interval.native,
+            Some(Chained {
+                status,
+                offset,
+                recordings,
+                next: &mut next,
+            }),
+        )?;
+        if executed.earlier_failed {
+            if !ranges.is_empty() {
+                let _scope = wait_attribution::recovery_scope(&self.wait_attribution);
+                self.batch.lock().unwrap().stats.recovery_waits += 1;
+                self.commands(|d, cmd| unsafe {
+                    d.cmd_pipeline_barrier(
+                        cmd,
+                        vk::PipelineStageFlags::ALL_COMMANDS,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::DependencyFlags::empty(),
+                        &[vk::MemoryBarrier::default()
+                            .src_access_mask(
+                                vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
                             )
-                        })
-                        .transpose()
-                })
-                .collect::<Result<_, _>>()?;
-            let held_publication = held_depth
-                .map(|(result, destination)| self.retained_publication(result, destination, false))
-                .transpose()?;
-            self.preparation_profile
-                .finish(plan_mark, PrepPhase::BatchPlan, 0);
-            let mut executed = self.execute_batch(
-                &commands,
-                None,
+                            .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)],
+                        &[],
+                        &[],
+                    );
+                    let mut at = 0;
+                    for &(buffer, lo, hi) in &ranges {
+                        d.cmd_copy_buffer(
+                            cmd,
+                            backup.buffer,
+                            buffer,
+                            &[vk::BufferCopy {
+                                src_offset: at,
+                                dst_offset: lo,
+                                size: hi - lo,
+                            }],
+                        );
+                        at += hi - lo;
+                    }
+                })?;
+            }
+            self.batch
+                .lock()
+                .unwrap()
+                .invalid_uploads
+                .extend(upload_ranges(commands));
+            completed.push(CompletedInterval {
                 pixels,
+                result: empty_result(),
+                cancelled: true,
+            });
+            return Ok(());
+        }
+        let flags = executed.flags.clone();
+        let first_bad = flags.iter().position(|v| *v != 0);
+        if let Some(bad) = first_bad {
+            let _wait_scope = wait_attribution::recovery_scope(&self.wait_attribution);
+            let end = commands
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| matches!(c, Command::Draw { .. }))
+                .nth(bad)
+                .unwrap()
+                .0;
+            // Recovery includes uploads before the rejected draw. Anything
+            // after it is undone, although the CPU mirror already advanced.
+            let invalid: Vec<_> = upload_ranges(&commands[end..]).collect();
+            self.batch.lock().unwrap().invalid_uploads.extend(invalid);
+            self.batch.lock().unwrap().stats.recovery_waits += 1;
+            executed = self.execute_batch(
+                &commands,
+                Some(bad),
+                &mut pixels,
                 &backup,
                 &ranges,
                 &snapshots,
-                destinations,
-                held_publication.as_ref(),
+                [None, None],
+                None,
                 retaining,
+                &[],
+                interval.native,
+                None,
             )?;
-            let flags = executed.flags.clone();
-            let first_bad = flags.iter().position(|v| *v != 0);
-            if let Some(bad) = first_bad {
-                let end = commands
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, c)| matches!(c, Command::Draw { .. }))
-                    .nth(bad)
-                    .unwrap()
-                    .0;
-                // Recovery includes uploads before the rejected draw. Anything
-                // after it is undone, although the CPU mirror already advanced.
-                let invalid: Vec<_> = upload_ranges(&commands[end..]).collect();
-                self.batch.lock().unwrap().invalid_uploads.extend(invalid);
-                self.batch.lock().unwrap().stats.recovery_waits += 1;
-                executed = self.execute_batch(
-                    &commands,
-                    Some(bad),
-                    pixels,
-                    &backup,
-                    &ranges,
-                    &snapshots,
-                    [None, None],
-                    None,
-                    retaining,
-                )?;
-                let source = commands
-                    .iter()
-                    .filter_map(|c| match c {
-                        Command::Draw { source, .. } => Some(*source),
-                        _ => None,
-                    })
-                    .nth(bad)
-                    .unwrap();
-                let mut target = self
-                    .target_cache
-                    .lock()
-                    .map_err(|_| "target cache poisoned")?;
-                let t = target.as_mut().ok_or("batch target missing")?;
-                if t.front.image != source {
-                    std::mem::swap(&mut t.front, &mut t.scratch);
-                }
-            }
-            self.batch.lock().unwrap().stats.batches += 1;
-            let mut colour_gpu = None;
-            let mut depth_gpu = None;
-            let mut published = [false; 2];
-            for (i, c) in commands.iter().enumerate() {
-                let output = match c {
-                    Command::Load { .. } => executed.colour_gpu.as_mut(),
-                    Command::DepthLoad { .. } => executed.depth_gpu.as_mut(),
+            let source = commands
+                .iter()
+                .filter_map(|c| match c {
+                    Command::Draw { source, .. } => Some(*source),
                     _ => None,
-                };
-                let native = match c {
-                    Command::Load { .. } => executed.native_colour.take(),
-                    Command::DepthLoad { .. } => executed.native_depth.take(),
-                    _ => None,
-                };
-                if let Some(native) = native {
-                    let token = self.retain_native_surface(
-                        snapshots[i].as_mut().ok_or("native baseline missing")?,
-                        native.image,
-                        native.plan,
-                        native.format,
-                    );
-                    if matches!(c, Command::Load { .. }) {
-                        colour_gpu = Some(token)
-                    } else {
-                        depth_gpu = Some(token)
-                    }
-                }
-                if let (Some(output), Some(baseline)) = (output, snapshots[i].as_mut()) {
-                    let plane = usize::from(matches!(c, Command::DepthLoad { .. }));
-                    if first_bad.is_none() && destinations[plane].is_some() {
-                        published[plane] = true;
-                        self.imports.lock().unwrap().stats.published_bytes +=
-                            destinations[plane].unwrap().len() as u64;
-                        continue;
-                    }
-                    let token = self.retain_surface(baseline, output);
-                    if matches!(c, Command::Load { .. }) {
-                        colour_gpu = Some(token);
-                    } else {
-                        depth_gpu = Some(token);
-                    }
+                })
+                .nth(bad)
+                .unwrap();
+            let mut target = self
+                .target_cache
+                .lock()
+                .map_err(|_| "target cache poisoned")?;
+            let t = target.as_mut().ok_or("batch target missing")?;
+            if t.front.image != source && t.scratch.image == source {
+                std::mem::swap(&mut t.front, &mut t.scratch);
+            } else if t.front.image != source {
+                t.initialized = false;
+            }
+        }
+        self.batch.lock().unwrap().stats.batches += 1;
+        let mut colour_gpu = interval.native[0];
+        let mut depth_gpu = interval.native[1];
+        let mut published = [false; 2];
+        for (i, c) in commands.iter().enumerate() {
+            let output = match c {
+                Command::Load { .. } => executed.colour_gpu.as_mut(),
+                Command::DepthLoad { .. } => executed.depth_gpu.as_mut(),
+                _ => None,
+            };
+            let native = match c {
+                Command::Load { .. } => executed.native_colour.take(),
+                Command::DepthLoad { .. } => executed.native_depth.take(),
+                _ => None,
+            };
+            if let Some(native) = native {
+                let token = self.retain_native_surface(
+                    snapshots[i].as_mut().ok_or("native baseline missing")?,
+                    native.image,
+                    native.plan,
+                    native.format,
+                );
+                if matches!(c, Command::Load { .. }) {
+                    colour_gpu = Some(token)
+                } else {
+                    depth_gpu = Some(token)
                 }
             }
-            if let Some((result, destination)) = held_depth {
-                self.complete_surface_publication(result, destination);
+            if let (Some(output), Some(baseline)) = (output, snapshots[i].as_mut()) {
+                let plane = usize::from(matches!(c, Command::DepthLoad { .. }));
+                if first_bad.is_none()
+                    && (destinations[plane].is_some()
+                        || (plane == 1 && !interval.depth_planes.is_empty()))
+                {
+                    published[plane] = true;
+                    self.imports.lock().unwrap().stats.published_bytes += destinations[plane]
+                        .map_or(0, |r| r.len() as u64)
+                        + if plane == 1 {
+                            interval
+                                .depth_planes
+                                .iter()
+                                .map(|(_, r, _)| r.len() as u64)
+                                .sum()
+                        } else {
+                            0
+                        };
+                    continue;
+                }
+                let token = self.retain_surface(baseline, output);
+                if matches!(c, Command::Load { .. }) {
+                    colour_gpu = Some(token);
+                } else {
+                    depth_gpu = Some(token);
+                }
             }
-            Ok(BatchResult {
+        }
+        if let Some((result, destination)) = held_depth {
+            self.complete_surface_publication(result, destination);
+        }
+        completed.push(CompletedInterval {
+            pixels,
+            cancelled: false,
+            result: BatchResult {
                 flags,
                 first_bad,
                 depth: executed.depth,
@@ -813,47 +1494,9 @@ impl Vk {
                 depth_gpu,
                 colour_published: published[0],
                 depth_published: published[1],
-            })
-        })();
-        self.batch.lock().map_err(|_| "batch poisoned")?.enabled = enabled;
-        if result.is_err() {
-            // Admission has already advanced the CPU mirror. A known failure
-            // before completion must not make cancelled uploads look resident
-            // on the next submit (unconfirmed GPU completion fail-stops).
-            self.batch
-                .lock()
-                .unwrap()
-                .invalid_uploads
-                .extend(upload_ranges(&commands));
-            if let Some(target) = self.target_cache.lock().unwrap().as_mut() {
-                target.initialized = false;
-            }
-        }
-        let release_mark = self.preparation_profile.mark();
-        // Drop recorded draw owners only after both speculative and prefix
-        // submissions completed. Snapshots have moved to GuestSurfaces or died.
-        drop(commands);
-        drop(_owners);
-        drop(_depth);
-        for target in retired_targets {
-            unsafe {
-                target.destroy(&self.device);
-            }
-        }
-        for heap in retired {
-            self.batch
-                .lock()
-                .unwrap()
-                .invalid_uploads
-                .retain(|r| r.0 != heap.buffer);
-            unsafe {
-                heap.release(&self.device);
-            }
-        }
-        self.collect_published_surfaces();
-        self.preparation_profile
-            .finish(release_mark, PrepPhase::BatchRelease, 0);
-        result
+            },
+        });
+        Ok(())
     }
     fn execute_batch<'a>(
         &'a self,
@@ -862,10 +1505,13 @@ impl Vk {
         pixels: &mut [u8],
         backup: &Buffer<'_>,
         ranges: &[(vk::Buffer, u64, u64)],
-        snapshots: &[Option<Buffer<'_>>],
+        snapshots: &[Option<SnapshotBuffer<'_>>],
         destinations: [Option<ImportedRange>; 2],
         held_publication: Option<&guest_surface::Publication<'_>>,
         retaining: bool,
+        depth_planes: &[(usize, ImportedRange, bool)],
+        reserved_native: [Option<SurfaceResult>; 2],
+        chain: Option<Chained<'_, '_>>,
     ) -> Result<Execution<'a>, String> {
         let stage_started = std::time::Instant::now();
         let end = prefix
@@ -999,11 +1645,26 @@ impl Vk {
                 }
             })
             .sum::<u64>();
-        let mut status = Buffer::scratch(
-            self,
-            (count * 4).max(4),
-            vk::BufferUsageFlags::TRANSFER_DST | compute_usage,
-        )?;
+        let mut private_status = if chain.is_none() {
+            Some(Buffer::scratch(
+                self,
+                (count * 4).max(4),
+                vk::BufferUsageFlags::TRANSFER_DST | compute_usage,
+            )?)
+        } else {
+            None
+        };
+        let status_offset = chain.as_ref().map_or(0, |c| c.offset);
+        let (status_buffer, status_address) = chain.as_ref().map_or_else(
+            || {
+                let s = private_status.as_ref().unwrap();
+                (s.buffer, s.address())
+            },
+            |c| {
+                let s = c.status.borrow();
+                (s.buffer, s.address())
+            },
+        );
         let imported_colour = commands.iter().find_map(|c| {
             if let Command::Load {
                 tiling: Some(p), ..
@@ -1102,7 +1763,7 @@ impl Vk {
                             0,
                             logical
                                 .as_ref()
-                                .or(snapshots[i].as_ref())
+                                .or(snapshots[i].as_ref().map(|b| &**b))
                                 .map_or(staging.address() + offsets[i] as u64, |b| b.address()),
                             linear.address(),
                             0,
@@ -1203,6 +1864,7 @@ impl Vk {
                 plan.depth_clear = source.depth_clear;
             }
             plan.source = None;
+            plan.plane_sources.clear();
             Ok(guest_surface::NativeSnapshot {
                 image,
                 plan,
@@ -1210,13 +1872,31 @@ impl Vk {
             })
         };
         let native_colour = colour_output
-            .filter(|_| retaining)
+            .filter(|_| retaining && reserved_native[0].is_none())
             .map(|(_, p)| native(p, None))
             .transpose()?;
         let native_depth = depth_output
-            .filter(|_| retaining)
+            .filter(|_| retaining && reserved_native[1].is_none())
             .map(|(_, p)| native(p, depth_format))
             .transpose()?;
+        let native_colour_image = if let Some(result) = reserved_native[0] {
+            Some(
+                self.native_image(SurfaceSource::Native(result))?
+                    .ok_or("reserved native colour")?
+                    .0,
+            )
+        } else {
+            native_colour.as_ref().map(|s| s.image.image)
+        };
+        let native_depth_image = if let Some(result) = reserved_native[1] {
+            Some(
+                self.native_image(SurfaceSource::Native(result))?
+                    .ok_or("reserved native depth")?
+                    .0,
+            )
+        } else {
+            native_depth.as_ref().map(|s| s.image.image)
+        };
         let native_sources: Vec<_> = commands
             .iter()
             .map(|c| match c {
@@ -1250,7 +1930,7 @@ impl Vk {
         }
         // Preserve depth-before-colour publication, including overlapping guest
         // ranges. Both dispatches gate every store on the complete status array.
-        let publications = [
+        let mut publications = [
             (
                 depth_output,
                 depth_readback.as_ref(),
@@ -1275,8 +1955,8 @@ impl Vk {
                             buffer.address(),
                             destination,
                             colour,
-                            status.address(),
-                            count as u32,
+                            status_address,
+                            (status_offset + count) as u32,
                         )?,
                     ))
                 }
@@ -1285,6 +1965,36 @@ impl Vk {
             },
         )
         .collect::<Result<Vec<_>, String>>()?;
+        if !depth_planes.is_empty() {
+            let (i, plan) = depth_output.ok_or("depth plane output missing")?;
+            let baseline = snapshots[i]
+                .as_ref()
+                .ok_or("depth plane baseline missing")?;
+            let output = depth_readback
+                .as_ref()
+                .ok_or("depth plane output missing")?;
+            for &(offset, destination, word_merge) in depth_planes {
+                if !offset.is_multiple_of(4)
+                    || offset
+                        .checked_add(destination.len())
+                        .is_none_or(|end| end > plan.tiled_bytes())
+                {
+                    return Err("depth plane publication extent".into());
+                }
+                let mut p = self.surface_publication(
+                    baseline.address() + offset as u64,
+                    output.address() + offset as u64,
+                    destination,
+                    false,
+                    status_address,
+                    (status_offset + count) as u32,
+                )?;
+                p.word_merge = word_merge;
+                // Depth, stencil and metadata must precede colour.
+                let at = publications.len().saturating_sub(1);
+                publications.insert(at, Some(p));
+            }
+        }
         self.batch.lock().unwrap().stats.staging_us += stage_started.elapsed().as_micros() as u64;
         let requested = std::env::var_os("OPGPU_GPU_TIMESTAMPS").is_some();
         if requested && self.timestamp_bits == 0 {
@@ -1322,27 +2032,39 @@ impl Vk {
                     }
                     _ => None,
                 };
-                p.and_then(|p| p.source)
-                    .map(|source| self.surface_source_len(source))
+                p.map(|p| self.plan_source_len(p))
                     .transpose()
+                    .map(Option::flatten)
             })
             .collect::<Result<_, _>>()?;
         let source_copies: Vec<_> = commands
             .iter()
             .map(|command| {
-                let source = match command {
+                let plan = match command {
                     Command::Load { tiling, .. } | Command::DepthLoad { tiling, .. } => {
-                        tiling.as_ref().and_then(|p| p.source)
+                        tiling.as_ref()
                     }
                     _ => None,
                 };
-                source
-                    .map(|source| {
+                plan.filter(|p| p.source.is_some() || !p.plane_sources.is_empty())
+                    .map(|plan| {
                         let mut groups: std::collections::BTreeMap<
                             vk::Buffer,
                             Vec<vk::BufferCopy>,
                         > = std::collections::BTreeMap::new();
-                        for (buffer, region) in self.surface_copies(source)? {
+                        let copies = if let Some(source) = plan.source {
+                            self.surface_copies(source)?
+                        } else {
+                            let mut copies = Vec::new();
+                            for &(offset, range) in &plan.plane_sources {
+                                for (buffer, mut region) in self.import_copies(&range)? {
+                                    region.dst_offset += offset as u64;
+                                    copies.push((buffer, region));
+                                }
+                            }
+                            copies
+                        };
+                        for (buffer, region) in copies {
                             groups.entry(buffer).or_default().push(region);
                         }
                         Ok::<_, String>(groups.into_iter().collect::<Vec<_>>())
@@ -1354,7 +2076,7 @@ impl Vk {
             self.imports.lock().unwrap().stats.attachment_bytes +=
                 sources.iter().flatten().map(|s| *s as u64).sum::<u64>();
         }
-        self.commands(|d, cmd| unsafe {
+        let record = |d: &ash::Device, cmd: vk::CommandBuffer| unsafe {
             if let Some(t) = &surface_timer {
                 t.reset(d, cmd);
             }
@@ -1437,6 +2159,7 @@ impl Vk {
                     continue;
                 }
                 match c {
+                    Command::SurfaceConversion(work) => work.record(d, cmd),
                     Command::Upload { buffer, offset, .. }
                     | Command::Clear { buffer, offset, .. } => {
                         let len = c.written_range().unwrap().2;
@@ -1994,17 +2717,17 @@ impl Vk {
                                 } else {
                                     *offset
                                 },
-                                dst_offset: ((draw + n) * 4) as u64,
+                                dst_offset: ((status_offset + draw + n) * 4) as u64,
                                 size: 4,
                             };
                             if private {
                                 copies.push(region);
                             } else {
-                                d.cmd_copy_buffer(cmd, *heap, status.buffer, &[region]);
+                                d.cmd_copy_buffer(cmd, *heap, status_buffer, &[region]);
                             }
                         }
                         if !copies.is_empty() {
-                            d.cmd_copy_buffer(cmd, staging.buffer, status.buffer, &copies);
+                            d.cmd_copy_buffer(cmd, staging.buffer, status_buffer, &copies);
                         }
                         draw += indices.len();
                         final_image = *image;
@@ -2012,28 +2735,28 @@ impl Vk {
                     }
                 }
             }
-            if let Some(native) = &native_colour {
+            if let Some(native) = native_colour_image {
                 copy_native_image(
                     d,
                     cmd,
                     final_image,
-                    native.image.image,
+                    native,
                     vk::ImageAspectFlags::COLOR,
                     extent.0,
                     extent.1,
-                    true,
+                    prefix.is_none() || reserved_native[0].is_none(),
                 );
             }
-            if let (Some(native), Some((image, w, h, format))) = (&native_depth, depth) {
+            if let (Some(native), Some((image, w, h, format))) = (native_depth_image, depth) {
                 copy_native_image(
                     d,
                     cmd,
                     image,
-                    native.image.image,
+                    native,
                     format.aspect(),
                     w,
                     h,
-                    true,
+                    prefix.is_none() || reserved_native[1].is_none(),
                 );
             }
             if !retaining && (!pixels.is_empty() || imported_colour.is_some()) {
@@ -2085,7 +2808,7 @@ impl Vk {
                         cmd,
                         logical_inputs[i]
                             .as_ref()
-                            .or(snapshots[i].as_ref())
+                            .or(snapshots[i].as_ref().map(|b| &**b))
                             .map_or(staging.buffer, |b| b.buffer),
                         buffer.buffer,
                         &[vk::BufferCopy {
@@ -2150,7 +2873,13 @@ impl Vk {
                     (count * 4 + 1) as u32,
                 );
             }
-        })?;
+        };
+        let shared_status = chain.as_ref().map(|c| c.status);
+        if let Some(c) = chain {
+            self.chain_commands(c.recordings, record, c.next)?;
+        } else {
+            self.commands(record)?;
+        }
         if let Some(t) = surface_timer {
             t.finish()?;
         }
@@ -2191,19 +2920,39 @@ impl Vk {
                     else {
                         unreachable!()
                     };
-                    eprintln!("opgpu: phase=gpu_draw batch={} draw={draw} pipeline={:?} profile_key={:016x} guest_key={:016x} vertices={} instances={} extent={}x{} recovery={} gpu_ns={ns} prepass_ns={prepass_ns} raster_ns={raster_ns}",
-                        self.phase_stats().batches, prepared.pipeline, prepared.profile_key, prepared.guest_key, prepared.count, prepared.instances, width, height, prefix.is_some());
+                    eprintln!(
+                        "opgpu: phase=gpu_draw batch={} draw={draw} pipeline={:?} profile_key={:016x} guest_key={:016x} vertices={} instances={} extent={}x{} recovery={} gpu_ns={ns} prepass_ns={prepass_ns} raster_ns={raster_ns}",
+                        self.phase_stats().batches,
+                        prepared.pipeline,
+                        prepared.profile_key,
+                        prepared.guest_key,
+                        prepared.count,
+                        prepared.instances,
+                        width,
+                        height,
+                        prefix.is_some()
+                    );
                 }
                 let batch_ns = ((ticks[executed * 4 + 1].wrapping_sub(ticks[executed * 4]) & mask)
                     as f64
                     * self.limits.timestamp_period as f64) as u64;
-                eprintln!("opgpu: phase=gpu_batch batch={} recovery={} draws={executed} gpu_ns={batch_ns}",self.phase_stats().batches,prefix.is_some());
+                eprintln!(
+                    "opgpu: phase=gpu_batch batch={} recovery={} draws={executed} gpu_ns={batch_ns}",
+                    self.phase_stats().batches,
+                    prefix.is_some()
+                );
                 let mut batch = self.batch.lock().unwrap();
                 batch.stats.gpu_draw_ns += total;
                 batch.stats.gpu_batch_ns += batch_ns;
             }
         }
+        for result in reserved_native.into_iter().flatten() {
+            self.native_surface_rewritten(result);
+        }
         for c in commands {
+            if let Command::SurfaceConversion(work) = c {
+                self.surface_conversion_completed(work.result);
+            }
             if let Command::Draw { prepared, .. } = c {
                 if let Some(textures) = &prepared.textures {
                     textures.completed();
@@ -2214,9 +2963,16 @@ impl Vk {
         if !retaining && imported_colour.is_none() {
             readback.read(0, pixels)?;
         }
-        let mut bytes = vec![0; count * 4];
-        status.read(0, &mut bytes)?;
-        let imported_depth = depth_output.is_some_and(|(_, p)| p.source.is_some());
+        let mut bytes = vec![0; (status_offset + count) * 4];
+        if let Some(status) = shared_status {
+            status.borrow_mut().read(0, &mut bytes)?;
+        } else {
+            private_status.as_mut().unwrap().read(0, &mut bytes)?;
+        }
+        let earlier_failed = bytes[..status_offset * 4].iter().any(|v| *v != 0);
+        let bytes = &bytes[status_offset * 4..];
+        let imported_depth =
+            depth_output.is_some_and(|(_, p)| p.source.is_some() || !p.plane_sources.is_empty());
         let depth_pixels =
             if let Some((_, w, h, format)) = depth.filter(|_| !imported_depth && !retaining) {
                 let mut p = vec![
@@ -2232,6 +2988,7 @@ impl Vk {
             };
         self.batch.lock().unwrap().stats.readback_us += read_started.elapsed().as_micros() as u64;
         Ok(Execution {
+            earlier_failed,
             flags: bytes
                 .chunks_exact(4)
                 .map(|v| u32::from_le_bytes(v.try_into().unwrap()))
@@ -2278,7 +3035,12 @@ mod tests {
             | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
             | vk::BufferUsageFlags::TRANSFER_SRC
             | vk::BufferUsageFlags::TRANSFER_DST;
-        let mut snapshots = vec![None, Some(Buffer::scratch(&gpu, raw.len(), usage).unwrap())];
+        let mut snapshots = vec![
+            None,
+            Some(SnapshotBuffer::Owned(
+                Buffer::scratch(&gpu, raw.len(), usage).unwrap(),
+            )),
+        ];
         let backup = Buffer::scratch(&gpu, 4, usage).unwrap();
         let commands = vec![
             Command::Load {
@@ -2312,6 +3074,9 @@ mod tests {
                     [None, None],
                     None,
                     false,
+                    &[],
+                    [None, None],
+                    None,
                 )
                 .unwrap();
             assert_eq!(
@@ -2758,5 +3523,65 @@ unsafe fn copy_native_image(
             vk::AccessFlags::TRANSFER_WRITE,
             vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
         );
+    }
+}
+
+#[cfg(test)]
+#[path = "interval_contract_tests.rs"]
+mod interval_contract_tests;
+
+#[cfg(test)]
+mod recording_budget_tests {
+    use super::*;
+    #[test]
+    fn indexed_rollback_spans_match_a_bytewise_oracle_for_fragmented_overwrites() {
+        use ash::vk::Handle;
+        let mut seed = 17u64;
+        for _ in 0..64 {
+            let mut initial = RecordingSpans::default();
+            let mut rollback = RecordingSpans::default();
+            let mut all = RecordingSpans::default();
+            let mut initialized = [[false; 256]; 3];
+            let mut required = initialized;
+            let mut written = initialized;
+            for index in 0..256 {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let b = ((seed >> 32) % 3) as usize;
+                let lo = ((seed >> 40) % 256) as usize;
+                let hi = (lo + ((seed >> 24) % 40) as usize).min(256);
+                let buffer = vk::Buffer::from_raw(b as u64 + 1);
+                all.insert(buffer, lo as u64, hi as u64);
+                if index < 100 {
+                    initial.insert(buffer, lo as u64, hi as u64);
+                } else {
+                    rollback.insert_uninitialized(&initial, buffer, lo as u64, hi as u64);
+                }
+                for at in lo..hi {
+                    written[b][at] = true;
+                    if index < 100 {
+                        initialized[b][at] = true;
+                    } else {
+                        required[b][at] |= !initialized[b][at];
+                    }
+                }
+                for (spans, expected) in [(&rollback, &required), (&all, &written)] {
+                    let mut actual = [[false; 256]; 3];
+                    for (&(buffer, a), &z) in &spans.spans {
+                        actual[buffer.as_raw() as usize - 1][a as usize..z as usize].fill(true);
+                    }
+                    assert_eq!(&actual, expected);
+                    assert_eq!(
+                        spans.bytes,
+                        expected.iter().flatten().filter(|&&v| v).count()
+                    );
+                }
+            }
+        }
+    }
+    #[test]
+    fn heap_fraction_has_a_portable_floor_and_a_hard_cap() {
+        assert_eq!(recording_limit(0), 768 * 1024 * 1024);
+        assert_eq!(recording_limit(3 * 1024 * 1024 * 1024), 768 * 1024 * 1024);
+        assert_eq!(recording_limit(64 * 1024 * 1024 * 1024), 1024 * 1024 * 1024);
     }
 }

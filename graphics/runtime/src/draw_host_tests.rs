@@ -4,6 +4,34 @@ use super::*;
 use crate::PageImages;
 use std::cell::Cell;
 
+#[test]
+fn wait_attribution_preserves_exact_code_pointer_and_index_dependency_cuts() {
+    let (maps, mut backing, engine, mut d) = shader_host_read_fixture(false, true);
+    write_shader_words(&mut backing, 0, &[0xbf81_0000]);
+    assert!(!engine.needs_draw_host_read(&maps, &backing, fixture::CTX, &d));
+    d.shaders[0].addr = SHADER_TEST_ALIAS + SHADER_TEST_DIRTY;
+    assert!(engine.needs_draw_host_read(&maps, &backing, fixture::CTX, &d));
+    d.shaders[0].addr = SHADER_TEST_VA;
+    d.shaders[0].user_data = vec![(SHADER_TEST_ALIAS + SHADER_TEST_DIRTY) as u32, 0];
+    assert!(engine.needs_draw_host_read(&maps, &backing, fixture::CTX, &d));
+    d.shaders.clear();
+    for (addr, expected) in [
+        (SHADER_TEST_ALIAS + SHADER_TEST_DIRTY, true),
+        (SHADER_TEST_ALIAS + SHADER_TEST_DIRTY + 256, false),
+    ] {
+        d.draw.kind = DrawKind::Index2 {
+            index_addr: addr,
+            max_size: 3,
+        };
+        d.draw.count = 3;
+        d.draw.index_type = 0;
+        assert_eq!(
+            engine.needs_draw_host_read(&maps, &backing, fixture::CTX, &d),
+            expected
+        );
+    }
+}
+
 fn mirror_word(mirror: &Mirror, va: u64) -> [u8; 4] {
     let mut bases = [None; crate::buffer_ranges::SLOTS];
     bases[0] = Some(va);
@@ -1406,7 +1434,14 @@ fn retained_untracked_colour_preparation(textured: bool) {
         .unwrap();
     for _ in 0..2 {
         assert!(matches!(
-            engine.run_inner(maps, &mut guarded, fixture::CTX, &regs, &d),
+            engine.run_inner(
+                maps,
+                &mut guarded,
+                fixture::CTX,
+                &regs,
+                &d,
+                engine.preparation_epoch.begin()
+            ),
             Err(DrawError::Skip("skipped_index_extent"))
         ));
         assert!(!guarded.blocked(), "CPU-baseline comparison is not a LOAD");
@@ -2012,6 +2047,7 @@ fn held_depth_flush_without_colour_publishes_full_extent_and_clears_aliases() {
             write_depth: true,
             write_stencil: false,
             source: None,
+            plane_sources: Vec::new(),
             result: None,
             gpu_tiled: false,
             surface,
@@ -2236,7 +2272,21 @@ fn sparse_mirror_shrink_and_remap_preserve_tail_bytes_and_incremental_upload_bou
 
 #[test]
 fn host_fetch_guard_includes_held_depth_without_resident_colour() {
-    let (maps, backing, resident) = setup(1);
+    let (mut maps, backing, resident) = setup(1);
+    let (id, off, _) = maps
+        .read_segments(fixture::CTX, resident.surface.base, 8192)
+        .unwrap()[0];
+    maps.map(
+        fixture::CTX,
+        crate::Map {
+            va: 0x800000,
+            size: 8192,
+            attr: crate::GPU_READ,
+            backing: id,
+            backing_offset: off,
+        },
+    )
+    .unwrap();
     let (_, _, mut draws) = crate::capture_states::rectangle_capture_states(&fixture::fixture());
     let mut d = draws.pop().unwrap();
     let mut engine = DrawEngine::default();
@@ -2251,6 +2301,7 @@ fn host_fetch_guard_includes_held_depth_without_resident_colour() {
                 write_depth: true,
                 write_stencil: false,
                 source: None,
+                plane_sources: Vec::new(),
                 result: None,
                 gpu_tiled: false,
                 surface: resident.surface,
@@ -2632,6 +2683,7 @@ fn shader_host_read_fixture(
                     write_depth: true,
                     write_stencil: false,
                     source: None,
+                    plane_sources: Vec::new(),
                     result: None,
                     gpu_tiled: false,
                     surface: resident.surface,
@@ -2840,7 +2892,7 @@ fn pc_relative_buffer_hint_skips_pending_data_without_host_read_cut() {
             &d.shaders[0],
             &p,
             &BTreeMap::new(),
-            &engine.pending_aliases(),
+            &engine.active_pending_aliases(),
         );
         assert!(hints
             .reads
@@ -2955,7 +3007,7 @@ fn hidden_buffer_scalar_read_keeps_gpu_feedback_without_a_host_cut() {
             &d.shaders[0],
             &p,
             &BTreeMap::new(),
-            &engine.pending_aliases(),
+            &engine.active_pending_aliases(),
         );
         assert!(hints
             .reads
@@ -2996,7 +3048,16 @@ fn physical_draw_read_barrier_covers_both_pending_owners_and_cross_context_alias
     engine.held_depth.as_mut().unwrap().0.aliases.clear();
     let physical = engine.pending_physical(&maps).unwrap();
     let before = backing.reads.get();
+    assert!(backing
+        .generation(99, SHADER_TEST_DIRTY, 4)
+        .unwrap()
+        .is_some());
     let guarded = DrawBacking::new(&mut backing, physical);
+    assert_eq!(
+        guarded.generation(99, SHADER_TEST_DIRTY, 4).unwrap(),
+        None,
+        "native texture freshness cannot reuse a pre-publication generation"
+    );
     assert!(guarded
         .aliases(&maps, 3)
         .unwrap()

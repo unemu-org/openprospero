@@ -1,0 +1,244 @@
+// SPDX-License-Identifier: BSD-2-Clause
+//! Fence attribution only. No resource inventory or guest-memory inspection.
+use std::{
+    collections::BTreeMap,
+    panic::Location,
+    sync::{Arc, Mutex},
+};
+
+#[derive(Clone, Copy, Debug)]
+struct Context {
+    reason: &'static str,
+    host_read: &'static str,
+    overlap: &'static str,
+    draw: u64,
+    recovery: bool,
+}
+impl Default for Context {
+    fn default() -> Self {
+        Self {
+            reason: "device_preparation",
+            host_read: "none",
+            overlap: "none",
+            draw: 0,
+            recovery: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Origin {
+    file: &'static str,
+    line: u32,
+    reason: &'static str,
+    interval: u64,
+    draw: u64,
+    host_read: &'static str,
+    overlap: &'static str,
+    recovery: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct Attribution {
+    context: Context,
+    interval: u64,
+    origins: BTreeMap<Origin, u64>,
+}
+
+/// Owns only diagnostic state, so callers can continue mutating their renderer.
+/// Nested recovery/publication scopes restore the enclosing boundary reason.
+pub struct WaitScope {
+    state: Arc<Mutex<Attribution>>,
+    previous: Context,
+}
+impl Drop for WaitScope {
+    fn drop(&mut self) {
+        self.state.lock().unwrap().context = self.previous;
+    }
+}
+
+impl Attribution {
+    pub(crate) fn begin_submit(&mut self) {
+        self.context = Context::default();
+        self.interval = 0;
+        self.origins.clear();
+    }
+    pub(crate) fn advance_interval(&mut self) {
+        self.interval += 1;
+    }
+    pub(crate) fn prepare_draw(&mut self, draw: u64) {
+        self.context = Context {
+            reason: "draw_preparation",
+            draw,
+            ..Context::default()
+        };
+    }
+    pub(crate) fn record(&mut self, site: &'static Location<'static>) {
+        let c = self.context;
+        *self
+            .origins
+            .entry(Origin {
+                file: site.file(),
+                line: site.line(),
+                reason: c.reason,
+                interval: self.interval,
+                draw: c.draw,
+                host_read: c.host_read,
+                overlap: c.overlap,
+                recovery: c.recovery,
+            })
+            .or_default() += 1;
+    }
+    pub(crate) fn summary(&self) -> String {
+        let entries = self
+            .origins
+            .iter()
+            .map(|(o, count)| {
+                // Call sites are static compiler locations; no stack walk or format
+                // work occurs on the wait path itself.
+                let file = o.file.rsplit('/').next().unwrap_or(o.file);
+                format!(
+                    "{file}:{}@{}/i{}/d{}/{}/{}/r{}:{count}",
+                    o.line,
+                    o.reason,
+                    o.interval,
+                    o.draw,
+                    o.host_read,
+                    o.overlap,
+                    u8::from(o.recovery)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        format!("{{{entries}}}")
+    }
+    pub(crate) fn count(&self) -> u64 {
+        self.origins.values().sum()
+    }
+}
+
+pub(crate) fn scope(
+    state: &Arc<Mutex<Attribution>>,
+    reason: &'static str,
+    host_read: &'static str,
+    overlap: &'static str,
+    draw: u64,
+) -> WaitScope {
+    let previous = {
+        let mut state = state.lock().unwrap();
+        let previous = state.context;
+        state.context = Context {
+            reason,
+            host_read,
+            overlap,
+            draw,
+            recovery: previous.recovery,
+        };
+        previous
+    };
+    WaitScope {
+        state: state.clone(),
+        previous,
+    }
+}
+
+pub(crate) fn host_read_scope(
+    state: &Arc<Mutex<Attribution>>,
+    category: &'static str,
+) -> WaitScope {
+    let previous = {
+        let mut state = state.lock().unwrap();
+        let previous = state.context;
+        state.context.host_read = category;
+        previous
+    };
+    WaitScope {
+        state: state.clone(),
+        previous,
+    }
+}
+
+pub(crate) fn recovery_scope(state: &Arc<Mutex<Attribution>>) -> WaitScope {
+    let previous = {
+        let mut state = state.lock().unwrap();
+        let previous = state.context;
+        state.context.recovery = true;
+        previous
+    };
+    WaitScope {
+        state: state.clone(),
+        previous,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_wait_is_counted_and_nested_recovery_restores_the_consumer() {
+        let state = Arc::new(Mutex::new(Attribution::default()));
+        let site = Location::caller();
+        {
+            let _boundary = scope(
+                &state,
+                "host_read_alias",
+                "shader_code",
+                "candidate_alias",
+                7,
+            );
+            state.lock().unwrap().record(site);
+            {
+                let _recovery = recovery_scope(&state);
+                state.lock().unwrap().record(site);
+                state.lock().unwrap().record(site);
+            }
+            state.lock().unwrap().record(site);
+        }
+        let state = state.lock().unwrap();
+        assert_eq!(state.origins.values().sum::<u64>(), 4);
+        assert_eq!(state.origins.len(), 2);
+        assert_eq!(
+            state
+                .origins
+                .iter()
+                .find(|(o, _)| o.recovery)
+                .map(|(_, n)| *n),
+            Some(2)
+        );
+        assert!(state
+            .summary()
+            .contains("@host_read_alias/i0/d7/shader_code/candidate_alias/r0:2"));
+        assert_eq!(state.context.reason, "device_preparation");
+    }
+
+    #[test]
+    fn host_categories_preserve_boundary_draw_and_nested_recovery() {
+        let state = Arc::new(Mutex::new(Attribution::default()));
+        let _boundary = scope(&state, "eop_label", "status_and_publication", "none", 19);
+        {
+            let _recovery = recovery_scope(&state);
+            let _read = host_read_scope(&state, "depth_plane_publication");
+            state.lock().unwrap().record(Location::caller());
+        }
+        let state = state.lock().unwrap();
+        assert!(state
+            .summary()
+            .contains("@eop_label/i0/d19/depth_plane_publication/none/r1:1"));
+        assert_eq!(state.context.host_read, "status_and_publication");
+        assert!(!state.context.recovery);
+    }
+
+    #[test]
+    fn intervals_and_sites_remain_distinct_and_submit_reset_removes_stale_waits() {
+        let mut state = Attribution::default();
+        state.record(Location::caller());
+        state.advance_interval();
+        state.record(Location::caller());
+        assert_eq!(state.origins.len(), 2);
+        assert!(state.summary().contains("/i1/"));
+        state.begin_submit();
+        assert_eq!(state.summary(), "{}");
+        assert_eq!(state.interval, 0);
+    }
+}

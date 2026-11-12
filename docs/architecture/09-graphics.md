@@ -641,6 +641,25 @@ Strategy: S10 (`op-5ry.14`).
     versions that will publish are part of its pending set.
   - Measured on the Mac: resident mode is slower than faithful today (op-1y2.15.9). It stays
     opt-in.
+- **Amendment 2026-11-12 (ADR-019 step (d), op-1y2.15.3, `docs/research/t8-adr019-d.md`):
+  dependency intervals with one completion per host consumer.**
+  - Draw work is sealed into dependency intervals. An interval keeps its commands, publication
+    plans and owners without being submitted.
+  - A host consumer, for example a CPU read, a label, EOP or a flip, completes the retained
+    intervals together: one queue submission and one fence wait. Previously each interval waited
+    on its own.
+  - Every wait records its origin (call site, reason, interval, draw, overlap class), and
+    `draw_batch` prints them as `wait_origins`.
+  - Faults gate publication through the interval prefix. An earlier fault suppresses all later
+    publications; a later fault never suppresses an earlier good one. A saved fault belongs to
+    its preparation attempt and is cleared at submit end.
+  - Imported depth and stencil planes are admitted as GPU-side plane sources, so they need no
+    CPU snapshot.
+  - The allocation budget counts real device allocations by identity: imported images,
+    conversion buffers and snapshot buffers.
+  - Faithful mode stays byte-identical to the base revision on the golden corpus.
+  - Merged with open review debt under the merge rule in CLAUDE.md (owner decision 2026-11-12):
+    two live-run GPU errors and two review findings, filed as `review-debt` beads.
 
 ## Elements
 

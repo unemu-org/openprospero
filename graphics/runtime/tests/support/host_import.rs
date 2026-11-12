@@ -7,8 +7,12 @@ use opgpu_runtime::{
 };
 use std::{cell::RefCell, rc::Rc};
 #[derive(Clone)]
-struct Shared(Rc<RefCell<shared_ram::SharedRam>>);
+struct Shared(Rc<RefCell<shared_ram::SharedRam>>, Option<u32>);
 impl Backing for Shared {
+    fn gpu_publication(&self) -> bool {
+        true
+    }
+
     fn shared_regions(&self) -> Option<Vec<(u32, u64, opgpu_vulkan::SharedRegion)>> {
         self.0.borrow().shared_regions()
     }
@@ -26,6 +30,9 @@ impl Backing for Shared {
         self.0.borrow_mut().write(id, off, bytes)
     }
     fn shared_region(&self, id: u32, off: u64, len: usize) -> Option<opgpu_vulkan::SharedRegion> {
+        if self.1 == Some(id) && len < 4096 {
+            return None;
+        }
         self.0.borrow().shared_region(id, off, len)
     }
     fn write_release(&mut self, spans: &[(u32, u64, usize)], bytes: &[u8]) -> Result<(), String> {
@@ -56,9 +63,12 @@ fn regions(dump: &Dump) -> Vec<(u32, u64, Vec<u8>)> {
         .collect()
 }
 fn memory(dump: &Dump) -> Shared {
-    Shared(Rc::new(RefCell::new(
-        shared_ram::SharedRam::new(&regions(dump), 4 * 1024 * 1024 * 1024).unwrap(),
-    )))
+    Shared(
+        Rc::new(RefCell::new(
+            shared_ram::SharedRam::new(&regions(dump), 4 * 1024 * 1024 * 1024).unwrap(),
+        )),
+        None,
+    )
 }
 fn bytes(pages: &Shared, ranges: &[(u32, u64, Vec<u8>)]) -> Vec<Vec<u8>> {
     ranges
@@ -87,7 +97,16 @@ impl Sink for Observer {
 }
 fn selection_report(runtime: &Runtime, label: &str) {
     if let Some(engine) = &runtime.draws {
-        eprintln!("host_import_selection label={label:?} stats={:?} shader_imported_bytes={} fallback_reasons={:?}",engine.host_import_stats(),engine.mirror_stats.imported_bytes,engine.host_import_fallbacks());
+        eprintln!(
+            "host_import_waits label={label:?} wait_origins={}",
+            engine.wait_origin_summary()
+        );
+        eprintln!(
+            "host_import_selection label={label:?} stats={:?} shader_imported_bytes={} fallback_reasons={:?}",
+            engine.host_import_stats(),
+            engine.mirror_stats.imported_bytes,
+            engine.host_import_fallbacks()
+        );
     }
 }
 fn run(dump: &Dump, disabled: bool, software: bool) -> (Runtime, Vec<Vec<u8>>, Observer, bool) {
@@ -117,6 +136,10 @@ fn run(dump: &Dump, disabled: bool, software: bool) -> (Runtime, Vec<Vec<u8>>, O
         }
     }
     selection_report(&runtime, if disabled { "copy" } else { "import" });
+    // This runner issues one SUBMIT. Include standalone transfer and recovery
+    // waits; startup qualification resets both counters before guest work.
+    let engine = runtime.draws.as_ref().unwrap();
+    assert_eq!(engine.attributed_waits(), engine.phase_stats().fence_waits);
     let data = bytes(&pages, &observer.ranges);
     (runtime, data, observer, fault)
 }
@@ -1323,3 +1346,17 @@ fn imported_texture_generation_cache() {
         }
     }
 }
+
+#[path = "interval_differential.rs"]
+mod interval_differential;
+
+#[path = "interval_golden.rs"]
+mod interval_golden;
+#[path = "interval_observables.rs"]
+mod interval_observables;
+
+#[path = "interval_regression_fixtures.rs"]
+mod interval_regression_fixtures;
+
+#[path = "interval_depth_reuse.rs"]
+mod interval_depth_reuse;

@@ -12,6 +12,16 @@ const VA_END: u64 = 1 << 40;
 /// access; writes are synchronous and visible through aliases when they return.
 /// The transport must serialize region replacement against this borrowed service.
 pub trait Backing {
+    /// Validate all physical fragments before a CPU snapshot reads any bytes.
+    /// DrawBacking implements the single pending-output barrier here.
+    fn guard_read(&self, _id: u32, _offset: u64, _len: usize) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn gpu_publication(&self) -> bool {
+        false
+    }
+
     /// Complete current shared-file table, for exact import rebinding. None
     /// means this backing has no import capability. Metadata is a cache key,
     /// never an alternative to checked MAP translation.
@@ -350,6 +360,11 @@ impl Mappings {
                 .check(id, off, n, false)
                 .map_err(|s| Fault::address(va, out.len() as u64, s))?;
         }
+        for &(id, off, n) in &spans {
+            backing
+                .guard_read(id, off, n)
+                .map_err(|e| Fault::address(va, out.len() as u64, e))?;
+        }
         let len = out.len() as u64;
         let mut at = 0;
         for (id, off, n) in spans {
@@ -373,6 +388,11 @@ impl Mappings {
         for &(id, off, n) in &spans {
             backing
                 .check(id, off, n, false)
+                .map_err(|e| Fault::address(va, out.len() as u64, e))?;
+        }
+        for &(id, off, n) in &spans {
+            backing
+                .guard_read(id, off, n)
                 .map_err(|e| Fault::address(va, out.len() as u64, e))?;
         }
         let len = out.len() as u64;

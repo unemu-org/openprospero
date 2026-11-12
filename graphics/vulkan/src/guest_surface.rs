@@ -17,6 +17,7 @@ pub enum SurfaceSource {
 struct Snapshot {
     baseline: CachedBuffer,
     output: CachedBuffer,
+    output_ready: bool,
     published: bool,
     pins: usize,
     native: Option<NativeSnapshot>,
@@ -35,6 +36,11 @@ pub(super) struct GuestSurfaces {
     pipeline: vk::Pipeline,
 }
 impl GuestSurfaces {
+    pub(super) fn retire(&mut self, result: SurfaceResult) {
+        if let Some(snapshot) = self.results.get_mut(&result.id) {
+            snapshot.published = true;
+        }
+    }
     pub fn destroy(&mut self, d: &ash::Device) {
         for (_, s) in std::mem::take(&mut self.results) {
             unsafe {
@@ -181,6 +187,7 @@ impl Vk {
             Snapshot {
                 baseline,
                 output,
+                output_ready: false,
                 published: false,
                 pins: 0,
                 native: Some(NativeSnapshot {
@@ -195,11 +202,47 @@ impl Vk {
             id,
         }
     }
-    /// Convert a validated immutable image into a private GCN-layout buffer.
-    /// No guest RAM is written; texture conversions can consume this buffer too.
-    /// Caller serializes queue use, as for the other surface operations.
-    pub(super) fn materialize_surface(&self, result: SurfaceResult) -> Result<(), String> {
-        self.surface_source_len(SurfaceSource::Retained(result))?;
+    pub(super) fn reserve_native_surface(
+        &self,
+        plan: &TransferPlan,
+        format: Option<DepthFormat>,
+    ) -> Result<SurfaceResult, String> {
+        let mut baseline = Buffer::scratch(
+            self,
+            plan.tiled_bytes().next_multiple_of(4),
+            vk::BufferUsageFlags::TRANSFER_SRC
+                | vk::BufferUsageFlags::TRANSFER_DST
+                | vk::BufferUsageFlags::STORAGE_BUFFER
+                | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+        )?;
+        let image = self.image_objects(
+            plan.width,
+            plan.height,
+            format.map_or(vk::Format::B8G8R8A8_UNORM, |f| f.vk()),
+            format.map_or(vk::ImageAspectFlags::COLOR, |f| f.aspect()),
+            format.map_or(vk::ImageUsageFlags::COLOR_ATTACHMENT, |_| {
+                vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+            }),
+        )?;
+        let mut native_plan = plan.clone();
+        if let Some((_, source, _)) = plan
+            .source
+            .map(|s| self.native_image(s))
+            .transpose()?
+            .flatten()
+        {
+            native_plan.depth_clear = source.depth_clear;
+        }
+        native_plan.source = None;
+        native_plan.plane_sources.clear();
+        Ok(self.retain_native_surface(&mut baseline, image, native_plan, format))
+    }
+    /// The sealed interval owns this allocation through completion and replay.
+    /// The wrapper borrows handles only; its ManuallyDrop caller never frees it.
+    pub(super) fn borrow_surface_baseline(
+        &self,
+        result: SurfaceResult,
+    ) -> Result<Buffer<'_>, String> {
         let store = self
             .guest_surfaces
             .lock()
@@ -207,119 +250,229 @@ impl Vk {
         let s = store
             .results
             .get(&result.id)
+            .ok_or("missing reserved baseline")?;
+        let b = &s.baseline;
+        Ok(Buffer {
+            vk: self,
+            buffer: b.buffer,
+            memory: b.memory,
+            size: b.size,
+            address: b.address,
+            generation: 0,
+            recycle: false,
+            context_slot: None,
+            allocation: None,
+        })
+    }
+    /// Convert a validated immutable image into a private GCN-layout buffer.
+    /// No guest RAM is written; texture conversions can consume this buffer too.
+    /// Caller serializes queue use, as for the other surface operations.
+    pub(super) fn materialize_surface(&self, result: SurfaceResult) -> Result<(), String> {
+        self.materialize_surface_mode(result, false)
+    }
+    fn materialize_surface_mode(
+        &self,
+        result: SurfaceResult,
+        gpu_consumer: bool,
+    ) -> Result<(), String> {
+        self.surface_source_len(SurfaceSource::Retained(result))?;
+        let store = self
+            .guest_surfaces
+            .lock()
+            .map_err(|_| "surface store poisoned")?;
+        let snapshot = store
+            .results
+            .get(&result.id)
             .ok_or("missing surface result")?;
-        if s.output.buffer != vk::Buffer::null() {
+        if snapshot.output_ready {
             return Ok(());
         }
-        let native = s.native.as_ref().ok_or("missing native surface")?;
-        let (image, mut plan, format, baseline) = (
-            native.image.image,
-            native.plan.clone(),
-            native.format,
-            s.baseline.buffer,
-        );
+        let queued = self
+            .batch
+            .lock()
+            .unwrap()
+            .recorded_commands()
+            .any(|c| matches!(c, Command::SurfaceConversion(work) if work.result == result));
+        if queued {
+            return if gpu_consumer {
+                Ok(())
+            } else {
+                Err("host read requires surface conversion completion".into())
+            };
+        }
+        let native = snapshot
+            .native
+            .as_ref()
+            .ok_or("uncompleted surface snapshot")?;
+        let image = native.image.image;
+        let format = native.format;
+        let mut plan = native.plan.clone();
         plan.source = None;
+        let baseline = snapshot.baseline.buffer;
         let usage = vk::BufferUsageFlags::STORAGE_BUFFER
             | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
             | vk::BufferUsageFlags::TRANSFER_SRC
             | vk::BufferUsageFlags::TRANSFER_DST;
         let linear = Buffer::scratch(self, plan.linear_bytes().next_multiple_of(4), usage)?;
-        let mut output = Buffer::scratch(self, plan.tiled_bytes().next_multiple_of(4), usage)?;
-        let dispatch = self.surface_dispatch(&plan, 1, linear.address(), output.address(), 0)?;
-        drop(store);
-        self.commands(|d, cmd| unsafe {
-            let aspect = format.map_or(vk::ImageAspectFlags::COLOR, |f| f.aspect());
-            image_barrier_aspect(
-                d,
-                cmd,
-                image,
-                aspect,
-                vk::ImageLayout::GENERAL,
-                vk::AccessFlags::MEMORY_WRITE,
-                vk::AccessFlags::TRANSFER_READ,
-            );
-            d.cmd_copy_image_to_buffer(
-                cmd,
-                image,
-                vk::ImageLayout::GENERAL,
-                linear.buffer,
-                &format.map_or_else(
-                    || copy_region(plan.width, plan.height).to_vec(),
-                    |f| f.regions(plan.width, plan.height, 0),
-                ),
-            );
-            d.cmd_copy_buffer(
-                cmd,
-                baseline,
-                output.buffer,
-                &[vk::BufferCopy {
-                    src_offset: 0,
-                    dst_offset: 0,
-                    size: plan.tiled_bytes() as u64,
-                }],
-            );
-            let transfer = [vk::MemoryBarrier::default()
-                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)];
-            d.cmd_pipeline_barrier(
-                cmd,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::DependencyFlags::empty(),
-                &transfer,
-                &[],
-                &[],
-            );
-            // Reconstruct logical Z across the entire padded allocation before
-            // tiling the cropped native image. The publication baseline stays raw.
-            if let Some(clear) = plan.depth_clear {
-                d.cmd_fill_buffer(cmd, output.buffer, 0, plan.layout.size_bytes(1), clear);
-            }
-            if plan.htile_bytes != 0 {
-                d.cmd_fill_buffer(
-                    cmd,
-                    output.buffer,
-                    (plan.tiled_bytes() - plan.htile_bytes) as u64,
-                    plan.htile_bytes as u64,
-                    0xfffc_000f,
-                );
-            }
-            let barrier = [vk::MemoryBarrier::default()
-                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)];
-            d.cmd_pipeline_barrier(
-                cmd,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::PipelineStageFlags::COMPUTE_SHADER,
-                vk::DependencyFlags::empty(),
-                &barrier,
-                &[],
-                &[],
-            );
-            dispatch.record_timed(d, cmd, None);
-            let host = [vk::MemoryBarrier::default()
-                .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-                .dst_access_mask(vk::AccessFlags::HOST_READ | vk::AccessFlags::MEMORY_READ)];
-            d.cmd_pipeline_barrier(
-                cmd,
-                vk::PipelineStageFlags::COMPUTE_SHADER,
-                vk::PipelineStageFlags::ALL_COMMANDS | vk::PipelineStageFlags::HOST,
-                vk::DependencyFlags::empty(),
-                &host,
-                &[],
-                &[],
-            );
-        })?;
-        let mut store = self.guest_surfaces.lock().unwrap();
-        store.results.get_mut(&result.id).unwrap().output = CachedBuffer {
-            buffer: std::mem::replace(&mut output.buffer, vk::Buffer::null()),
-            memory: std::mem::replace(&mut output.memory, vk::DeviceMemory::null()),
-            size: output.size,
-            address: output.address,
-            generation: 0,
-            allocation: output.allocation.take(),
+        let mut output = if snapshot.output.buffer == vk::Buffer::null() {
+            Some(Buffer::scratch(
+                self,
+                plan.tiled_bytes().next_multiple_of(4),
+                usage,
+            )?)
+        } else {
+            None
         };
+        let (output_buffer, output_address) = output
+            .as_ref()
+            .map_or((snapshot.output.buffer, snapshot.output.address), |b| {
+                (b.buffer, b.address())
+            });
+        let dispatch = self.surface_dispatch(&plan, 1, linear.address(), output_address, 0)?;
+        drop(store);
+        if let Some(output) = output.as_mut() {
+            self.guest_surfaces
+                .lock()
+                .unwrap()
+                .results
+                .get_mut(&result.id)
+                .unwrap()
+                .output = CachedBuffer {
+                buffer: std::mem::replace(&mut output.buffer, vk::Buffer::null()),
+                memory: std::mem::replace(&mut output.memory, vk::DeviceMemory::null()),
+                size: output.size,
+                address: output.address,
+                generation: 0,
+                allocation: output.allocation.take(),
+            };
+        }
+        let work = Conversion::new(
+            self,
+            result,
+            linear,
+            image,
+            baseline,
+            output_buffer,
+            plan,
+            format,
+            dispatch,
+        );
+        if gpu_consumer && self.deferred() {
+            self.batch
+                .lock()
+                .unwrap()
+                .commands
+                .push(Command::SurfaceConversion(work));
+        } else {
+            self.commands(|d, cmd| unsafe { work.record(d, cmd) })?;
+            self.surface_conversion_completed(result);
+        }
         Ok(())
+    }
+    pub(super) fn native_surface_rewritten(&self, result: SurfaceResult) {
+        if let Some(s) = self
+            .guest_surfaces
+            .lock()
+            .unwrap()
+            .results
+            .get_mut(&result.id)
+        {
+            s.output_ready = false;
+        }
+    }
+    pub(super) fn surface_conversion_completed(&self, result: SurfaceResult) {
+        if let Some(s) = self
+            .guest_surfaces
+            .lock()
+            .unwrap()
+            .results
+            .get_mut(&result.id)
+        {
+            s.output_ready = true;
+        }
+    }
+    /// Snapshot the active native colour at its exact dependency point. Its
+    /// private tiled output is filled on the GPU before a subsequent sampler.
+    /// The runtime has checked MAP authority and CPU freshness of the baseline.
+    pub fn snapshot_target_tiled(
+        &self,
+        plan: &TransferPlan,
+        bytes: &[u8],
+    ) -> Result<SurfaceResult, String> {
+        if !self.deferred() || bytes.len() != plan.tiled_bytes() {
+            return Err("native snapshot admission".into());
+        }
+        let image = self
+            .target_cache
+            .lock()
+            .unwrap()
+            .as_ref()
+            .ok_or("snapshot target missing")?
+            .front
+            .image;
+        self.snapshot_image_tiled(plan, bytes, image, None)
+    }
+    pub fn snapshot_depth_tiled(
+        &self,
+        plan: &TransferPlan,
+        bytes: &[u8],
+        format: DepthFormat,
+    ) -> Result<SurfaceResult, String> {
+        if !self.deferred() || bytes.len() != plan.tiled_bytes() {
+            return Err("native depth snapshot admission".into());
+        }
+        let image = self
+            .batch
+            .lock()
+            .unwrap()
+            .depth
+            .as_ref()
+            .ok_or("snapshot depth missing")?
+            .image;
+        self.snapshot_image_tiled(plan, bytes, image, Some(format))
+    }
+    fn snapshot_image_tiled(
+        &self,
+        plan: &TransferPlan,
+        bytes: &[u8],
+        image: vk::Image,
+        format: Option<DepthFormat>,
+    ) -> Result<SurfaceResult, String> {
+        let usage = vk::BufferUsageFlags::STORAGE_BUFFER
+            | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
+            | vk::BufferUsageFlags::TRANSFER_SRC
+            | vk::BufferUsageFlags::TRANSFER_DST;
+        let mut baseline = Buffer::scratch(self, bytes.len().next_multiple_of(4), usage)?;
+        baseline.write(0, bytes)?;
+        let mut output = Buffer::scratch(self, bytes.len().next_multiple_of(4), usage)?;
+        let linear = Buffer::scratch(self, plan.linear_bytes().next_multiple_of(4), usage)?;
+        let dispatch = self.surface_dispatch(plan, 1, linear.address(), output.address(), 0)?;
+        let (baseline_buffer, output_buffer) = (baseline.buffer, output.buffer);
+        let result = self.retain_surface(&mut baseline, &mut output);
+        self.guest_surfaces
+            .lock()
+            .unwrap()
+            .results
+            .get_mut(&result.id)
+            .unwrap()
+            .output_ready = false;
+        let work = Conversion::new(
+            self,
+            result,
+            linear,
+            image,
+            baseline_buffer,
+            output_buffer,
+            plan.clone(),
+            format,
+            dispatch,
+        );
+        self.batch
+            .lock()
+            .unwrap()
+            .commands
+            .push(Command::SurfaceConversion(work));
+        Ok(result)
     }
     /// Allocation requirements of retained native images and their private buffers.
     pub fn native_surface_bytes(&self) -> u64 {
@@ -346,6 +499,33 @@ impl Vk {
             })
             .sum()
     }
+    /// Charge retained token allocations, shared by LOADs, conversions and
+    /// sampled descriptors, by their actual allocation identities.
+    pub(super) fn surface_recording_bytes(
+        &self,
+        result: SurfaceResult,
+        buffers: &mut std::collections::HashSet<vk::Buffer>,
+        images: &mut std::collections::HashSet<vk::Image>,
+    ) -> usize {
+        let store = self.guest_surfaces.lock().unwrap();
+        let snapshot = &store.results[&result.id];
+        let mut bytes = 0;
+        for b in [&snapshot.baseline, &snapshot.output] {
+            if b.buffer != vk::Buffer::null() && buffers.insert(b.buffer) {
+                bytes += b.allocation.as_ref().map_or(b.size, |a| a.bytes as usize);
+            }
+        }
+        if let Some(native) = &snapshot.native {
+            if native.image.image != vk::Image::null() && images.insert(native.image.image) {
+                bytes += unsafe {
+                    self.device
+                        .get_image_memory_requirements(native.image.image)
+                        .size
+                } as usize;
+            }
+        }
+        bytes
+    }
     /// A private conversion address, never a guest-memory publication.
     pub fn surface_address(&self, result: SurfaceResult) -> Result<u64, String> {
         let _queue = self.submission.lock().map_err(|_| "queue poisoned")?;
@@ -353,7 +533,7 @@ impl Vk {
     }
     /// Caller already holds `submission` (draw preparation also uses this path).
     pub(super) fn surface_address_locked(&self, result: SurfaceResult) -> Result<u64, String> {
-        self.materialize_surface(result)?;
+        self.materialize_surface_mode(result, true)?;
         Ok(self
             .guest_surfaces
             .lock()
@@ -391,6 +571,19 @@ impl Vk {
                     .output
                     .size)
             }
+        }
+    }
+    /// Validate the complete ordered LOAD capability, including independent
+    /// depth planes. Imported bytes are captured on the queue, never on the CPU.
+    pub(super) fn plan_source_len(&self, plan: &TransferPlan) -> Result<Option<usize>, String> {
+        if !plan.plane_sources.is_empty() {
+            plan.key(0)?;
+            for (_, range) in &plan.plane_sources {
+                self.surface_source_len(SurfaceSource::Imported(*range))?;
+            }
+            Ok(Some(plan.tiled_bytes()))
+        } else {
+            plan.source.map(|s| self.surface_source_len(s)).transpose()
         }
     }
     pub(super) fn surface_copies(
@@ -462,6 +655,7 @@ impl Vk {
             Snapshot {
                 baseline: take(baseline),
                 output: take(output),
+                output_ready: true,
                 published: false,
                 pins: 0,
                 native: None,
@@ -515,9 +709,11 @@ impl Vk {
     }
     pub(super) fn collect_published_surfaces(&self) {
         let batch = self.batch.lock().unwrap();
+        if batch.executing_intervals {
+            return;
+        }
         let mut retained: Vec<_> = batch
-            .commands
-            .iter()
+            .recorded_commands()
             .filter_map(|c| {
                 let p = match c {
                     Command::Load { tiling, .. } | Command::DepthLoad { tiling, .. } => {
@@ -531,7 +727,10 @@ impl Vk {
                 }
             })
             .collect();
-        for c in &batch.commands {
+        for c in batch.recorded_commands() {
+            if let Command::SurfaceConversion(work) = c {
+                retained.push(work.result.id);
+            }
             if let Command::Draw { prepared, .. } = c {
                 if let Some(textures) = &prepared.textures {
                     retained.extend(textures.retained_sources().map(|r| r.id));
@@ -688,7 +887,7 @@ pub(super) struct Publication<'a> {
     output: u64,
     destination: ImportedRange,
     colour: bool,
-    word_merge: bool,
+    pub(super) word_merge: bool,
     status: u64,
     count: u32,
     pipeline: vk::Pipeline,
@@ -963,5 +1162,174 @@ mod native_tests {
         assert_eq!(gpu.read_surface_baseline(token).unwrap(), original);
         gpu.discard_surface(token);
         gpu.destroy_resource_pools();
+    }
+}
+
+/// Owns conversion scratch until the shared fence and any replay. The immutable
+/// baseline/output belong to the token, retained by this command and its draws.
+pub(super) struct Conversion {
+    pub result: SurfaceResult,
+    device: ash::Device,
+    linear: CachedBuffer,
+    image: vk::Image,
+    baseline: vk::Buffer,
+    output: vk::Buffer,
+    token_bytes: [usize; 2],
+    plan: TransferPlan,
+    format: Option<DepthFormat>,
+    dispatch: tiling::SurfaceDispatch,
+}
+impl Conversion {
+    fn new(
+        gpu: &Vk,
+        result: SurfaceResult,
+        mut linear: Buffer<'_>,
+        image: vk::Image,
+        baseline: vk::Buffer,
+        output: vk::Buffer,
+        plan: TransferPlan,
+        format: Option<DepthFormat>,
+        dispatch: tiling::SurfaceDispatch,
+    ) -> Self {
+        let raw = CachedBuffer {
+            buffer: std::mem::replace(&mut linear.buffer, vk::Buffer::null()),
+            memory: std::mem::replace(&mut linear.memory, vk::DeviceMemory::null()),
+            size: linear.size,
+            address: linear.address,
+            generation: 0,
+            allocation: linear.allocation.take(),
+        };
+        let store = gpu.guest_surfaces.lock().unwrap();
+        let snapshot = &store.results[&result.id];
+        let capacity =
+            |b: &CachedBuffer| b.allocation.as_ref().map_or(b.size, |a| a.bytes as usize);
+        let token_bytes = [capacity(&snapshot.baseline), capacity(&snapshot.output)];
+        Self {
+            result,
+            device: gpu.device.clone(),
+            linear: raw,
+            image,
+            baseline,
+            output,
+            token_bytes,
+            plan,
+            format,
+            dispatch,
+        }
+    }
+    pub(super) fn references_buffer(&self, b: vk::Buffer) -> bool {
+        [self.baseline, self.output, self.linear.buffer].contains(&b)
+    }
+    pub(super) fn pending_bytes(&self, seen: &mut std::collections::HashSet<vk::Buffer>) -> usize {
+        [
+            (self.baseline, self.token_bytes[0]),
+            (self.output, self.token_bytes[1]),
+            (
+                self.linear.buffer,
+                self.linear
+                    .allocation
+                    .as_ref()
+                    .map_or(self.linear.size, |a| a.bytes as usize),
+            ),
+        ]
+        .into_iter()
+        .filter(|(buffer, _)| *buffer != vk::Buffer::null() && seen.insert(*buffer))
+        .map(|(_, bytes)| bytes)
+        .sum()
+    }
+    pub(super) unsafe fn record(&self, d: &ash::Device, cmd: vk::CommandBuffer) {
+        let (image, baseline, output, format) =
+            (self.image, self.baseline, self.output, self.format);
+        let (plan, linear, dispatch) = (&self.plan, &self.linear, &self.dispatch);
+        unsafe {
+            let aspect = format.map_or(vk::ImageAspectFlags::COLOR, |f| f.aspect());
+            image_barrier_aspect(
+                d,
+                cmd,
+                image,
+                aspect,
+                vk::ImageLayout::GENERAL,
+                vk::AccessFlags::MEMORY_WRITE,
+                vk::AccessFlags::TRANSFER_READ,
+            );
+            d.cmd_copy_image_to_buffer(
+                cmd,
+                image,
+                vk::ImageLayout::GENERAL,
+                linear.buffer,
+                &format.map_or_else(
+                    || copy_region(plan.width, plan.height).to_vec(),
+                    |f| f.regions(plan.width, plan.height, 0),
+                ),
+            );
+            d.cmd_copy_buffer(
+                cmd,
+                baseline,
+                output,
+                &[vk::BufferCopy {
+                    src_offset: 0,
+                    dst_offset: 0,
+                    size: plan.tiled_bytes() as u64,
+                }],
+            );
+            let transfer = [vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)];
+            d.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &transfer,
+                &[],
+                &[],
+            );
+            // Reconstruct logical Z across the entire padded allocation before
+            // tiling the cropped native image. The publication baseline stays raw.
+            if let Some(clear) = plan.depth_clear {
+                d.cmd_fill_buffer(cmd, output, 0, plan.layout.size_bytes(1), clear);
+            }
+            if plan.htile_bytes != 0 {
+                d.cmd_fill_buffer(
+                    cmd,
+                    output,
+                    (plan.tiled_bytes() - plan.htile_bytes) as u64,
+                    plan.htile_bytes as u64,
+                    0xfffc_000f,
+                );
+            }
+            let barrier = [vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)];
+            d.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::DependencyFlags::empty(),
+                &barrier,
+                &[],
+                &[],
+            );
+            dispatch.record_timed(d, cmd, None);
+            let host = [vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                .dst_access_mask(vk::AccessFlags::HOST_READ | vk::AccessFlags::MEMORY_READ)];
+            d.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::ALL_COMMANDS | vk::PipelineStageFlags::HOST,
+                vk::DependencyFlags::empty(),
+                &host,
+                &[],
+                &[],
+            );
+        }
+    }
+}
+impl Drop for Conversion {
+    fn drop(&mut self) {
+        unsafe {
+            std::mem::take(&mut self.linear).release(&self.device);
+        }
     }
 }

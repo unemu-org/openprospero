@@ -68,6 +68,7 @@ impl Layout {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Frame {
     pub layout: Layout,
     pub clear: Option<u32>,
@@ -803,7 +804,14 @@ mod deferred_host_tests {
         };
         let mut guarded = DrawBacking::new(&mut pages, engine.pending_physical(&maps).unwrap());
         assert!(matches!(
-            engine.run_inner(&maps, &mut guarded, fixture::CTX, &regs, &d),
+            engine.run_inner(
+                &maps,
+                &mut guarded,
+                fixture::CTX,
+                &regs,
+                &d,
+                engine.preparation_epoch.begin()
+            ),
             Err(DrawError::Skip("skipped_index_extent"))
         ));
         assert!(!guarded.blocked());

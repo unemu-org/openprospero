@@ -2766,4 +2766,4 @@ fn gpu_depth_stencil_publication_matches_cpu_including_htile_and_fault_prefix() 
 }
 
 #[path = "htile_deferred.rs"]
-mod htile_deferred;
+pub(crate) mod htile_deferred;

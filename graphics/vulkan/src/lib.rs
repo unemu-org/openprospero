@@ -4,6 +4,8 @@
 use std::{ffi::CStr, sync::Mutex};
 
 mod batch;
+mod wait_attribution;
+pub use wait_attribution::WaitScope;
 mod context_heaps;
 mod cpu_profile;
 pub use cpu_profile::{PrepCounter, PrepMark, PrepPhase, PrepStats, PreparationProfile};
@@ -23,7 +25,7 @@ pub use preparation::PreparationCacheStats;
 mod texture;
 mod tiling;
 use batch::{Batch, Command, Prepared, VertexPrepass};
-pub use batch::{BatchResult, LaunchSnapshot, PhaseStats};
+pub use batch::{BatchResult, CompletedInterval, LaunchSnapshot, PhaseStats};
 pub use pipeline::{PipelineCompilation, PipelineKeyStats, PipelineShaderInput, PipelineStats};
 use pipeline::{PipelineKey, PipelineStore};
 pub use texture::{
@@ -44,6 +46,7 @@ pub struct Vk {
     timestamp_bits: u32,
     memory: vk::PhysicalDeviceMemoryProperties,
     limits: vk::PhysicalDeviceLimits,
+    recording_heap_bytes: u64,
     submission: std::sync::Mutex<()>,
     heap_cache: std::sync::Mutex<Option<CachedBuffer>>,
     context_heaps: Mutex<context_heaps::ContextHeaps<CachedBuffer>>,
@@ -58,6 +61,7 @@ pub struct Vk {
     depth_formats: [bool; 3],
     sampled_formats: std::collections::HashMap<i32, vk::FormatFeatureFlags>,
     batch: Mutex<Batch>,
+    wait_attribution: std::sync::Arc<Mutex<wait_attribution::Attribution>>,
     // Buffer creation also runs under the batch lock; keep its counters separate.
     buffer_allocs: std::sync::atomic::AtomicU64,
     buffer_alloc_us: std::sync::atomic::AtomicU64,
@@ -155,6 +159,7 @@ impl Vk {
     }
     pub fn begin_submit(&self) {
         self.batch.lock().expect("batch poisoned").completed = None;
+        self.wait_attribution.lock().unwrap().begin_submit();
         self.textures
             .lock()
             .expect("texture cache poisoned")
@@ -163,6 +168,43 @@ impl Vk {
             .lock()
             .expect("pipeline cache poisoned")
             .begin_submit();
+    }
+
+    pub fn wait_scope(
+        &self,
+        reason: &'static str,
+        host_read: &'static str,
+        overlap: &'static str,
+        draw: u64,
+    ) -> WaitScope {
+        wait_attribution::scope(&self.wait_attribution, reason, host_read, overlap, draw)
+    }
+
+    pub fn advance_wait_interval(&self) {
+        self.wait_attribution.lock().unwrap().advance_interval();
+    }
+
+    /// Current SUBMIT only; unlike PhaseStats, cleared by begin_submit().
+    pub fn wait_origin_summary(&self) -> String {
+        self.wait_attribution.lock().unwrap().summary()
+    }
+
+    /// Sum of the current SUBMIT's origin counters, including recovery waits.
+    pub fn attributed_waits(&self) -> u64 {
+        self.wait_attribution.lock().unwrap().count()
+    }
+
+    /// Seed the first draw when the device was created during this SUBMIT.
+    pub fn prepare_wait_draw(&self, draw: u64) {
+        self.wait_attribution.lock().unwrap().prepare_draw(draw);
+    }
+
+    pub fn host_read_scope(&self, category: &'static str) -> WaitScope {
+        wait_attribution::host_read_scope(&self.wait_attribution, category)
+    }
+
+    pub fn recovery_wait_scope(&self) -> WaitScope {
+        wait_attribution::recovery_scope(&self.wait_attribution)
     }
 
     pub fn end_submit(&self) {
@@ -411,6 +453,27 @@ impl Vk {
                 .then(|| ash::ext::external_memory_host::Device::new(&instance, &device));
             let queue = device.get_device_queue(family, 0);
             let memory = instance.get_physical_device_memory_properties(pd);
+            // Prefer the driver's current heap budget; heap size is the
+            // portable fallback (including drivers without EXT_memory_budget).
+            let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+            if dexts.iter().any(|e| e == "VK_EXT_memory_budget") {
+                let mut properties =
+                    vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
+                instance.get_physical_device_memory_properties2(pd, &mut properties);
+            }
+            let recording_heap_bytes = memory.memory_heaps[..memory.memory_heap_count as usize]
+                .iter()
+                .enumerate()
+                .filter(|(_, h)| h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
+                .map(|(i, h)| {
+                    if budget.heap_budget[i] != 0 {
+                        budget.heap_budget[i].min(h.size)
+                    } else {
+                        h.size
+                    }
+                })
+                .max()
+                .unwrap_or(0);
             let bda = ash::khr::buffer_device_address::Device::new(&instance, &device);
             let pipelines =
                 match PipelineStore::new(&device, &props, identity.driver_uuid, moltenvk) {
@@ -453,6 +516,7 @@ impl Vk {
                 queue,
                 family,
                 memory,
+                recording_heap_bytes,
                 limits: props.limits,
                 timestamp_bits,
                 submission: std::sync::Mutex::new(()),
@@ -471,6 +535,7 @@ impl Vk {
                 pipelines: Mutex::new(pipelines),
                 depth_renderpasses: Mutex::default(),
                 batch: Mutex::new(Batch::default()),
+                wait_attribution: Default::default(),
                 preparation_profile: Default::default(),
                 buffer_allocs: Default::default(),
                 buffer_alloc_us: Default::default(),
@@ -498,6 +563,7 @@ impl Vk {
                 imports.destroy(&gpu.device);
                 *imports = Default::default();
                 *gpu.batch.lock().unwrap() = Batch::default();
+                gpu.wait_attribution.lock().unwrap().begin_submit();
             }
             Ok(gpu)
         }
@@ -939,9 +1005,9 @@ impl Vk {
                 if depth.compare > 7
                     || depth
                         .tiling
-                        .and_then(|p| p.source)
-                        .map(|source| self.surface_source_len(source))
+                        .map(|p| self.plan_source_len(p))
                         .transpose()?
+                        .flatten()
                         .unwrap_or(depth.pixels.len())
                         != depth.tiling.map_or(
                             info.width as usize * info.height as usize * depth.format.bytes(),
@@ -1451,11 +1517,7 @@ impl Vk {
                 // A driver can recycle view handles after destruction. Remove
                 // lookups before retiring their color attachment owners.
                 batch.framebuffers.clear();
-                if batch
-                    .commands
-                    .iter()
-                    .any(|c| matches!(c, Command::Load { .. } | Command::Draw { .. }))
-                {
+                if batch.references_targets() {
                     batch.retired_targets.push(old);
                 } else {
                     unsafe {
@@ -1596,10 +1658,19 @@ impl Vk {
     }
     // Called only inside finish_submission, which fail-stops without dropping
     // in-flight resource owners on any unconfirmed completion.
+    #[track_caller]
     fn submit_and_wait(
         &self,
         submit: &[vk::SubmitInfo<'_>],
         fence: vk::Fence,
+    ) -> Result<(), vk::Result> {
+        self.submit_and_wait_at(submit, fence, std::panic::Location::caller())
+    }
+    fn submit_and_wait_at(
+        &self,
+        submit: &[vk::SubmitInfo<'_>],
+        fence: vk::Fence,
+        site: &'static std::panic::Location<'static>,
     ) -> Result<(), vk::Result> {
         let started = std::time::Instant::now();
         {
@@ -1620,6 +1691,7 @@ impl Vk {
             self.device.wait_for_fences(&[fence], true, 5_000_000_000)?;
         }
         let completed = std::time::Instant::now();
+        self.wait_attribution.lock().unwrap().record(site);
         trace::mark("gpu_completion", "");
         let mut batch = self.batch.lock().unwrap();
         batch.stats.fence_waits += 1;
@@ -1628,12 +1700,25 @@ impl Vk {
         batch.completed = Some(completed);
         Ok(())
     }
+    #[track_caller]
     fn commands(&self, record: impl FnOnce(&ash::Device, vk::CommandBuffer)) -> Result<(), String> {
+        let site = std::panic::Location::caller();
+        self.chain_commands(&mut Vec::new(), record, |commands| {
+            self.complete_commands(commands, site)
+        })
+    }
+    // Each recursion frame retains its command pool and all caller-owned staging,
+    // snapshots and output buffers. Only the last frame submits the accumulated
+    // command buffers; no borrowed resource escapes into device-owned storage.
+    fn chain_commands<R>(
+        &self,
+        commands: &mut Vec<vk::CommandBuffer>,
+        record: impl FnOnce(&ash::Device, vk::CommandBuffer),
+        next: impl FnOnce(&mut Vec<vk::CommandBuffer>) -> Result<R, String>,
+    ) -> Result<R, String> {
         let d = &self.device;
         self.batch.lock().unwrap().stats.command_buffers += 1;
         let mut objects = Objects::new(self);
-        // SAFETY: every recorded resource is owned by a caller above this frame;
-        // fatal completion exits without unwinding any of those owners.
         unsafe {
             objects.pool = d
                 .create_command_pool(
@@ -1655,17 +1740,34 @@ impl Vk {
             record(d, cmd);
             d.end_command_buffer(cmd).map_err(err("end transfer"))?;
             self.batch.lock().unwrap().stats.record_us += started.elapsed().as_micros() as u64;
-            objects.fence = d
-                .create_fence(&vk::FenceCreateInfo::default(), None)
-                .map_err(err("transfer fence"))?;
-            let commands = [cmd];
-            let submit = [vk::SubmitInfo::default().command_buffers(&commands)];
-            objects.in_flight = true;
-            let mut objects = finish_submission(objects, |objects| {
-                self.submit_and_wait(&submit, objects.fence)
-            });
-            objects.in_flight = false;
+            commands.push(cmd);
+            let result = next(commands);
+            commands.pop();
+            result
         }
+    }
+    fn complete_commands(
+        &self,
+        commands: &[vk::CommandBuffer],
+        site: &'static std::panic::Location<'static>,
+    ) -> Result<(), String> {
+        if commands.is_empty() {
+            return Ok(());
+        }
+        let mut objects = Objects::new(self);
+        objects.fence = unsafe {
+            self.device
+                .create_fence(&vk::FenceCreateInfo::default(), None)
+        }
+        .map_err(err("transfer fence"))?;
+        let submit = [vk::SubmitInfo::default().command_buffers(commands)];
+        objects.in_flight = true;
+        // Every enclosing chain frame remains on the stack. An unconfirmed
+        // submission exits without unwinding any of those resource owners.
+        let mut objects = finish_submission(objects, |objects| {
+            self.submit_and_wait_at(&submit, objects.fence, site)
+        });
+        objects.in_flight = false;
         Ok(())
     }
     fn image_objects(
@@ -1715,6 +1817,7 @@ impl Vk {
                     None,
                 )
                 .map_err(err("image memory"))?;
+            objects.memory_bytes = req.size as usize;
             d.bind_image_memory(objects.image, objects.memory, 0)
                 .map_err(err("bind image"))?;
             let range = vk::ImageSubresourceRange::default()
@@ -2205,6 +2308,7 @@ impl Drop for Vk {
             // must also be retired before destroying their device.
             if let Ok(batch) = self.batch.get_mut() {
                 batch.commands.clear();
+                batch.sealed.clear();
                 batch.framebuffers.clear();
                 batch.owners.clear();
                 batch.depth = None;
@@ -2244,6 +2348,7 @@ struct Objects {
     device: ash::Device,
     image: vk::Image,
     memory: vk::DeviceMemory,
+    memory_bytes: usize,
     view: vk::ImageView,
     renderpass: vk::RenderPass,
     shared_renderpass: Option<std::sync::Arc<preparation::RenderPass>>,
@@ -2258,6 +2363,7 @@ impl Objects {
             device: gpu.device.clone(),
             image: vk::Image::null(),
             memory: vk::DeviceMemory::null(),
+            memory_bytes: 0,
             view: vk::ImageView::null(),
             renderpass: vk::RenderPass::null(),
             shared_renderpass: None,
@@ -2680,6 +2786,7 @@ mod tests {
                 family: 0,
                 timestamp_bits: 0,
                 memory: Default::default(),
+                recording_heap_bytes: 0,
                 limits: Default::default(),
                 submission: Default::default(),
                 heap_cache: Default::default(),
@@ -2697,6 +2804,7 @@ mod tests {
                 pipelines: Mutex::new(PipelineStore::empty_for_teardown_test()),
                 depth_renderpasses: Mutex::default(),
                 batch: Mutex::new(Batch::default()),
+                wait_attribution: Default::default(),
                 preparation_profile: Default::default(),
                 buffer_allocs: Default::default(),
                 buffer_alloc_us: Default::default(),

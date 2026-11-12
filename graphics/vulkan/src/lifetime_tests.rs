@@ -15,6 +15,7 @@ pub(super) enum Event {
 }
 thread_local! {
     static EVENTS: RefCell<Vec<Event>> = const { RefCell::new(Vec::new()) };
+    static ALLOW_NATIVE_IMAGES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 fn record(event: Event) {
     EVENTS.with(|events| events.borrow_mut().push(event));
@@ -163,12 +164,69 @@ unsafe extern "system" fn update_sets(
 }
 unsafe extern "system" fn refuse_image(
     _: vk::Device,
-    _: *const vk::ImageCreateInfo<'_>,
+    info: *const vk::ImageCreateInfo<'_>,
     _: *const vk::AllocationCallbacks<'_>,
-    _: *mut vk::Image,
+    out: *mut vk::Image,
 ) -> vk::Result {
     record(Event::Object("image_allocation_attempt", 1));
-    vk::Result::ERROR_OUT_OF_DEVICE_MEMORY
+    if ALLOW_NATIVE_IMAGES.with(|allowed| allowed.get()) {
+        let id = next();
+        unsafe {
+            *out = vk::Image::from_raw(id);
+            BUFFER_SIZES.with(|s| {
+                s.borrow_mut().insert(
+                    id,
+                    u64::from((*info).extent.width) * u64::from((*info).extent.height) * 8,
+                )
+            });
+        }
+        vk::Result::SUCCESS
+    } else {
+        vk::Result::ERROR_OUT_OF_DEVICE_MEMORY
+    }
+}
+unsafe extern "system" fn image_requirements(
+    _: vk::Device,
+    image: vk::Image,
+    out: *mut vk::MemoryRequirements,
+) {
+    unsafe {
+        requirements(
+            vk::Device::null(),
+            vk::Buffer::from_raw(image.as_raw()),
+            out,
+        );
+    }
+}
+unsafe extern "system" fn bind_image(
+    _: vk::Device,
+    _: vk::Image,
+    _: vk::DeviceMemory,
+    _: u64,
+) -> vk::Result {
+    vk::Result::SUCCESS
+}
+unsafe extern "system" fn create_view(
+    _: vk::Device,
+    _: *const vk::ImageViewCreateInfo<'_>,
+    _: *const vk::AllocationCallbacks<'_>,
+    out: *mut vk::ImageView,
+) -> vk::Result {
+    unsafe {
+        *out = vk::ImageView::from_raw(next());
+    }
+    vk::Result::SUCCESS
+}
+unsafe extern "system" fn copy_image(
+    _: vk::CommandBuffer,
+    source: vk::Image,
+    _: vk::ImageLayout,
+    _: vk::Image,
+    _: vk::ImageLayout,
+    _: u32,
+    _: *const vk::ImageCopy,
+) {
+    record(Event::Object("native_copy", source.as_raw()));
 }
 pub(super) fn events() -> Vec<Event> {
     EVENTS.with(|events| events.borrow().clone())
@@ -243,7 +301,13 @@ unsafe extern "system" fn fill_buffer(
     });
     record(Event::Object("fill", value as u64));
 }
+pub(super) fn gpu_with_native_images() -> ManuallyDrop<Vk> {
+    let gpu = gpu();
+    ALLOW_NATIVE_IMAGES.with(|allowed| allowed.set(true));
+    gpu
+}
 pub(super) fn gpu() -> ManuallyDrop<Vk> {
+    ALLOW_NATIVE_IMAGES.with(|allowed| allowed.set(false));
     EVENTS.with(|events| events.borrow_mut().clear());
     let mut gpu = ManuallyDrop::new(tests::teardown_test_device());
     // Only typed callbacks are called; no Vulkan loader or GPU is needed.
@@ -295,6 +359,10 @@ pub(super) fn gpu() -> ManuallyDrop<Vk> {
                 b"vkDestroyImageView" => destroy_view as *const () as *const _,
                 b"vkDestroyImage" => destroy_image as *const () as *const _,
                 b"vkCreateImage" => refuse_image as *const () as *const _,
+                b"vkGetImageMemoryRequirements" => image_requirements as *const () as *const _,
+                b"vkBindImageMemory" => bind_image as *const () as *const _,
+                b"vkCreateImageView" => create_view as *const () as *const _,
+                b"vkCmdCopyImage" => copy_image as *const () as *const _,
                 b"vkDestroyFence" => destroy_fence as *const () as *const _,
                 b"vkDestroyCommandPool" => destroy_command_pool as *const () as *const _,
                 b"vkCreateDescriptorPool" => create_descriptor_pool as *const () as *const _,

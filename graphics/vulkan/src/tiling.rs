@@ -9,6 +9,9 @@ pub struct TransferPlan {
     pub layout: Layout,
     /// Optional retained GPU source for attachment LOAD. No CPU pixel snapshot.
     pub source: Option<SurfaceSource>,
+    /// Complete independent imported planes, copied at the ordered LOAD point.
+    /// Offsets concatenate Z, S8 and metadata in the private snapshot.
+    pub plane_sources: Vec<(usize, ImportedRange)>,
     pub width: u32,
     pub height: u32,
     pub slices: u32,
@@ -69,6 +72,7 @@ impl TransferPlan {
         Ok(Self {
             layout,
             source: None,
+            plane_sources: Vec::new(),
             width,
             height,
             slices,
@@ -144,6 +148,25 @@ impl TransferPlan {
     pub(super) fn key(&self, direction: u32) -> Result<[u32; 19], String> {
         Self::new(self.layout, self.width, self.height, self.slices)?;
         let s = self.layout.surface();
+        if !self.plane_sources.is_empty() {
+            let mut end = 0usize;
+            for &(offset, range) in &self.plane_sources {
+                if self.source.is_some()
+                    || self.role != TransferRole::Depth
+                    || offset != end
+                    || !range.is_word_aligned()
+                    || !range.len().is_multiple_of(4)
+                {
+                    return Err("depth plane source profile".into());
+                }
+                end = end
+                    .checked_add(range.len())
+                    .ok_or("depth plane source overflow")?;
+            }
+            if end != self.tiled_bytes() {
+                return Err("depth plane source extent".into());
+            }
+        }
         if (self.depth_clear.is_some() || self.htile_bytes != 0)
             && (self.role != TransferRole::Depth
                 || s.element_bytes != 4

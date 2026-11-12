@@ -471,6 +471,10 @@ impl<B> CommandBacking<'_, B> {
     }
 }
 impl<B: Backing> Backing for CommandBacking<'_, B> {
+    fn gpu_publication(&self) -> bool {
+        self.inner.gpu_publication()
+    }
+
     fn shared_regions(&self) -> Option<Vec<(u32, u64, opgpu_vulkan::SharedRegion)>> {
         self.inner.shared_regions()
     }
@@ -624,7 +628,13 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
             let result = engine.flush_for(reason, self.maps, self.backing);
             self.restore_fault_state();
             result?;
-            self.checkpoints.clear();
+            // A recorded visibility boundary has not resolved GPU status yet.
+            // Retain checkpoints until that serial actually completes.
+            self.checkpoints.retain(|c| {
+                self.draws
+                    .as_ref()
+                    .is_some_and(|engine| engine.has_pending_serial(c.serial))
+            });
         }
         Ok(())
     }
@@ -809,11 +819,25 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
         }
     }
     fn barrier(&mut self, reason: &'static str) -> Result<(), Fault> {
-        self.flush_draws(reason)?;
-        self.backing
-            .publish()
-            .map_err(|s| Fault::address(0, 0, s))?;
-        fence(Ordering::SeqCst);
+        if let Some(engine) = self.draws.as_mut() {
+            let result = engine.flush_for(reason, self.maps, self.backing);
+            self.restore_fault_state();
+            result?;
+            if let Some(engine) = &self.draws {
+                self.checkpoints
+                    .retain(|c| engine.has_pending_serial(c.serial));
+            }
+        }
+        if !self
+            .draws
+            .as_ref()
+            .is_some_and(|engine| engine.visibility_is_recorded())
+        {
+            self.backing
+                .publish()
+                .map_err(|s| Fault::address(0, 0, s))?;
+            fence(Ordering::SeqCst);
+        }
         self.sum.barriers += 1;
         Ok(())
     }
@@ -1461,7 +1485,7 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
                         "unsupported {}: {op:?}",
                         opcode::name(code).unwrap_or("unknown opcode")
                     ),
-                ))
+                ));
             }
         }
         Ok(())

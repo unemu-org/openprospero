@@ -176,6 +176,10 @@ impl Entry {
     fn overlaps(&self, spans: &Spans) -> bool {
         self.checks.iter().any(|c| overlap(&c.spans, spans))
     }
+    fn byte_overlaps(&self, spans: &Spans) -> bool {
+        self.byte_planes()
+            .any(|(check, _)| overlap(&check.spans, spans))
+    }
     fn byte_planes(&self) -> impl Iterator<Item = (&Check, usize)> {
         // Native attachment LOADs include logical clears even when a plane is
         // read-only. Only written planes are authoritative guest byte outputs.
@@ -274,6 +278,36 @@ pub(super) fn lazy_boundary(reason: &str) -> bool {
     )
 }
 impl DrawEngine {
+    pub(super) fn forget_speculative_versions(&mut self, tokens: &[opgpu_vulkan::SurfaceResult]) {
+        self.residency
+            .entries
+            .retain(|e| !tokens.contains(&e.token()));
+    }
+}
+impl DrawEngine {
+    pub(super) fn restore_cancelled_inputs(
+        &mut self,
+        interval: &DrawInterval,
+        speculative: &[opgpu_vulkan::SurfaceResult],
+        maps: &Mappings,
+        backing: &mut impl Backing,
+    ) -> Result<(), Fault> {
+        if self.mode != GpuMode::Resident {
+            return Ok(());
+        }
+        let committed = |token| !speculative.contains(&token);
+        if interval.target.result.is_some_and(committed) {
+            self.park_colour(interval.target.clone(), maps, backing)?;
+        }
+        if let Some(depth) = interval
+            .depth
+            .as_ref()
+            .filter(|d| d.frame.result.is_some_and(committed))
+        {
+            self.park_depth(depth.clone(), maps, backing)?;
+        }
+        Ok(())
+    }
     pub(super) fn attachment_versions_overlap(&self, maps: &Mappings) -> Result<bool, Fault> {
         let mut planes = Vec::new();
         if let Some(r) = self.resident.as_ref().filter(|r| r.colour) {
@@ -394,6 +428,27 @@ impl DrawEngine {
         maps: &Mappings,
         backing: &mut impl Backing,
     ) -> Result<(), Fault> {
+        // Freshness compares RAM against each LOAD baseline. If those bytes
+        // have a sealed producer, resolve it before traversing/moving versions;
+        // a blocked read must never orphan the entry being materialized.
+        if !self.resolving_intervals
+            && self.residency.entries.iter().any(|entry| {
+                entry.checks.iter().any(|c| {
+                    !c.bytes.is_empty()
+                        && self.publication_overlap(maps, c.ctx, c.va, c.bytes.len() as u64)
+                })
+            })
+        {
+            let _scope = self.gpu.as_ref().map(|g| {
+                g.wait_scope(
+                    "resident_host_consumer",
+                    "resident_freshness_read",
+                    "none",
+                    self.serial,
+                )
+            });
+            self.flush_inner("resident_host_consumer", maps, backing, false, false)?;
+        }
         let mut index = 0;
         while index < self.residency.entries.len() {
             let guarded = DrawBacking::new(backing, self.pending_physical(maps)?);
@@ -440,6 +495,36 @@ impl DrawEngine {
     ) -> Result<(), Fault> {
         // This is publication, like flush_inner: guest reads merge CPU stores
         // into GPU output, never provide input to an unfinished draw.
+        let version = self.residency.entries[index].version;
+        if !self.resolving_intervals && !self.intervals.is_empty() {
+            // Resolve status without recursively materializing the store that
+            // this call is already traversing. Recovery may retire this entry.
+            let _scope = self.gpu.as_ref().map(|g| {
+                g.wait_scope(
+                    "resident_host_consumer",
+                    "resident_materialization",
+                    "none",
+                    self.serial,
+                )
+            });
+            self.flush_inner("resident_host_consumer", maps, backing, false, false)?;
+        }
+        let Some(index) = self
+            .residency
+            .entries
+            .iter()
+            .position(|e| e.version == version)
+        else {
+            return Ok(());
+        };
+        let _wait_scope = self.gpu.as_ref().map(|gpu| {
+            gpu.wait_scope(
+                reason,
+                "resident_materialization",
+                if cpu_changed { "cpu_change" } else { "none" },
+                self.serial,
+            )
+        });
         let entry = self.residency.entries.remove(index);
         *self
             .resident_stats
@@ -565,6 +650,28 @@ impl DrawEngine {
     }
     /// Physical identity makes CP dependencies exact across contexts and VA aliases.
     pub(crate) fn needs_memory_read(&self, maps: &Mappings, ctx: u32, va: u64, len: u64) -> bool {
+        if !self.separate_dependency_intervals {
+            // Immediate DB/HTILE already reached RAM, but a CP reader of
+            // those planes is also the colour publication boundary. These VA
+            // aliases belong to the producing context; other contexts use the
+            // physical ledger below.
+            let immediate = self.resident.as_ref().is_some_and(|r| {
+                r.ctx == ctx
+                    && !r.deferred
+                    && r.dirty
+                    && r.aliases
+                        .iter()
+                        .any(|&(lo, hi)| va < hi && lo < va.saturating_add(len))
+            });
+            return immediate
+                || self
+                    .pending_aliases(maps, ctx)
+                    .iter()
+                    .any(|&(lo, hi)| va < hi && lo < va.saturating_add(len));
+        }
+        if self.sealed_overlap(maps, ctx, va, len) {
+            return true;
+        }
         if self.mode == GpuMode::Faithful {
             return self.needs_host_read(va, len);
         }
@@ -574,7 +681,11 @@ impl DrawEngine {
         let Ok(spans) = maps.read_segments(ctx, va, size) else {
             return true;
         };
-        self.residency.entries.iter().any(|r| r.overlaps(&spans)) || self.needs_host_read(va, len)
+        self.residency
+            .entries
+            .iter()
+            .any(|r| r.byte_overlaps(&spans))
+            || self.needs_host_read(va, len)
     }
     /// Called after completing pending draws, before an intercepted CP store.
     /// Use write permissions so write-only physical aliases are covered too.
@@ -599,7 +710,12 @@ impl DrawEngine {
         if let Ok(entries) = maps.entries(ctx) {
             for m in entries.iter().filter(|m| m.attr & crate::GPU_READ != 0) {
                 let span = vec![(m.backing, m.backing_offset, m.size as usize)];
-                for check in self.residency.entries.iter().flat_map(|e| &e.checks) {
+                for check in self
+                    .residency
+                    .entries
+                    .iter()
+                    .flat_map(|e| e.byte_planes().map(|(check, _)| check))
+                {
                     if overlap(&check.spans, &span) {
                         for &(id, off, n) in &check.spans {
                             if id == m.backing {
@@ -776,6 +892,146 @@ fn canonical(spans: Spans) -> Spans {
     out
 }
 impl DrawEngine {
+    /// Only physical image reads can request an active native snapshot. Unknown
+    /// layouts and CPU-special float admission keep their named host fallback.
+    pub(super) fn snapshot_texture_sources(
+        &mut self,
+        maps: &Mappings,
+        backing: &DrawBacking<'_, impl Backing>,
+        ctx: u32,
+        bindings: &std::collections::BTreeMap<usize, opgpu_gcn_spirv::image::Bindings>,
+    ) -> Result<Option<Vec<TextureSource>>, Fault> {
+        let resources = bindings
+            .values()
+            .flat_map(|b| &b.resources)
+            .map(|r| {
+                let range = r.surface().range();
+                Ok((
+                    maps.read_segments(ctx, range.start, (range.end - range.start) as usize)?,
+                    r.descriptor().num_format() == 7,
+                ))
+            })
+            .collect::<Result<Vec<_>, Fault>>()?;
+        let reads = |spans: &Spans| resources.iter().any(|(r, _)| overlap(spans, r));
+        let special = |spans: &Spans| {
+            resources
+                .iter()
+                .any(|(r, float)| *float && overlap(spans, r))
+        };
+        let mut sources = Vec::new();
+        if let Some(target) = self.resident.as_ref().filter(|r| r.dirty && r.colour) {
+            let spans = maps.read_segments(
+                target.ctx,
+                target.surface.base,
+                target.surface.bytes as usize,
+            )?;
+            if reads(&spans) {
+                if !target.deferred
+                    || !target.gpu_tiled
+                    || special(&spans)
+                    || target.baseline.is_empty()
+                {
+                    return Ok(None);
+                }
+                if !backing.baseline_unchanged(
+                    maps,
+                    target.ctx,
+                    target.surface.base,
+                    &target.baseline,
+                )? {
+                    return Ok(None);
+                }
+                let level = &target.surface.levels[0];
+                let mut plan =
+                    opgpu_vulkan::TransferPlan::new(level.layout, level.pitch, level.height, 1)
+                        .map_err(|e| Fault::packet(0, e))?;
+                plan.swap_rb = target.comp_swap == 0;
+                let gpu = self.gpu.as_ref().unwrap();
+                let token = gpu
+                    .snapshot_target_tiled(&plan, &target.baseline)
+                    .map_err(|e| Fault::packet(0, e))?;
+                gpu.pin_surface(token).map_err(|e| Fault::packet(0, e))?;
+                self.planning_sources.push(token);
+                gpu.discard_surface(token);
+                sources.push(TextureSource {
+                    spans: canonical(spans),
+                    token,
+                    offset: 0,
+                    bytes: target.baseline.len(),
+                });
+            }
+        }
+        if let Some(depth) = self.depth_resident.as_ref().filter(|r| r.dirty) {
+            let f = &depth.frame;
+            let mut planes = vec![(depth.read_base, f.tiled.as_slice())];
+            if let Some(stencil) = &f.stencil {
+                planes.push((stencil.read_base, stencil.tiled.as_slice()));
+            }
+            if let Some(htile) = &f.htile {
+                planes.push((htile.layout.base, htile.baseline.as_slice()));
+            }
+            let spans = planes
+                .iter()
+                .map(|(va, bytes)| maps.read_segments(depth.ctx, *va, bytes.len()))
+                .collect::<Result<Vec<_>, Fault>>()?;
+            let writes = f.byte_plane_writes();
+            if spans
+                .iter()
+                .zip(&writes)
+                .any(|(s, written)| *written && reads(s))
+            {
+                if !f.gpu_tiled
+                    || spans.iter().any(special)
+                    || planes_overlap(&spans.iter().collect::<Vec<_>>())
+                {
+                    return Ok(None);
+                }
+                let mut baseline = Vec::new();
+                for (va, bytes) in &planes {
+                    if !backing.baseline_unchanged(maps, depth.ctx, *va, bytes)? {
+                        return Ok(None);
+                    }
+                    baseline.extend_from_slice(bytes);
+                }
+                let mut plan = opgpu_vulkan::TransferPlan::depth_planes(
+                    f.surface.levels[0].layout,
+                    f.stencil.as_ref().map(|s| s.surface.levels[0].layout),
+                    f.width,
+                    f.height,
+                )
+                .map_err(|e| Fault::packet(0, e))?;
+                plan.depth_clear = f.htile.as_ref().and_then(|h| h.clear);
+                plan.htile_bytes = f.htile.as_ref().map_or(0, |h| h.layout.bytes);
+                let format = if f.surface.format.element.bytes == 2 {
+                    opgpu_vulkan::DepthFormat::D16
+                } else if f.stencil.is_some() {
+                    opgpu_vulkan::DepthFormat::D32S8
+                } else {
+                    opgpu_vulkan::DepthFormat::D32
+                };
+                let gpu = self.gpu.as_ref().unwrap();
+                let token = gpu
+                    .snapshot_depth_tiled(&plan, &baseline, format)
+                    .map_err(|e| Fault::packet(0, e))?;
+                gpu.pin_surface(token).map_err(|e| Fault::packet(0, e))?;
+                self.planning_sources.push(token);
+                gpu.discard_surface(token);
+                let mut offset = 0;
+                for ((spans, (_, bytes)), written) in spans.into_iter().zip(planes).zip(writes) {
+                    if written {
+                        sources.push(TextureSource {
+                            spans: canonical(spans),
+                            token,
+                            offset,
+                            bytes: bytes.len(),
+                        });
+                    }
+                    offset += bytes.len();
+                }
+            }
+        }
+        Ok(Some(sources))
+    }
     pub(super) fn resident_texture_sources(&self) -> Vec<TextureSource> {
         self.residency
             .entries
@@ -1131,6 +1387,7 @@ mod tests {
                 write_depth: false,
                 write_stencil: false,
                 source: None,
+                plane_sources: Vec::new(),
                 result: None,
                 gpu_tiled: true,
                 tiled: vec![0; 256],
@@ -1203,6 +1460,7 @@ mod tests {
                         write_depth: z_write,
                         write_stencil: stencil_write,
                         source: None,
+                        plane_sources: Vec::new(),
                         result: None,
                         gpu_tiled: true,
                         surface,
@@ -1224,6 +1482,14 @@ mod tests {
                     .map(|(c, at)| (c.va, at))
                     .collect::<Vec<_>>(),
                 expected
+            );
+            assert_eq!(
+                entry.byte_overlaps(&maps.read_segments(1, 0x4000, 4).unwrap()),
+                z_write
+            );
+            assert_eq!(
+                entry.byte_overlaps(&maps.read_segments(1, 0x4100, 4).unwrap()),
+                stencil_write
             );
             let entry = if !z_write && !stencil_write {
                 let mut engine = DrawEngine::default();
@@ -1351,7 +1617,12 @@ mod tests {
             },
         )
         .unwrap();
-        let target = super::super::host_tests::resident_fixture(1);
+        let mut target = super::super::host_tests::resident_fixture(1);
+        // Check identifies the LOAD; pending ownership identifies the actual
+        // publication destination. This fixture uses the same physical bytes.
+        target.ctx = 1;
+        target.surface.base = 0x4000 + 64;
+        target.surface.bytes = 128;
         let check = Check::new(&maps, 1, 0x4000 + 64, &[17; 128]).unwrap();
         let mut engine = DrawEngine {
             mode: GpuMode::Resident,

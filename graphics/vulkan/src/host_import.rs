@@ -1329,3 +1329,40 @@ mod immutable_view_tests {
         assert!(gpu.validate_import(&range).is_err());
     }
 }
+
+#[cfg(test)]
+pub(super) fn recording_test_range(len: usize) -> ImportedRange {
+    // Metadata only. Budget tests never submit or dereference this capability.
+    ImportedRange {
+        owner: 0,
+        index: 0,
+        offset: 0,
+        len,
+        address: 0,
+        fragmented: false,
+        epoch: 0,
+    }
+}
+
+#[cfg(test)]
+pub(super) fn admission_test_range(gpu: &Vk, len: usize) -> ImportedRange {
+    // Valid metadata for the host-driver admission test. No import is executed.
+    let mut imports = gpu.imports.lock().unwrap();
+    let index = imports.entries.len();
+    imports.entries.push(Entry {
+        file: std::sync::Arc::new(std::fs::File::open("/dev/null").unwrap().into()),
+        start: 0,
+        end: len as u64,
+        buffer: Some(CachedBuffer {
+            size: len,
+            ..Default::default()
+        }),
+        mapping: None,
+        failure: None,
+    });
+    ImportedRange {
+        owner: gpu.identity,
+        index,
+        ..recording_test_range(len)
+    }
+}

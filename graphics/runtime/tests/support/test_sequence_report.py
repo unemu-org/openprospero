@@ -225,7 +225,9 @@ class SequenceSelection(unittest.TestCase):
                     'read_set_bytes=4096 read_set_attachment_bytes=2048 batches=1 queued_draws=20 '
                     'mirror_rebuild_missing=1 mirror_rebuild_ctx=0 mirror_rebuild_maps=0 '
                     'mirror_rebuild_layout=0 mirror_changed_entering=3 mirror_changed_revalidated=4 '
-                    'fence_waits=3 command_buffers=3 sync_points=3 mirror_checked_pieces=7 '
+                    'fence_waits=3 wait_origins={batch.rs:1358@acquire_mem/i0/d7/status_and_publication/none/r0:1,'
+                    'guest_surface.rs:612@host_read_alias/i1/d8/shader_code_window/candidate_alias/r0:2} '
+                    'command_buffers=3 sync_points=3 mirror_checked_pieces=7 '
                     'mirror_changed_pieces=7 queue_idle_us=50 target_written_bytes=1024 '
                     'unchanged_publications=1')
         replay = report.fields('sequence_counters window=1 index=2 submit=102 warmup=false '
@@ -235,6 +237,8 @@ class SequenceSelection(unittest.TestCase):
             self.assertEqual(replay[key], value)
             self.assertEqual(live[key], value)
         self.assertEqual(replay['sync_reasons'], '{htile_visibility:2,submit_completion:1}')
+        self.assertEqual(live['wait_origins'], replay['wait_origins'])
+        self.assertIn('@host_read_alias/i1/d8/shader_code_window/candidate_alias/r0:2', live['wait_origins'])
         self.assertEqual(replay['immediate_us'], '100')
         self.assertEqual(replay['immediate_store_us'], '200')
 

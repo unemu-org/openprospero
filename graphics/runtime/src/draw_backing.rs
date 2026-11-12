@@ -85,6 +85,12 @@ impl<'a, B: Backing> DrawBacking<'a, B> {
 }
 
 impl<B: Backing> Backing for DrawBacking<'_, B> {
+    fn guard_read(&self, id: u32, off: u64, len: usize) -> Result<(), String> {
+        self.guard(id, off, len)
+    }
+    fn gpu_publication(&self) -> bool {
+        self.inner.gpu_publication()
+    }
     fn shared_regions(&self) -> Option<Vec<(u32, u64, opgpu_vulkan::SharedRegion)>> {
         self.inner.shared_regions()
     }
@@ -106,7 +112,11 @@ impl<B: Backing> Backing for DrawBacking<'_, B> {
         self.inner.changes_since(revision)
     }
     fn generation(&self, id: u32, off: u64, len: usize) -> Result<Option<u64>, String> {
-        self.inner.generation(id, off, len)
+        if self.overlaps(id, off, len) {
+            Ok(None)
+        } else {
+            self.inner.generation(id, off, len)
+        }
     }
     fn check(&self, id: u32, off: u64, len: usize, write: bool) -> Result<(), String> {
         self.inner.check(id, off, len, write)
@@ -196,5 +206,39 @@ impl<B: Backing> Backing for MirrorBacking<'_, '_, B> {
     }
     fn write(&mut self, _: u32, _: u64, _: &[u8]) -> Result<(), String> {
         Err("read-only mirror backing".into())
+    }
+}
+
+/// Completion invalidates every prepared attachment, even without a blocked read.
+#[derive(Default)]
+pub(super) struct PreparationEpoch {
+    epoch: Cell<u64>,
+    attempts: std::cell::RefCell<Vec<Option<Fault>>>,
+}
+impl PreparationEpoch {
+    pub fn begin(&self) -> u64 {
+        self.attempts.borrow_mut().push(None);
+        self.epoch.get()
+    }
+    pub fn invalidated(&self, epoch: u64) -> bool {
+        self.epoch.get() != epoch
+    }
+    pub fn completed(&self) {
+        self.epoch.set(self.epoch.get() + 1);
+    }
+    pub fn failed(&self, fault: &Fault) {
+        // Replay can nest preparation inside completion. Preserve the first
+        // failure for every active owner, but never retain terminal submit errors.
+        for first in self.attempts.borrow_mut().iter_mut() {
+            if first.is_none() {
+                *first = Some(fault.clone());
+            }
+        }
+    }
+    pub fn take_fault(&self) -> Option<Fault> {
+        self.attempts.borrow_mut().pop().flatten()
+    }
+    pub fn clear(&self) {
+        self.attempts.borrow_mut().clear();
     }
 }

@@ -14,7 +14,7 @@ fn sh(words: &mut Vec<u32>, r: u32, v: u32) {
     words.extend([pkt3(opcode::SET_SH_REG, 1, false), r - 0x2c00, v]);
 }
 
-fn two_draws(clear: bool, covered_clear: bool) -> Dump {
+pub(crate) fn two_draws(clear: bool, covered_clear: bool) -> Dump {
     let mut dump = htile_fixture(clear, covered_clear);
     edit_fixture_ib(&mut dump, |words| {
         let at = words
@@ -32,7 +32,7 @@ fn two_draws(clear: bool, covered_clear: bool) -> Dump {
     dump
 }
 
-fn metadata_copy(alias: bool) -> Dump {
+pub(crate) fn metadata_copy(alias: bool) -> Dump {
     let source = if alias { METADATA_ALIAS } else { HTILE_VA };
     let mut dump = two_draws(true, false);
     edit_fixture_ib(&mut dump, |words| {
@@ -105,7 +105,7 @@ fn metadata_alias_read_tags() -> Dump {
 
 // All these boundaries follow a pending draw, before the fixture's first EOP.
 // Each separate submit starts with cleared metadata and untouched physical Z.
-fn silent_boundaries() -> Vec<(u8, Dump)> {
+pub(crate) fn silent_boundaries() -> Vec<(u8, Dump)> {
     let (depth, _) = htile_planes();
     let sample = depth.base + depth.levels[0].layout.offset(8, 55, 0);
     let mut cases = Vec::new();
@@ -222,7 +222,7 @@ fn add_ce_ib(dump: &mut Dump, words: &[u32]) {
     )));
 }
 
-fn labels_and_submit_end() -> Dump {
+pub(crate) fn labels_and_submit_end() -> Dump {
     let mut dump = two_draws(true, true);
     edit_fixture_ib(&mut dump, |words| {
         let first = words
@@ -255,7 +255,7 @@ fn labels_and_submit_end() -> Dump {
     dump
 }
 
-fn depth_texture_read() -> Dump {
+pub(crate) fn depth_texture_read() -> Dump {
     let mut dump = two_draws(true, true);
     // Slot 2 has an unsplit 256-byte D32 micro tile, already admitted by
     // both DB and T# paths. Slots 0/1 remain refused as sampled images.

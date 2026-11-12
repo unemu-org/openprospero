@@ -2,8 +2,8 @@
 //! Read-only shader VA mirror. Translation metadata follows MAP authority;
 //! per-draw residency uses stable copy slots without changing the shader ABI.
 use crate::{
-    draw::{skip, DrawError},
-    Backing, Mappings, GPU_READ,
+    Backing, GPU_READ, Mappings,
+    draw::{DrawError, skip},
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -251,6 +251,14 @@ pub(crate) struct Mirror {
     shared_layout: Option<Vec<(u32, u64, opgpu_vulkan::SharedRegion)>>,
 }
 impl Mirror {
+    /// The current selected pages are direct GPU readers of guest backing.
+    /// Copied pages need host completion before consuming an earlier output.
+    pub(crate) fn imports_cover(&self, ranges: &[(u64, u64)]) -> bool {
+        ranges.iter().all(|&(lo, hi)| {
+            (lo / PAGE as u64..hi.div_ceil(PAGE as u64))
+                .all(|page| self.imported.contains_key(&((page * PAGE as u64) as usize)))
+        })
+    }
     /// Host offsets, with an exclusive limit for aligned four-byte accesses.
     /// A zero limit means unresolved. The actual GPU VA is always rechecked;
     /// hints derived from conditional/dynamic descriptors cannot grant access.
@@ -1244,7 +1252,7 @@ fn set_coverage(mask: &mut [u8], mut lo: usize, hi: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Map, PageImages, GPU_WRITE};
+    use crate::{GPU_WRITE, Map, PageImages};
 
     fn refresh_context(
         cache: &mut Cache,
@@ -1909,7 +1917,10 @@ mod tests {
                 }
                 draws += 1;
             }
-            eprintln!("volatile mirror submit={submit} draws={draws} before_bytes={} after_bytes={} bounded={} wide={} reasons={reasons:?}", old.refreshed_bytes, new.refreshed_bytes, new.bounded_draws, new.wide_draws);
+            eprintln!(
+                "volatile mirror submit={submit} draws={draws} before_bytes={} after_bytes={} bounded={} wide={} reasons={reasons:?}",
+                old.refreshed_bytes, new.refreshed_bytes, new.bounded_draws, new.wide_draws
+            );
             assert!(draws > 0);
             assert_eq!(
                 new.wide_draws, 0,
@@ -2064,10 +2075,12 @@ mod tests {
         let mut mirror = Mirror::build(&maps, &backing, 1).unwrap_or_else(|_| panic!("mirror"));
         backing.reads.set(0);
         let mut stats = MirrorStats::default();
-        assert!(mirror
-            .refresh(&maps, &backing, 1, &mut stats)
-            .unwrap_or_else(|_| panic!("refresh"))
-            .is_empty());
+        assert!(
+            mirror
+                .refresh(&maps, &backing, 1, &mut stats)
+                .unwrap_or_else(|_| panic!("refresh"))
+                .is_empty()
+        );
         assert_eq!(backing.reads.get(), 0);
         backing.write(1, 4, &[9; 4]).unwrap();
         let dirty = mirror
@@ -2307,7 +2320,11 @@ mod tests {
             readable.len(),
             readable.iter().map(|m| m.size).sum::<u64>(),
             page_set.len(),
-            page_set.iter().map(|page| page >> 12).collect::<BTreeSet<_>>().len()
+            page_set
+                .iter()
+                .map(|page| page >> 12)
+                .collect::<BTreeSet<_>>()
+                .len()
         );
     }
     struct PatternBacking {
@@ -2782,7 +2799,9 @@ mod tests {
         assert_eq!(stats.residency_entered_pages, 0);
         assert_eq!(stats.residency_left_pages, 0);
         assert_eq!((l2_writes, uploads), (0, 0));
-        eprintln!("import_switch_cpu map_bytes={size} switches=32 warm_probes=0 l2_writes={l2_writes} uploads={uploads} warm_ns={elapsed}");
+        eprintln!(
+            "import_switch_cpu map_bytes={size} switches=32 warm_probes=0 l2_writes={l2_writes} uploads={uploads} warm_ns={elapsed}"
+        );
     }
 
     #[test]
@@ -2801,15 +2820,16 @@ mod tests {
         .unwrap_or_else(|_| panic!("bounded imports"));
         assert!(m.wide_imports_complete);
         let mut stats = MirrorStats::default();
-        assert!(m
-            .select_with_probe(
+        assert!(
+            m.select_with_probe(
                 None,
                 |_, _, _| panic!("reprobe"),
                 |_, _| panic!("fallback"),
                 &mut stats
             )
             .unwrap_or_else(|_| panic!("wide"))
-            .is_empty());
+            .is_empty()
+        );
         assert_eq!(stats.residency_checked_pages, 0);
     }
 
@@ -2858,16 +2878,18 @@ mod tests {
         assert_eq!(m.copied_bytes, 4 * super::PAGE);
         assert_eq!(stats.residency_left_pages, 2);
         let read_bytes = backing.reads.get();
-        assert!(m
-            .refresh_ranges(&maps, &backing, 1, Some(&[(0, 2 * page)]), &mut stats)
-            .unwrap_or_else(|_| panic!("reuse pinned survivors"))
-            .is_empty());
+        assert!(
+            m.refresh_ranges(&maps, &backing, 1, Some(&[(0, 2 * page)]), &mut stats)
+                .unwrap_or_else(|_| panic!("reuse pinned survivors"))
+                .is_empty()
+        );
         assert_eq!(backing.reads.get(), read_bytes);
         backing.write(1, 0, &[91; 4]).unwrap();
-        assert!(!m
-            .refresh_ranges(&maps, &backing, 1, Some(&[(0, 2 * page)]), &mut stats)
-            .unwrap_or_else(|_| panic!("guest write"))
-            .is_empty());
+        assert!(
+            !m.refresh_ranges(&maps, &backing, 1, Some(&[(0, 2 * page)]), &mut stats)
+                .unwrap_or_else(|_| panic!("guest write"))
+                .is_empty()
+        );
         assert_eq!(word(&m, 0, false), Some([91; 4]));
     }
 
@@ -3056,29 +3078,33 @@ mod tests {
         ));
         assert_eq!(cache.as_ref().unwrap().bytes.as_ptr(), pointer);
         assert_eq!(stats.rebuilds, 1);
-        assert!(Mirror::refresh_cached(
-            &mut cache,
-            &maps,
-            &backing,
-            1,
-            Some(&[(0, 4)]),
-            &mut stats,
-            None
-        )
-        .unwrap_or_else(|_| panic!("reuse"))
-        .is_empty());
+        assert!(
+            Mirror::refresh_cached(
+                &mut cache,
+                &maps,
+                &backing,
+                1,
+                Some(&[(0, 4)]),
+                &mut stats,
+                None
+            )
+            .unwrap_or_else(|_| panic!("reuse"))
+            .is_empty()
+        );
         // A fault after residency/bytes may have changed must lose its trusted
         // GPU baseline. Only preflighted admission refusals preserve the cache.
-        assert!(Mirror::refresh_cached(
-            &mut cache,
-            &maps,
-            &backing,
-            1,
-            Some(&[(0, 2 * page)]),
-            &mut stats,
-            None
-        )
-        .is_err());
+        assert!(
+            Mirror::refresh_cached(
+                &mut cache,
+                &maps,
+                &backing,
+                1,
+                Some(&[(0, 2 * page)]),
+                &mut stats,
+                None
+            )
+            .is_err()
+        );
         assert!(cache.is_none());
         backing.insert(1, page, vec![53; super::PAGE]).unwrap();
         let dirty = Mirror::refresh_cached(
@@ -3104,5 +3130,36 @@ mod tests {
             Mirror::build(&maps, &PageImages::default(), 1),
             Err(DrawError::Skip("skipped_shader_mirror_budget"))
         ));
+    }
+}
+
+#[cfg(test)]
+mod interval_import_tests {
+    use super::*;
+    #[test]
+    fn pending_output_requires_every_consumed_page_to_be_imported() {
+        let mut maps = Mappings::default();
+        maps.create(1).unwrap();
+        maps.map(
+            1,
+            crate::Map {
+                va: 0x4000,
+                size: 3 * PAGE as u64,
+                attr: crate::GPU_READ,
+                backing: 1,
+                backing_offset: 0,
+            },
+        )
+        .unwrap();
+        let mut pages = crate::PageImages::default();
+        pages.insert(1, 0, vec![0; 3 * PAGE]).unwrap();
+        let mut mirror =
+            Mirror::build(&maps, &pages, 1).unwrap_or_else(|_| panic!("fixture mirror"));
+        assert!(!mirror.imports_cover(&[(0x4000, 0x4004)]));
+        mirror.imported.insert(0x4000, (0, 0x1000));
+        mirror.imported.insert(0x5000, (0, 0x2000));
+        assert!(mirror.imports_cover(&[(0x4001, 0x6000)]));
+        assert!(!mirror.imports_cover(&[(0x5fff, 0x6001)]));
+        assert!(mirror.imports_cover(&[]));
     }
 }

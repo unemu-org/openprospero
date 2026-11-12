@@ -327,13 +327,18 @@ impl Drop for GpuImage {
 }
 impl Image {
     fn retained_bytes(&self) -> usize {
-        self.bytes
-            + self.staging.size
+        let capacity = |b: &CachedBuffer| {
+            b.allocation
+                .as_ref()
+                .map_or(b.size, |a| b.size.max(a.bytes as usize))
+        };
+        self.objects.memory_bytes.max(self.bytes)
+            + capacity(&self.staging)
             + self.pixels.len()
             + self
                 .gpu
                 .as_ref()
-                .map_or(0, |g| g.linear.size + g.lookup.size)
+                .map_or(0, |g| capacity(&g.linear) + capacity(&g.lookup))
     }
     fn uploaded_bytes(&self) -> usize {
         if self.gpu.is_some() {
@@ -467,11 +472,13 @@ impl Descriptors {
             .iter()
             .filter_map(|image| image.gpu.as_ref().and_then(|g| g.retained))
     }
-    pub fn pending_bytes(&self, seen: &mut HashSet<u64>) -> usize {
+    // Referenced completed images remain live too. Upload traffic is zero for
+    // imported/retained textures, but their image and conversion buffers are not.
+    pub fn pending_bytes(&self, seen: &mut HashSet<usize>) -> usize {
         self.images
             .iter()
-            .filter(|i| !i.ready.load(Ordering::Acquire) && seen.insert(i.id))
-            .map(|i| i.uploaded_bytes())
+            .filter(|i| seen.insert(Arc::as_ptr(i) as usize))
+            .map(|i| i.retained_bytes())
             .sum()
     }
     pub unsafe fn bind(&self, d: &ash::Device, cmd: vk::CommandBuffer, layout: vk::PipelineLayout) {
@@ -1165,11 +1172,16 @@ pub(super) mod tests {
         // The old surface_address() call deadlocked here.
         gpu.draw_resident(&draw).unwrap();
         assert_eq!(
+            gpu.phase_stats().fence_waits,
+            0,
+            "GPU texture preparation cannot drain the queue"
+        );
+        let finished = gpu.finish_batch(&mut [0; 4]).unwrap();
+        assert_eq!(
             gpu.surface_stats().tiles,
             1,
             "native image converted privately"
         );
-        let finished = gpu.finish_batch(&mut [0; 4]).unwrap();
         assert_eq!(finished.flags, [0]);
         assert!(events().contains(&Event::Object("draw", 1)));
         assert!(events().contains(&Event::FenceComplete));
@@ -1414,6 +1426,69 @@ pub(super) mod tests {
             !crate::lifetime_tests::events().contains(&crate::lifetime_tests::Event::FenceComplete)
         );
         drop(held);
+    }
+
+    #[test]
+    fn retained_imported_texture_capacities_are_charged_once_per_version() {
+        let gpu = crate::lifetime_tests::gpu();
+        let atlas = MAX_NATIVE_TEXTURE_BYTES;
+        let layout = opgpu_tiling::Layout::new(
+            &opgpu_tiling::Tables::liverpool(opgpu_tiling::RowSize::Kib2),
+            opgpu_tiling::Surface {
+                tile_index: 13,
+                element_bytes: 4,
+                pitch: 8,
+                height: 8,
+            },
+        )
+        .unwrap();
+        let plan = TransferPlan::new(layout, 1, 1, 1).unwrap();
+        let images: Vec<_> = (0..64)
+            .map(|id| {
+                let mut i = image(&gpu, id, atlas);
+                // Capacity-only host-driver fixture: no multi-GiB allocation. An
+                // imported version uploads zero raw bytes but owns both resources.
+                i.gpu = Some(GpuImage {
+                    retained: None,
+                    device: gpu.device.clone(),
+                    linear: CachedBuffer {
+                        size: atlas,
+                        ..CachedBuffer::default()
+                    },
+                    lookup: CachedBuffer {
+                        size: 256,
+                        ..CachedBuffer::default()
+                    },
+                    dispatch: gpu.surface_dispatch(&plan, 0, 0, 0, 0).unwrap(),
+                });
+                i.staging.size = 4;
+                i.ready.store(id % 2 == 0, Ordering::Release);
+                assert_eq!(i.uploaded_bytes(), 0);
+                Arc::new(i)
+            })
+            .collect();
+        let mut descriptors = Descriptors {
+            device: gpu.device.clone(),
+            pool: vk::DescriptorPool::null(),
+            capacity: 0,
+            profile: gpu.preparation_profile.clone(),
+            cache: std::sync::Weak::new(),
+            sets: [vk::DescriptorSet::null(); 2],
+            images: images.clone(),
+            _samplers: vec![],
+        };
+        descriptors.images.extend(images);
+        let mut seen = HashSet::new();
+        let bytes = descriptors.pending_bytes(&mut seen);
+        assert_eq!(bytes, 64 * (2 * atlas + 256 + 4));
+        assert!(bytes > gpu.recording_budget_bytes());
+        assert_eq!(
+            descriptors.pending_bytes(&mut seen),
+            0,
+            "repeated draw references share storage"
+        );
+        drop(descriptors);
+        gpu.destroy_resource_pools();
     }
 
     #[test]

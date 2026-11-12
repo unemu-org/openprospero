@@ -80,13 +80,15 @@ pub struct HeapStats {
 }
 impl HeapStats {
     pub fn fields_since(self, before: Self) -> String {
-        format!("forced_switch_full_uploads={} switch_upload_bytes={} switch_clear_bytes={} switch_upload_us={} heap_context_hits={} heap_context_evictions={}",
+        format!(
+            "forced_switch_full_uploads={} switch_upload_bytes={} switch_clear_bytes={} switch_upload_us={} heap_context_hits={} heap_context_evictions={}",
             self.forced_switch_full_uploads - before.forced_switch_full_uploads,
             self.switch_upload_bytes - before.switch_upload_bytes,
             self.switch_clear_bytes - before.switch_clear_bytes,
             self.switch_upload_us - before.switch_upload_us,
             self.context_hits - before.context_hits,
-            self.evictions - before.evictions)
+            self.evictions - before.evictions
+        )
     }
 }
 #[path = "draw_resident.rs"]
@@ -148,6 +150,12 @@ pub struct DrawEngine {
     last_textured: bool,
     pub(crate) fault_serial: Option<u64>,
     pending: Vec<Pending>,
+    /// Differential control: complete each interval as the pre-(d) path did.
+    pub separate_dependency_intervals: bool,
+    intervals: Vec<DrawInterval>,
+    preparation_epoch: draw_backing::PreparationEpoch,
+    resolved_interval: Option<opgpu_vulkan::CompletedInterval>,
+    resolving_intervals: bool,
     depth_resident: Option<ResidentDepth>,
     pub sync_points: u64,
     pub sync_reasons: BTreeMap<&'static str, u64>,
@@ -248,6 +256,37 @@ struct Pending {
     z_write: bool,
     stencil_write: bool,
 }
+// The interpreter remains synchronously borrowed through final completion.
+// These owners and packet checkpoints outlive every speculative interval.
+struct DrawInterval {
+    target: Resident,
+    depth: Option<ResidentDepth>,
+    pending: Vec<Pending>,
+    reason: &'static str,
+    keep_native: bool,
+    outputs: [Option<opgpu_vulkan::SurfaceResult>; 2],
+    spans: Vec<(u32, u64, usize)>,
+}
+fn depth_write_spans(
+    maps: &Mappings,
+    depth: &ResidentDepth,
+    z: bool,
+    stencil: bool,
+) -> Result<Vec<(u32, u64, usize)>, Fault> {
+    let mut spans = Vec::new();
+    let f = &depth.frame;
+    if z {
+        spans.extend(maps.write_segments(depth.ctx, f.surface.base, f.surface.bytes as usize)?);
+    }
+    if let Some(s) = f.stencil.as_ref().filter(|_| stencil) {
+        spans.extend(maps.write_segments(depth.ctx, s.surface.base, s.surface.bytes as usize)?);
+    }
+    if let Some(h) = f.htile.as_ref().filter(|_| z) {
+        spans.extend(maps.write_segments(depth.ctx, h.layout.base, h.layout.bytes)?);
+    }
+    Ok(spans)
+}
+#[derive(Clone)]
 struct ResidentDepth {
     frame: DepthFrame,
     ctx: u32,
@@ -257,6 +296,7 @@ struct ResidentDepth {
     aliases: Vec<(u64, u64)>,
     dirty: bool,
 }
+#[derive(Clone)]
 struct Resident {
     imported: Option<opgpu_vulkan::ImportedRange>,
     result: Option<opgpu_vulkan::SurfaceResult>,
@@ -398,6 +438,7 @@ impl DrawEngine {
         let mark = self.preparation_profile.mark();
         let mut gpu = opgpu_vulkan::Vk::new().map_err(gpu_fault)?;
         gpu.set_preparation_profile(self.preparation_profile.clone());
+        gpu.prepare_wait_draw(self.serial);
         self.preparation_profile.finish(mark, PrepPhase::Device, 0);
         Ok(gpu)
     }
@@ -439,6 +480,7 @@ impl DrawEngine {
             .unwrap_or_default()
     }
     pub fn begin_submit(&mut self) {
+        self.preparation_epoch.clear();
         self.preparation_profile.set_enabled(self.profile_sync);
         self.mirror_stats.profile_comparisons = self.profile_sync;
         self.native_textures.preparation_profile =
@@ -462,6 +504,7 @@ impl DrawEngine {
         }
     }
     pub fn end_submit(&mut self) {
+        self.preparation_epoch.clear();
         let prep = self.prep_mark();
         let trim_started = self.profile_sync.then(std::time::Instant::now);
         if let Some(gpu) = &self.gpu {
@@ -485,27 +528,42 @@ impl DrawEngine {
         if self.profile_sync {
             let now = self.texture_stats();
             let old = self.textures_before;
-            eprintln!("opgpu: phase=texture_cache_storage image_retained_bytes={} image_idle_retained_bytes={} image_evicted_retained_bytes={} image_full_overwrites={} image_trims={} trim_us={}",
-                now.image_retained_bytes, now.image_idle_retained_bytes,
-                now.image_evicted_retained_bytes-old.image_evicted_retained_bytes,
-                now.image_full_overwrites-old.image_full_overwrites,
-                now.image_trims-old.image_trims,
-                trim_us);
-            eprintln!("opgpu: phase=texture_cache images_created={} images_updated={} images_reused_unchanged={} image_evictions={} uploaded_bytes={} descriptor_sets={} descriptor_updates={} image_misses={} image_version_misses={} image_reuse_blocked_referenced={} image_reuse_blocked_unready={} image_evicted_bytes={} image_cached_bytes={} image_referenced_bytes={} image_idle_budget_bytes={} image_working_set_bytes={}",
-                now.images_created-old.images_created, now.images_updated-old.images_updated,
-                now.image_hits-old.image_hits, now.image_evictions-old.image_evictions,
-                now.uploaded_bytes-old.uploaded_bytes, now.descriptor_sets-old.descriptor_sets,
-                now.descriptor_updates-old.descriptor_updates,
-                now.image_misses-old.image_misses, now.image_version_misses-old.image_version_misses,
-                now.image_reuse_blocked_referenced-old.image_reuse_blocked_referenced,
-                now.image_reuse_blocked_unready-old.image_reuse_blocked_unready,
-                now.image_evicted_bytes-old.image_evicted_bytes, now.image_cached_bytes,
-                now.image_referenced_bytes, now.image_idle_budget_bytes, now.image_working_set_bytes);
+            eprintln!(
+                "opgpu: phase=texture_cache_storage image_retained_bytes={} image_idle_retained_bytes={} image_evicted_retained_bytes={} image_full_overwrites={} image_trims={} trim_us={}",
+                now.image_retained_bytes,
+                now.image_idle_retained_bytes,
+                now.image_evicted_retained_bytes - old.image_evicted_retained_bytes,
+                now.image_full_overwrites - old.image_full_overwrites,
+                now.image_trims - old.image_trims,
+                trim_us
+            );
+            eprintln!(
+                "opgpu: phase=texture_cache images_created={} images_updated={} images_reused_unchanged={} image_evictions={} uploaded_bytes={} descriptor_sets={} descriptor_updates={} image_misses={} image_version_misses={} image_reuse_blocked_referenced={} image_reuse_blocked_unready={} image_evicted_bytes={} image_cached_bytes={} image_referenced_bytes={} image_idle_budget_bytes={} image_working_set_bytes={}",
+                now.images_created - old.images_created,
+                now.images_updated - old.images_updated,
+                now.image_hits - old.image_hits,
+                now.image_evictions - old.image_evictions,
+                now.uploaded_bytes - old.uploaded_bytes,
+                now.descriptor_sets - old.descriptor_sets,
+                now.descriptor_updates - old.descriptor_updates,
+                now.image_misses - old.image_misses,
+                now.image_version_misses - old.image_version_misses,
+                now.image_reuse_blocked_referenced - old.image_reuse_blocked_referenced,
+                now.image_reuse_blocked_unready - old.image_reuse_blocked_unready,
+                now.image_evicted_bytes - old.image_evicted_bytes,
+                now.image_cached_bytes,
+                now.image_referenced_bytes,
+                now.image_idle_budget_bytes,
+                now.image_working_set_bytes
+            );
             let native = &self.native_textures.stats;
             let [hits, tracked, untracked] = self.imported_textures_before;
-            eprintln!("opgpu: phase=texture_identity imported_generation_hits={} imported_tracked_versions={} imported_untracked_versions={}",
-                native.imported_generation_hits-hits, native.imported_tracked_versions-tracked,
-                native.imported_untracked_versions-untracked);
+            eprintln!(
+                "opgpu: phase=texture_identity imported_generation_hits={} imported_tracked_versions={} imported_untracked_versions={}",
+                native.imported_generation_hits - hits,
+                native.imported_tracked_versions - tracked,
+                native.imported_untracked_versions - untracked
+            );
         }
         self.refusal_summary.end_batch();
         self.batching = false;
@@ -546,7 +604,7 @@ impl DrawEngine {
                     .is_some_and(|r| r.dirty && overlaps(&r.aliases))
     }
     #[cfg(test)]
-    fn pending_aliases(&self) -> Vec<(u64, u64)> {
+    fn active_pending_aliases(&self) -> Vec<(u64, u64)> {
         self.resident
             .iter()
             .filter(|r| r.dirty)
@@ -607,6 +665,11 @@ impl DrawEngine {
         if self.mode == GpuMode::Resident {
             self.residency.add_pending(maps, &mut physical)?;
         }
+        physical.extend(self.intervals.iter().flat_map(|i| {
+            i.spans
+                .iter()
+                .map(|&(id, off, n)| (id, off, off + n as u64))
+        }));
         physical.sort_unstable();
         physical.dedup();
         Ok(physical)
@@ -618,12 +681,22 @@ impl DrawEngine {
         backing: &mut DrawBacking<'_, impl Backing>,
         hold_depth: bool,
     ) -> Result<(), Fault> {
+        let before = self.phase_stats().fence_waits;
         // Publication reads compare CPU baselines and merge the authoritative
         // GPU result. They are the barrier itself, never draw-input reads.
         if self.mode == GpuMode::Faithful || hold_depth {
-            self.flush_mode(reason, maps, backing.inner, hold_depth)?;
+            self.flush_mode(
+                reason,
+                "status_and_publication",
+                maps,
+                backing.inner,
+                hold_depth,
+            )?;
         } else {
             self.flush_for(reason, maps, backing.inner)?;
+        }
+        if self.phase_stats().fence_waits != before {
+            self.preparation_epoch.completed();
         }
         backing.reset(self.pending_physical(maps)?);
         Ok(())
@@ -631,7 +704,7 @@ impl DrawEngine {
     /// Whole current dwords before the first pending physical/VA alias.
     /// Never inspect pending bytes to decide where the program ends.
     fn shader_read_words(&self, maps: &Mappings, ctx: u32, va: u64) -> usize {
-        if self.mode == GpuMode::Resident {
+        {
             let Ok(pending) = self.pending_physical(maps) else {
                 return 0;
             };
@@ -654,15 +727,6 @@ impl DrawEngine {
                 .min()
                 .unwrap_or(4096);
         }
-        self.resident
-            .iter()
-            .filter(|r| r.dirty)
-            .flat_map(|r| &r.aliases)
-            .chain(self.held_depth.iter().flat_map(|(r, _)| &r.aliases))
-            .filter(|&&(_, hi)| va < hi)
-            .map(|&(lo, _)| (lo.saturating_sub(va) / 4).min(4096) as usize)
-            .min()
-            .unwrap_or(4096)
     }
     fn read_current_program(
         &self,
@@ -748,6 +812,7 @@ impl DrawEngine {
                 .as_ref()
                 .is_some_and(|r| r.dirty || self.mode == GpuMode::Resident && r.result.is_some())
                 || self.held_depth.is_some()
+                || !self.intervals.is_empty()
                 || self.mode == GpuMode::Resident
                     && (!self.residency.is_empty() || self.depth_resident.is_some()))
                 && self.needs_shader_host_read(maps, backing, ctx, s)
@@ -761,15 +826,14 @@ impl DrawEngine {
                     })
         }) || d.draw.first_index_addr().is_some_and(|va| {
             let len = u64::from(draw_input_count(d)) * u64::from(d.draw.index_bytes());
-            if self.mode == GpuMode::Resident {
-                self.needs_memory_read(maps, ctx, va, len)
-            } else {
-                self.needs_host_read(va, len)
-            }
+            self.needs_memory_read(maps, ctx, va, len)
         })
     }
     pub(crate) fn has_pending_serial(&self, serial: u64) -> bool {
-        self.pending.iter().any(|p| p.serial == serial)
+        self.pending
+            .iter()
+            .chain(self.intervals.iter().flat_map(|i| &i.pending))
+            .any(|p| p.serial == serial)
     }
     pub(crate) fn next_serial(&self) -> u64 {
         self.serial + 1
@@ -787,6 +851,14 @@ impl DrawEngine {
             .as_ref()
             .map(|g| g.phase_stats())
             .unwrap_or_default()
+    }
+    pub fn wait_origin_summary(&self) -> String {
+        self.gpu
+            .as_ref()
+            .map_or_else(|| "{}".into(), |g| g.wait_origin_summary())
+    }
+    pub fn attributed_waits(&self) -> u64 {
+        self.gpu.as_ref().map_or(0, |g| g.attributed_waits())
     }
 
     pub fn surface_stats(&self) -> opgpu_vulkan::SurfaceStats {
@@ -846,7 +918,23 @@ impl DrawEngine {
         maps: &Mappings,
         backing: &mut impl Backing,
     ) -> Result<(), Fault> {
-        let result = self.flush_mode(reason, maps, backing, false);
+        self.flush_for_consumer(reason, "status_and_publication", maps, backing)
+    }
+    fn flush_for_consumer(
+        &mut self,
+        reason: &'static str,
+        host_read: &'static str,
+        maps: &Mappings,
+        backing: &mut impl Backing,
+    ) -> Result<(), Fault> {
+        // Materialization after flush_mode may itself submit transfers. Keep
+        // their original consumer reason rather than attributing them to the
+        // surrounding draw's preparation scope.
+        let _wait_scope = self
+            .gpu
+            .as_ref()
+            .map(|gpu| gpu.wait_scope(reason, host_read, "none", self.serial));
+        let result = self.flush_mode(reason, host_read, maps, backing, false);
         result?;
         if self.mode == GpuMode::Resident && !residency::lazy_boundary(reason) {
             self.materialize_residents(reason, maps, backing)?;
@@ -856,10 +944,32 @@ impl DrawEngine {
     fn flush_mode(
         &mut self,
         reason: &'static str,
+        host_read: &'static str,
         maps: &Mappings,
         backing: &mut impl Backing,
         hold_depth: bool,
     ) -> Result<(), Fault> {
+        let hold_depth = hold_depth
+            && (self.separate_dependency_intervals
+                || !backing.gpu_publication()
+                || self.disable_host_import
+                || self.cpu_tiling
+                || self.cpu_depth_stencil_tiling);
+        let _wait_scope = self.gpu.as_ref().map(|gpu| {
+            gpu.wait_scope(
+                reason,
+                host_read,
+                if matches!(
+                    reason,
+                    "host_read_alias" | "fetch_program_alias" | "command_dependency"
+                ) {
+                    "candidate_alias"
+                } else {
+                    "none"
+                },
+                self.serial,
+            )
+        });
         let prep = self.prep_mark();
         let mark = self.other_mark();
         let before = self.host;
@@ -923,12 +1033,24 @@ impl DrawEngine {
         }
         if self.sync_points != sync {
             *self.sync_reasons.entry(reason).or_default() += 1;
+            if let Some(gpu) = &self.gpu {
+                gpu.advance_wait_interval();
+            }
         }
         if self.profile_sync && self.sync_points != sync {
-            eprintln!("opgpu: phase=attachment_publication reason={reason} colour={colour:?} depth={depth:?} tiling_us={} writeback_us={} written_bytes={} unchanged={}",self.host.tiling_us-before.tiling_us,self.host.writeback_us-before.writeback_us,self.host.target_written_bytes-before.target_written_bytes,self.host.unchanged_publications-before.unchanged_publications);
+            eprintln!(
+                "opgpu: phase=attachment_publication reason={reason} colour={colour:?} depth={depth:?} tiling_us={} writeback_us={} written_bytes={} unchanged={}",
+                self.host.tiling_us - before.tiling_us,
+                self.host.writeback_us - before.writeback_us,
+                self.host.target_written_bytes - before.target_written_bytes,
+                self.host.unchanged_publications - before.unchanged_publications
+            );
         }
         self.finish_other(mark, 6);
         self.prep_finish(prep, PrepPhase::Publication);
+        if let Err(fault) = &result {
+            self.preparation_epoch.failed(fault);
+        }
         result
     }
     fn publish_held_depth(
@@ -954,7 +1076,15 @@ impl DrawEngine {
                     DrawError::Skip(e) => Fault::packet(0, e),
                 })?;
             if self.profile_sync {
-                eprintln!("opgpu: phase=depth_handoff_publication reason={reason} base={} width={} height={} tiling_us={} writeback_us={} written_bytes={}",depth.read_base,depth.frame.width,depth.frame.height,self.host.tiling_us-before.tiling_us,self.host.writeback_us-before.writeback_us,self.host.target_written_bytes-before.target_written_bytes);
+                eprintln!(
+                    "opgpu: phase=depth_handoff_publication reason={reason} base={} width={} height={} tiling_us={} writeback_us={} written_bytes={}",
+                    depth.read_base,
+                    depth.frame.width,
+                    depth.frame.height,
+                    self.host.tiling_us - before.tiling_us,
+                    self.host.writeback_us - before.writeback_us,
+                    self.host.target_written_bytes - before.target_written_bytes
+                );
             }
         }
         Ok(())
@@ -967,6 +1097,37 @@ impl DrawEngine {
         hold_depth: bool,
         keep_native: bool,
     ) -> Result<(), Fault> {
+        if self.pending.is_empty() && !self.intervals.is_empty() {
+            if self.resident.is_none()
+                && self.depth_resident.is_none()
+                && self.held_depth.is_none()
+                && matches!(
+                    reason,
+                    "acquire_mem" | "surface_sync" | "pfp_sync_me" | "eop_without_label"
+                )
+                && (self.mode == GpuMode::Resident || backing.gpu_publication())
+            {
+                return Ok(());
+            }
+            if let Some(gpu) = &self.gpu {
+                gpu.discard_unfinished_draw();
+            }
+            if self.mode == GpuMode::Resident {
+                if let Some(depth) = self.depth_resident.take() {
+                    if depth.frame.result.is_some() {
+                        self.park_depth(depth, maps, backing)?;
+                    }
+                }
+                if let Some(target) = self.resident.take() {
+                    if target.result.is_some() {
+                        self.park_colour(target, maps, backing)?;
+                    }
+                }
+            }
+            self.resident = None;
+            self.depth_resident = None;
+            return self.complete_intervals(maps, backing);
+        }
         // Faithful mode publishes at every boundary. Resident mode completes
         // and validates the same prefix, then retains immutable native versions
         // at the boundaries admitted by lazy_boundary().
@@ -1063,8 +1224,8 @@ impl DrawEngine {
             // A failed probe defers to the original post-recovery checks, keeping
             // fault and valid-prefix publication ordering unchanged.
             let publication_check = self.prep_mark();
-            let destinations = if keep_native {
-                [None, None]
+            let (destinations, depth_planes) = if keep_native {
+                ([None, None], Vec::new())
             } else {
                 (|| -> Result<_, Fault> {
                     let gpu = self.gpu.as_ref().unwrap();
@@ -1096,58 +1257,176 @@ impl DrawEngine {
                     } else {
                         None
                     };
-                    let depth = if !hold_depth
+                    let mut planes = Vec::new();
+                    if !hold_depth
                         && (prior_depth_writes.0
                             || prior_depth_writes.1
                             || pending.iter().any(|p| p.depth_write))
                     {
-                        if let Some(depth) = self.depth_resident.as_ref() {
-                            if depth.frame.source.is_none()
-                                || depth.frame.stencil.is_some()
-                                || depth.frame.htile.is_some()
-                            {
-                                // The batch destination describes only Z. Independent
-                                // planes need DepthFrame::store's per-plane destinations
-                                // and write masks. That store must precede colour and
-                                // may fault, so defer colour publication as well.
-                                return Err(Fault::packet(
-                                    0,
-                                    "depth publication needs CPU fallback",
-                                ));
-                            }
-                            Some(
-                                import_range(
-                                    maps,
-                                    backing,
-                                    gpu,
-                                    depth.ctx,
-                                    depth.frame.surface.base,
-                                    depth.frame.surface.bytes as usize,
-                                    true,
-                                )?
-                                .ok_or_else(|| {
-                                    Fault::packet(0, "depth publication import unavailable")
-                                })?,
-                            )
-                        } else {
-                            None
+                        let depth = self
+                            .depth_resident
+                            .as_ref()
+                            .ok_or_else(|| Fault::packet(0, "missing depth publication owner"))?;
+                        let f = &depth.frame;
+                        if !f.gpu_tiled || (f.source.is_none() && f.plane_sources.is_empty()) {
+                            return Err(Fault::packet(0, "depth publication needs CPU fallback"));
                         }
-                    } else {
-                        None
-                    };
-                    Ok([colour, depth])
+                        let z = prior_depth_writes.0 || pending.iter().any(|p| p.z_write);
+                        let stencil =
+                            prior_depth_writes.1 || pending.iter().any(|p| p.stencil_write);
+                        let mut admit = |offset, base, size, word_merge| -> Result<(), Fault> {
+                            // The word merge reads the current metadata; retain
+                            // both MAP permissions and backing bookkeeping.
+                            if word_merge {
+                                for (id, off, len) in maps.read_segments(depth.ctx, base, size)? {
+                                    backing
+                                        .check(id, off, len, false)
+                                        .map_err(|e| Fault::address(base, size as u64, e))?;
+                                }
+                            }
+                            let r = import_range(maps, backing, gpu, depth.ctx, base, size, true)?
+                                .ok_or_else(|| {
+                                    Fault::packet(0, "depth plane publication import unavailable")
+                                })?;
+                            planes.push((offset, r, word_merge));
+                            Ok(())
+                        };
+                        let size = f.surface.bytes as usize;
+                        if z {
+                            admit(0, f.surface.base, size, false)?;
+                        }
+                        let mut offset = size;
+                        if let Some(s) = &f.stencil {
+                            if stencil {
+                                admit(offset, s.surface.base, s.surface.bytes as usize, false)?;
+                            }
+                            offset += s.surface.bytes as usize;
+                        }
+                        if let Some(h) = f.htile.as_ref().filter(|_| z) {
+                            admit(offset, h.layout.base, h.layout.bytes, true)?;
+                        }
+                    }
+                    Ok(([colour, None], planes))
                 })()
-                .unwrap_or([None, None])
+                .unwrap_or(([None, None], Vec::new()))
             };
             self.prep_finish(publication_check, PrepPhase::PublicationCheck);
             let publication_execute = self.prep_mark();
             let gpu = self.gpu.as_ref().unwrap();
-            let result = if keep_native {
+            let can_seal = !self.separate_dependency_intervals
+                && !self.resolving_intervals
+                && backing.gpu_publication()
+                && (keep_native || self.mode == GpuMode::Faithful)
+                && !hold_depth
+                && held_publication.is_none()
+                && (keep_native || (previous_native.is_none() && previous_depth.is_none()))
+                && matches!(
+                    reason,
+                    "acquire_mem"
+                        | "surface_sync"
+                        | "pfp_sync_me"
+                        | "eop_without_label"
+                        | "attachment_switch"
+                        | "depth_switch_or_cpu_change"
+                )
+                && (keep_native || !target.colour || destinations[0].is_some())
+                && (keep_native
+                    || !pending.iter().any(|p| p.depth_write)
+                    || !depth_planes.is_empty())
+                && self.intervals.len() < 63;
+            if !self.resolving_intervals && (can_seal || !self.intervals.is_empty()) {
+                let mut spans = Vec::new();
+                if target.colour {
+                    spans.extend(maps.write_segments(
+                        target.ctx,
+                        target.surface.base,
+                        target.surface.bytes as usize,
+                    )?);
+                }
+                if let Some(depth) = &self.depth_resident {
+                    spans.extend(depth_write_spans(
+                        maps,
+                        depth,
+                        prior_depth_writes.0 || pending.iter().any(|p| p.z_write),
+                        prior_depth_writes.1 || pending.iter().any(|p| p.stencil_write),
+                    )?);
+                }
+                let sealed = gpu.seal_interval_planes(
+                    pixels.len(),
+                    destinations,
+                    depth_planes.clone(),
+                    held_publication,
+                    keep_native,
+                );
+                let ordinal = match sealed {
+                    Ok(ordinal) => ordinal,
+                    Err(error) => {
+                        target.result = previous_native;
+                        if let Some(depth) = self.depth_resident.as_mut() {
+                            depth.frame.result = previous_depth;
+                        }
+                        self.resident = Some(target);
+                        self.pending = pending;
+                        if keep_native {
+                            return self.flush_inner(
+                                "native_allocation_fallback",
+                                maps,
+                                backing,
+                                false,
+                                false,
+                            );
+                        }
+                        return Err(Fault::packet(0, error));
+                    }
+                };
+                target.result = previous_native;
+                if let Some(depth) = self.depth_resident.as_mut() {
+                    depth.frame.result = previous_depth;
+                }
+                let outputs = gpu.sealed_native_surfaces(ordinal);
+                let depth = self.depth_resident.take();
+                let native_colour = keep_native.then(|| target.clone());
+                let native_depth = if keep_native { depth.clone() } else { None };
+                self.intervals.push(DrawInterval {
+                    target,
+                    depth,
+                    pending,
+                    reason,
+                    keep_native,
+                    outputs,
+                    spans,
+                });
+                if let Some(mut depth) = native_depth {
+                    depth.frame.result = outputs[1];
+                    if depth.frame.result.is_some() {
+                        self.park_depth(depth, maps, backing)?;
+                    }
+                }
+                if let Some(mut colour) = native_colour {
+                    colour.result = outputs[0];
+                    if colour.colour && colour.result.is_some() {
+                        self.park_colour(colour, maps, backing)?;
+                    }
+                }
+                return if can_seal {
+                    Ok(())
+                } else {
+                    self.complete_intervals(maps, backing)
+                };
+            }
+            let result = if let Some(completed) = self.resolved_interval.take() {
+                pixels = completed.pixels;
+                completed.result
+            } else if keep_native {
                 gpu.finish_batch_retaining()
+                    .map_err(|e| Fault::packet(0, e))?
+            } else if !depth_planes.is_empty() && held_publication.is_none() {
+                gpu.finish_batch_planes(&mut pixels, destinations[0], depth_planes)
+                    .map_err(|e| Fault::packet(0, e))?
             } else {
                 gpu.finish_batch_publishing(&mut pixels, destinations, held_publication)
-            }
-            .map_err(|e| Fault::packet(0, e))?;
+                    .map_err(|e| Fault::packet(0, e))?
+            };
             if let Some(old) = previous_native {
                 gpu.discard_surface(old);
             }
@@ -1183,6 +1462,9 @@ impl DrawEngine {
             }
             result.first_bad
         };
+        // Prefix publication and synchronous suffix retries can submit their
+        // own transfers after the backend replay's scope has ended.
+        let _recovery_scope = bad.map(|_| self.gpu.as_ref().unwrap().recovery_wait_scope());
         let mut depth = self.depth_resident.take();
         if let Some(r) = depth.as_mut() {
             r.frame.result = depth_gpu.take().or(if pending.is_empty() {
@@ -1232,7 +1514,13 @@ impl DrawEngine {
                 if hold_depth && bad.is_none() {
                     self.depth_handoffs += 1;
                     if self.profile_sync {
-                        eprintln!("opgpu: phase=depth_handoff_deferred base={} width={} height={} bytes={}",depth.read_base,depth.frame.width,depth.frame.height,pixels.len());
+                        eprintln!(
+                            "opgpu: phase=depth_handoff_deferred base={} width={} height={} bytes={}",
+                            depth.read_base,
+                            depth.frame.width,
+                            depth.frame.height,
+                            pixels.len()
+                        );
                     }
                     self.held_depth = Some((depth, pixels));
                 } else {
@@ -1312,6 +1600,263 @@ impl DrawEngine {
         }
         Ok(())
     }
+    fn complete_intervals(
+        &mut self,
+        maps: &Mappings,
+        backing: &mut impl Backing,
+    ) -> Result<(), Fault> {
+        // Status/publication failures are real prefix faults, not preparation
+        // dependencies that a retry may discard.
+        self.preparation_epoch.completed();
+        let result = self.complete_intervals_inner(maps, backing);
+        if let Err(fault) = &result {
+            self.preparation_epoch.failed(fault);
+        }
+        result
+    }
+    fn complete_intervals_inner(
+        &mut self,
+        maps: &Mappings,
+        backing: &mut impl Backing,
+    ) -> Result<(), Fault> {
+        let mut retained = Vec::new();
+        for interval in &self.intervals {
+            for token in interval
+                .outputs
+                .into_iter()
+                .flatten()
+                .chain(interval.target.result)
+                .chain(interval.depth.as_ref().and_then(|d| d.frame.result))
+            {
+                if !retained.contains(&token) {
+                    retained.push(token);
+                }
+            }
+        }
+        let gpu = self.gpu.as_ref().unwrap();
+        for (index, &token) in retained.iter().enumerate() {
+            if let Err(error) = gpu.pin_surface(token) {
+                for &old in &retained[..index] {
+                    gpu.unpin_surface(old);
+                }
+                return Err(Fault::packet(0, error));
+            }
+        }
+        let completed = match gpu.complete_for_host_consumer() {
+            Ok(completed) => completed,
+            Err(error) => {
+                let cancelled: Vec<_> = self
+                    .intervals
+                    .iter()
+                    .flat_map(|i| i.outputs.into_iter().flatten())
+                    .collect();
+                self.forget_speculative_versions(&cancelled);
+                let intervals = std::mem::take(&mut self.intervals);
+                // Preserve the original completion error, and release every
+                // pin even if restoring an input reports a secondary error.
+                for interval in &intervals {
+                    let _ = self.restore_cancelled_inputs(interval, &cancelled, maps, backing);
+                }
+                for token in retained {
+                    let gpu = self.gpu.as_ref().unwrap();
+                    if cancelled.contains(&token) {
+                        gpu.discard_surface(token);
+                    }
+                    gpu.unpin_surface(token);
+                }
+                return Err(Fault::packet(0, error));
+            }
+        };
+        let intervals = std::mem::take(&mut self.intervals);
+        // No CPU publication/recovery reads are allowed before this wait.
+        // Later native freshness reads can now inspect the completed backing.
+        assert_eq!(completed.len(), intervals.len());
+        for (interval, result) in intervals.iter().zip(&completed) {
+            if result.cancelled {
+                self.rollback_draw_counts(&interval.pending);
+            }
+        }
+        let speculative: Vec<_> = intervals
+            .iter()
+            .flat_map(|i| i.outputs.into_iter().flatten())
+            .collect();
+        let native_fault = completed.iter().any(|r| r.result.first_bad.is_some());
+        if native_fault {
+            let tokens: Vec<_> = intervals
+                .iter()
+                .flat_map(|i| i.outputs.into_iter().flatten())
+                .collect();
+            self.forget_speculative_versions(&tokens);
+        }
+        self.resolving_intervals = true;
+        let mut remaining = intervals.into_iter().zip(completed);
+        let mut validated_native = Vec::new();
+        let result = (|| {
+            for (interval, completed) in remaining.by_ref() {
+                if completed.cancelled {
+                    self.restore_cancelled_inputs(&interval, &speculative, maps, backing)?;
+                    // An earlier GPU refusal/fault suppressed this boundary.
+                    // Replay its packets only after resolving that earlier
+                    // interval; no cancelled publication is ever repeated.
+                    let batching = self.batching;
+                    self.batching = false;
+                    self.gpu.as_ref().unwrap().set_deferred(false);
+                    let replay = (|| {
+                        for p in &interval.pending {
+                            self.execute(maps, backing, p.ctx, &p.regs, &p.packets, p.packet)
+                                .map_err(|e| {
+                                    self.fault_serial = Some(p.serial);
+                                    e
+                                })?;
+                        }
+                        self.flush_for(interval.reason, maps, backing)
+                    })();
+                    self.batching = batching;
+                    replay?;
+                } else if interval.keep_native && !native_fault {
+                    validated_native.extend(interval.outputs.into_iter().flatten());
+                    // Planning already parked these immutable versions for
+                    // ordered GPU consumers. Their statuses now validate them.
+                    if let Some(old) = interval.target.result {
+                        if Some(old) != interval.outputs[0] {
+                            self.gpu.as_ref().unwrap().discard_surface(old);
+                        }
+                    }
+                    if let Some(old) = interval.depth.and_then(|d| d.frame.result) {
+                        if Some(old) != interval.outputs[1] {
+                            self.gpu.as_ref().unwrap().discard_surface(old);
+                        }
+                    }
+                    self.resident_stats.publications_avoided += 1;
+                } else {
+                    self.resident = Some(interval.target);
+                    self.depth_resident = interval.depth;
+                    self.pending = interval.pending;
+                    self.resolved_interval = Some(completed);
+                    // The boundary was counted when it was sealed.
+                    self.sync_points -= 1;
+                    self.flush_inner(interval.reason, maps, backing, false, false)?;
+                }
+            }
+            Ok(())
+        })();
+        // Resolution can stop at the first real shader fault. Unvisited LOAD
+        // owners still contain committed versions removed from the store during
+        // planning. Return them before dropping the cancelled suffix or unpinning.
+        let cancelled_outputs: Vec<_> = speculative
+            .iter()
+            .copied()
+            .filter(|token| !validated_native.contains(token))
+            .collect();
+        if result.is_err() {
+            self.forget_speculative_versions(&cancelled_outputs);
+        }
+        let mut restore_error = None;
+        for (interval, _) in remaining {
+            if let Err(error) =
+                self.restore_cancelled_inputs(&interval, &cancelled_outputs, maps, backing)
+            {
+                restore_error.get_or_insert(error);
+            }
+        }
+        self.resolving_intervals = false;
+        if native_fault || result.is_err() {
+            for token in cancelled_outputs {
+                self.gpu.as_ref().unwrap().discard_surface(token);
+            }
+        }
+        for token in retained {
+            self.gpu.as_ref().unwrap().unpin_surface(token);
+        }
+        result.and(restore_error.map_or(Ok(()), Err))
+    }
+    fn rollback_draw_counts(&mut self, pending: &[Pending]) {
+        for p in pending {
+            self.executed -= 1;
+            self.textured_executed -= u64::from(p.textured);
+            if let Some(n) = self.executed_by_packet.get_mut(&p.key) {
+                *n -= 1;
+            }
+            if let Some(n) = self.draws_by_packet.get_mut(&p.key) {
+                *n -= 1;
+            }
+        }
+    }
+    pub(crate) fn visibility_is_recorded(&self) -> bool {
+        !self.intervals.is_empty()
+    }
+    fn publication_overlap(&self, maps: &Mappings, ctx: u32, va: u64, len: u64) -> bool {
+        if self.intervals.is_empty() {
+            return false;
+        }
+        let Ok(n) = usize::try_from(len) else {
+            return true;
+        };
+        let Ok(spans) = maps.read_segments(ctx, va, n) else {
+            return true;
+        };
+        self.intervals.iter().filter(|i| !i.keep_native).any(|i| {
+            spans.iter().any(|&(id, lo, n)| {
+                i.spans.iter().any(|&(other, off, count)| {
+                    id == other
+                        && lo < off.saturating_add(count as u64)
+                        && off < lo.saturating_add(n as u64)
+                })
+            })
+        })
+    }
+    fn sealed_overlap(&self, maps: &Mappings, ctx: u32, va: u64, len: u64) -> bool {
+        if self.intervals.is_empty() {
+            return false;
+        }
+        let Ok(n) = usize::try_from(len) else {
+            return true;
+        };
+        let Ok(spans) = maps.read_segments(ctx, va, n) else {
+            return true;
+        };
+        self.intervals.iter().any(|i| {
+            spans.iter().any(|&(id, lo, n)| {
+                i.spans.iter().any(|&(other, off, count)| {
+                    id == other
+                        && lo < off.saturating_add(count as u64)
+                        && off < lo.saturating_add(n as u64)
+                })
+            })
+        })
+    }
+    fn pending_aliases(&self, maps: &Mappings, ctx: u32) -> Vec<(u64, u64)> {
+        let mut result = Vec::new();
+        if let (Ok(pending), Ok(entries)) = (self.pending_physical(maps), maps.entries(ctx)) {
+            for m in entries.iter().filter(|m| m.attr & crate::GPU_READ != 0) {
+                for &(id, lo, hi) in &pending {
+                    let lo = lo.max(m.backing_offset);
+                    let hi = hi.min(m.backing_offset + m.size);
+                    if id == m.backing && lo < hi {
+                        result.push((m.va + lo - m.backing_offset, m.va + hi - m.backing_offset));
+                    }
+                }
+            }
+        }
+        result.sort_unstable();
+        result.dedup();
+        result
+    }
+    fn flush_draw_for_consumer(
+        &mut self,
+        reason: &'static str,
+        consumer: &'static str,
+        maps: &Mappings,
+        backing: &mut DrawBacking<'_, impl Backing>,
+    ) -> Result<(), Fault> {
+        let before = self.phase_stats().fence_waits;
+        let result = self.flush_for_consumer(reason, consumer, maps, backing.inner);
+        if self.phase_stats().fence_waits != before {
+            self.preparation_epoch.completed();
+        }
+        backing.reset(self.pending_physical(maps)?);
+        result
+    }
     fn publish_target(
         &mut self,
         maps: &Mappings,
@@ -1319,6 +1864,10 @@ impl DrawEngine {
         mut target: Resident,
         mut pixels: Vec<u8>,
     ) -> Result<(), Fault> {
+        let _scope = self
+            .gpu
+            .as_ref()
+            .map(|g| g.host_read_scope("colour_publication_fallback"));
         if !target.colour {
             return Ok(());
         }
@@ -1456,11 +2005,23 @@ impl DrawEngine {
         Ok(())
     }
     pub fn discard_pending(&mut self) {
+        self.preparation_epoch.clear();
         let colour = self.resident.take().and_then(|r| r.result);
         let depth = self.depth_resident.take().and_then(|r| r.frame.result);
         self.pending.clear();
+        let tokens: Vec<_> = self
+            .intervals
+            .iter()
+            .flat_map(|i| i.outputs.into_iter().flatten())
+            .collect();
+        self.forget_speculative_versions(&tokens);
+        self.intervals.clear();
+        self.resolved_interval = None;
         if let Some(gpu) = &self.gpu {
             gpu.discard_batch();
+            for token in tokens {
+                gpu.discard_surface(token);
+            }
             if let Some(result) = colour {
                 gpu.discard_surface(result);
             }
@@ -1524,6 +2085,10 @@ impl DrawEngine {
         let prep = self.prep_mark();
         self.serial += 1;
         let serial = self.serial;
+        let _wait_scope = self
+            .gpu
+            .as_ref()
+            .map(|gpu| gpu.wait_scope("draw_preparation", "none", "none", serial));
         let d = state::derive(regs, packets, packet);
         self.prep_finish(prep, PrepPhase::State);
         let kind = match d.draw.kind {
@@ -1644,7 +2209,14 @@ impl DrawEngine {
             self.uncatalogued += 1;
             return (false, false);
         }
-        eprintln!("opgpu draw inventory {key} count={} instances={} viewport={:?} targets={:?} missing={:?}",d.draw.count,d.draw.instances,d.viewport,d.targets,d.missing.iter().map(|m|m.name()).collect::<Vec<_>>());
+        eprintln!(
+            "opgpu draw inventory {key} count={} instances={} viewport={:?} targets={:?} missing={:?}",
+            d.draw.count,
+            d.draw.instances,
+            d.viewport,
+            d.targets,
+            d.missing.iter().map(|m| m.name()).collect::<Vec<_>>()
+        );
         eprintln!(
             "opgpu draw inventory state depth={:?} blend={:?} io={:?}",
             d.depth, d.blend, d.io
@@ -1703,7 +2275,13 @@ impl DrawEngine {
                                 }
                             })
                             .collect();
-                        eprintln!("opgpu draw inventory stage={:?} kind={kind} code_va={:#x} dwords={} ops={names:?} exports={exports:?} launch={:?}",shader.stage,shader.addr,p.extent(),d.launch(shader.stage));
+                        eprintln!(
+                            "opgpu draw inventory stage={:?} kind={kind} code_va={:#x} dwords={} ops={names:?} exports={exports:?} launch={:?}",
+                            shader.stage,
+                            shader.addr,
+                            p.extent(),
+                            d.launch(shader.stage)
+                        );
                     }
                 }
                 Err(e) => eprintln!(
@@ -1726,20 +2304,19 @@ impl DrawEngine {
         regs: &opgpu_pm4::ShadowRegs,
         d: &DrawState,
     ) -> Result<(), DrawError> {
-        let prep = self.prep_mark();
-        let mark = self.other_mark();
-        let result = loop {
+        loop {
+            let prep = self.prep_mark();
+            let mark = self.other_mark();
+            let pending = self.pending_physical(maps)?;
+            let epoch = self.preparation_epoch.begin();
             let pin_base = self.planning_sources.len();
-            let mut guarded = DrawBacking::new(backing, self.pending_physical(maps)?);
-            let result = self.run_inner(maps, &mut guarded, ctx, regs, d);
+            let mut guarded = DrawBacking::new(backing, pending);
+            let result = self.run_inner(maps, &mut guarded, ctx, regs, d, epoch);
             let blocked = guarded.blocked();
-            // Restore ownership before publication, even when an overlapping
-            // read was swallowed by a fallback or admission refused a LOAD.
-            // Both modes: every failed or blocked attempt, including feedback
-            // retries and recursive fallback, discards its unfinished commands
-            // and owners before any later flush. Resident mode also returns
-            // restored versions (cancel_failed_draw).
-            let cleanup = if result.is_err() || blocked {
+            let retry = blocked
+                || self.preparation_epoch.invalidated(epoch)
+                || matches!(result, Err(DrawError::Skip("retry_preparation")));
+            let cleanup = if result.is_err() || retry {
                 self.cancel_failed_draw(maps, guarded.inner)
             } else {
                 Ok(())
@@ -1749,16 +2326,24 @@ impl DrawEngine {
                     gpu.unpin_surface(source);
                 }
             }
-            cleanup?;
-            if !blocked {
-                break result;
+            self.finish_other(mark, 7);
+            self.prep_finish(prep, PrepPhase::RunRest);
+            if let Some(fault) = self.preparation_epoch.take_fault() {
+                return Err(fault.into());
             }
-            // No draw can be recorded using a partly prepared snapshot.
-            self.flush_for("host_read_alias", maps, guarded.inner)?;
-        };
-        self.finish_other(mark, 7);
-        self.prep_finish(prep, PrepPhase::RunRest);
-        result
+            cleanup?;
+            if !retry {
+                return result;
+            }
+            if blocked {
+                self.flush_for_consumer(
+                    "host_read_alias",
+                    "cpu_preparation_read",
+                    maps,
+                    guarded.inner,
+                )?;
+            }
+        }
     }
     fn cancel_failed_draw(
         &mut self,
@@ -1802,6 +2387,7 @@ impl DrawEngine {
         ctx: u32,
         regs: &opgpu_pm4::ShadowRegs,
         d: &DrawState,
+        preparation_epoch: u64,
     ) -> Result<(), DrawError> {
         let mut prep = self.prep_mark();
         let mut mark = self.other_mark();
@@ -1811,7 +2397,7 @@ impl DrawEngine {
             || self
                 .gpu
                 .as_ref()
-                .is_some_and(|g| g.recorded_bytes() > 512 * 1024 * 1024)
+                .is_some_and(|g| !g.recording_budget_accepts(0))
         {
             self.resource_drains += 1;
             self.flush_draw("resource_budget", maps, backing, false)?;
@@ -2035,15 +2621,6 @@ impl DrawEngine {
             }
         }
         self.prep_finish(alias_prep, PrepPhase::AttachmentAlias);
-        if self.mode == GpuMode::Resident
-            && programs
-                .iter()
-                .any(|p| p.insts.iter().any(|(_, i)| i.format == Format::Mimg))
-        {
-            self.flush_draw("resident_draw_boundary", maps, backing, false)?;
-            self.invalidate_cpu_residents(maps, backing.inner)?;
-            backing.reset(self.pending_physical(maps)?);
-        }
         // Compile first; unsupported instructions never allocate a device or change pixels.
         let mut shaders = Vec::new();
         let mut shader_shapes = Vec::new();
@@ -2084,7 +2661,8 @@ impl DrawEngine {
                     shader,
                     p,
                     &aliases,
-                    self.mode == GpuMode::Resident,
+                    self.mode == GpuMode::Resident
+                        || (!self.separate_dependency_intervals && backing.gpu_publication()),
                     &mut |site, raw, sampler| {
                         let mut words = [0; 8];
                         words[..raw.len()].copy_from_slice(raw);
@@ -2127,13 +2705,71 @@ impl DrawEngine {
                 Default::default()
             };
             self.prep_finish(texture_prep, PrepPhase::TextureDiscovery);
+            if self.mode == GpuMode::Faithful
+                && image_bindings.values().any(|b| {
+                    b.resources.iter().any(|r| {
+                        let range = r.surface().range();
+                        self.needs_host_read(range.start, range.end - range.start)
+                            || (r.descriptor().num_format() == 7
+                                && self.sealed_overlap(
+                                    maps,
+                                    ctx,
+                                    range.start,
+                                    range.end - range.start,
+                                ))
+                    })
+                })
+            {
+                return skip("retry_resident_feedback");
+            }
+            if image_bindings.values().any(|b| {
+                b.resources.iter().any(|r| {
+                    let range = r.surface().range();
+                    r.descriptor().num_format() == 7
+                        && self.sealed_overlap(maps, ctx, range.start, range.end - range.start)
+                })
+            }) {
+                self.flush_draw_for_consumer(
+                    "texture_float_admission",
+                    "host_texture_validation",
+                    maps,
+                    backing,
+                )?;
+            }
+            let active_sources = if self.mode == GpuMode::Resident && !image_bindings.is_empty() {
+                match self.snapshot_texture_sources(maps, backing, ctx, &image_bindings)? {
+                    Some(sources) => sources,
+                    None => {
+                        self.flush_draw_for_consumer(
+                            "resident_texture_cpu_fallback",
+                            "texture_admission_or_cpu_change",
+                            maps,
+                            backing,
+                        )?;
+                        self.invalidate_cpu_residents(maps, backing.inner)?;
+                        backing.reset(self.pending_physical(maps)?);
+                        Vec::new()
+                    }
+                }
+            } else {
+                Vec::new()
+            };
             let texture_prep = self.prep_mark();
+            let float_validation = image_bindings
+                .values()
+                .any(|b| b.resources.iter().any(|r| r.descriptor().num_format() == 7));
+            let _texture_host_scope = self
+                .gpu
+                .as_ref()
+                .filter(|_| float_validation)
+                .map(|g| g.host_read_scope("host_texture_validation"));
             let (native_routes, textures, native_reasons) = if self.texture_mode
                 == crate::native_textures::TextureMode::Hybrid
                 && !image_bindings.is_empty()
             {
                 let gpu = self.gpu.as_ref();
-                let sources = self.resident_texture_sources();
+                let mut sources = self.resident_texture_sources();
+                sources.extend(active_sources);
                 self.native_textures.plan_resident_with_reasons(
                     &image_bindings,
                     p,
@@ -2167,6 +2803,26 @@ impl DrawEngine {
             // Native planning may turn a failed freshness read into a software
             // fallback. A publication request must still unwind preparation.
             backing.ensure_current()?;
+            if self.mode == GpuMode::Faithful {
+                for (&site, bindings) in &image_bindings {
+                    for (ri, resource) in bindings.resources.iter().enumerate() {
+                        let range = resource.surface().range();
+                        if self.sealed_overlap(maps, ctx, range.start, range.end - range.start) {
+                            for si in 0..bindings.samplers.len().max(1) {
+                                if native_routes
+                                    .get(&(site, ri, si))
+                                    .and_then(|(slot, _)| textures.get(*slot as usize))
+                                    .is_some_and(|b| {
+                                        b.data.tiled.as_ref().is_none_or(|t| t.imported.is_none())
+                                    })
+                                {
+                                    return skip("retry_resident_feedback");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if self.mode == GpuMode::Resident {
                 for (&site, bindings) in &image_bindings {
                     for (ri, resource) in bindings.resources.iter().enumerate() {
@@ -2305,6 +2961,56 @@ impl DrawEngine {
             self.flush_draw("htile_immediate_fallback", maps, backing, false)?;
         }
         let defer = self.batching && htile_fallback.is_none();
+        // Admit the next interval before creating its LOAD snapshots or native
+        // versions. An individually oversized target may run alone, but cannot
+        // accumulate with earlier intervals below a pixels-only budget.
+        let new_colour = self.resident.as_ref().is_none_or(|r| {
+            !r.reusable(
+                ctx,
+                &surface,
+                t.map_or(1, |t| t.comp_swap()),
+                t.is_some(),
+                defer,
+            )
+        });
+        let mut allocation = if new_colour {
+            opgpu_vulkan::Vk::attachment_recording_bytes(
+                surface.bytes as usize,
+                surface.levels[0].pitch as usize * surface.levels[0].height as usize * 4,
+            )
+        } else {
+            0
+        };
+        if let Some(depth) = depth_surface.as_ref().filter(|depth| {
+            self.depth_resident.as_ref().is_none_or(|old| {
+                old.ctx != ctx
+                    || old.frame.surface != **depth
+                    || old.frame.width != surface.levels[0].pitch
+                    || old.frame.height != surface.levels[0].height
+            })
+        }) {
+            let stencil = if stencil_used(d) {
+                resolve_stencil(d)?.bytes as usize
+            } else {
+                0
+            };
+            allocation = allocation.saturating_add(opgpu_vulkan::Vk::attachment_recording_bytes(
+                depth.bytes as usize + stencil + htile_layout.map_or(0, |h| h.bytes),
+                surface.levels[0].pitch as usize
+                    * surface.levels[0].height as usize
+                    * depth_format(d).bytes(),
+            ));
+        }
+        if (!self.intervals.is_empty() || !self.pending.is_empty())
+            && self
+                .gpu
+                .as_ref()
+                .is_some_and(|g| !g.recording_budget_accepts(allocation))
+        {
+            self.resource_drains += 1;
+            self.flush_draw("resource_budget", maps, backing, false)?;
+            return skip("retry_preparation");
+        }
         if self.mode == GpuMode::Resident
             && (!defer || self.cpu_tiling || self.cpu_depth_stencil_tiling)
         {
@@ -2363,6 +3069,9 @@ impl DrawEngine {
                         && surface.levels[0].height <= old.frame.height
                 });
             self.flush_draw("attachment_switch", maps, backing, hold_depth)?;
+        }
+        if self.preparation_epoch.invalidated(preparation_epoch) {
+            return skip("retry_preparation");
         }
         if self.mode == GpuMode::Resident && defer {
             self.restore_colour(
@@ -2446,8 +3155,14 @@ impl DrawEngine {
                     };
                     self.prep_finish(versions_mark, PrepPhase::AttachmentDepthVersions);
                     let mut changed = changed_layout;
+                    // Imported LOADs own their ordered GPU baseline, including
+                    // independent Z/S planes. Faithful mode reuses that owner;
+                    // it has no CPU snapshot to compare. Native retention keeps
+                    // comparison-only snapshots to detect external CPU writes.
+                    let compare_cpu_planes = self.mode == GpuMode::Resident
+                        || (old.frame.source.is_none() && old.frame.plane_sources.is_empty());
                     if !changed_layout
-                        && (old.frame.source.is_none() || self.mode == GpuMode::Resident)
+                        && compare_cpu_planes
                         && (backing.revision().is_none() || backing.revision() != old.revision)
                         && (versions.iter().any(Option::is_none) || versions != old.versions)
                     {
@@ -2458,7 +3173,7 @@ impl DrawEngine {
                         self.host.refresh_us += elapsed;
                         self.host.target_check_us += elapsed;
                     }
-                    if !changed {
+                    if !changed && compare_cpu_planes {
                         if let Some(stencil) = &old.frame.stencil {
                             let stencil_check = self.prep_mark();
                             let started = std::time::Instant::now();
@@ -2498,6 +3213,9 @@ impl DrawEngine {
                         }
                     }
                 }
+                if self.preparation_epoch.invalidated(preparation_epoch) {
+                    return skip("retry_preparation");
+                }
                 let depth_permission = self.prep_mark();
                 if z_write(d) {
                     maps.check_write(backing, ctx, depth.base, depth.bytes as usize)?;
@@ -2511,6 +3229,18 @@ impl DrawEngine {
                     maps.check_write(backing, ctx, h.base, h.bytes)?;
                 }
                 if self.depth_resident.is_none() {
+                    // Only a new host metadata interpretation needs completion.
+                    // A compatible native restore already owns its expanded state.
+                    if htile_layout
+                        .is_some_and(|h| self.sealed_overlap(maps, ctx, h.base, h.bytes as u64))
+                    {
+                        self.flush_draw_for_consumer(
+                            "htile_metadata_read",
+                            "host_decoded_metadata",
+                            maps,
+                            backing,
+                        )?;
+                    }
                     let depth_load = self.prep_mark();
                     let mut frame = if let Some((old, pixels)) = &self.held_depth {
                         // The previous GPU result is authoritative for this
@@ -2545,6 +3275,7 @@ impl DrawEngine {
                             write_depth: false,
                             write_stencil: false,
                             source: old.frame.result.map(opgpu_vulkan::SurfaceSource::Retained),
+                            plane_sources: Vec::new(),
                             result: None,
                             gpu_tiled: old.frame.gpu_tiled,
                             surface: depth.clone(),
@@ -2573,9 +3304,20 @@ impl DrawEngine {
                                 .filter(|_| !self.disable_host_import && !self.cpu_tiling),
                         )?
                     };
+                    // Native retention compares external CPU writes against
+                    // RAM at admission. These snapshots are comparison-only;
+                    // imported pixel input and recovery baselines are captured
+                    // by the ordered GPU LOAD. A restored version keeps its
+                    // original comparison baseline instead of reading pending Z/S.
                     if self.mode == GpuMode::Resident && frame.tiled.is_empty() {
                         frame.tiled.resize(depth.bytes as usize, 0);
                         maps.read(backing, ctx, read_base, &mut frame.tiled)?;
+                        if let Some(s) = &mut frame.stencil {
+                            s.tiled.resize(s.surface.bytes as usize, 0);
+                            let started = std::time::Instant::now();
+                            maps.read(backing, ctx, s.read_base, &mut s.tiled)?;
+                            self.host.stencil_read_us += started.elapsed().as_micros() as u64;
+                        }
                     }
                     if let Some(h) = &frame.htile {
                         frame.pixels.extend_from_slice(&h.baseline);
@@ -2607,6 +3349,9 @@ impl DrawEngine {
             }
         }
         self.prep_finish(depth_check, PrepPhase::AttachmentDepthCheck);
+        if self.preparation_epoch.invalidated(preparation_epoch) {
+            return skip("retry_preparation");
+        }
         if self.mode == GpuMode::Resident && defer {
             self.restore_colour(
                 maps,
@@ -2627,8 +3372,16 @@ impl DrawEngine {
         let aliases = backing.aliases(maps, ctx)?;
         let read_prep = self.prep_mark();
         let buffer_started = std::time::Instant::now();
-        let (reads, discoveries, attachment_bytes) =
-            read_set(maps, backing, ctx, d, &programs, &subroutines, &aliases)?;
+        let host_aliases = self.pending_aliases(maps, ctx);
+        let (reads, discoveries, attachment_bytes) = read_set(
+            maps,
+            backing,
+            ctx,
+            d,
+            &programs,
+            &subroutines,
+            &host_aliases,
+        )?;
         self.read_set_bytes += reads.ranges.iter().map(|(lo, hi)| hi - lo).sum::<u64>();
         self.read_set_attachment_bytes += attachment_bytes;
         self.buffer_stats.host_us += buffer_started.elapsed().as_micros() as u64;
@@ -2673,6 +3426,40 @@ impl DrawEngine {
                 return Err(error);
             }
         };
+        let pending_reads: Vec<_> = self
+            .pending_aliases(maps, ctx)
+            .into_iter()
+            .flat_map(|(lo, hi)| {
+                if let Some(ranges) = reads.bounded() {
+                    ranges
+                        .iter()
+                        .filter_map(move |&(a, z)| {
+                            let start = lo.max(a);
+                            let end = hi.min(z);
+                            (start < end).then_some((start, end))
+                        })
+                        .collect::<Vec<_>>()
+                } else {
+                    vec![(lo, hi)]
+                }
+            })
+            .filter(|&(lo, hi)| self.sealed_overlap(maps, ctx, lo, hi - lo))
+            .collect();
+        let copied_dependency = !pending_reads.is_empty()
+            && self
+                .mirrors
+                .entry(ctx)
+                .as_ref()
+                .is_some_and(|m| !m.imports_cover(&pending_reads));
+        if copied_dependency {
+            self.flush_draw_for_consumer(
+                "copied_mirror_payload",
+                "host_copied_shader_payload",
+                maps,
+                backing,
+            )?;
+            return skip("retry_preparation");
+        }
         // Admission has succeeded. Use the host cache's exact LRU decision;
         // failed admission never evicts another context's device owner.
         let retained = self.mirrors.contexts();
@@ -2744,7 +3531,7 @@ impl DrawEngine {
                 &mut self.texture_mode,
                 crate::native_textures::TextureMode::Software,
             );
-            let result = self.run_inner(maps, backing, ctx, regs, d);
+            let result = self.run_inner(maps, backing, ctx, regs, d, preparation_epoch);
             self.texture_mode = mode;
             return result;
         }
@@ -2753,6 +3540,9 @@ impl DrawEngine {
             return skip("skipped_images_fragment_quads_unavailable");
         }
         self.prep_finish(capabilities, PrepPhase::DeviceCapabilities);
+        if self.preparation_epoch.invalidated(preparation_epoch) {
+            return skip("retry_preparation");
+        }
         let device_load = self.prep_mark();
         let level = &surface.levels[0];
         let width = level.pitch;
@@ -2761,13 +3551,8 @@ impl DrawEngine {
             if self.resident.is_none() {
                 let size = surface.bytes as usize;
                 maps.check_write(backing, ctx, surface.base, size)?;
-                // Imported attachment LOADs bypass CPU reads and shader feedback.
-                // Give them the same physical dependency barrier as a snapshot.
-                for (id, off, len) in maps.read_segments(ctx, surface.base, size)? {
-                    backing
-                        .guard(id, off, len)
-                        .map_err(|e| Fault::address(surface.base, size as u64, e))?;
-                }
+                // Imported LOADs execute after sealed publications on the GPU
+                // queue. Only the CPU fallback below needs the read barrier.
                 let gpu_tiled = !self.cpu_tiling && defer;
                 let imported = if gpu_tiled && !self.disable_host_import && size.is_multiple_of(4) {
                     let read = import_range(maps, backing, gpu, ctx, surface.base, size, false)?;
@@ -3136,6 +3921,9 @@ impl DrawEngine {
                     height,
                 )?;
                 plan.source = f.source;
+                if f.source.is_none() {
+                    plan.plane_sources = f.plane_sources.clone();
+                }
                 plan.depth_clear =
                     if matches!(f.source, Some(opgpu_vulkan::SurfaceSource::Native(_))) {
                         None
@@ -3198,6 +3986,9 @@ impl DrawEngine {
         });
         let immediate_start = (!defer).then(std::time::Instant::now);
         backing.ensure_current()?;
+        if self.preparation_epoch.invalidated(preparation_epoch) {
+            return skip("retry_preparation");
+        }
         let draw_result = gpu.draw_resident_launch_owned(
             &info,
             vertex_prepass
@@ -3309,11 +4100,18 @@ impl DrawEngine {
         }
         if self.verbose && self.executed < 4 {
             let log_started = std::time::Instant::now();
-            eprintln!("opgpu: draw phases ctx={ctx} cold_device={cold_device} translate_us={} mirror_us={} device_us={} upload_us={} target_read_detile_us={} vk_draw_us={} resident_commit_us={} pipelines={:?} translations={:?}",
-                (translated - started).as_micros(), (mirrored - translated).as_micros(),
-                (device_ready - mirrored).as_micros(), (uploaded - device_ready).as_micros(),
-                (target_ready - uploaded).as_micros(), (rendered - target_ready).as_micros(),
-                rendered.elapsed().as_micros(), gpu.pipeline_stats(), self.translations.stats);
+            eprintln!(
+                "opgpu: draw phases ctx={ctx} cold_device={cold_device} translate_us={} mirror_us={} device_us={} upload_us={} target_read_detile_us={} vk_draw_us={} resident_commit_us={} pipelines={:?} translations={:?}",
+                (translated - started).as_micros(),
+                (mirrored - translated).as_micros(),
+                (device_ready - mirrored).as_micros(),
+                (uploaded - device_ready).as_micros(),
+                (target_ready - uploaded).as_micros(),
+                (rendered - target_ready).as_micros(),
+                rendered.elapsed().as_micros(),
+                gpu.pipeline_stats(),
+                self.translations.stats
+            );
             self.host.log_us += log_started.elapsed().as_micros() as u64;
         }
         self.prep_finish(draw_commit, PrepPhase::DrawCommit);
@@ -3664,11 +4462,24 @@ fn refusal_detail(
 ) -> String {
     let mut detail = format!(
         "draw refusal ctx={ctx} reason={reason} draw={:?} prim={} stages_en={:#x} su_sc_mode_cntl={:#010x} aa_config={:#010x} sc_mode_cntl_0={:#010x} vs_out_cntl={:#010x} cliprect_rule={:x?} naninf_cntl={:x?} raster={:?} viewport={:?} scissors={:?} depth={:?} blend={:?} targets={:?} io={:?} missing={:?} unknown={:?}",
-        d.draw, d.primitive_type, d.stages_en.0, d.raster.su_sc_mode_cntl,
-        d.raster.aa_config, d.raster.sc_mode_cntl_0, d.raster.vs_out_cntl,
-        regs.get(0xa083), regs.get(0xa208), d.raster, d.viewport, d.scissors,
-        d.depth, d.blend, d.targets, d.io,
-        d.missing.iter().map(|m|m.name()).collect::<Vec<_>>(), d.unknown,
+        d.draw,
+        d.primitive_type,
+        d.stages_en.0,
+        d.raster.su_sc_mode_cntl,
+        d.raster.aa_config,
+        d.raster.sc_mode_cntl_0,
+        d.raster.vs_out_cntl,
+        regs.get(0xa083),
+        regs.get(0xa208),
+        d.raster,
+        d.viewport,
+        d.scissors,
+        d.depth,
+        d.blend,
+        d.targets,
+        d.io,
+        d.missing.iter().map(|m| m.name()).collect::<Vec<_>>(),
+        d.unknown,
     );
     for s in &d.shaders {
         detail.push_str(&format!(
@@ -4294,17 +5105,20 @@ fn resolve_stencil(d: &DrawState) -> Result<opgpu_surface::resolve::Resolved, Dr
     validate_depth_storage(&surface, true)?;
     Ok(surface)
 }
+#[derive(Clone)]
 struct StencilFrame {
     surface: opgpu_surface::resolve::Resolved,
     read_base: u64,
     tiled: Vec<u8>,
 }
+#[derive(Clone)]
 struct DepthFrame {
     htile: Option<htile::Frame>,
     stencil: Option<StencilFrame>,
     write_depth: bool,
     write_stencil: bool,
     source: Option<opgpu_vulkan::SurfaceSource>,
+    plane_sources: Vec<(usize, opgpu_vulkan::ImportedRange)>,
     result: Option<opgpu_vulkan::SurfaceResult>,
     gpu_tiled: bool,
     surface: opgpu_surface::resolve::Resolved,
@@ -4400,8 +5214,35 @@ impl DepthFrame {
         } else {
             None
         };
-        let mut tiled = vec![0; if source.is_some() { 0 } else { size }];
-        if source.is_none() {
+        let mut plane_sources = Vec::new();
+        if gpu_tiled && source.is_none() {
+            if let Some(gpu) = gpu {
+                let mut ranges = vec![(0, read_base, size)];
+                let mut offset = size;
+                if let Some(s) = &stencil_surface {
+                    ranges.push((
+                        offset,
+                        u64::from(d.depth.target.unwrap().stencil_read_base) << 8,
+                        s.bytes as usize,
+                    ));
+                    offset += s.bytes as usize;
+                }
+                if let Some(h) = &htile {
+                    ranges.push((offset, h.layout.base, h.layout.bytes));
+                }
+                for (offset, base, len) in ranges {
+                    if let Some(range) = import_range(maps, backing, gpu, ctx, base, len, false)? {
+                        plane_sources.push((offset, range));
+                    } else {
+                        plane_sources.clear();
+                        break;
+                    }
+                }
+            }
+        }
+        let imported = source.is_some() || !plane_sources.is_empty();
+        let mut tiled = vec![0; if imported { 0 } else { size }];
+        if !imported {
             let started = std::time::Instant::now();
             maps.read(backing, ctx, read_base, &mut tiled)?;
             let elapsed = started.elapsed().as_micros() as u64;
@@ -4440,12 +5281,14 @@ impl DepthFrame {
         // https://github.com/chaotic-cx/mesa-mirror/blob/main/src/amd/common/ac_descriptors.c
         let stencil = if let Some(surface) = stencil_surface {
             let read_base = u64::from(d.depth.target.unwrap().stencil_read_base) << 8;
-            let mut tiled = vec![0; surface.bytes as usize];
-            let started = std::time::Instant::now();
-            maps.read(backing, ctx, read_base, &mut tiled)?;
-            host.stencil_read_us += started.elapsed().as_micros() as u64;
+            let mut tiled = vec![0; if imported { 0 } else { surface.bytes as usize }];
+            if !imported {
+                let started = std::time::Instant::now();
+                maps.read(backing, ctx, read_base, &mut tiled)?;
+                host.stencil_read_us += started.elapsed().as_micros() as u64;
+            }
             if stencil_writes(d) {
-                maps.check_write(backing, ctx, surface.base, tiled.len())?;
+                maps.check_write(backing, ctx, surface.base, surface.bytes as usize)?;
             }
             if gpu_tiled {
                 pixels.extend_from_slice(&tiled);
@@ -4472,6 +5315,7 @@ impl DepthFrame {
         Ok(Self {
             htile,
             stencil,
+            plane_sources,
             write_depth: z_test(d) && z_write(d),
             write_stencil: stencil_writes(d),
             source,
@@ -4493,6 +5337,7 @@ impl DepthFrame {
         host: &mut HostStats,
         gpu: Option<&opgpu_vulkan::Vk>,
     ) -> Result<(), DrawError> {
+        let _scope = gpu.map(|g| g.host_read_scope("depth_plane_publication"));
         if !self.write_depth && !self.write_stencil {
             if let Some(result) = self.result.take() {
                 gpu.ok_or_else(|| gpu_fault("missing imported depth device".into()))?
@@ -4798,7 +5643,7 @@ fn read_program_prefix(
                 goal = words.len() + 1;
                 continue;
             }
-            return Err(error);
+            return Err(error.into());
         }
         words.extend(
             bytes
@@ -4815,10 +5660,10 @@ fn read_program_prefix(
                 error: opgpu_gcn::decode::DecodeError::Truncated { .. },
                 ..
             }) => (),
-            Err(e) => return Err(Fault::packet(va, format!("shader CFG: {e:?}"))),
+            Err(e) => return Err(Fault::packet(va, format!("shader CFG: {e:?}")).into()),
         }
         if words.len() == 4096 {
-            return Err(Fault::packet(va, "shader CFG exceeds 16 KiB"));
+            return Err(Fault::packet(va, "shader CFG exceeds 16 KiB").into());
         }
         goal = (words.len() * 2).min(4096);
     }
@@ -5489,3 +6334,7 @@ fn import_range_inner(
     }
     Ok(result)
 }
+
+#[cfg(test)]
+#[path = "draw_interval_read_tests.rs"]
+mod interval_read_tests;
