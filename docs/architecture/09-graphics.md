@@ -680,6 +680,20 @@ Strategy: S10 (`op-5ry.14`).
   - Measured on the Mac: the title's frame rate doubles (4.43 to 8.51 fps on the same backend).
   - Merged with open review debt (owner decision 2026-11-12): a copying-fork deadlock in
     pre-admission lock reacquisition (op-1y2.15.18).
+- **Amendment 2026-11-12 (ADR-019 step (f) slices F1 and F1b, op-1y2.15.7,
+  `docs/research/t8-adr019-f1.md`): an imported range index certifies mirror selections.**
+  - A draw's bounded mirror selection is cached by MAP and import-layout identity.
+  - An index counts, per readable MAP piece, the pages that are imported and resident.
+  - When every selected readable byte is imported and resident, the selection is certified, and
+    the per-draw compare of mirror pieces is skipped. Copied or non-resident pieces keep the
+    old freshness path.
+  - Certification proves geometry and residency only, never that guest contents are clean.
+  - MAP, UNMAP and ATTR changes, residency changes and import-layout changes reset or rebuild
+    the index.
+  - The central read barrier and step (d) completion rules are unchanged: a certified selection
+    never skips a needed completion.
+  - Measured on the Mac in paired runs: title execute falls by about 20 ms per frame, and the
+    title reaches about 12 fps instead of 8-10.
 
 ## Elements
 

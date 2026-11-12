@@ -181,6 +181,8 @@ pub struct DrawEngine {
     last_heap_context: Option<u32>,
     mirrors: crate::mirror::Cache,
     pub mirror_stats: crate::mirror::MirrorStats,
+    /// Per-batch bounded certification attempts, in draw order.
+    pub mirror_normalized_ranges_per_draw: Vec<usize>,
     pub mirror_wide_reasons: BTreeMap<&'static str, u64>,
     mirror_budget_refusals: u64,
     pub target_loads: u64,
@@ -494,6 +496,7 @@ impl DrawEngine {
     }
     pub fn begin_submit(&mut self) {
         self.preparation_epoch.clear();
+        self.mirror_normalized_ranges_per_draw.clear();
         self.preparation_profile.set_enabled(self.profile_sync);
         self.mirror_stats.profile_comparisons = self.profile_sync;
         self.native_textures.preparation_profile =
@@ -3481,6 +3484,11 @@ impl DrawEngine {
         let refresh_started = std::time::Instant::now();
         // Check launch capacity before touching the coherent mirror cache.
         crate::mirror::heap_size(0, launch_bytes, defer)?;
+        let certifications_before =
+            self.mirror_stats.certification_hits + self.mirror_stats.certification_misses;
+        // Import certification covers layout/residency only. CPU snapshots
+        // still go through DrawBacking; copied sealed dependencies below still
+        // complete and retry preparation before recording this draw.
         let construction = self.mirrors.refresh_cached(
             maps,
             &backing.mirror(),
@@ -3489,6 +3497,12 @@ impl DrawEngine {
             &mut self.mirror_stats,
             import_gpu,
         );
+        if self.mirror_stats.certification_hits + self.mirror_stats.certification_misses
+            != certifications_before
+        {
+            self.mirror_normalized_ranges_per_draw
+                .push(self.mirror_stats.last_normalized_ranges);
+        }
         let mut changed = match construction {
             Ok(changed) => changed,
             Err(error) => {

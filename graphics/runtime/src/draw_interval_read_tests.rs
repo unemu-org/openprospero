@@ -5,10 +5,26 @@ use crate::{Map, PageImages, GPU_READ, GPU_WRITE};
 use std::cell::RefCell;
 struct Reads {
     pages: PageImages,
+    tracked: bool,
     forbidden: (u64, usize),
     reads: RefCell<Vec<(u64, usize)>>,
 }
 impl Backing for Reads {
+    fn revision(&self) -> Option<u64> {
+        self.tracked.then(|| self.pages.revision()).flatten()
+    }
+    fn changes_since(&self, revision: u64) -> Option<Vec<(u32, u64, u64)>> {
+        self.tracked
+            .then(|| self.pages.changes_since(revision))
+            .flatten()
+    }
+    fn generation(&self, id: u32, at: u64, n: usize) -> Result<Option<u64>, String> {
+        if self.tracked {
+            self.pages.generation(id, at, n)
+        } else {
+            Ok(None)
+        }
+    }
     fn check(&self, id: u32, at: u64, n: usize, write: bool) -> Result<(), String> {
         self.pages.check(id, at, n, write)
     }
@@ -52,6 +68,7 @@ fn memory(forbidden: u64) -> (Mappings, Reads, DrawEngine) {
     pages.insert(3, 0, data).unwrap();
     let pages = Reads {
         pages,
+        tracked: false,
         forbidden: (forbidden, 4),
         reads: RefCell::new(vec![]),
     };
@@ -310,4 +327,143 @@ fn immediate_htile_cp_alias_keeps_the_colour_publication_boundary() {
     engine.resident = Some(target);
     assert!(engine.needs_memory_read(&maps, 1, 0x4800, 4));
     assert!(!engine.needs_memory_read(&maps, 2, 0x4800, 4));
+}
+
+#[test]
+fn certified_imports_keep_sealed_cpu_read_barriers_and_refresh_after_completion() {
+    use crate::mirror::{Mirror, MirrorStats};
+    let (maps, mut pages, mut engine) = memory(8);
+    // Keep a native-only producer too: import certification does not grant a
+    // CPU snapshot of either kind of retained interval.
+    for native in [false, true] {
+        engine.intervals[0].keep_native = native;
+        let mut mirror = Mirror::layout_with_probe(
+            &maps,
+            2,
+            None,
+            |_, off, _| Some(0x80000000 + off),
+            |_, _| panic!("import"),
+        )
+        .unwrap_or_else(|_| panic!("synthetic imports"));
+        let mut stats = MirrorStats::default();
+        let mut guarded = DrawBacking::new(&mut pages, engine.pending_physical(&maps).unwrap());
+        let selected = [(0x8008, 0x800c)];
+        assert!(mirror
+            .refresh_ranges(&maps, &guarded.mirror(), 2, Some(&selected), &mut stats)
+            .unwrap_or_else(|_| panic!("certified refresh"))
+            .is_empty());
+        assert_eq!(stats.certification_hits, 1);
+        assert_eq!(
+            (stats.residency_walk_pages, stats.refresh_walk_pieces),
+            (0, 0)
+        );
+        assert!(mirror.imports_cover(&selected));
+        assert!(engine.sealed_overlap(&maps, 2, 0x8008, 4));
+        assert!(!guarded.blocked());
+        let mut word = [99; 4];
+        assert!(maps.read(&guarded, 2, 0x8008, &mut word).is_err());
+        assert_eq!(word, [99; 4]);
+        assert!(guarded.blocked());
+        assert!(guarded.inner.reads.borrow().is_empty());
+        // Model completion's CPU-visible publication through the physical
+        // alias, then refresh the same certified selection before a host read.
+        guarded.inner.pages.write(3, 8, &[71; 4]).unwrap();
+        guarded.inner.forbidden = (u64::MAX - 4, 4);
+        guarded.reset(vec![]);
+        mirror
+            .refresh_ranges(&maps, &guarded.mirror(), 2, Some(&selected), &mut stats)
+            .unwrap_or_else(|_| panic!("refresh after publication"));
+        assert_eq!(stats.certification_hits, 2);
+        maps.read(&guarded, 2, 0x8008, &mut word).unwrap();
+        assert_eq!(word, [71; 4]);
+        guarded.inner.forbidden = (8, 4);
+        guarded.inner.reads.borrow_mut().clear();
+    }
+}
+
+#[test]
+fn certified_switch_cannot_mark_pending_copies_current_in_mixed_or_copied_selections() {
+    use crate::mirror::{Mirror, MirrorStats, PAGE};
+    for tracked in [false, true] {
+        for mixed in [false, true] {
+            let (mut maps, mut pages, engine) = memory(PAGE as u64 + 8);
+            pages.tracked = tracked;
+            maps.map(
+                2,
+                Map {
+                    va: 0x9000,
+                    size: PAGE as u64,
+                    attr: GPU_READ | GPU_WRITE,
+                    backing: 3,
+                    backing_offset: PAGE as u64,
+                },
+            )
+            .unwrap();
+            pages.pages.insert(3, PAGE as u64, vec![41; PAGE]).unwrap();
+            let mut mirror = Mirror::layout_with_probe(
+                &maps,
+                2,
+                None,
+                |_, off, _| (off < PAGE as u64).then_some(0x80000000 + off),
+                |_, _| {},
+            )
+            .unwrap_or_else(|_| panic!("mixed resident mirror"));
+            let mut stats = MirrorStats {
+                profile_comparisons: true,
+                ..Default::default()
+            };
+            let mut guarded = DrawBacking::new(&mut pages, engine.pending_physical(&maps).unwrap());
+            let imported = [(0x8000, 0x8004)];
+            let copied = [(0x9008, 0x900c)];
+            let both = [imported[0], copied[0]];
+            let selected = if mixed { &both[..] } else { &copied[..] };
+            assert!(!mirror.imports_cover(&copied));
+            assert!(engine.sealed_overlap(&maps, 2, 0x9008, 4));
+            mirror
+                .refresh_ranges(&maps, &guarded.mirror(), 2, Some(selected), &mut stats)
+                .unwrap_or_else(|_| panic!("pending copy refresh"));
+            assert_eq!(stats.certification_hits, 0);
+            assert_eq!(stats.certification_miss_not_imported, 1);
+            assert_eq!(stats.compared_pieces, 1);
+            assert!(
+                !guarded.blocked(),
+                "mirror copies only disjoint physical bytes"
+            );
+            // This import-only hit must clear copy pins without advancing any
+            // copy's version or establishing a mirror-wide clean revision.
+            mirror
+                .refresh_ranges(&maps, &guarded.mirror(), 2, Some(&imported), &mut stats)
+                .unwrap_or_else(|_| panic!("certified switch"));
+            assert_eq!(stats.certification_hits, 1);
+            guarded.inner.forbidden = (u64::MAX - 4, 4);
+            guarded
+                .inner
+                .pages
+                .write(3, PAGE as u64 + 8, &[73; 4])
+                .unwrap();
+            guarded.reset(vec![]);
+            // A certified hit *after* publication must not stamp the new
+            // backing revision onto the stale, partly omitted copied page.
+            mirror
+                .refresh_ranges(&maps, &guarded.mirror(), 2, Some(&imported), &mut stats)
+                .unwrap_or_else(|_| panic!("certified switch after publication"));
+            let published_selection = if mixed { Some(selected) } else { None };
+            mirror
+                .refresh_ranges(&maps, &guarded.mirror(), 2, published_selection, &mut stats)
+                .unwrap_or_else(|_| panic!("published copy refresh"));
+            assert_eq!(stats.compared_pieces, 2);
+            let mut bases = [None; crate::buffer_ranges::SLOTS];
+            bases[0] = Some(0x9008);
+            let table = mirror.buffer_table(&bases, &[]);
+            let lo = u64::from(table[0]) | (u64::from(table[1]) << 32);
+            let offset = u64::from(table[4]) | (u64::from(table[5]) << 32);
+            let at = (offset + 0x9008 - lo) as usize;
+            assert_eq!(
+                &mirror.bytes[at..at + 4],
+                &[73; 4],
+                "tracked={tracked} mixed={mixed}"
+            );
+            assert_eq!(stats.layout_reused_pieces, 2);
+        }
+    }
 }

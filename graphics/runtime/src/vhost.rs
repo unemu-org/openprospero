@@ -599,6 +599,11 @@ impl<C: Clock> Session<C> {
             d.profile_sync = self.profile_sync;
             d.cpu_depth_stencil_tiling = self.cpu_depth_stencil_tiling;
             d.immediate_htile = self.immediate_htile;
+            if h.ty == 0x30 {
+                // A SUBMIT rejected while decoding never reaches begin_submit;
+                // do not report the previous batch's range counts for it.
+                d.mirror_normalized_ranges_per_draw.clear();
+            }
         }
         let draw_before = self.runtime.draws.as_ref().map(|d| {
             (
@@ -930,12 +935,13 @@ impl<C: Clock> Session<C> {
                     host.cpu_depth_tiling_plan-old_host.cpu_depth_tiling_plan);
                 let preparation = old_prep.map_or_else(String::new, |before| {
                     format!(
-                        "{} prep_mirror_checked_pieces={} prep_mirror_compared_pieces={} prep_mirror_generation_reused_pieces={} prep_mirror_imported_pieces={}",
+                        "{} prep_mirror_checked_pieces={} prep_mirror_compared_pieces={} prep_mirror_generation_reused_pieces={} prep_mirror_imported_pieces={} prep_mirror_layout_reused_pieces={}",
                         d.prep_stats().fields_since(before, other_us),
                         d.mirror_stats.checked_pieces - old_m.checked_pieces,
                         d.mirror_stats.compared_pieces - old_m.compared_pieces,
                         d.mirror_stats.generation_reused_pieces - old_m.generation_reused_pieces,
-                        d.mirror_stats.imported_checked_pieces - old_m.imported_checked_pieces
+                        d.mirror_stats.imported_checked_pieces - old_m.imported_checked_pieces,
+                        d.mirror_stats.layout_reused_pieces - old_m.layout_reused_pieces
                     )
                 });
                 let heaps = d.heap_stats.fields_since(old_heaps);
@@ -948,9 +954,22 @@ impl<C: Clock> Session<C> {
                 } else {
                     "{}".into()
                 };
+                let layout_reused =
+                    d.mirror_stats.layout_reused_pieces - old_m.layout_reused_pieces;
+                let range_diagnostics = format!(
+                    "mirror_normalized_ranges_per_draw={:?} mirror_certification_hits={} mirror_certification_misses={} mirror_certification_miss_index_unavailable={} mirror_certification_miss_not_imported={} mirror_index_authority_resets={} mirror_residency_walk_pages={} mirror_refresh_walk_pieces={}",
+                    d.mirror_normalized_ranges_per_draw,
+                    d.mirror_stats.certification_hits - old_m.certification_hits,
+                    d.mirror_stats.certification_misses - old_m.certification_misses,
+                    d.mirror_stats.certification_miss_index_unavailable - old_m.certification_miss_index_unavailable,
+                    d.mirror_stats.certification_miss_not_imported - old_m.certification_miss_not_imported,
+                    d.mirror_stats.index_authority_resets - old_m.index_authority_resets,
+                    d.mirror_stats.residency_walk_pages - old_m.residency_walk_pages,
+                    d.mirror_stats.refresh_walk_pieces - old_m.refresh_walk_pieces,
+                );
                 let summary_log_us = summary_log_started.elapsed().as_micros();
                 println!(
-                    "opgpu: phase=draw_batch ctx={ctx} submit={submit_id} draws={} pipelines_created={} distinct_keys={} pipeline_hits={} compile_us={} fence_waits={} wait_origins={wait_origins} command_buffers={} vertex_prepasses={} render_passes={} merged_draws={} attachment_copies={} sync_points={} resource_drains={} recovery_waits={} mirror_refreshed_bytes={} mirror_uploaded_bytes={} mirror_reused_bytes={} mirror_checked_pieces={} mirror_changed_pieces={} mirror_bounded_draws={} mirror_wide_draws={} mirror_rebuilds={} mirror_metadata_bytes={} mirror_copied_payload_bytes={} mirror_launch_bytes={} mirror_residency_checked_pages={} mirror_residency_entered_pages={} mirror_residency_left_pages={} staging_us={} record_us={} wait_us={} queue_submit_us={} queue_idle_us={} gpu_draw_ns={} gpu_batch_ns={} readback_us={} tiling_us={tiling_us} refresh_us={refresh_us} log_us={log_us} writeback_us={writeback_us} other_us={other_us} execute_us={execute_us} phase_overlap_us={phase_overlap_us} summary_log_us={summary_log_us} target_written_bytes={} unchanged_publications={} mode={mode:?} {residency} {heaps} {diagnostics} {preparation}",
+                    "opgpu: phase=draw_batch ctx={ctx} submit={submit_id} draws={} pipelines_created={} distinct_keys={} pipeline_hits={} compile_us={} fence_waits={} wait_origins={wait_origins} command_buffers={} vertex_prepasses={} render_passes={} merged_draws={} attachment_copies={} sync_points={} resource_drains={} recovery_waits={} mirror_refreshed_bytes={} mirror_uploaded_bytes={} mirror_reused_bytes={} mirror_checked_pieces={} mirror_layout_reused_pieces={layout_reused} mirror_changed_pieces={} mirror_bounded_draws={} mirror_wide_draws={} mirror_rebuilds={} mirror_metadata_bytes={} mirror_copied_payload_bytes={} mirror_launch_bytes={} mirror_residency_checked_pages={} mirror_residency_entered_pages={} mirror_residency_left_pages={} staging_us={} record_us={} wait_us={} queue_submit_us={} queue_idle_us={} gpu_draw_ns={} gpu_batch_ns={} readback_us={} tiling_us={tiling_us} refresh_us={refresh_us} log_us={log_us} writeback_us={writeback_us} other_us={other_us} execute_us={execute_us} phase_overlap_us={phase_overlap_us} summary_log_us={summary_log_us} target_written_bytes={} unchanged_publications={} mode={mode:?} {residency} {heaps} {diagnostics} {range_diagnostics} {preparation}",
                     d.executed - old_draws,
                     pipelines.pipelines_created - old_p.pipelines_created,
                     pipelines.distinct_keys,

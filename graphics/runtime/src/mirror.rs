@@ -20,6 +20,12 @@ pub(crate) const LAUNCH_BUDGET: usize = 16 * 1024 * 1024;
 // Bound both the CPU catalogue and shader metadata, independently of copies.
 const MAX_CATALOGUE_PAGES: usize = 1 << 20;
 const MASK_BYTES: usize = PAGE / 8;
+#[path = "mirror_import_index.rs"]
+mod import_index;
+use import_index::{INDEX_BUDGET, ImportedRangeIndex, ImportedSelection};
+#[cfg(test)]
+#[path = "mirror_selection_tests.rs"]
+mod selection_tests;
 pub(crate) const DEFERRED_HEAP_BYTES: usize = MIRROR_BUDGET + METADATA_BUDGET + LAUNCH_BUDGET;
 
 pub(crate) fn heap_size(
@@ -40,6 +46,20 @@ pub struct MirrorStats {
     pub compared_pieces: u64,
     pub generation_reused_pieces: u64,
     pub imported_checked_pieces: u64,
+    /// Logical imported pieces certified by the bounded range index. This
+    /// certifies only address layout, never a clean guest-memory generation.
+    pub layout_reused_pieces: u64,
+    /// Actual fallback iterations, separate from logical selection counters.
+    pub residency_walk_pages: u64,
+    pub refresh_walk_pieces: u64,
+    pub certification_hits: u64,
+    pub certification_misses: u64,
+    pub certification_miss_index_unavailable: u64,
+    /// At least one selected page is copied or not yet resident.
+    pub certification_miss_not_imported: u64,
+    pub index_authority_resets: u64,
+    /// Gauge for the most recent bounded certification attempt.
+    pub last_normalized_ranges: usize,
     /// Translation metadata rebuilds, never ordinary residency changes.
     pub rebuilds: u64,
     pub rebuild_missing: u64,
@@ -169,6 +189,7 @@ impl CopySlots {
 }
 
 type Span = (u64, u64, usize, Option<u64>);
+type SharedLayout = Option<Vec<(u32, u64, opgpu_vulkan::SharedRegion)>>;
 /// Host mirrors for the two most recent drawing contexts, oldest first.
 /// Device heaps follow these exact retention slots (draw.rs).
 #[derive(Default)]
@@ -220,6 +241,7 @@ struct ResidencyPlan {
     entering: Vec<(u64, Option<u64>, Vec<Piece>)>,
     needed_copies: BTreeSet<u64>,
     wide: bool,
+    certified: Option<ImportedSelection>,
 }
 pub(crate) struct Mirror {
     ctx: u32,
@@ -248,7 +270,10 @@ pub(crate) struct Mirror {
     // relocated through their slots; imports always retain absolute BDAs.
     pub addresses: Vec<(usize, usize)>,
     imported: BTreeMap<usize, (u64, u64)>,
-    shared_layout: Option<Vec<(u32, u64, opgpu_vulkan::SharedRegion)>>,
+    shared_layout: SharedLayout,
+    // Scoped to immutable MAP identity, context and exact shared layout.
+    import_index: Option<ImportedRangeIndex>,
+    normalized_ranges: Vec<(u64, u64)>,
 }
 impl Mirror {
     /// The current selected pages are direct GPU readers of guest backing.
@@ -359,11 +384,17 @@ impl Mirror {
             }
             result
         } else {
-            let mut mirror = Self::layout_imported(maps, backing, ctx, ranges, gpu)?;
-            mirror.refresh_pieces(backing, ranges, stats)?;
+            let mut mirror = Self::layout_metadata(maps, ctx)?;
+            mirror.shared_layout = gpu.and_then(|_| backing.shared_regions());
+            mirror.record_missing_shared_layout(gpu);
+            let normalized = ranges.map(normalized);
+            let ranges = normalized.as_deref();
+            let plan = mirror.plan_imported(backing, ranges, gpu, stats)?;
+            let certified = plan.certified;
+            mirror.commit_residency(plan, stats);
+            mirror.refresh_selected(backing, ranges, certified, stats)?;
+            mirror.normalized_ranges = normalized.unwrap_or_default();
             let changed = vec![(0, mirror.bytes.len())];
-            stats.residency_checked_pages += mirror.residents.len() as u64;
-            stats.residency_entered_pages += mirror.residents.len() as u64;
             *cache = Some(mirror);
             stats.rebuilds += 1;
             stats.rebuild_missing += 1;
@@ -380,8 +411,52 @@ impl Mirror {
         stats: &mut MirrorStats,
         gpu: Option<&opgpu_vulkan::Vk>,
     ) -> Result<Vec<(usize, usize)>, DrawError> {
-        let entries = maps.shared_entries(ctx)?;
         let shared_layout = gpu.and_then(|_| backing.shared_regions());
+        self.refresh_layout(maps, backing, ctx, ranges, stats, (gpu, shared_layout))
+    }
+
+    fn refresh_layout(
+        &mut self,
+        maps: &Mappings,
+        backing: &impl Backing,
+        ctx: u32,
+        ranges: Option<&[(u64, u64)]>,
+        stats: &mut MirrorStats,
+        import: (Option<&opgpu_vulkan::Vk>, SharedLayout),
+    ) -> Result<Vec<(usize, usize)>, DrawError> {
+        let mut scratch = std::mem::take(&mut self.normalized_ranges);
+        if let Some(ranges) = ranges {
+            normalize_into(ranges, &mut scratch);
+        }
+        let result = self.refresh_layout_normalized(
+            maps,
+            backing,
+            ctx,
+            ranges.map(|_| scratch.as_slice()),
+            stats,
+            import,
+        );
+        self.normalized_ranges = scratch;
+        result
+    }
+
+    fn refresh_layout_normalized(
+        &mut self,
+        maps: &Mappings,
+        backing: &impl Backing,
+        ctx: u32,
+        ranges: Option<&[(u64, u64)]>,
+        stats: &mut MirrorStats,
+        import: (Option<&opgpu_vulkan::Vk>, SharedLayout),
+    ) -> Result<Vec<(usize, usize)>, DrawError> {
+        let (gpu, shared_layout) = import;
+        let entries = maps.shared_entries(ctx)?;
+        let authority_changed = self.ctx != ctx
+            || !Arc::ptr_eq(&self.maps, &entries)
+            || !same_shared_layout(&self.shared_layout, &shared_layout);
+        if authority_changed {
+            stats.index_authority_resets += 1;
+        }
         let rebuild_reason = if self.ctx != ctx {
             Some("ctx")
         } else if !Arc::ptr_eq(&self.maps, &entries) && self.maps != entries {
@@ -399,6 +474,7 @@ impl Mirror {
             }
             // Finish admission before taking the coherent payload/baseline.
             let plan = next.plan_imported(backing, ranges, gpu, stats)?;
+            let certified = plan.certified;
             if let Some(base) = self.base {
                 next.relocate(base);
             }
@@ -443,12 +519,28 @@ impl Mirror {
                 "layout" => stats.rebuild_layout += 1,
                 _ => unreachable!(),
             }
-            changed.extend(self.refresh_pieces(backing, ranges, stats)?);
+            changed.extend(self.refresh_selected(backing, ranges, certified, stats)?);
             return Ok(changed);
         }
+        // Equal-valued authority replacement can retain exact geometry, but
+        // reconstruct counts from committed residents under the new authority.
+        if authority_changed {
+            if let Some(index) = &mut self.import_index {
+                index.clear_residency();
+                for &va in self.imported.keys() {
+                    let page = self
+                        .pages
+                        .binary_search_by_key(&(va as u64), |p| p.va)
+                        .unwrap();
+                    index.update(page, true);
+                }
+            }
+        }
         self.maps = entries;
-        let mut changed = self.select_imported(backing, ranges, gpu, stats)?;
-        changed.extend(self.refresh_pieces(backing, ranges, stats)?);
+        let plan = self.plan_imported(backing, ranges, gpu, stats)?;
+        let certified = plan.certified;
+        let mut changed = self.commit_residency(plan, stats);
+        changed.extend(self.refresh_selected(backing, ranges, certified, stats)?);
         Ok(changed)
     }
 
@@ -487,6 +579,7 @@ impl Mirror {
             self.imported.len() + self.known_copies.len() == self.pages.len();
     }
 
+    #[cfg(test)]
     fn select_imported(
         &mut self,
         backing: &impl Backing,
@@ -494,7 +587,8 @@ impl Mirror {
         gpu: Option<&opgpu_vulkan::Vk>,
         stats: &mut MirrorStats,
     ) -> Result<Vec<(usize, usize)>, DrawError> {
-        let plan = self.plan_imported(backing, ranges, gpu, stats)?;
+        let normalized = ranges.map(normalized);
+        let plan = self.plan_imported(backing, normalized.as_deref(), gpu, stats)?;
         Ok(self.commit_residency(plan, stats))
     }
 
@@ -544,7 +638,7 @@ impl Mirror {
             return self.pages.iter().map(|p| p.va).collect();
         };
         let mut selected = Vec::new();
-        for (lo, hi) in normalized(ranges) {
+        for &(lo, hi) in ranges {
             let first = self.pages.partition_point(|p| p.va + PAGE as u64 <= lo);
             for page in self.pages[first..].iter().take_while(|p| p.va < hi) {
                 if selected.last() == Some(&page.va) {
@@ -593,6 +687,27 @@ impl Mirror {
         mut fallback: impl FnMut(&'static str, usize),
         stats: &mut MirrorStats,
     ) -> Result<ResidencyPlan, DrawError> {
+        if let Some(ranges) = ranges {
+            stats.last_normalized_ranges = ranges.len();
+            if let Some(selection) = self.import_selection(ranges) {
+                stats.certification_hits += 1;
+                // Retain logical counter semantics while avoiding catalogue and
+                // resident-tree walks. commit_residency still clears old copy pins.
+                stats.residency_checked_pages += selection.pages;
+                return Ok(ResidencyPlan {
+                    entering: Vec::new(),
+                    needed_copies: BTreeSet::new(),
+                    wide: false,
+                    certified: Some(selection),
+                });
+            }
+            stats.certification_misses += 1;
+            if self.import_index.is_none() {
+                stats.certification_miss_index_unavailable += 1;
+            } else {
+                stats.certification_miss_not_imported += 1;
+            }
+        }
         if ranges.is_none() && self.known_copies.len() > self.slots.limit {
             return skip("skipped_shader_mirror_budget");
         }
@@ -604,6 +719,7 @@ impl Mirror {
             self.selected_pages(ranges)
         };
         stats.residency_checked_pages += selected.len() as u64;
+        stats.residency_walk_pages += selected.len() as u64;
         let mut entering = Vec::new();
         let mut needed_copies = BTreeSet::new();
         for va in selected {
@@ -647,6 +763,7 @@ impl Mirror {
             entering,
             needed_copies,
             wide: ranges.is_none(),
+            certified: None,
         })
     }
 
@@ -658,7 +775,8 @@ impl Mirror {
         fallback: impl FnMut(&'static str, usize),
         stats: &mut MirrorStats,
     ) -> Result<Vec<(usize, usize)>, DrawError> {
-        let plan = self.plan_with_probe(ranges, probe, fallback, stats)?;
+        let normalized = ranges.map(normalized);
+        let plan = self.plan_with_probe(normalized.as_deref(), probe, fallback, stats)?;
         Ok(self.commit_residency(plan, stats))
     }
 
@@ -857,6 +975,12 @@ impl Mirror {
     }
     fn add_resident(&mut self, va: u64, resident: ResidentPage) {
         let imported = self.imported.get(&(va as usize)).map(|p| p.1);
+        if imported.is_some() {
+            let page = self.pages.binary_search_by_key(&va, |p| p.va).unwrap();
+            if let Some(index) = &mut self.import_index {
+                index.update(page, true);
+            }
+        }
         for (index, p) in resident.pieces.iter().enumerate() {
             self.readable += p.len as u64;
             if imported.is_some() {
@@ -886,6 +1010,13 @@ impl Mirror {
     fn remove_resident(&mut self, va: u64) {
         let resident = self.residents.remove(&va).unwrap();
         let imported = self.imported.remove(&(va as usize)).is_some();
+        if imported {
+            let page = self.pages.binary_search_by_key(&va, |p| p.va).unwrap();
+            if let Some(index) = &mut self.import_index {
+                index.update(page, false);
+            }
+            self.wide_imports_complete = false;
+        }
         self.remove_spans(va, va + PAGE as u64);
         for (index, p) in resident.pieces.iter().enumerate() {
             self.readable -= p.len as u64;
@@ -910,12 +1041,35 @@ impl Mirror {
         }
     }
 
+    #[cfg(test)]
     fn refresh_pieces(
         &mut self,
         backing: &impl Backing,
         ranges: Option<&[(u64, u64)]>,
         stats: &mut MirrorStats,
     ) -> Result<Vec<(usize, usize)>, DrawError> {
+        let normalized = ranges.map(normalized);
+        let ranges = normalized.as_deref();
+        let certified = ranges.and_then(|r| self.import_selection(r));
+        self.refresh_selected(backing, ranges, certified, stats)
+    }
+
+    fn refresh_selected(
+        &mut self,
+        backing: &impl Backing,
+        ranges: Option<&[(u64, u64)]>,
+        certified: Option<ImportedSelection>,
+        stats: &mut MirrorStats,
+    ) -> Result<Vec<(usize, usize)>, DrawError> {
+        if let Some(selection) = certified {
+            stats.checked_pieces += selection.pieces;
+            stats.imported_bytes += selection.bytes;
+            stats.layout_reused_pieces += selection.pieces;
+            if stats.profile_comparisons {
+                stats.imported_checked_pieces += selection.pieces;
+            }
+            return Ok(Vec::new());
+        }
         let revision = backing.revision();
         if ranges.is_none() {
             // Stable imported pages need no CPU walk or generation check.
@@ -939,7 +1093,7 @@ impl Mirror {
         };
         let candidates: Vec<(u64, usize)> = if let Some(ranges) = ranges {
             let mut pieces = BTreeSet::new();
-            for (lo, hi) in normalized(ranges) {
+            for &(lo, hi) in ranges {
                 for (&va, resident) in self.residents.range(lo / PAGE as u64 * PAGE as u64..hi) {
                     for (index, p) in resident.pieces.iter().enumerate() {
                         if p.va + p.len as u64 > lo && p.va < hi {
@@ -963,6 +1117,7 @@ impl Mirror {
         } else {
             self.copy_pieces.iter().copied().collect()
         };
+        stats.refresh_walk_pieces += candidates.len() as u64;
         let mut changed = Vec::new();
         for (va, index) in candidates {
             let piece = &mut self.residents.get_mut(&va).unwrap().pieces[index];
@@ -1016,6 +1171,10 @@ impl Mirror {
         Ok(changed)
     }
 
+    fn import_selection(&self, ranges: &[(u64, u64)]) -> Option<ImportedSelection> {
+        self.import_index.as_ref()?.query(ranges)
+    }
+
     pub fn relocate(&mut self, base: u64) -> Vec<(usize, usize)> {
         if self.base == Some(base) {
             return Vec::new();
@@ -1057,7 +1216,7 @@ impl Mirror {
         Self::layout_with_probe(maps, ctx, None, |_, _, _| None, |_, _| {})
     }
     #[cfg(test)]
-    fn layout_with_probe(
+    pub(crate) fn layout_with_probe(
         maps: &Mappings,
         ctx: u32,
         ranges: Option<&[(u64, u64)]>,
@@ -1068,6 +1227,7 @@ impl Mirror {
         mirror.select_with_probe(ranges, probe, fallback, &mut MirrorStats::default())?;
         Ok(mirror)
     }
+    #[cfg(test)]
     pub fn layout_imported(
         maps: &Mappings,
         backing: &impl Backing,
@@ -1077,16 +1237,28 @@ impl Mirror {
     ) -> Result<Self, DrawError> {
         let mut mirror = Self::layout_metadata(maps, ctx)?;
         mirror.shared_layout = gpu.and_then(|_| backing.shared_regions());
-        if mirror.shared_layout.is_none() {
-            if let Some(gpu) = gpu {
-                gpu.record_host_import_fallback("no_shared_region_table", 0);
-            }
-        }
+        mirror.record_missing_shared_layout(gpu);
         mirror.select_imported(backing, ranges, gpu, &mut MirrorStats::default())?;
         Ok(mirror)
     }
 
+    fn record_missing_shared_layout(&self, gpu: Option<&opgpu_vulkan::Vk>) {
+        if self.shared_layout.is_none() {
+            if let Some(gpu) = gpu {
+                gpu.record_host_import_fallback("no_shared_region_table", 0);
+            }
+        }
+    }
+
     fn layout_metadata(maps: &Mappings, ctx: u32) -> Result<Self, DrawError> {
+        Self::layout_metadata_with_index_budget(maps, ctx, INDEX_BUDGET)
+    }
+
+    fn layout_metadata_with_index_budget(
+        maps: &Mappings,
+        ctx: u32,
+        index_budget: usize,
+    ) -> Result<Self, DrawError> {
         let entries = maps.shared_entries(ctx)?;
         // Count the union of page/root intervals without expanding apertures.
         // Refuse pathological catalogues before allocating even their entries.
@@ -1169,6 +1341,11 @@ impl Mirror {
             addresses: Vec::new(),
             imported: BTreeMap::new(),
             shared_layout: None,
+            import_index: pages
+                .values()
+                .try_fold(0usize, |n, spans| n.checked_add(spans.len()))
+                .and_then(|pieces| ImportedRangeIndex::new(pages.len(), pieces, index_budget)),
+            normalized_ranges: Vec::new(),
         };
         let mut tables = BTreeMap::new();
         for (i, root) in roots.into_iter().enumerate() {
@@ -1178,6 +1355,9 @@ impl Mirror {
         }
         let mut mask_at = mask_start;
         for (va, spans) in pages {
+            if let Some(index) = &mut mirror.import_index {
+                index.push(va, &spans, mirror.pages.len());
+            }
             let entry = tables[&(va >> 26)] + ((va >> 12) & 16383) as usize * 8;
             // Unreachable pages retain permission/coverage metadata, but no BDA.
             mirror.bytes[entry..entry + 8].copy_from_slice(&1u64.to_le_bytes());
@@ -1198,23 +1378,29 @@ impl Mirror {
 }
 
 fn normalized(ranges: &[(u64, u64)]) -> Vec<(u64, u64)> {
-    let mut sorted: Vec<_> = ranges.iter().copied().filter(|&(lo, hi)| lo < hi).collect();
-    sorted.sort_unstable();
-    let mut merged: Vec<(u64, u64)> = Vec::new();
-    for (lo, hi) in sorted {
-        if let Some(last) = merged.last_mut().filter(|r| lo <= r.1) {
-            last.1 = last.1.max(hi);
-        } else {
-            merged.push((lo, hi));
-        }
-    }
-    merged
+    let mut result = Vec::new();
+    normalize_into(ranges, &mut result);
+    result
 }
 
-fn same_shared_layout(
-    a: &Option<Vec<(u32, u64, opgpu_vulkan::SharedRegion)>>,
-    b: &Option<Vec<(u32, u64, opgpu_vulkan::SharedRegion)>>,
-) -> bool {
+fn normalize_into(ranges: &[(u64, u64)], result: &mut Vec<(u64, u64)>) {
+    result.clear();
+    result.extend(ranges.iter().copied().filter(|&(lo, hi)| lo < hi));
+    result.sort_unstable();
+    let mut count = 0;
+    for i in 0..result.len() {
+        let (lo, hi) = result[i];
+        if count != 0 && lo <= result[count - 1].1 {
+            result[count - 1].1 = result[count - 1].1.max(hi);
+        } else {
+            result[count] = (lo, hi);
+            count += 1;
+        }
+    }
+    result.truncate(count);
+}
+
+fn same_shared_layout(a: &SharedLayout, b: &SharedLayout) -> bool {
     match (a, b) {
         (None, None) => true,
         (Some(a), Some(b)) => {
