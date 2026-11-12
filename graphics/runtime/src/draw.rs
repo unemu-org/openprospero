@@ -15,6 +15,9 @@ use opgpu_gcn::{
 };
 #[path = "draw_cache.rs"]
 mod cache;
+#[path = "draw_backing.rs"]
+mod draw_backing;
+use draw_backing::DrawBacking;
 #[cfg(test)]
 #[path = "draw_host_tests.rs"]
 mod host_tests;
@@ -525,9 +528,161 @@ impl DrawEngine {
                 .as_ref()
                 .is_some_and(|(r, _)| overlaps(&r.aliases))
     }
-    fn needs_draw_host_read(&self, d: &DrawState) -> bool {
+    #[cfg(test)]
+    fn pending_aliases(&self) -> Vec<(u64, u64)> {
+        self.resident
+            .iter()
+            .filter(|r| r.dirty)
+            .flat_map(|r| &r.aliases)
+            .chain(self.held_depth.iter().flat_map(|(r, _)| &r.aliases))
+            .copied()
+            .collect()
+    }
+    fn pending_physical(&self, maps: &Mappings) -> Result<Vec<(u32, u64, u64)>, Fault> {
+        let mut physical = Vec::new();
+        let mut add = |ctx, base, len| -> Result<(), Fault> {
+            physical.extend(
+                maps.write_segments(ctx, base, len)?
+                    .into_iter()
+                    .map(|(id, off, n)| (id, off, off + n as u64)),
+            );
+            Ok(())
+        };
+        if let Some(r) = self.resident.as_ref().filter(|r| r.dirty && r.colour) {
+            add(r.ctx, r.surface.base, r.surface.bytes as usize)?;
+        }
+        for (r, write_depth, write_stencil) in self
+            .depth_resident
+            .iter()
+            .filter(|r| r.dirty)
+            // A resident frame may have been LOADed by a read-only draw.
+            // Effective writes belong to queued draws until prefix recovery
+            // finalizes the frame's publication flags in flush_inner.
+            .map(|r| {
+                (
+                    r,
+                    self.pending.iter().any(|p| p.ctx == r.ctx && p.z_write),
+                    self.pending
+                        .iter()
+                        .any(|p| p.ctx == r.ctx && p.stencil_write),
+                )
+            })
+            .chain(
+                self.held_depth
+                    .iter()
+                    .map(|(r, _)| (r, r.frame.write_depth, r.frame.write_stencil)),
+            )
+        {
+            if write_depth {
+                add(r.ctx, r.frame.surface.base, r.frame.surface.bytes as usize)?;
+                if let Some(h) = &r.frame.htile {
+                    add(r.ctx, h.layout.base, h.layout.bytes)?;
+                }
+            }
+            if let Some(s) = r.frame.stencil.as_ref().filter(|_| write_stencil) {
+                add(r.ctx, s.surface.base, s.surface.bytes as usize)?;
+            }
+        }
+        physical.sort_unstable();
+        physical.dedup();
+        Ok(physical)
+    }
+    fn flush_draw(
+        &mut self,
+        reason: &'static str,
+        maps: &Mappings,
+        backing: &mut DrawBacking<'_, impl Backing>,
+        hold_depth: bool,
+    ) -> Result<(), Fault> {
+        // Publication reads compare CPU baselines and merge the authoritative
+        // GPU result. They are the barrier itself, never draw-input reads.
+        self.flush_mode(reason, maps, backing.inner, hold_depth)?;
+        backing.reset(self.pending_physical(maps)?);
+        Ok(())
+    }
+    /// Whole current dwords before the first pending physical/VA alias.
+    /// Never inspect pending bytes to decide where the program ends.
+    fn shader_read_words(&self, va: u64) -> usize {
+        self.resident
+            .iter()
+            .filter(|r| r.dirty)
+            .flat_map(|r| &r.aliases)
+            .chain(self.held_depth.iter().flat_map(|(r, _)| &r.aliases))
+            .filter(|&&(_, hi)| va < hi)
+            .map(|&(lo, _)| (lo.saturating_sub(va) / 4).min(4096) as usize)
+            .min()
+            .unwrap_or(4096)
+    }
+    fn read_current_program(
+        &self,
+        maps: &Mappings,
+        backing: &impl Backing,
+        ctx: u32,
+        va: u64,
+        kind: Kind,
+    ) -> Result<Program, Fault> {
+        read_program_prefix(maps, backing, ctx, va, kind, self.shader_read_words(va))?
+            .ok_or_else(|| Fault::packet(va, "shader read requires pending GPU publication"))
+    }
+    fn needs_shader_host_read(
+        &self,
+        maps: &Mappings,
+        backing: &impl Backing,
+        ctx: u32,
+        shader: &state::Shader,
+    ) -> bool {
+        let p = match read_program_prefix(
+            maps,
+            backing,
+            ctx,
+            shader.addr,
+            Kind::Shader,
+            self.shader_read_words(shader.addr),
+        ) {
+            Ok(None) => return true,
+            Ok(Some(p)) => p,
+            // A failed current-byte read/CFG cannot cause translation to read
+            // further. Preserve the normal fault/refusal path without a cut.
+            Err(_) => return false,
+        };
+        for block in &p.blocks {
+            if let Terminator::Call { target, .. } = block.term {
+                if let Some(va) = shader.user_pointer(target as usize) {
+                    match read_program_prefix(
+                        maps,
+                        backing,
+                        ctx,
+                        va,
+                        Kind::Subroutine,
+                        self.shader_read_words(va),
+                    ) {
+                        Ok(None) => return true,
+                        Ok(Some(_)) => (),
+                        Err(_) => (),
+                    }
+                }
+            }
+        }
+        // Buffer-range hints skip pending scalar words and leave unknown facts
+        // for the GPU feedback guard. Descriptor discovery needs current scalar
+        // data for CPU admission, so guard its exact loads. Image sampling ranges
+        // are checked separately before native texture preparation.
+        p.insts.iter().any(|(_, i)| i.format == Format::Mimg)
+            && crate::textures::needs_host_read(maps, backing, ctx, shader, &p, &mut |va, len| {
+                self.needs_host_read(va, len)
+            })
+    }
+    fn needs_draw_host_read(
+        &self,
+        maps: &Mappings,
+        backing: &impl Backing,
+        ctx: u32,
+        d: &DrawState,
+    ) -> bool {
         d.shaders.iter().any(|s| {
-            self.needs_host_read(s.addr, 16384)
+            // No pending attachment means no discovery work is needed here.
+            (self.resident.as_ref().is_some_and(|r| r.dirty) || self.held_depth.is_some())
+                && self.needs_shader_host_read(maps, backing, ctx, s)
                 || s.user_data.windows(2).any(|pair| {
                     pair[1] < 256
                         && self
@@ -1304,7 +1459,7 @@ impl DrawEngine {
         let mut images = false;
         let mut lds = false;
         for shader in &d.shaders {
-            match read_program(maps, backing, ctx, shader.addr) {
+            match self.read_current_program(maps, backing, ctx, shader.addr, Kind::Shader) {
                 Ok(p) => {
                     let mut programs = vec![("main", p)];
                     let calls: Vec<_> = programs[0]
@@ -1317,7 +1472,7 @@ impl DrawEngine {
                         })
                         .collect();
                     for va in calls {
-                        match read_program_kind(maps, backing, ctx, va, Kind::Subroutine) {
+                        match self.read_current_program(maps, backing, ctx, va, Kind::Subroutine) {
                             Ok(p) => programs.push(("fetch", p)),
                             Err(e) => eprintln!("opgpu draw inventory fetch unavailable {e}"),
                         }
@@ -1380,7 +1535,22 @@ impl DrawEngine {
     ) -> Result<(), DrawError> {
         let prep = self.prep_mark();
         let mark = self.other_mark();
-        let result = self.run_inner(maps, backing, ctx, regs, d);
+        let result = loop {
+            let mut guarded = DrawBacking::new(backing, self.pending_physical(maps)?);
+            let result = self.run_inner(maps, &mut guarded, ctx, regs, d);
+            if !guarded.blocked() {
+                break result;
+            }
+            // All preparation reads precede draw recording. Even readers that
+            // treat a read failure as a fallback cannot admit stale bytes.
+            if let Some(gpu) = &self.gpu {
+                if gpu.discard_unfinished_draw() && self.pending.is_empty() {
+                    self.resident = None;
+                    self.depth_resident = None;
+                }
+            }
+            self.flush_for("host_read_alias", maps, guarded.inner)?;
+        };
         self.finish_other(mark, 7);
         self.prep_finish(prep, PrepPhase::RunRest);
         result
@@ -1388,7 +1558,7 @@ impl DrawEngine {
     fn run_inner(
         &mut self,
         maps: &Mappings,
-        backing: &mut impl Backing,
+        backing: &mut DrawBacking<'_, impl Backing>,
         ctx: u32,
         regs: &opgpu_pm4::ShadowRegs,
         d: &DrawState,
@@ -1404,7 +1574,7 @@ impl DrawEngine {
                 .is_some_and(|g| g.recorded_bytes() > 512 * 1024 * 1024)
         {
             self.resource_drains += 1;
-            self.flush_for("resource_budget", maps, backing)?;
+            self.flush_draw("resource_budget", maps, backing, false)?;
         }
         if d.draw.count == 0 || d.draw.instances == 0 {
             return skip("skipped_empty_draw");
@@ -1430,10 +1600,10 @@ impl DrawEngine {
         }
         validate_state(regs, d)?;
         // Host-side shader/IB/index fetches must also observe resident writes.
-        // Conservatively cover the bounded program extent and user pointers;
+        // Discover code only from current bytes; retain user-pointer windows;
         // dynamically addressed buffer feedback is handled by the shader hook.
-        if self.needs_draw_host_read(d) {
-            self.flush_for("host_read_alias", maps, backing)?;
+        if self.needs_draw_host_read(maps, backing, ctx, d) {
+            self.flush_draw("host_read_alias", maps, backing, false)?;
         }
         if self.verbose {
             let log_started = std::time::Instant::now();
@@ -1444,22 +1614,24 @@ impl DrawEngine {
         prep = self.prep_mark();
         let mut programs = Vec::new();
         for shader in &d.shaders {
-            let p = read_program(maps, backing, ctx, shader.addr).map_err(|e| match e {
-                Fault::BadPacket { .. } => {
-                    self.report_class(
-                        format!(
-                            "cfg ctx={ctx} stage={:?} va={:#x} {e}",
-                            shader.stage, shader.addr
-                        ),
-                        format!(
-                            "shader CFG refusal ctx={ctx} stage={:?} va={:#x} error={e}",
-                            shader.stage, shader.addr
-                        ),
-                    );
-                    DrawError::Skip("skipped_shader_cfg")
-                }
-                _ => DrawError::Fault(e),
-            })?;
+            let p = self
+                .read_current_program(maps, backing, ctx, shader.addr, Kind::Shader)
+                .map_err(|e| match e {
+                    Fault::BadPacket { .. } => {
+                        self.report_class(
+                            format!(
+                                "cfg ctx={ctx} stage={:?} va={:#x} {e}",
+                                shader.stage, shader.addr
+                            ),
+                            format!(
+                                "shader CFG refusal ctx={ctx} stage={:?} va={:#x} error={e}",
+                                shader.stage, shader.addr
+                            ),
+                        );
+                        DrawError::Skip("skipped_shader_cfg")
+                    }
+                    _ => DrawError::Fault(e),
+                })?;
             if p.insts.iter().any(|(_, i)| {
                 i.format == Format::Ds || matches!(i.body, Body::Buffer { lds: true, .. })
             }) {
@@ -1475,12 +1647,12 @@ impl DrawEngine {
                     let va = shader
                         .user_pointer(target as usize)
                         .ok_or(DrawError::Skip("skipped_fetch_target_not_user_pointer"))?;
-                    let sub = read_program_kind(maps, backing, ctx, va, Kind::Subroutine).map_err(
-                        |e| match e {
+                    let sub = self
+                        .read_current_program(maps, backing, ctx, va, Kind::Subroutine)
+                        .map_err(|e| match e {
                             Fault::BadPacket { .. } => DrawError::Skip("skipped_fetch_shader_cfg"),
                             _ => DrawError::Fault(e),
-                        },
-                    )?;
+                        })?;
                     subs.insert(va, sub);
                 }
             }
@@ -1592,7 +1764,7 @@ impl DrawEngine {
                         .any(|&(lo, hi)| a < hi && lo < b)
                 })
             {
-                self.flush_for("depth_colour_alias", maps, backing)?;
+                self.flush_draw("depth_colour_alias", maps, backing, false)?;
             }
         }
         self.prep_finish(alias_prep, PrepPhase::AttachmentAlias);
@@ -1627,12 +1799,7 @@ impl DrawEngine {
                 if shader.stage != Stage::Ps {
                     return skip("skipped_images_vertex_stage");
                 }
-                let aliases = self
-                    .resident
-                    .as_ref()
-                    .filter(|r| r.dirty)
-                    .map(|r| r.aliases.as_slice())
-                    .unwrap_or_default();
+                let aliases = backing.aliases(maps, ctx)?;
                 let mut descriptor = None;
                 crate::textures::discover_inner(
                     maps,
@@ -1640,7 +1807,7 @@ impl DrawEngine {
                     ctx,
                     shader,
                     p,
-                    aliases,
+                    &aliases,
                     &mut |site, raw, sampler| {
                         let mut words = [0; 8];
                         words[..raw.len()].copy_from_slice(raw);
@@ -1714,6 +1881,9 @@ impl DrawEngine {
                 }
                 (Default::default(), Vec::new(), reasons)
             };
+            // Native planning may turn a failed freshness read into a software
+            // fallback. A publication request must still unwind preparation.
+            backing.ensure_current()?;
             self.prep_finish(texture_prep, PrepPhase::TextureLookup);
             let translation_prep = self.prep_mark();
             native_bindings[shaders.len()] = textures;
@@ -1810,7 +1980,7 @@ impl DrawEngine {
         };
         if let Some(reason) = htile_fallback {
             *self.htile_fallbacks.entry(reason).or_default() += 1;
-            self.flush_for("htile_immediate_fallback", maps, backing)?;
+            self.flush_draw("htile_immediate_fallback", maps, backing, false)?;
         }
         let defer = self.batching && htile_fallback.is_none();
         if self.verbose && self.reported_maps.len() < 128 {
@@ -1865,7 +2035,7 @@ impl DrawEngine {
                         && surface.levels[0].pitch <= old.frame.width
                         && surface.levels[0].height <= old.frame.height
                 });
-            self.flush_mode("attachment_switch", maps, backing, hold_depth)?;
+            self.flush_draw("attachment_switch", maps, backing, hold_depth)?;
         }
         let colour_check = self.prep_mark();
         if let Some(old) = &self.resident {
@@ -1876,15 +2046,14 @@ impl DrawEngine {
                 let versions =
                     target_versions(maps, backing, ctx, surface.base, old.baseline.len())?;
                 if versions.iter().any(Option::is_none) || versions != old.versions {
-                    let mut current = vec![0; old.baseline.len()];
                     let refresh_started = std::time::Instant::now();
-                    maps.read(backing, ctx, surface.base, &mut current)?;
-                    let changed = current != old.baseline;
+                    let changed =
+                        !backing.baseline_unchanged(maps, ctx, surface.base, &old.baseline)?;
                     let elapsed = refresh_started.elapsed().as_micros() as u64;
                     self.host.refresh_us += elapsed;
                     self.host.target_check_us += elapsed;
                     if changed {
-                        self.flush_for("cpu_colour_change", maps, backing)?;
+                        self.flush_draw("cpu_colour_change", maps, backing, false)?;
                     }
                 }
             }
@@ -1931,10 +2100,9 @@ impl DrawEngine {
                         && (backing.revision().is_none() || backing.revision() != old.revision)
                         && (versions.iter().any(Option::is_none) || versions != old.versions)
                     {
-                        let mut current = vec![0; old.frame.tiled.len()];
                         let refresh_started = std::time::Instant::now();
-                        maps.read(backing, ctx, read_base, &mut current)?;
-                        changed = current != old.frame.tiled;
+                        changed =
+                            !backing.baseline_unchanged(maps, ctx, read_base, &old.frame.tiled)?;
                         let elapsed = refresh_started.elapsed().as_micros() as u64;
                         self.host.refresh_us += elapsed;
                         self.host.target_check_us += elapsed;
@@ -1942,10 +2110,13 @@ impl DrawEngine {
                     if !changed {
                         if let Some(stencil) = &old.frame.stencil {
                             let stencil_check = self.prep_mark();
-                            let mut current = vec![0; stencil.tiled.len()];
                             let started = std::time::Instant::now();
-                            maps.read(backing, ctx, stencil.read_base, &mut current)?;
-                            changed = current != stencil.tiled;
+                            changed = !backing.baseline_unchanged(
+                                maps,
+                                ctx,
+                                stencil.read_base,
+                                &stencil.tiled,
+                            )?;
                             self.host.stencil_read_us += started.elapsed().as_micros() as u64;
                             self.prep_finish(stencil_check, PrepPhase::AttachmentStencilCheck);
                         }
@@ -1960,7 +2131,7 @@ impl DrawEngine {
                         }
                     }
                     if changed {
-                        self.flush_for("depth_switch_or_cpu_change", maps, backing)?;
+                        self.flush_draw("depth_switch_or_cpu_change", maps, backing, false)?;
                     }
                 }
                 let depth_permission = self.prep_mark();
@@ -2074,17 +2245,7 @@ impl DrawEngine {
         mark = self.other_mark();
         let translated = std::time::Instant::now();
         let vertices = triangle_vertices(maps, backing, ctx, d)?;
-        let aliases = self
-            .resident
-            .as_ref()
-            .filter(|r| r.dirty)
-            .map(|r| r.aliases.clone())
-            .unwrap_or_else(|| {
-                self.held_depth
-                    .as_ref()
-                    .map(|(d, _)| d.aliases.clone())
-                    .unwrap_or_default()
-            });
+        let aliases = backing.aliases(maps, ctx)?;
         let read_prep = self.prep_mark();
         let buffer_started = std::time::Instant::now();
         let (reads, discoveries, attachment_bytes) =
@@ -2118,7 +2279,7 @@ impl DrawEngine {
         crate::mirror::heap_size(0, launch_bytes, defer)?;
         let construction = self.mirrors.refresh_cached(
             maps,
-            backing,
+            &backing.mirror(),
             ctx,
             reads.bounded(),
             &mut self.mirror_stats,
@@ -2204,7 +2365,7 @@ impl DrawEngine {
                 &mut self.texture_mode,
                 crate::native_textures::TextureMode::Software,
             );
-            let result = self.run(maps, backing, ctx, regs, d);
+            let result = self.run_inner(maps, backing, ctx, regs, d);
             self.texture_mode = mode;
             return result;
         }
@@ -2221,6 +2382,13 @@ impl DrawEngine {
             if self.resident.is_none() {
                 let size = surface.bytes as usize;
                 maps.check_write(backing, ctx, surface.base, size)?;
+                // Imported attachment LOADs bypass CPU reads and shader feedback.
+                // Give them the same physical dependency barrier as a snapshot.
+                for (id, off, len) in maps.read_segments(ctx, surface.base, size)? {
+                    backing
+                        .guard(id, off, len)
+                        .map_err(|e| Fault::address(surface.base, size as u64, e))?;
+                }
                 let gpu_tiled = !self.cpu_tiling && defer;
                 let imported = if gpu_tiled && !self.disable_host_import && size.is_multiple_of(4) {
                     let read = import_range(maps, backing, gpu, ctx, surface.base, size, false)?;
@@ -2638,6 +2806,7 @@ impl DrawEngine {
             stats.pipelines_created + stats.pipeline_failures
         });
         let immediate_start = (!defer).then(std::time::Instant::now);
+        backing.ensure_current()?;
         let draw_result = gpu.draw_resident_launch_owned(
             &info,
             vertex_prepass
@@ -2717,7 +2886,7 @@ impl DrawEngine {
         if let Some(pixels) = depth_output {
             let store_start = (!defer).then(std::time::Instant::now);
             let frame = depth_frame.as_mut().unwrap();
-            frame.store(maps, backing, ctx, &pixels, &mut self.host, Some(gpu))?;
+            frame.store(maps, backing.inner, ctx, &pixels, &mut self.host, Some(gpu))?;
             // DB/HTILE is already stored, but colour remains retained until a
             // dependency. Match deferred draws' attachment dependency tracking:
             // a CP reader of any written plane must also drain retained colour.
@@ -4142,6 +4311,19 @@ fn read_program_kind(
     va: u64,
     kind: Kind,
 ) -> Result<Program, Fault> {
+    Ok(read_program_prefix(maps, backing, ctx, va, kind, 4096)?
+        .expect("the full program budget returns a program or a fault"))
+}
+/// None means decoding needs bytes beyond the known-current prefix. Clamp
+/// speculative growth too: even unused bytes must not be read while pending.
+fn read_program_prefix(
+    maps: &Mappings,
+    backing: &impl Backing,
+    ctx: u32,
+    va: u64,
+    kind: Kind,
+    limit: usize,
+) -> Result<Option<Program>, Fault> {
     // Grow the prefix geometrically to bound decoding cost. Failed speculative
     // reads fall back to one word, so code ending before a MAP hole still works.
     // Only reachable instructions are part of Program, including when a prefix
@@ -4149,6 +4331,10 @@ fn read_program_kind(
     let mut words = Vec::new();
     let mut goal = 1usize;
     loop {
+        if words.len() == limit {
+            return Ok(None);
+        }
+        goal = goal.min(limit);
         let mut bytes = vec![0; (goal - words.len()) * 4];
         let at = va
             .checked_add(words.len() as u64 * 4)
@@ -4168,7 +4354,7 @@ fn read_program_kind(
                 .map(|v| u32::from_le_bytes(*v)),
         );
         match Program::build(&words, kind) {
-            Ok(p) => return Ok(p),
+            Ok(p) => return Ok(Some(p)),
             Err(opgpu_gcn::cfg::CfgError::RunsOffEnd { .. })
             | Err(opgpu_gcn::cfg::CfgError::TargetOutOfRange { target: 0.., .. })
             | Err(opgpu_gcn::cfg::CfgError::Decode {

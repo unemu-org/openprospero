@@ -615,6 +615,20 @@ Strategy: S10 (`op-5ry.14`).
   - Measured on the Mac: the backend no longer spends 11–12 ms per title frame in the flip. The
     frame rate did not change, so that wait was not on the critical path. C5 is kept for direct
     scanout and per-context lanes.
+- **Amendment 2026-11-12 (host reads during draw preparation, op-1y2.15.10,
+  `docs/research/t8-host-read-extent.md`): exact program extent and one physical read barrier.**
+  - A draw no longer publishes pending attachments because a fixed 16 KiB window at its shader
+    address overlaps them. The program extent is discovered from bytes outside every pending GPU
+    write: dirty resident colour, depth, stencil and HTILE, and held depth, by physical identity.
+  - Every CPU read of guest memory while a draw is prepared or recorded goes through one physical
+    read barrier. A read that overlaps pending output cancels the unfinished preparation,
+    publishes the pending output and retries. Shader and fetch code, scalar descriptors, indices,
+    texture snapshots, attachment LOADs and mirror refreshes are covered.
+  - Checks that only compare a retained attachment's CPU baseline do not publish; a CPU change
+    still takes the publication and reload path.
+  - Optional buffer-range hints may skip pending words. The GPU feedback guard covers those reads.
+  - Measured on the Mac: the compositor's slow mode (about 13 ms and 5 fence waits per submit)
+    is gone, and every steady title submit has 12 fence waits instead of 12 or 18.
 
 ## Elements
 

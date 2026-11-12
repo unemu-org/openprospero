@@ -109,6 +109,42 @@ pub(crate) fn discover_inner(
     dirty_aliases: &[(u64, u64)],
     inspect: &mut impl FnMut(usize, &[u32], Option<[u32; 4]>),
 ) -> Result<BTreeMap<usize, Bindings>, Error> {
+    discover_with_read(shader, p, dirty_aliases, inspect, &mut |at, word| {
+        maps.read(backing, ctx, at, word)
+    })
+}
+
+/// Probe the same scalar loads used by descriptor discovery, without reading
+/// pending bytes or treating an image's GPU sampling range as a CPU read.
+pub(crate) fn needs_host_read(
+    maps: &Mappings,
+    backing: &impl Backing,
+    ctx: u32,
+    shader: &Shader,
+    p: &Program,
+    pending: &mut impl FnMut(u64, u64) -> bool,
+) -> bool {
+    let mut blocked = false;
+    let _ = discover_with_read(shader, p, &[], &mut |_, _, _| {}, &mut |at, word| {
+        if pending(at, word.len() as u64) {
+            blocked = true;
+            return Err(Fault::packet(
+                at,
+                "descriptor read requires pending GPU publication",
+            ));
+        }
+        maps.read(backing, ctx, at, word)
+    });
+    blocked
+}
+
+fn discover_with_read(
+    shader: &Shader,
+    p: &Program,
+    dirty_aliases: &[(u64, u64)],
+    inspect: &mut impl FnMut(usize, &[u32], Option<[u32; 4]>),
+    read: &mut impl FnMut(u64, &mut [u8]) -> Result<(), Fault>,
+) -> Result<BTreeMap<usize, Bindings>, Error> {
     if p.insts.iter().any(|(_, i)| i.name().contains("movrel")) {
         return Err(Error::Unresolved(
             "skipped_image_descriptor_relative_register",
@@ -235,7 +271,7 @@ pub(crate) fn discover_inner(
                                     return Err(Error::Resident);
                                 }
                                 let mut word = [0; 4];
-                                maps.read(backing, ctx, at, &mut word).map_err(|e| {
+                                read(at, &mut word).map_err(|e| {
                                     if unconditional[block_index] {
                                         Error::Memory(e)
                                     } else {

@@ -176,12 +176,10 @@ impl Frame {
     pub fn unchanged(
         &self,
         maps: &Mappings,
-        backing: &impl Backing,
+        backing: &DrawBacking<'_, impl Backing>,
         ctx: u32,
     ) -> Result<bool, DrawError> {
-        let mut current = vec![0; self.layout.bytes];
-        maps.read(backing, ctx, self.layout.base, &mut current)?;
-        Ok(current == self.baseline)
+        Ok(backing.baseline_unchanged(maps, ctx, self.layout.base, &self.baseline)?)
     }
 
     pub fn store(
@@ -687,27 +685,145 @@ mod deferred_host_tests {
         )
         .unwrap_or_else(|_| panic!("LOAD"));
         let h = frame.htile.as_ref().unwrap();
-        assert!(h.unchanged(&maps, &pages, fixture::CTX).unwrap_or(false));
+        let pending = vec![(101, 0, layout.bytes as u64), (100, 0, surface.bytes)];
+        let mut guarded = DrawBacking::new(&mut pages, pending);
+        assert!(h.unchanged(&maps, &guarded, fixture::CTX).unwrap_or(false));
+        assert!(!guarded.blocked());
         // An unsynchronized CPU re-clear has no visibility-time contract, but
         // the observed change must invalidate planning and survive that drain.
         let clear = 0x1111_1110u32.to_le_bytes().repeat(layout.bytes / 4);
-        maps.write(&mut pages, fixture::CTX, layout.base, &clear)
+        maps.write(&mut guarded, fixture::CTX, layout.base, &clear)
             .unwrap();
         assert!(!frame
             .htile
             .as_ref()
             .unwrap()
-            .unchanged(&maps, &pages, fixture::CTX)
+            .unchanged(&maps, &guarded, fixture::CTX)
             .unwrap_or(true));
+        assert!(!guarded.blocked());
+        // The same bytes cannot supply a new metadata LOAD while pending.
+        assert!(Frame::load(layout, &maps, &guarded, fixture::CTX, &d, &surface).is_err());
+        assert!(guarded.blocked());
         let mut output = 0.75f32.to_le_bytes().repeat(surface.bytes as usize / 4);
         output.extend_from_slice(&EXPANDED.to_le_bytes().repeat(layout.bytes / 4));
         frame
-            .store(&maps, &mut pages, fixture::CTX, &output, &mut host, None)
+            .store(&maps, guarded.inner, fixture::CTX, &output, &mut host, None)
             .unwrap_or_else(|_| panic!("deferred publication"));
         let mut actual = vec![0; layout.bytes];
-        maps.read(&pages, fixture::CTX, layout.base, &mut actual)
+        maps.read(guarded.inner, fixture::CTX, layout.base, &mut actual)
             .unwrap();
         assert!(actual == clear);
+    }
+
+    #[test]
+    fn retained_depth_and_htile_baselines_keep_preparation_batched_after_planned_expansion() {
+        let (maps, mut pages, mut d, surface, layout) = super::tests::setup(true);
+        let (runtime, _, _) = crate::capture_states::rectangle_capture_states(&fixture::fixture());
+        let mut regs = runtime.state(fixture::CTX).unwrap().regs.clone();
+        regs.write(reg::DB_HTILE_SURFACE, [8]).unwrap();
+        regs.write(reg::DB_DEPTH_CLEAR, [0.125f32.to_bits()])
+            .unwrap();
+        let colour =
+            opgpu_surface::resolve::color_target(&Tables::liverpool(RowSize::Kib2), &d.targets[0])
+                .unwrap();
+        let mut baseline = vec![0; colour.bytes as usize];
+        maps.read(&pages, fixture::CTX, colour.base, &mut baseline)
+            .unwrap();
+        let mut frame = DepthFrame::load(
+            &maps,
+            &pages,
+            fixture::CTX,
+            &d,
+            surface.clone(),
+            Some(layout),
+            colour.levels[0].pitch,
+            colour.levels[0].height,
+            &mut HostStats::default(),
+            true,
+            None,
+        )
+        .unwrap_or_else(|_| panic!("LOAD"));
+        frame.htile.as_mut().unwrap().expanded = true;
+        let mut aliases = maps
+            .read_aliases(fixture::CTX, colour.base, baseline.len())
+            .unwrap();
+        let colour_alias_count = aliases.len();
+        let depth_aliases = frame.publication_aliases(&maps, fixture::CTX).unwrap();
+        aliases.extend_from_slice(&depth_aliases);
+        let mut engine = DrawEngine::default();
+        engine.batching = true;
+        engine.resident = Some(Resident {
+            imported: None,
+            result: None,
+            colour: true,
+            deferred: true,
+            gpu_tiled: true,
+            ctx: fixture::CTX,
+            surface: colour,
+            comp_swap: d.targets[0].comp_swap(),
+            baseline_pixels: baseline.clone(),
+            baseline,
+            aliases,
+            colour_alias_count,
+            dirty: true,
+            versions: vec![],
+            revision: None,
+        });
+        engine.depth_resident = Some(ResidentDepth {
+            frame,
+            ctx: fixture::CTX,
+            read_base: surface.base,
+            versions: vec![],
+            revision: None,
+            aliases: depth_aliases,
+            dirty: true,
+        });
+        engine.pending.push(Pending {
+            serial: 1,
+            ctx: fixture::CTX,
+            regs: regs.clone(),
+            packets: PacketState::default(),
+            packet: DrawPacket {
+                kind: d.draw.kind,
+                count: d.draw.count,
+                initiator: d.draw.initiator,
+                predicate: d.draw.predicate,
+            },
+            key: (fixture::CTX, "auto", 4, 3, 1),
+            textured: false,
+            refusals: Default::default(),
+            depth_write: true,
+            z_write: true,
+            stencil_write: false,
+        });
+        d.draw.initiator = 0;
+        d.draw.kind = DrawKind::Index2 {
+            index_addr: 0xdead0000,
+            max_size: 2,
+        };
+        let mut guarded = DrawBacking::new(&mut pages, engine.pending_physical(&maps).unwrap());
+        assert!(matches!(
+            engine.run_inner(&maps, &mut guarded, fixture::CTX, &regs, &d),
+            Err(DrawError::Skip("skipped_index_extent"))
+        ));
+        assert!(!guarded.blocked());
+        assert_eq!(engine.sync_points, 0);
+        assert_eq!(engine.pending.len(), 1);
+        assert!(
+            engine
+                .depth_resident
+                .as_ref()
+                .unwrap()
+                .frame
+                .htile
+                .as_ref()
+                .unwrap()
+                .expanded
+        );
+        assert!(engine.gpu.is_none());
+        assert!(maps
+            .read(&guarded, fixture::CTX, surface.base, &mut [0; 4])
+            .is_err());
     }
 
     #[test]

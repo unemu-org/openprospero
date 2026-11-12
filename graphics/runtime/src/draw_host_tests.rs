@@ -760,6 +760,7 @@ struct Counted {
     reads: Cell<usize>,
     writes: Vec<(u64, usize)>,
     publishes: usize,
+    forbidden_read: Option<(u32, u64, u64)>,
 }
 impl Backing for Counted {
     fn generation(&self, id: u32, off: u64, len: usize) -> Result<Option<u64>, String> {
@@ -782,6 +783,13 @@ impl Backing for Counted {
         self.pages.check(id, off, len, write)
     }
     fn read(&self, id: u32, off: u64, out: &mut [u8]) -> Result<(), String> {
+        if let Some((pending_id, lo, hi)) = self.forbidden_read {
+            assert!(
+                id != pending_id || off >= hi || off + out.len() as u64 <= lo,
+                "read pending GPU bytes: id={id} off={off:#x} len={}",
+                out.len()
+            );
+        }
         self.reads.set(self.reads.get() + out.len());
         self.pages.read(id, off, out)
     }
@@ -829,6 +837,7 @@ fn setup(swap: u32) -> (Mappings, Counted, Resident) {
             reads: Cell::new(0),
             writes: Vec::new(),
             publishes: 0,
+            forbidden_read: None,
         },
         resident,
     )
@@ -1305,6 +1314,135 @@ fn sampled_counter_fixture_reaches_late_index_admission_without_vulkan() {
         assert_eq!(engine.translation_stats().compiled, 2);
         assert_eq!(engine.immediate_draws, 0);
     }
+}
+
+fn retained_untracked_colour_preparation(textured: bool) {
+    let (mut runtime, pages, mut regs, mut d) = sampled_counter_fixture();
+    if !textured {
+        let (plain, _, draws) =
+            crate::capture_states::rectangle_capture_states(&fixture::fixture());
+        regs = plain.state(fixture::CTX).unwrap().regs.clone();
+        d = draws[0].clone();
+        runtime = plain;
+    }
+    let (_, mut backing, mut resident) = setup(1);
+    if textured {
+        backing.pages = pages;
+    }
+    backing.tracked = false; // Same contract as READ_TAGS' LabelPages and untracked imports.
+    resident.deferred = true;
+    resident.aliases = runtime
+        .mappings
+        .read_aliases(
+            fixture::CTX,
+            resident.surface.base,
+            resident.surface.bytes as usize,
+        )
+        .unwrap();
+    resident.colour_alias_count = resident.aliases.len();
+    let mut engine = DrawEngine::default();
+    engine.batching = true;
+    engine.resident = Some(resident);
+    // Model a queued owner whose baseline would be stale as draw input. Stop
+    // each following preparation at index admission, before allocating Vulkan.
+    engine.pending.push(Pending {
+        serial: 1,
+        ctx: fixture::CTX,
+        regs: regs.clone(),
+        packets: PacketState::default(),
+        packet: DrawPacket {
+            kind: d.draw.kind,
+            count: d.draw.count,
+            initiator: d.draw.initiator,
+            predicate: d.draw.predicate,
+        },
+        key: (fixture::CTX, "auto", 4, 3, 1),
+        textured,
+        refusals: Default::default(),
+        depth_write: false,
+        z_write: false,
+        stencil_write: false,
+    });
+    d.draw.initiator = 0;
+    d.draw.kind = DrawKind::Index2 {
+        index_addr: 0xdead0000,
+        max_size: 2,
+    };
+    let maps = &runtime.mappings;
+    let mut guarded = DrawBacking::new(&mut backing, engine.pending_physical(maps).unwrap());
+    let source = 0x1_0000_4000; // The READ_TAGS regression's non-attachment source.
+    assert!(!engine.needs_host_read(source, 92));
+    maps.read(&guarded, fixture::CTX, source, &mut [0; 92])
+        .unwrap();
+    for _ in 0..2 {
+        assert!(matches!(
+            engine.run_inner(maps, &mut guarded, fixture::CTX, &regs, &d),
+            Err(DrawError::Skip("skipped_index_extent"))
+        ));
+        assert!(!guarded.blocked(), "CPU-baseline comparison is not a LOAD");
+        assert_eq!(engine.sync_points, 0);
+        assert_eq!(engine.pending.len(), 1);
+        assert!(engine.gpu.is_none());
+    }
+    assert_eq!(
+        engine.native_texture_stats().native_sites,
+        if textured { 2 } else { 0 }
+    );
+    assert!(guarded.inner.writes.is_empty());
+    assert_eq!(guarded.inner.publishes, 0);
+    // Only comparison is allowed: a fresh attachment/index/texture snapshot of
+    // the exact same bytes still requires publication.
+    assert!(maps
+        .read(&guarded, fixture::CTX, fixture::TARGET, &mut [0; 4])
+        .is_err());
+}
+
+#[test]
+fn retained_untracked_colour_comparison_keeps_nonattachment_read_tags_preparation_batched() {
+    retained_untracked_colour_preparation(false);
+}
+
+#[test]
+fn retained_untracked_colour_comparison_does_not_repeat_texture_planning() {
+    retained_untracked_colour_preparation(true);
+}
+
+#[test]
+fn pending_baseline_comparison_detects_cpu_edits_and_preserves_snapshot_and_permission_barriers() {
+    let (mut maps, mut backing, resident) = setup(1);
+    backing.tracked = false;
+    let pending = maps
+        .write_segments(fixture::CTX, resident.surface.base, resident.baseline.len())
+        .unwrap()
+        .into_iter()
+        .map(|(id, off, len)| (id, off, off + len as u64))
+        .collect();
+    let guarded = DrawBacking::new(&mut backing, pending);
+    assert!(guarded
+        .baseline_unchanged(&maps, fixture::CTX, fixture::TARGET, &resident.baseline)
+        .unwrap());
+    guarded.inner.pages.write(2, 0, &[99]).unwrap();
+    assert!(!guarded
+        .baseline_unchanged(&maps, fixture::CTX, fixture::TARGET, &resident.baseline)
+        .unwrap());
+    assert!(!guarded.blocked());
+    assert!(guarded
+        .baseline_unchanged(&maps, fixture::CTX, 0xdead0000, &[0; 4])
+        .is_err());
+    assert!(maps
+        .read(&guarded, fixture::CTX, fixture::TARGET, &mut [0; 4])
+        .is_err());
+    assert!(guarded.blocked());
+    maps.attr(
+        fixture::CTX,
+        fixture::TARGET,
+        resident.surface.bytes,
+        crate::GPU_WRITE,
+    )
+    .unwrap();
+    assert!(guarded
+        .baseline_unchanged(&maps, fixture::CTX, fixture::TARGET, &resident.baseline)
+        .is_err());
 }
 
 #[test]
@@ -2068,7 +2206,7 @@ fn sparse_mirror_shrink_and_remap_preserve_tail_bytes_and_incremental_upload_bou
 
 #[test]
 fn host_fetch_guard_includes_held_depth_without_resident_colour() {
-    let (_, _, resident) = setup(1);
+    let (maps, backing, resident) = setup(1);
     let (_, _, mut draws) = crate::capture_states::rectangle_capture_states(&fixture::fixture());
     let mut d = draws.pop().unwrap();
     let mut engine = DrawEngine::default();
@@ -2105,17 +2243,17 @@ fn host_fetch_guard_includes_held_depth_without_resident_colour() {
     };
     d.draw.count = 3;
     d.draw.index_type = 0;
-    assert!(engine.needs_draw_host_read(&d));
+    assert!(engine.needs_draw_host_read(&maps, &backing, fixture::CTX, &d));
     d.draw.kind = DrawKind::Index2 {
         index_addr: 0x802000,
         max_size: 3,
     };
-    assert!(!engine.needs_draw_host_read(&d));
+    assert!(!engine.needs_draw_host_read(&maps, &backing, fixture::CTX, &d));
     d.draw.kind = DrawKind::Auto;
     d.shaders[0].addr = 0x800100;
-    assert!(engine.needs_draw_host_read(&d));
+    assert!(engine.needs_draw_host_read(&maps, &backing, fixture::CTX, &d));
     engine.held_depth = None;
-    assert!(!engine.needs_draw_host_read(&d));
+    assert!(!engine.needs_draw_host_read(&maps, &backing, fixture::CTX, &d));
 }
 
 #[test]
@@ -2357,6 +2495,7 @@ fn profile_mirror_counts_comparisons_separately_from_generation_reuse() {
         reads: Cell::new(0),
         writes: Vec::new(),
         publishes: 0,
+        forbidden_read: None,
     };
     backing.pages.insert(1, 0, vec![17; 4096]).unwrap();
     let mut cache = None;
@@ -2417,4 +2556,530 @@ fn profile_mirror_counts_comparisons_separately_from_generation_reuse() {
         backing.reads.get() > reads,
         "profiling must not control freshness"
     );
+}
+
+// Authored AMD GFX7 instructions and shared-backing aliases, no captured code.
+const SHADER_TEST_VA: u64 = 0x600000;
+const SHADER_TEST_ALIAS: u64 = 0x900000;
+const SHADER_TEST_DIRTY: u64 = 0x1000;
+
+fn shader_host_read_fixture(
+    held_depth: bool,
+    dirty: bool,
+) -> (Mappings, Counted, DrawEngine, DrawState) {
+    let (mut maps, mut backing, mut resident) = setup(1);
+    for va in [SHADER_TEST_VA, SHADER_TEST_ALIAS] {
+        maps.map(
+            fixture::CTX,
+            crate::Map {
+                va,
+                size: 0x4000,
+                attr: crate::GPU_READ | crate::GPU_WRITE,
+                backing: 99,
+                backing_offset: 0,
+            },
+        )
+        .unwrap();
+    }
+    backing.pages.insert(99, 0, vec![0; 0x4000]).unwrap();
+    backing.forbidden_read = dirty.then_some((99, SHADER_TEST_DIRTY, SHADER_TEST_DIRTY + 0x100));
+    resident.aliases = maps
+        .read_aliases(fixture::CTX, SHADER_TEST_VA + SHADER_TEST_DIRTY, 0x100)
+        .unwrap();
+    resident.dirty = dirty;
+    resident.surface.base = SHADER_TEST_VA + SHADER_TEST_DIRTY;
+    resident.surface.bytes = 0x100;
+    let mut engine = DrawEngine::default();
+    if held_depth {
+        assert!(dirty, "held depth is pending publication");
+        engine.held_depth = Some((
+            ResidentDepth {
+                ctx: fixture::CTX,
+                read_base: SHADER_TEST_VA + SHADER_TEST_DIRTY,
+                frame: DepthFrame {
+                    htile: None,
+                    stencil: None,
+                    write_depth: true,
+                    write_stencil: false,
+                    source: None,
+                    result: None,
+                    gpu_tiled: false,
+                    surface: resident.surface,
+                    tiled: vec![],
+                    pixels: vec![],
+                    width: 64,
+                    height: 64,
+                },
+                versions: vec![],
+                revision: None,
+                aliases: resident.aliases,
+                dirty: true,
+            },
+            vec![],
+        ));
+    } else {
+        engine.resident = Some(resident);
+    }
+    let (_, _, mut draws) = crate::capture_states::rectangle_capture_states(&fixture::fixture());
+    let mut d = draws.pop().unwrap();
+    d.shaders = vec![state::Shader {
+        stage: Stage::Ps,
+        addr: SHADER_TEST_VA,
+        rsrc1: 0x42,
+        rsrc2: 0,
+        user_data: vec![],
+    }];
+    (maps, backing, engine, d)
+}
+fn write_shader_words(backing: &mut Counted, offset: u64, words: &[u32]) {
+    let bytes: Vec<_> = words.iter().flat_map(|v| v.to_le_bytes()).collect();
+    backing.pages.write(99, offset, &bytes).unwrap();
+}
+
+#[test]
+fn shader_ending_at_dirty_attachment_needs_no_host_read_including_physical_alias() {
+    for held in [false, true] {
+        for va in [SHADER_TEST_VA, SHADER_TEST_ALIAS] {
+            let (maps, mut backing, engine, mut d) = shader_host_read_fixture(held, true);
+            // Three dwords forces the next geometric prefix to cross the alias.
+            let offset = SHADER_TEST_DIRTY - 12;
+            write_shader_words(&mut backing, offset, &[0xbf800000, 0xbf800000, 0xbf810000]);
+            d.shaders[0].addr = va + offset;
+            assert!(engine.needs_host_read(d.shaders[0].addr, 16384));
+            assert!(!engine.needs_draw_host_read(&maps, &backing, fixture::CTX, &d));
+            // The actual draw/inventory reader must also avoid speculative reads
+            // of pending bytes after the guard has proved the code is current.
+            let p = engine
+                .read_current_program(
+                    &maps,
+                    &backing,
+                    fixture::CTX,
+                    d.shaders[0].addr,
+                    Kind::Shader,
+                )
+                .unwrap();
+            assert_eq!(p.extent(), 3);
+        }
+    }
+}
+
+#[test]
+fn shader_code_or_inline_literal_entering_pending_attachment_keeps_host_read_cut() {
+    for held in [false, true] {
+        for words in [
+            vec![0xbf800000, 0xbf800000, 0xbf810000], // end is pending
+            vec![0xbe8003ff, 0x12345678, 0xbf810000], // literal is pending
+            vec![0xbf840002, 0xbf810000, 0xbf800000, 0xbf810000], // branch past first end
+        ] {
+            let (maps, mut backing, engine, mut d) = shader_host_read_fixture(held, true);
+            let current = if words[0] == 0xbe8003ff { 4 } else { 8 };
+            let offset = SHADER_TEST_DIRTY - current;
+            write_shader_words(&mut backing, offset, &words);
+            d.shaders[0].addr = SHADER_TEST_ALIAS + offset;
+            assert!(engine.needs_draw_host_read(&maps, &backing, fixture::CTX, &d));
+        }
+    }
+}
+
+#[test]
+fn translation_time_scalar_load_after_shader_end_keeps_host_read_cut() {
+    for held in [false, true] {
+        for (load, data_offset) in [
+            (0xc0020100, SHADER_TEST_DIRTY),
+            (0xc0820100, SHADER_TEST_DIRTY - 8),
+        ] {
+            let (maps, mut backing, engine, mut d) = shader_host_read_fixture(held, true);
+            let offset = SHADER_TEST_DIRTY - 256;
+            // mov s0,literal; mov s1,0; scalar load; image op; end.
+            // No user-data pointer windows: the address comes from code.
+            let words = [
+                0xbe8003ff,
+                (SHADER_TEST_ALIAS + data_offset) as u32,
+                0xbe810380,
+                load,
+                0xf0800f00,
+                2 << 21,
+                0xbf810000,
+            ];
+            write_shader_words(&mut backing, offset, &words);
+            d.shaders[0].addr = SHADER_TEST_VA + offset;
+            let p = engine
+                .read_current_program(
+                    &maps,
+                    &backing,
+                    fixture::CTX,
+                    d.shaders[0].addr,
+                    Kind::Shader,
+                )
+                .unwrap();
+            // Descriptor admission must stop before the first pending word.
+            assert!(crate::textures::needs_host_read(
+                &maps,
+                &backing,
+                fixture::CTX,
+                &d.shaders[0],
+                &p,
+                &mut |va, len| engine.needs_host_read(va, len)
+            ));
+            assert!(engine.needs_draw_host_read(&maps, &backing, fixture::CTX, &d));
+        }
+    }
+}
+
+#[test]
+fn clean_attachment_does_not_cut_shader_reads() {
+    let (maps, mut backing, engine, mut d) = shader_host_read_fixture(false, false);
+    let offset = SHADER_TEST_DIRTY - 4;
+    write_shader_words(&mut backing, offset, &[0xbf800000, 0xbf810000]);
+    d.shaders[0].addr = SHADER_TEST_ALIAS + offset;
+    assert!(!engine.needs_draw_host_read(&maps, &backing, fixture::CTX, &d));
+    assert_eq!(
+        engine
+            .read_current_program(
+                &maps,
+                &backing,
+                fixture::CTX,
+                d.shaders[0].addr,
+                Kind::Shader
+            )
+            .unwrap()
+            .extent(),
+        2
+    );
+}
+
+#[test]
+fn fetch_subroutine_uses_current_extent_and_keeps_separate_user_pointer_window() {
+    for held in [false, true] {
+        for (offset, blocked) in [
+            (SHADER_TEST_DIRTY - 8, false),
+            (SHADER_TEST_DIRTY - 4, true),
+        ] {
+            let (maps, mut backing, engine, mut d) = shader_host_read_fixture(held, true);
+            write_shader_words(&mut backing, 0, &[0xbe862104, 0xbf810000]); // swappc s[6:7],s[4:5]; end
+            write_shader_words(&mut backing, offset, &[0xbf800000, 0xbe802006]); // nop; setpc s[6:7]
+            let shader = &mut d.shaders[0];
+            shader.rsrc2 = 6 << 1;
+            shader.user_data = vec![0, 0, 0, 0, (SHADER_TEST_ALIAS + offset) as u32, 0];
+            assert_eq!(
+                engine.needs_shader_host_read(&maps, &backing, fixture::CTX, shader),
+                blocked
+            );
+            // The existing 16 KiB user-data pointer category stays conservative.
+            assert!(engine.needs_draw_host_read(&maps, &backing, fixture::CTX, &d));
+        }
+    }
+}
+
+#[test]
+fn pc_relative_buffer_hint_skips_pending_data_without_host_read_cut() {
+    for held in [false, true] {
+        let (maps, mut backing, engine, mut d) = shader_host_read_fixture(held, true);
+        let offset = SHADER_TEST_DIRTY - 16;
+        // getpc s[0:1]; load s4,PC+12; end. Only the buffer-hint
+        // analyzer follows this PC-relative read; GPU feedback orders the data.
+        write_shader_words(&mut backing, offset, &[0xbe801f00, 0xc0020103, 0xbf810000]);
+        d.shaders[0].addr = SHADER_TEST_ALIAS + offset;
+        assert_eq!(
+            engine
+                .read_current_program(
+                    &maps,
+                    &backing,
+                    fixture::CTX,
+                    d.shaders[0].addr,
+                    Kind::Shader
+                )
+                .unwrap()
+                .extent(),
+            3
+        );
+        assert!(!engine.needs_draw_host_read(&maps, &backing, fixture::CTX, &d));
+        let p = engine
+            .read_current_program(
+                &maps,
+                &backing,
+                fixture::CTX,
+                d.shaders[0].addr,
+                Kind::Shader,
+            )
+            .unwrap();
+        let hints = crate::buffer_ranges::analyze(
+            &maps,
+            &backing,
+            fixture::CTX,
+            &d.shaders[0],
+            &p,
+            &BTreeMap::new(),
+            &engine.pending_aliases(),
+        );
+        assert!(hints
+            .reads
+            .ranges
+            .iter()
+            .any(|&(lo, hi)| lo <= SHADER_TEST_ALIAS + SHADER_TEST_DIRTY
+                && hi > SHADER_TEST_ALIAS + SHADER_TEST_DIRTY));
+    }
+}
+
+#[test]
+fn shader_starting_in_pending_bytes_never_uses_stale_endpgm_to_avoid_cut() {
+    for held in [false, true] {
+        let (maps, mut backing, engine, mut d) = shader_host_read_fixture(held, true);
+        write_shader_words(&mut backing, SHADER_TEST_DIRTY, &[0xbf810000]);
+        d.shaders[0].addr = SHADER_TEST_ALIAS + SHADER_TEST_DIRTY;
+        assert!(engine.needs_draw_host_read(&maps, &backing, fixture::CTX, &d));
+    }
+}
+
+#[test]
+fn refused_handoff_texture_consumer_retries_before_native_snapshot() {
+    // Also audit resident colour and a second VA for the same physical bytes.
+    for (held, both) in [(false, false), (true, false), (true, true)] {
+        let (maps, mut backing, mut engine, _) = shader_host_read_fixture(held, true);
+        if both {
+            let (_, _, mut resident) = setup(1);
+            resident.aliases = maps
+                .read_aliases(
+                    fixture::CTX,
+                    resident.surface.base,
+                    resident.surface.bytes as usize,
+                )
+                .unwrap();
+            engine.resident = Some(resident);
+        }
+        let (_, _, regs, mut d) = sampled_counter_fixture();
+        let descriptor = [
+            ((SHADER_TEST_ALIAS + SHADER_TEST_DIRTY) >> 8) as u32,
+            10 << 20,
+            0,
+            0xfac | 8 << 20 | 9 << 28,
+            63 << 13,
+            0,
+            0,
+            0,
+        ];
+        let mut words = vec![0xbefe0a7e]; // WQM
+        for (reg, word) in descriptor.into_iter().enumerate() {
+            words.extend([0xbe8003ff | (reg as u32) << 16, word]);
+        }
+        words.extend([
+            0x7e000280, 0x7e020280, // integer coordinates (0,0)
+            0xf0000f00, 0x00000400, // image_load v[4:7],v[0:1],s[0:7]
+            0xbf8c0f70, 0xf800080f, 0x07060504, 0xbf810000,
+        ]);
+        let offset = SHADER_TEST_DIRTY - words.len() as u64 * 4;
+        write_shader_words(&mut backing, offset, &words);
+        let ps = d.shaders.iter_mut().find(|s| s.stage == Stage::Ps).unwrap();
+        ps.addr = SHADER_TEST_VA + offset;
+        ps.user_data.clear();
+        ps.rsrc2 = 0;
+        engine.disable_host_import = true;
+        // A refused handoff leaves no resident colour; no scalar CPU read or
+        // user pointer should accidentally publish the held depth for C.
+        assert_eq!(engine.resident.is_none(), held && !both);
+        assert!(!engine.needs_draw_host_read(&maps, &backing, fixture::CTX, &d));
+        assert!(matches!(
+            engine.run(&maps, &mut backing, fixture::CTX, &regs, &d),
+            Err(DrawError::Skip("retry_resident_feedback"))
+        ));
+        assert_eq!(engine.native_texture_stats().native_sites, 0);
+        assert_eq!(engine.native_texture_stats().checked_bytes, 0);
+    }
+}
+
+#[test]
+fn hidden_buffer_scalar_read_keeps_gpu_feedback_without_a_host_cut() {
+    for held in [false, true] {
+        let (maps, mut backing, engine, mut d) = shader_host_read_fixture(held, true);
+        // Same two scalar loads as resident_feedback_fixture: current V# table,
+        // followed by a pending target word. No image admission consumes it.
+        write_shader_words(&mut backing, 0, &[0xc0800100, 0xc2820100, 0xbf810000]);
+        maps.write(
+            &mut backing,
+            fixture::CTX,
+            0x1_0000_4600,
+            &opgpu_pm4::words::to_bytes(&[
+                (SHADER_TEST_ALIAS + SHADER_TEST_DIRTY) as u32,
+                0,
+                16,
+                0x20000000 | (14 << 15) | (7 << 12) | 0xfac,
+            ]),
+        )
+        .unwrap();
+        d.shaders[0].user_data = vec![0x4600, 1];
+        d.shaders[0].rsrc2 = 4;
+        assert!(!engine.needs_draw_host_read(&maps, &backing, fixture::CTX, &d));
+        let p = engine
+            .read_current_program(
+                &maps,
+                &backing,
+                fixture::CTX,
+                d.shaders[0].addr,
+                Kind::Shader,
+            )
+            .unwrap();
+        let hints = crate::buffer_ranges::analyze(
+            &maps,
+            &backing,
+            fixture::CTX,
+            &d.shaders[0],
+            &p,
+            &BTreeMap::new(),
+            &engine.pending_aliases(),
+        );
+        assert!(hints
+            .reads
+            .ranges
+            .iter()
+            .any(|&(lo, hi)| lo <= SHADER_TEST_ALIAS + SHADER_TEST_DIRTY
+                && hi > SHADER_TEST_ALIAS + SHADER_TEST_DIRTY));
+    }
+}
+
+#[test]
+fn physical_draw_read_barrier_covers_both_pending_owners_and_cross_context_aliases() {
+    let (mut maps, mut backing, mut engine, _) = shader_host_read_fixture(true, true);
+    let (_, _, mut resident) = setup(1);
+    resident.aliases = maps
+        .read_aliases(
+            fixture::CTX,
+            resident.surface.base,
+            resident.surface.bytes as usize,
+        )
+        .unwrap();
+    engine.resident = Some(resident);
+    maps.create(3).unwrap();
+    maps.map(
+        3,
+        crate::Map {
+            va: 0x10000,
+            size: 0x4000,
+            attr: crate::GPU_READ,
+            backing: 99,
+            backing_offset: 0,
+        },
+    )
+    .unwrap();
+    // Completeness must come from actual publication destinations, not a
+    // cached set of readable VAs in either owner's original context.
+    engine.resident.as_mut().unwrap().aliases.clear();
+    engine.held_depth.as_mut().unwrap().0.aliases.clear();
+    let physical = engine.pending_physical(&maps).unwrap();
+    let before = backing.reads.get();
+    let guarded = DrawBacking::new(&mut backing, physical);
+    assert!(guarded
+        .aliases(&maps, 3)
+        .unwrap()
+        .contains(&(0x11000, 0x11100)));
+    for (ctx, va) in [
+        (fixture::CTX, fixture::TARGET),
+        (fixture::CTX, SHADER_TEST_VA + SHADER_TEST_DIRTY),
+        (fixture::CTX, SHADER_TEST_ALIAS + SHADER_TEST_DIRTY),
+        (3, 0x11000),
+    ] {
+        let mut out = [0x5a; 4];
+        assert!(maps.read(&guarded, ctx, va, &mut out).is_err());
+        assert!(maps.read_changed(&guarded, ctx, va, &mut out).is_err());
+        assert_eq!(
+            out, [0x5a; 4],
+            "blocked snapshot must not supply stale bytes"
+        );
+    }
+    assert!(guarded.blocked());
+    assert_eq!(guarded.inner.reads.get(), before);
+}
+
+#[test]
+fn mirror_omits_pending_physical_bytes_then_refreshes_them_after_publication() {
+    let (maps, mut backing, engine, _) = shader_host_read_fixture(true, true);
+    backing.tracked = false;
+    let physical = engine.pending_physical(&maps).unwrap();
+    let mut guarded = DrawBacking::new(&mut backing, physical);
+    let mut bytes = vec![0x5a; 0x120];
+    guarded
+        .mirror()
+        .read_changed(99, SHADER_TEST_DIRTY - 0x10, &mut bytes)
+        .unwrap();
+    assert_eq!(&bytes[..0x10], &[0; 0x10]);
+    assert_eq!(&bytes[0x10..0x110], &[0x5a; 0x100]);
+    assert_eq!(&bytes[0x110..], &[0; 0x10]);
+    assert!(!guarded.blocked());
+    let selected = [(
+        SHADER_TEST_ALIAS + SHADER_TEST_DIRTY,
+        SHADER_TEST_ALIAS + SHADER_TEST_DIRTY + 4,
+    )];
+    let mut cache = None;
+    let mut stats = crate::mirror::MirrorStats::default();
+    Mirror::refresh_cached(
+        &mut cache,
+        &maps,
+        &guarded.mirror(),
+        fixture::CTX,
+        Some(&selected),
+        &mut stats,
+        None,
+    )
+    .unwrap_or_else(|_| panic!("pending mirror"));
+    guarded.inner.forbidden_read = None;
+    guarded
+        .inner
+        .pages
+        .write(99, SHADER_TEST_DIRTY, &[1, 2, 3, 4])
+        .unwrap();
+    guarded.reset(vec![]);
+    Mirror::refresh_cached(
+        &mut cache,
+        &maps,
+        &guarded.mirror(),
+        fixture::CTX,
+        Some(&selected),
+        &mut stats,
+        None,
+    )
+    .unwrap_or_else(|_| panic!("published mirror"));
+    assert_eq!(
+        mirror_word(
+            cache.as_ref().unwrap(),
+            SHADER_TEST_ALIAS + SHADER_TEST_DIRTY
+        ),
+        [1, 2, 3, 4]
+    );
+}
+
+#[test]
+fn physical_barrier_tracks_later_depth_writes_after_a_read_only_load() {
+    let (maps, mut backing, mut engine, d) = shader_host_read_fixture(true, true);
+    let (mut depth, _) = engine.held_depth.take().unwrap();
+    // The resident frame's LOAD flags stay read-only until flush recovery.
+    depth.frame.write_depth = false;
+    engine.depth_resident = Some(depth);
+    engine.pending.push(Pending {
+        serial: 1,
+        ctx: fixture::CTX,
+        regs: opgpu_pm4::ShadowRegs::new(),
+        packets: PacketState::default(),
+        packet: DrawPacket {
+            kind: d.draw.kind,
+            count: d.draw.count,
+            initiator: d.draw.initiator,
+            predicate: d.draw.predicate,
+        },
+        key: (fixture::CTX, "auto", 4, 3, 1),
+        textured: false,
+        refusals: Default::default(),
+        depth_write: true,
+        z_write: true,
+        stencil_write: false,
+    });
+    let physical = engine.pending_physical(&maps).unwrap();
+    let guarded = DrawBacking::new(&mut backing, physical);
+    assert!(maps
+        .read(
+            &guarded,
+            fixture::CTX,
+            SHADER_TEST_ALIAS + SHADER_TEST_DIRTY,
+            &mut [0; 4]
+        )
+        .is_err());
+    assert!(guarded.blocked());
 }

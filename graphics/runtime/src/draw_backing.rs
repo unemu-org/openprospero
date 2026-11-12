@@ -1,0 +1,200 @@
+// SPDX-License-Identifier: BSD-2-Clause
+//! Draw preparation's physical read barrier. A blocked read unwinds preparation;
+//! its owner publishes and retries before any draw can be recorded.
+use crate::{Backing, Fault, Mappings, GPU_READ};
+use std::cell::Cell;
+
+pub(super) struct DrawBacking<'a, B> {
+    pub inner: &'a mut B,
+    pub pending: Vec<(u32, u64, u64)>,
+    blocked: Cell<bool>,
+}
+
+impl<'a, B: Backing> DrawBacking<'a, B> {
+    pub fn new(inner: &'a mut B, pending: Vec<(u32, u64, u64)>) -> Self {
+        Self {
+            inner,
+            pending,
+            blocked: Cell::new(false),
+        }
+    }
+    pub fn overlaps(&self, id: u32, off: u64, len: usize) -> bool {
+        self.pending
+            .iter()
+            .any(|&(p, lo, hi)| p == id && off < hi && lo < off.saturating_add(len as u64))
+    }
+    pub fn guard(&self, id: u32, off: u64, len: usize) -> Result<(), String> {
+        if self.overlaps(id, off, len) {
+            self.blocked.set(true);
+            return Err("draw host read requires pending GPU publication".into());
+        }
+        Ok(())
+    }
+    pub fn blocked(&self) -> bool {
+        self.blocked.get()
+    }
+    pub fn reset(&mut self, pending: Vec<(u32, u64, u64)>) {
+        self.pending = pending;
+        self.blocked.set(false);
+    }
+    pub fn aliases(&self, maps: &Mappings, ctx: u32) -> Result<Vec<(u64, u64)>, Fault> {
+        let mut aliases = Vec::new();
+        for m in maps.entries(ctx)?.iter().filter(|m| m.attr & GPU_READ != 0) {
+            for &(id, lo, hi) in &self.pending {
+                let lo = lo.max(m.backing_offset);
+                let hi = hi.min(m.backing_offset + m.size);
+                if id == m.backing && lo < hi {
+                    aliases.push((m.va + lo - m.backing_offset, m.va + hi - m.backing_offset));
+                }
+            }
+        }
+        aliases.sort_unstable();
+        aliases.dedup();
+        Ok(aliases)
+    }
+    pub fn ensure_current(&self) -> Result<(), Fault> {
+        if self.blocked() {
+            Err(Fault::packet(
+                0,
+                "draw host read requires pending GPU publication",
+            ))
+        } else {
+            Ok(())
+        }
+    }
+    pub fn mirror(&self) -> MirrorBacking<'_, 'a, B> {
+        MirrorBacking(self)
+    }
+
+    /// Detect CPU changes to a retained attachment, without supplying draw input.
+    /// Guest RAM still holds the LOAD baseline while its GPU owner is pending.
+    /// Equality permits reuse of that owner; inequality requires publication and
+    /// a new LOAD. Returning only a boolean prevents the unpublished RAM snapshot
+    /// from becoming pixels, descriptors, or any other prepared draw input.
+    pub fn baseline_unchanged(
+        &self,
+        maps: &Mappings,
+        ctx: u32,
+        va: u64,
+        baseline: &[u8],
+    ) -> Result<bool, Fault> {
+        let mut current = vec![0; baseline.len()];
+        maps.read(self.inner, ctx, va, &mut current)?;
+        Ok(current == baseline)
+    }
+}
+
+impl<B: Backing> Backing for DrawBacking<'_, B> {
+    fn shared_regions(&self) -> Option<Vec<(u32, u64, opgpu_vulkan::SharedRegion)>> {
+        self.inner.shared_regions()
+    }
+    fn shared_region(&self, id: u32, off: u64, len: usize) -> Option<opgpu_vulkan::SharedRegion> {
+        self.inner.shared_region(id, off, len)
+    }
+    fn shared_write_region(
+        &self,
+        id: u32,
+        off: u64,
+        len: usize,
+    ) -> Result<opgpu_vulkan::SharedRegion, &'static str> {
+        self.inner.shared_write_region(id, off, len)
+    }
+    fn revision(&self) -> Option<u64> {
+        self.inner.revision()
+    }
+    fn changes_since(&self, revision: u64) -> Option<Vec<(u32, u64, u64)>> {
+        self.inner.changes_since(revision)
+    }
+    fn generation(&self, id: u32, off: u64, len: usize) -> Result<Option<u64>, String> {
+        self.inner.generation(id, off, len)
+    }
+    fn check(&self, id: u32, off: u64, len: usize, write: bool) -> Result<(), String> {
+        self.inner.check(id, off, len, write)
+    }
+    fn read(&self, id: u32, off: u64, out: &mut [u8]) -> Result<(), String> {
+        self.guard(id, off, out.len())?;
+        self.inner.read(id, off, out)
+    }
+    fn read_changed(&self, id: u32, off: u64, out: &mut [u8]) -> Result<bool, String> {
+        self.guard(id, off, out.len())?;
+        self.inner.read_changed(id, off, out)
+    }
+    fn write(&mut self, id: u32, off: u64, bytes: &[u8]) -> Result<(), String> {
+        self.inner.write(id, off, bytes)
+    }
+    fn write_release(&mut self, spans: &[(u32, u64, usize)], bytes: &[u8]) -> Result<(), String> {
+        self.inner.write_release(spans, bytes)
+    }
+    fn publish(&mut self) -> Result<(), String> {
+        self.inner.publish()
+    }
+}
+
+/// Mirror payload is only used by GPU memory instructions, which test the
+/// feedback table *before* fetching it. Leave pending bytes untouched, copying
+/// only disjoint physical spans. Never mark a partly skipped piece current:
+/// after publication its next refresh must fill the omitted bytes.
+pub(super) struct MirrorBacking<'a, 'b, B>(&'a DrawBacking<'b, B>);
+impl<B: Backing> Backing for MirrorBacking<'_, '_, B> {
+    fn shared_regions(&self) -> Option<Vec<(u32, u64, opgpu_vulkan::SharedRegion)>> {
+        self.0.shared_regions()
+    }
+    fn shared_region(&self, id: u32, off: u64, len: usize) -> Option<opgpu_vulkan::SharedRegion> {
+        self.0.shared_region(id, off, len)
+    }
+    fn revision(&self) -> Option<u64> {
+        if self.0.pending.is_empty() {
+            self.0.revision()
+        } else {
+            None
+        }
+    }
+    fn changes_since(&self, revision: u64) -> Option<Vec<(u32, u64, u64)>> {
+        if self.0.pending.is_empty() {
+            self.0.changes_since(revision)
+        } else {
+            None
+        }
+    }
+    fn generation(&self, id: u32, off: u64, len: usize) -> Result<Option<u64>, String> {
+        if self.0.overlaps(id, off, len) {
+            Ok(None)
+        } else {
+            self.0.generation(id, off, len)
+        }
+    }
+    fn check(&self, id: u32, off: u64, len: usize, write: bool) -> Result<(), String> {
+        self.0.check(id, off, len, write)
+    }
+    fn read(&self, id: u32, off: u64, out: &mut [u8]) -> Result<(), String> {
+        self.read_changed(id, off, out).map(|_| ())
+    }
+    fn read_changed(&self, id: u32, off: u64, out: &mut [u8]) -> Result<bool, String> {
+        self.check(id, off, out.len(), false)?;
+        let end = off + out.len() as u64;
+        let mut excluded: Vec<_> = self
+            .0
+            .pending
+            .iter()
+            .filter(|&&(p, lo, hi)| p == id && off < hi && lo < end)
+            .map(|&(_, lo, hi)| (lo.max(off), hi.min(end)))
+            .collect();
+        excluded.sort_unstable();
+        let mut at = off;
+        let mut changed = false;
+        for (lo, hi) in excluded.into_iter().chain(std::iter::once((end, end))) {
+            if at < lo {
+                changed |= self.0.read_changed(
+                    id,
+                    at,
+                    &mut out[(at - off) as usize..(lo - off) as usize],
+                )?;
+            }
+            at = at.max(hi);
+        }
+        Ok(changed)
+    }
+    fn write(&mut self, _: u32, _: u64, _: &[u8]) -> Result<(), String> {
+        Err("read-only mirror backing".into())
+    }
+}

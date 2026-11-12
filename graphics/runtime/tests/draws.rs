@@ -10087,3 +10087,473 @@ fn preparation_caches_repeat_depth_draws_without_stale_parameters() {
 
 #[path = "support/pooling.rs"]
 mod pooling;
+
+#[test]
+#[ignore = "requires Vulkan; shaders before dirty CB keep four draws in one batch with identical pixels"]
+fn shader_extent_before_attachment_preserves_single_fence_and_pixels() {
+    use opgpu_drawstate::regs::reg;
+    use opgpu_runtime::{draw::DrawEngine, Backing, Map, GPU_READ};
+    let mut expected = None;
+    for relocated in [false, true] {
+        let (mut runtime, mut pages, mut snapshots) =
+            rectangle_capture_snapshots(&fixture::fixture());
+        let (mut regs, packets, packet) = snapshots.pop().unwrap();
+        if relocated {
+            // Copy only the authored fixture's code, immediately before CB.
+            // Both old 16 KiB shader windows overlap CB after the first draw.
+            // The vertex-data user pointer remains at its original address.
+            let code_va = fixture::TARGET - 4096;
+            let mut code = vec![0; 4096];
+            runtime
+                .mappings
+                .read(&pages, 2, 0x1_0000_4000, &mut code)
+                .unwrap();
+            pages.insert(99, 0, code).unwrap();
+            runtime
+                .mappings
+                .map(
+                    2,
+                    Map {
+                        va: code_va,
+                        size: 4096,
+                        attr: GPU_READ,
+                        backing: 99,
+                        backing_offset: 0,
+                    },
+                )
+                .unwrap();
+            regs.write(reg::SPI_SHADER_PGM_LO_VS, [(code_va >> 8) as u32])
+                .unwrap();
+            regs.write(reg::SPI_SHADER_PGM_LO_PS, [((code_va + 256) >> 8) as u32])
+                .unwrap();
+        }
+        let mut engine = DrawEngine::default();
+        engine.begin_submit();
+        for _ in 0..4 {
+            assert_eq!(
+                engine
+                    .execute(&runtime.mappings, &mut pages, 2, &regs, &packets, packet)
+                    .unwrap(),
+                "draw_executed"
+            );
+        }
+        engine
+            .flush_for("test_eop", &runtime.mappings, &mut pages)
+            .unwrap();
+        engine.end_submit();
+        assert!(engine.refusals.is_empty());
+        assert_eq!(engine.sync_reasons.get("host_read_alias"), None);
+        assert_eq!(engine.target_loads, 1);
+        assert_eq!(engine.target_readbacks, 1);
+        assert_eq!(engine.sync_points, 1);
+        assert_eq!(engine.phase_stats().queued_draws, 4);
+        assert_eq!(engine.phase_stats().fence_waits, 1);
+        let mut pixels = vec![0; 16384];
+        pages.read(2, 0, &mut pixels).unwrap();
+        assert!(pixels.iter().any(|&b| b != 17));
+        if relocated {
+            assert_eq!(Some(pixels), expected, "relocated shader changed CB bytes");
+        } else {
+            expected = Some(pixels);
+        }
+    }
+}
+
+fn refused_depth_handoff_texture_fixture() -> opgpu_runtime::dump::Dump {
+    use opgpu_drawstate::regs::reg;
+    use opgpu_pm4::{header::pkt3, opcode, words::to_bytes};
+    use opgpu_runtime::{
+        dump::{self, Record},
+        Map, GPU_READ,
+    };
+    let (mut dump, _) = refused_depth_handoff_fixture();
+    let (_, _, states) = rectangle_capture_states(&dump);
+    let resolved = opgpu_surface::resolve::depth_plane(
+        &opgpu_tiling::Tables::liverpool(opgpu_tiling::RowSize::Kib2),
+        &states[0].depth.target.unwrap(),
+    )
+    .unwrap();
+    let offset = resolved.levels[0].layout.offset(24, 40, 0);
+    let depth = 0x1_0004_0000u64;
+    let code_va = depth - 256;
+    // Interpret the D16 bytes as a linear R16_UNORM image. Sample the byte
+    // offset A changes, regardless of the depth plane's tiled coordinates.
+    let descriptor = [
+        (depth >> 8) as u32,
+        2 << 20,
+        63 | 63 << 14,
+        0xfac | 8 << 20 | 9 << 28,
+        63 << 13,
+        0,
+        0,
+        0,
+    ];
+    let mut code = vec![0xbefe0a7e];
+    for (r, word) in descriptor.into_iter().enumerate() {
+        code.extend([0xbe8003ff | (r as u32) << 16, word]);
+    }
+    code.extend([
+        0x7e0002ff,
+        (offset / 2 % 64) as u32,
+        0x7e0202ff,
+        (offset / 2 / 64) as u32,
+        0xf0000f00,
+        0x00000400,
+        0xbf8c0f70,
+        0xf800080f,
+        0x07060504,
+        0xbf810000,
+    ]);
+    assert!(code.len() * 4 <= 256);
+    let mut bytes = vec![0; 4096];
+    bytes[3840..3840 + code.len() * 4].copy_from_slice(&to_bytes(&code));
+    let submit = dump.records.pop().unwrap();
+    dump.records.extend([
+        Record::Message(dump::map_message(
+            fixture::CTX,
+            &Map {
+                va: depth - 4096,
+                size: 4096,
+                attr: GPU_READ,
+                backing: 99,
+                backing_offset: 0,
+            },
+            2,
+        )),
+        Record::Page {
+            id: 99,
+            offset: 0,
+            bytes,
+        },
+        submit,
+    ]);
+    edit_fixture_ib(&mut dump, |words| {
+        let at = words
+            .iter()
+            .rposition(|&w| w == pkt3(opcode::DRAW_INDEX_2, 4, false))
+            .unwrap();
+        // B retains its non-aliasing index refusal; C has no index dependency
+        // and constructs T# entirely from literals next to the depth allocation.
+        let mut c = Vec::new();
+        for (r, value) in [
+            (reg::SPI_SHADER_PGM_LO_PS, (code_va >> 8) as u32),
+            (reg::SPI_SHADER_PGM_RSRC1_PS, 0x002c0042),
+            (reg::SPI_SHADER_PGM_RSRC2_PS, 0),
+        ] {
+            c.extend([pkt3(opcode::SET_SH_REG, 1, false), r - 0x2c00, value]);
+        }
+        c.extend([
+            pkt3(opcode::SET_CONTEXT_REG, 1, false),
+            reg::DB_DEPTH_CONTROL - 0xa000,
+            0,
+            pkt3(opcode::SET_CONTEXT_REG, 1, false),
+            reg::SPI_SHADER_COL_FORMAT - 0xa000,
+            9,
+            pkt3(opcode::DRAW_INDEX_AUTO, 1, false),
+            3,
+            2,
+        ]);
+        words.splice(at..at + 6, c);
+    });
+    inject_setup_context(
+        &mut dump,
+        &[
+            (reg::PA_SC_GENERIC_SCISSOR_TL, 0x8000_0000 | 16 | (16 << 16)),
+            (reg::PA_SC_GENERIC_SCISSOR_BR, 48 | (48 << 16)),
+        ],
+    );
+    dump
+}
+
+#[test]
+fn refused_depth_handoff_texture_consumer_has_current_code_and_literal_descriptor() {
+    use opgpu_drawstate::state::Stage;
+    let dump = refused_depth_handoff_texture_fixture();
+    let (runtime, mut pages, states) = rectangle_capture_states(&dump);
+    assert_eq!(states.len(), 3);
+    assert!(matches!(
+        states[1].draw.kind,
+        opgpu_drawstate::state::DrawKind::Index2 { max_size: 2, .. }
+    ));
+    assert_eq!(states[2].draw.kind, opgpu_drawstate::state::DrawKind::Auto);
+    let shader = states[2].shader(Stage::Ps).unwrap();
+    assert_eq!(shader.user_sgprs(), 0);
+    let program =
+        opgpu_runtime::draw::read_program(&runtime.mappings, &pages, fixture::CTX, shader.addr)
+            .unwrap();
+    let images = opgpu_runtime::textures::discover(
+        &runtime.mappings,
+        &pages,
+        fixture::CTX,
+        shader,
+        &program,
+        &[],
+    )
+    .unwrap();
+    let surface = images.values().next().unwrap().resources[0].surface();
+    assert_eq!(surface.base, 0x1_0004_0000);
+    assert_eq!(surface.bytes, 8192);
+    assert!(shader.addr + program.extent() as u64 * 4 <= surface.base);
+    assert_eq!(
+        states[2].targets[0].comp_swap(),
+        1,
+        "guest pixel storage is BGRA"
+    );
+    for d in [&states[0], &states[2]] {
+        assert_handoff_probe_covered(d, [24, 40]);
+    }
+    let query = [[24, 40]];
+    let stale = draw_probe::colours_at(&runtime.mappings, &pages, &states[2], Some(&query));
+    assert_eq!(stale.points.len(), 1, "probe must be inside C's primitive");
+    assert!((stale.points[0].rgba[0] - 0.25).abs() < 0.001);
+    assert_eq!(
+        stale.points[0].rgba[2], 0.0,
+        "old byte-0 assertion tested blue"
+    );
+    let depth = opgpu_surface::resolve::depth_plane(
+        &opgpu_tiling::Tables::liverpool(opgpu_tiling::RowSize::Kib2),
+        &states[0].depth.target.unwrap(),
+    )
+    .unwrap();
+    let offset = depth.levels[0].layout.offset(24, 40, 0);
+    runtime
+        .mappings
+        .write(
+            &mut pages,
+            fixture::CTX,
+            depth.base + offset,
+            &0x8000u16.to_le_bytes(),
+        )
+        .unwrap();
+    let fresh = draw_probe::colours_at(&runtime.mappings, &pages, &states[2], Some(&query));
+    assert!((fresh.points[0].rgba[0] - 0.5).abs() < 0.001);
+    assert_eq!(
+        fresh.points[0].rgba[2], 0.0,
+        "fresh blue still cannot satisfy the old assertion"
+    );
+    compile_frame(dump);
+}
+
+fn assert_handoff_probe_covered(d: &opgpu_drawstate::state::DrawState, [x, y]: [u32; 2]) {
+    let mut scissor = d
+        .scissors
+        .screen
+        .intersect(d.scissors.window)
+        .intersect(d.scissors.generic);
+    if d.scissors.viewport_enable {
+        scissor = scissor.intersect(d.scissors.viewport);
+    }
+    assert!(
+        scissor.x0 <= x && x < scissor.x1 && scissor.y0 <= y && y < scissor.y1,
+        "probe ({x},{y}) outside scissor {scissor:?}"
+    );
+    // Authored vertices (-1,-1),(1,-1),(-1,1), W=1 and a 64x64
+    // negative-Y viewport cover x < y. Keep away from the diagonal edge.
+    assert!(x + 2 < y && y < 64);
+}
+
+#[test]
+#[ignore = "requires headless Vulkan; refused handoff followed by native texture snapshot of held D16"]
+fn refused_depth_handoff_publishes_before_native_texture_snapshot() {
+    let dump = refused_depth_handoff_texture_fixture();
+    let run = |eager| {
+        let mut runtime = Runtime::default();
+        let mut engine = opgpu_runtime::draw::DrawEngine::default();
+        engine.eager_depth_publication = eager;
+        engine.disable_host_import = true;
+        runtime.draws = Some(engine);
+        let mut pages = PageImages::default();
+        let mut output = Output::default();
+        let summaries = dump
+            .replay(&mut runtime, &mut pages, &mut Time, &mut output)
+            .unwrap();
+        let engine = runtime.draws.as_ref().unwrap();
+        assert_eq!(summaries[0].executed_draws, 2);
+        assert_eq!(engine.refusals.get("skipped_index_extent"), Some(&1));
+        assert_eq!(engine.depth_handoffs, u64::from(!eager));
+        assert_eq!(engine.feedback_retries, u64::from(!eager));
+        assert_eq!(engine.sync_reasons.get("host_read_alias"), None);
+        assert!(engine.native_texture_stats().native_sites > 0);
+        let mut pixels = vec![0; 16384];
+        runtime
+            .mappings
+            .read(&pages, fixture::CTX, fixture::TARGET, &mut pixels)
+            .unwrap();
+        // A changes 0.25 to 0.5. Stale native texels would export red ~64.
+        // This target stores BGRA, so red is byte 2, not byte 0 (blue).
+        let pixel = &pixels[(40 * 64 + 24) * 4..(40 * 64 + 25) * 4];
+        assert!(
+            (120..=136).contains(&pixel[2]),
+            "eager={eager} BGRA at (24,40)={pixel:?}; fresh red ~128, stale red ~64"
+        );
+        (pixels, output.events)
+    };
+    assert_eq!(run(false), run(true));
+}
+
+fn refused_depth_handoff_colour_fixture() -> (opgpu_runtime::dump::Dump, [u32; 2]) {
+    use opgpu_drawstate::regs::reg;
+    use opgpu_pm4::{header::pkt3, opcode, words::to_bytes};
+    use opgpu_runtime::{
+        dump::{self, Record},
+        Map, GPU_READ, GPU_WRITE,
+    };
+    let mut dump = refused_depth_handoff_texture_fixture();
+    let depth = 0x1_0004_0000u64;
+    let alias = 0x1_0008_0000u64;
+    // Literal source RGBA=(.25,.25,.25,.5), additive ONE/ONE blending.
+    // Pending D16 high bytes affect destination green and alpha.
+    let mut code = vec![
+        0x7e0002ff,
+        0.25f32.to_bits(),
+        0x7e0202ff,
+        0.25f32.to_bits(),
+        0x7e0402ff,
+        0.25f32.to_bits(),
+        0x7e0602f0,
+        0xf800180f,
+        0x03020100,
+    ];
+    code.resize(63, 0xbf800000); // s_nop; reachable code ends exactly at depth
+    code.push(0xbf810000);
+    page_mut(&mut dump, 99)[3840..].copy_from_slice(&to_bytes(&code));
+    page_mut(&mut dump, 4).resize(16384, 17);
+    let submit = dump.records.pop().unwrap();
+    dump.records.extend([
+        Record::Message(dump::map_message(
+            fixture::CTX,
+            &Map {
+                va: alias,
+                size: 16384,
+                attr: GPU_READ | GPU_WRITE,
+                backing: 4,
+                backing_offset: 0,
+            },
+            2,
+        )),
+        submit,
+    ]);
+    edit_fixture_ib(&mut dump, |words| {
+        let at = words
+            .iter()
+            .rposition(|&w| w == pkt3(opcode::DRAW_INDEX_AUTO, 1, false))
+            .unwrap();
+        words.splice(
+            at..at,
+            [
+                pkt3(opcode::SET_CONTEXT_REG, 1, false),
+                reg::CB_COLOR0_BASE - 0xa000,
+                (alias >> 8) as u32,
+                pkt3(opcode::SET_CONTEXT_REG, 1, false),
+                reg::CB_BLEND0_CONTROL - 0xa000,
+                (1 << 30) | (1 << 8) | 1,
+            ],
+        );
+    });
+    let (_, _, states) = rectangle_capture_states(&dump);
+    let tables = opgpu_tiling::Tables::liverpool(opgpu_tiling::RowSize::Kib2);
+    let db =
+        opgpu_surface::resolve::depth_plane(&tables, &states[0].depth.target.unwrap()).unwrap();
+    let cb = opgpu_surface::resolve::color_target(&tables, &states[2].targets[0]).unwrap();
+    // Choose a C pixel whose destination green byte is the high byte of a
+    // D16 sample A really writes. Both points stay inside [16,48) and the
+    // triangle, even if an ancestor adds that narrower generic scissor.
+    for y in 16u32..48 {
+        for x in 16..y.saturating_sub(2) {
+            let offset = cb.levels[0].layout.offset(x, y, 0);
+            for dy in 16u32..48 {
+                for dx in 16..dy.saturating_sub(2) {
+                    if db.levels[0].layout.offset(dx, dy, 0) == offset {
+                        assert_handoff_probe_covered(&states[0], [dx, dy]);
+                        assert_handoff_probe_covered(&states[2], [x, y]);
+                        assert_eq!(cb.base, alias);
+                        assert_ne!(cb.base, depth);
+                        return (dump, [x, y]);
+                    }
+                }
+            }
+        }
+    }
+    panic!("no colour/depth probe with proven coverage");
+}
+
+#[test]
+fn refused_depth_handoff_colour_load_uses_another_va_and_destination_blending() {
+    use opgpu_drawstate::state::Stage;
+    let (dump, xy) = refused_depth_handoff_colour_fixture();
+    let (runtime, pages, states) = rectangle_capture_states(&dump);
+    let c = &states[2];
+    assert_eq!(states.len(), 3);
+    assert!(states[0].targets.is_empty());
+    assert!(matches!(
+        states[1].draw.kind,
+        opgpu_drawstate::state::DrawKind::Index2 { max_size: 2, .. }
+    ));
+    assert_eq!(c.draw.kind, opgpu_drawstate::state::DrawKind::Auto);
+    assert!(!c.depth.depth_test());
+    assert!(c.targets[0].blend_enabled());
+    let ps = c.shader(Stage::Ps).unwrap();
+    assert_eq!(ps.user_sgprs(), 0);
+    let program =
+        opgpu_runtime::draw::read_program(&runtime.mappings, &pages, fixture::CTX, ps.addr)
+            .unwrap();
+    assert_eq!(ps.addr + program.extent() as u64 * 4, 0x1_0004_0000);
+    assert!(program
+        .insts
+        .iter()
+        .all(|(_, i)| i.format != opgpu_gcn::decode::Format::Mimg));
+    let probe = draw_probe::colours_at(&runtime.mappings, &pages, c, Some(&[xy]));
+    assert_eq!(probe.points.len(), 1, "C probe must be inside primitive");
+    assert!((probe.points[0].rgba[1] - 0.25).abs() < 0.001);
+    compile_frame(dump);
+}
+
+#[test]
+#[ignore = "requires headless Vulkan; refused handoff followed by aliasing colour LOAD and destination blending"]
+fn refused_depth_handoff_publishes_before_aliasing_colour_load() {
+    let (dump, [x, y]) = refused_depth_handoff_colour_fixture();
+    let (_, _, states) = rectangle_capture_states(&dump);
+    let cb = opgpu_surface::resolve::color_target(
+        &opgpu_tiling::Tables::liverpool(opgpu_tiling::RowSize::Kib2),
+        &states[2].targets[0],
+    )
+    .unwrap();
+    let run = |eager| {
+        let mut runtime = Runtime::default();
+        let mut engine = opgpu_runtime::draw::DrawEngine::default();
+        engine.eager_depth_publication = eager;
+        engine.disable_host_import = true;
+        runtime.draws = Some(engine);
+        let mut pages = PageImages::default();
+        let mut output = Output::default();
+        let summaries = dump
+            .replay(&mut runtime, &mut pages, &mut Time, &mut output)
+            .unwrap();
+        let engine = runtime.draws.as_ref().unwrap();
+        assert_eq!(summaries[0].executed_draws, 2);
+        assert_eq!(engine.refusals.get("skipped_index_extent"), Some(&1));
+        assert_eq!(engine.depth_handoffs, u64::from(!eager));
+        assert_eq!(
+            engine.feedback_retries, 0,
+            "attachment LOAD must use the host barrier"
+        );
+        let mut tiled = vec![0; cb.bytes as usize];
+        runtime
+            .mappings
+            .read(&pages, fixture::CTX, cb.base, &mut tiled)
+            .unwrap();
+        let mut pixels = vec![0; 16384];
+        cb.levels[0]
+            .layout
+            .detile(&tiled, 64, 64, 1, &mut pixels)
+            .unwrap();
+        let pixel = &pixels[((y * 64 + x) * 4) as usize..((y * 64 + x + 1) * 4) as usize];
+        assert!(
+            (184..=200).contains(&pixel[1]),
+            "eager={eager} BGRA at ({x},{y})={pixel:?}; fresh green ~192, stale green ~128"
+        );
+        assert_label_and_interrupt(&output);
+        (pixels, output.events)
+    };
+    assert_eq!(run(false), run(true));
+}
