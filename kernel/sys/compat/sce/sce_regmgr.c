@@ -41,7 +41,7 @@ struct regmgr_domain {
 	uint32_t schema;
 	struct regmgr_record live, scratch;
 };
-_Static_assert(sizeof(struct regmgr_domain) <= 130 * 1024,
+_Static_assert(sizeof(struct regmgr_domain) <= 192 * 1024,
     "bounded registry domain including transaction scratch");
 static int regmgr_slot;
 static uint32_t regmgr_schema_id;
@@ -174,6 +174,7 @@ regmgr_load(struct thread *td, struct regmgr_domain *d)
 		existing++;
 		if (error == EFTYPE || !regmgr_valid(&d->scratch, d->schema))
 			continue;
+		regmgr_upgrade(&d->scratch, d->schema);
 		valid[slot] = true;
 		sequence = le64dec(d->scratch.header + 24);
 		if (sequence == best && memcmp(&d->scratch, &d->live,
@@ -220,7 +221,7 @@ regmgr_commit(struct thread *td, struct regmgr_domain *d,
 		goto out;
 	}
 	memcpy(&d->scratch, &d->live, sizeof(d->scratch));
-	memcpy(d->scratch.current + sce_regmgr_overlay_offset(key), current, key->size);
+	memcpy(d->scratch.current + regmgr_current_offset(key), current, key->size);
 	d->scratch.present[index / 8] |= 1U << (index % 8);
 	regmgr_seal(&d->scratch, sequence + 1, d->schema);
 	error = sce_regmgr_store_write(d->dir, d->active ^ 1, &d->scratch, &renamed);
@@ -290,8 +291,8 @@ regmgr_read(struct thread *td, uint32_t id, u_int type, bool initial,
 	if (type != 0 && len < key->size)
 		return (SCE_REGMGR_PRM_SIZE);
 	data = initial ? key->initial : key->current;
-	offset = sce_regmgr_overlay_offset(key);
-	if (!initial && offset >= 0) {
+	if (!initial) {
+		offset = regmgr_current_offset(key);
 		index = (u_int)(key - sce_regmgr_policies);
 		d = regmgr_domain(td);
 		sx_xlock(&d->lock);
@@ -316,6 +317,23 @@ regmgr_read(struct thread *td, uint32_t id, u_int type, bool initial,
 	return (copyout(data, value, key->size) == 0 ? 0 : SCE_REGMGR_COPYOUT);
 }
 
+/* SYSTEM admission uses the existing exec authinfo, caps[0] bit 62 (+0x08).
+ * Measured services: t2_authinfo_services.expected; NPXS21006:
+ * s27_authinfo_daemons.expected (SceRemotePlay). Title bit 61 lacks bit 62:
+ * m3_authinfo.app.expected. No ptype/appinfo/path inference here.
+ * Supervisor decision 2026-11-13, op-1y2.13: rpd-regmgr.md. */
+static bool
+regmgr_system(struct thread *td)
+{
+	struct sce_proc *sp = sce_proc_get(td->td_proc);
+	bool system;
+
+	sx_slock(&sp->lock);
+	system = (sp->authinfo.caps[0] & (1ULL << 62)) != 0;
+	sx_sunlock(&sp->lock);
+	return (system);
+}
+
 /* READ libSceRegMgr@11.00#0x210/0x2f0/0x3b0: typed setter inputs. Length,
  * string terminator and error ordering are provisional; no getter len rules.
  * Prepare a snapshot only. Input faults never change current state. Final
@@ -334,7 +352,7 @@ regmgr_prepare(struct thread *td, struct orbis_regmgr_call_args *uap,
 		return (SCE_REGMGR_PRM_REGID);
 	if (key->type != (u_int)(uap->op - 1) / 2)
 		return (SCE_REGMGR_PRM_TYPE);
-	if (sce_regmgr_overlay_offset(key) < 0)
+	if (!regmgr_system(td) && sce_regmgr_overlay_offset(key) < 0)
 		return (SCE_REGMGR_NOTSUPPORTED);
 	if (key->type == 1 ? (uap->len == 0 || uap->len > key->size) :
 	    (uap->len != key->size))

@@ -46,15 +46,49 @@ sce_regmgr_overlay_index(uint32_t id)
 
 #define SCE_REGMGR_LEGACY_BYTES (SCE_REGMGR_OVERLAY_KEYS * 4)
 
+/* Title write allowlist and version-1 storage offsets. SYSTEM admission
+ * covers every known policy key (supervisor decision 2026-11-13).
+ * r189 observes original userspace setting NET_AP_ssid;
+ * provenance/access limits: docs/research/rpd-regmgr.md. The store migrates
+ * the original layout before publishing a loaded generation. */
+static const struct {
+	uint32_t id;
+	uint16_t type, size;
+} sce_regmgr_byte_settings[] = {
+	{ 0x142d0200U, 1, 33 } /* NET_AP_ssid */
+};
+#define SCE_REGMGR_SETTING_BYTES 33
+#define SCE_REGMGR_FIXED_BYTES \
+	(SCE_REGMGR_LEGACY_BYTES + SCE_REGMGR_SETTING_BYTES)
+
+static inline int
+sce_regmgr_setting_offset(const struct sce_regmgr_policy *key)
+{
+	unsigned int i, offset = 0;
+
+	for (i = 0; i < sizeof(sce_regmgr_byte_settings) /
+	    sizeof(sce_regmgr_byte_settings[0]); i++) {
+		if (key->id == sce_regmgr_byte_settings[i].id &&
+		    key->type == sce_regmgr_byte_settings[i].type &&
+		    key->size == sce_regmgr_byte_settings[i].size)
+			return ((int)offset);
+		offset += sce_regmgr_byte_settings[i].size;
+	}
+	return (-1);
+}
+
 static inline int
 sce_regmgr_overlay_offset(const struct sce_regmgr_policy *key)
 {
 	int index;
 
 	if (key->user_offset != SCE_REGMGR_NO_OVERLAY)
-		return ((int)(SCE_REGMGR_LEGACY_BYTES + key->user_offset));
+		return ((int)(SCE_REGMGR_FIXED_BYTES + key->user_offset));
 	index = sce_regmgr_overlay_index(key->id);
-	return (index < 0 ? -1 : index * 4);
+	if (index >= 0)
+		return (index * 4);
+	index = sce_regmgr_setting_offset(key);
+	return (index < 0 ? -1 : (int)SCE_REGMGR_LEGACY_BYTES + index);
 }
 
 /* READ: libSceRegMgr@11.00#0x14c5..0x14eb; output is inline at +12. */

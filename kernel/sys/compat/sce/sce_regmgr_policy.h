@@ -7,6 +7,7 @@
 #define SCE_REGMGR_MAX_SIZE 1024
 #define SCE_REGMGR_NPOLICIES 4132
 #define SCE_REGMGR_USER_BYTES 63520
+#define SCE_REGMGR_POLICY_BYTES 85750
 #define SCE_REGMGR_FIRMWARE "ps4-11.00"
 static const unsigned char sce_regmgr_bytes_0[4] = { 0x01, 0x00, 0x10, 0x01 };
 static const unsigned char sce_regmgr_bytes_1[4] = { 0x01, 0x10, 0x50 };

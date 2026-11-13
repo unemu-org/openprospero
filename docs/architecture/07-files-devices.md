@@ -376,3 +376,20 @@ buffering and blocking writes are the native descriptor's. No mixer, relay proce
 compressed or capture paths are explicit errors. Measured in the S30 prototype: a title's 1 kHz tone
 reaches a WAV capture through this path. The production mapping is op-gjz.5; compressed decoding stays
 with `/dev/ajm` (op-gjz.2).
+
+**Amendment 2026-11-13 (op-1y2.13, `docs/research/rpd-regmgr.md`, supervisor decision): Sony system
+processes may write any known registry key.** The per-key write admission of T2/S27 (a readable
+template is not write authorization; global counters need their own allowlist entries) was a
+provisional policy, not a measured retail ACL. The original Remote Play daemon NPXS21006 exits when its
+`SetInt` of `REMOTEPLAY_ap_flag` is refused, and SysCore restarts it every ~5 s; DATE_time_zone and
+SYSTEM_HDD_WRITE_STATS writers logged the same refusal. The rule keeps T2 design item 4 (known entry,
+verified caller class, matching type, validated size and value):
+- A caller whose exec-assigned authinfo `caps[0]` has bit 62 set (measured on all system services and
+  NPXS21006) may write every key in `runtime/policies/regmgr.toml` unless a cited source marks it
+  read-only; none is marked so far. The value persists in the store of the 2026-10-31 amendment,
+  extended to all admitted currents with a versioned migration of the older saved formats.
+- Titles (bit 61 profile, and unlisted executables, which get it by default) keep the old allowlist.
+- Unknown ids keep the PRM_REGID refusal, and type or size mismatches keep their errors.
+- Lifecycle `CntlStart` (op 0x37) still answers NOTSUPPORTED; its effect is unsourced.
+Measured on the Mac (r201 against main r202, both 240 s, flags 0x160000): Celeste 14.18 against 12.13 fps, and
+Remote Play restarts 9 against 45. The remaining restarts have another cause (op-1y2.13 stays open).

@@ -39,6 +39,9 @@ Services communicate through their transports, which the kernel handles natively
     explicitly; none fakes success.
   - The table is shared by all jails. There is no daemon and no file I/O. Writable per-jail
     state and persistence are future work.
+  - **Amendment 2026-11-13 (op-1y2.13):** system processes may write known keys, and the values persist;
+    titles keep the allowlist. See the 2026-11-13 amendment in `07-files-devices.md` and
+    `docs/research/rpd-regmgr.md`.
 
   Evidence, statuses and what stays OPEN: `docs/research/t2-regmgr.md`.
 - **Sony IPC on FreeBSD mechanisms.** First we measure the transports: Unix sockets, shared memory,

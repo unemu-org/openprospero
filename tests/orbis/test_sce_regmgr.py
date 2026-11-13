@@ -86,8 +86,9 @@ static void sx_xlock(struct sx *s) { assert(!locks);assert(!pthread_mutex_lock(&
 static void sx_xunlock(struct sx *s) { sleep_locks--;assert(!pthread_mutex_unlock(&s->mutex)); }
 #define sx_slock sx_xlock
 #define sx_sunlock sx_xunlock
-struct sce_proc { struct sx lock; bool title; int ptype; };
-static _Thread_local struct sce_proc identity = { { PTHREAD_MUTEX_INITIALIZER }, false, 2 };
+#include <compat/sce/sce_authinfo.h>
+struct sce_proc { struct sx lock; bool title; int ptype; struct sce_authinfo authinfo; };
+static _Thread_local struct sce_proc identity = { .lock = { PTHREAD_MUTEX_INITIALIZER } };
 struct proc { int unused; };
 static _Thread_local struct proc process;
 static struct sce_proc *sce_proc_get(struct proc *p) { assert(p==&process);return &identity; }
@@ -154,7 +155,11 @@ static _Thread_local uintptr_t fault_in, fault_out;
 static _Thread_local size_t fault_prefix;
 static _Thread_local struct thread td;
 void select_jail(int n) { cred.cr_prison=n<0?&prison0:&jails[n];td.td_ucred=&cred; }
-void set_identity(int title,int ptype) { identity.title=title;identity.ptype=ptype; }
+void set_caps(uint64_t caps) { identity.authinfo.caps[0]=caps; }
+void set_identity(int title,int ptype) {
+ identity.title=title;identity.ptype=ptype;
+ set_caps(title?0x2000000000000000ULL:0x40001c0000000000ULL);
+}
 void reset(void) { count = 0; logs = 0; fault_in=fault_out=0;
  td.td_retval[0] = 123;td.td_proc=&process;set_identity(0,2);select_jail(0); }
 void fault_at(int write, uintptr_t p, size_t prefix) {
@@ -228,8 +233,10 @@ int sce_regmgr_store_read(struct vnode *vp,unsigned int slot,struct regmgr_recor
  char p[4096];disk_path(p,vp,slot);int fd=open(p,O_RDONLY);
  if(fd<0)return errno;
  struct stat st;assert(!fstat(fd,&st));
- if(st.st_size!=sizeof(*r)) { close(fd);return EFTYPE; }
- ssize_t n=read(fd,r,sizeof(*r));int error=n==sizeof(*r)?0:EIO;
+ if(!regmgr_record_size(st.st_size)) { close(fd);return EFTYPE; }
+ memset(r,0,sizeof(*r));
+ ssize_t n=read(fd,r,st.st_size);int error=n==st.st_size?0:EIO;
+ if(!error && le32dec(r->header+12)!=st.st_size)error=EFTYPE;
  assert(!close(fd));return error;
 }
 int sce_regmgr_store_write(struct vnode *vp,unsigned int slot,
@@ -249,6 +256,7 @@ int sce_regmgr_store_write(struct vnode *vp,unsigned int slot,
 }
 unsigned record_size(void) { return sizeof(struct regmgr_record); }
 unsigned schema_id(void) { return regmgr_schema_id; }
+unsigned domain_size(void) { return sizeof(struct regmgr_domain); }
 
 int call(int op, uint32_t id, void *result, void *value, size_t len) {
  struct orbis_regmgr_call_args a = {op, (int)id, result, value, len};
@@ -350,6 +358,7 @@ class Handler(unittest.TestCase):
         k.allow.argtypes = [C.c_void_p, C.c_size_t, C.c_int]
         k.call.argtypes = [C.c_int, C.c_uint32, C.c_void_p, C.c_void_p, C.c_size_t]
         k.retval.restype = C.c_long
+        k.set_caps.argtypes = [C.c_uint64]
         k.gate_at.argtypes = [C.c_size_t]
         k.fault_at.argtypes = [C.c_int, C.c_size_t, C.c_size_t]
         k.set_store_root.argtypes = [C.c_char_p]
@@ -401,7 +410,7 @@ class Handler(unittest.TestCase):
             self.assertEqual(len(raw), self.k.record_size())
             magic, version, size, schema, crc, seq = struct.unpack('<8sIIIIQ', raw[:32])
             self.assertEqual((magic, version, size, schema),
-                             (b'OPREG001', 1, len(raw), self.k.schema_id() & 0xffffffff))
+                             (b'OPREG001', 2, len(raw), self.k.schema_id() & 0xffffffff))
             self.assertGreater(seq, 0)
             self.assertEqual(crc, zlib.crc32(raw[:20] + bytes(4) + raw[24:]))
         self.k.clear_domains()  # New boot/domain; files deliberately retained.
@@ -410,28 +419,20 @@ class Handler(unittest.TestCase):
         self.assertEqual(self.k.allocated(), 1)
 
     def test_persist_every_admitted_current_survives_reload(self):
-        legacy = {0x02040000, 0x23010000, 0x23020000, 0x23030000,
-                  0x230a0000, 0x230b0000, 0x230c0000}
-        keys = [k for k in R.from_repo(REPO)['keys'] if
-                0x07800000 <= k['id'] < 0x07900000 or k['id'] in legacy]
-        for key in keys:
-            data = bytes([0x42]) * key['size']
+        keys = R.from_repo(REPO)['keys']
+        expected = []
+        for i, key in enumerate(keys):
+            data = ((i + 0x42420000).to_bytes(4, 'little') * ((key['size'] + 3) // 4))[:key['size']]
             if key['type'] == 1:
-                data = data[:-1] + bytes(1)
-            if key['type'] == 0:
-                self.integer(1, key['id'], 0x42424242)
-            else:
-                self.byte_value(1 + 2 * key['type'], key['id'], key['size'], data)
+                data = bytes([65 + i % 26]) * (key['size'] - 1) + b'\0'
+            self.byte_value(1 + 2 * key['type'], key['id'], key['size'], data)
+            expected.append(data)
         self.k.clear_domains()
-        for key in keys:
-            expected = bytes([0x42]) * key['size']
-            if key['type'] == 1:
-                expected = expected[:-1] + bytes(1)
-            if key['type'] == 0:
-                self.assertEqual(self.integer(2, key['id']), 0x42424242)
-            else:
-                self.assertEqual(self.byte_value(2 + 2 * key['type'], key['id'], key['size']), expected)
-        self.assertEqual(len(keys), 216 * 16 + 7)
+        for key, data in zip(keys, expected):
+            self.assertEqual(self.byte_value(2 + 2 * key['type'], key['id'], key['size']), data)
+        self.assertEqual(len(keys), 4132)
+        self.assertLessEqual(self.k.domain_size(), 192 * 1024)
+        self.assertEqual(self.k.allocated(), 1)
 
     def test_persist_recovers_either_generation_and_both_corrupt_errors(self):
         self.integer(1, 0x02040000, 7)
@@ -516,18 +517,11 @@ class Handler(unittest.TestCase):
         def reseal(buf):
             struct.pack_into('<I', buf, 20, zlib.crc32(buf[:20] + bytes(4) + buf[24:]))
             return buf
-        # A valid CRC must not admit a bit for an immutable-only key.
-        raw = bytearray(saved[1])
         keys = R.from_repo(REPO)['keys']
-        index = next(i for i, k in enumerate(keys) if k['id'] == 0x02020000)
-        raw[32 + index // 8] |= 1 << (index % 8)
         paths[0].unlink()
-        paths[1].write_bytes(reseal(raw))
-        self.k.clear_domains()
-        self.ready(errno.EIO)
         # Invalid strings and padding bits must fail even with a matching CRC.
         string_index = next(i for i, k in enumerate(keys) if k['id'] == 0x07800200)
-        string_offset = 32 + (len(keys) + 7) // 8 + 7 * 4 + sum(
+        string_offset = 32 + (len(keys) + 7) // 8 + 7 * 4 + 33 + sum(
             k['size'] for k in keys[:string_index] if k['user'])
         for invalid in (b'A' * 17, b'A\0' + b'Z' * 15):
             raw = bytearray(saved[1])
@@ -555,7 +549,7 @@ class Handler(unittest.TestCase):
         path = self.generations()[0]
         raw = path.read_bytes()
         mutations = [raw[:-1], raw + b'x', bytes(len(raw)), b'badmagic' + raw[8:]]
-        for offset, value in ((8, 2), (12, 0xffffffff), (16, 0), (20, 0)):
+        for offset, value in ((8, 1), (8, 3), (12, 0xffffffff), (16, 0), (20, 0)):
             buf = bytearray(raw)
             struct.pack_into('<I', buf, offset, value)
             mutations.append(buf)
@@ -856,8 +850,9 @@ class Handler(unittest.TestCase):
                 k.shutdown_test()
 
     def integer(self, op, ident, value=0, size=4, jail=0, status=0,
-                result_writable=True, native_error=0):
+                result_writable=True, native_error=0, system=True):
         self.k.reset();self.k.select_jail(jail)
+        self.k.set_identity(not system, 2 if system else 0)
         result = C.c_uint32(0x5a5a5a5a)
         buf = (C.c_ubyte * 12)(*([0xa5] * 12))
         if op == 1:
@@ -877,7 +872,7 @@ class Handler(unittest.TestCase):
             ident = ids[n % len(ids)];key = keys[ident]
             self.assertEqual((key['type'], key['size']), (0, 4))
             value = (0x12345678 + n * 65537) & 0xffffffff
-            self.integer(1, ident, value)
+            self.integer(1, ident, value, system=False)
             self.assertEqual(self.integer(2, ident, size=(0, 3, 8)[n % 3]), value)
             self.assertEqual(self.integer(7, ident), int.from_bytes(key['initial'], 'little'))
             self.assertEqual(self.k.allocated(), 1, 'rewrites must not grow storage')
@@ -903,7 +898,7 @@ class Handler(unittest.TestCase):
                 self.integer(op, ident, value=123, status=0x800d0203)
         self.integer(1, 0xffffffff, status=0x800d0203)
         self.integer(1, 0xdeadbeef, status=0x800d0203)
-        self.integer(1, 0x02020000, status=0x800d0219)
+        self.integer(1, 0x02020000, status=0x800d0219, system=False)
         self.integer(1, 0x19800000, status=0x800d0207)
         for length in (0, 3, 8, 2**64-1):
             self.integer(1, 0x02040000, size=length, status=0x800d0208)
@@ -975,8 +970,9 @@ class Handler(unittest.TestCase):
         self.assertEqual(self.integer(2, 0x02040000), 7, 'new domain reloads the committed snapshot')
 
     def byte_value(self, op, ident, capacity, data=None, size=None, jail=0, status=0,
-                   result_writable=True, native_error=0, accessible=None):
+                   result_writable=True, native_error=0, accessible=None, system=True):
         self.k.reset(); self.k.select_jail(jail)
+        self.k.set_identity(not system, 2 if system else 0)
         result = C.c_uint32(0x5a5a5a5a)
         storage = (C.c_ubyte * (capacity + 32))(*([0xa5] * (capacity + 32)))
         value = C.byref(storage, 16)
@@ -984,13 +980,275 @@ class Handler(unittest.TestCase):
             self.assertLessEqual(len(data), capacity)
             C.memmove(value, data, len(data))
         self.k.allow(C.byref(result), 4, result_writable)
-        self.k.allow(value, capacity if accessible is None else accessible, op not in (3, 5))
+        self.k.allow(value, capacity if accessible is None else accessible, op not in (1, 3, 5))
         self.assertEqual(self.k.call(op, ident, C.byref(result), value,
                                     capacity if size is None else size), native_error)
         self.assertEqual(result.value, 0x5a5a5a5a if native_error else status)
         self.assertEqual(bytes(storage)[:16], b'\xa5' * 16)
         self.assertEqual(bytes(storage)[16 + capacity:], b'\xa5' * 16)
         return bytes(storage)[16:16 + capacity]
+
+    def test_system_runtime_writes_shared_readback_initials_and_recovery(self):
+        keys = {k['id']: k for k in R.from_repo(REPO)['keys']}
+        cases = ((0x41820000, b'\x01\0\0\0'), (0x05010000, b'\x78\0\0\0'),
+                 (0x02bc0100, bytes(range(8))), (0x142d0200, b'VM AP\0'.ljust(33, b'\0')))
+        for ident, data in cases:
+            key = keys[ident]
+            self.byte_value(1 + 2 * key['type'], ident, len(data), data)
+            for system in (False, True):
+                self.assertEqual(self.byte_value(2 + 2 * key['type'], ident, len(data),
+                                                 system=system, jail=1), data)
+                self.assertEqual(self.byte_value(7 + key['type'], ident, len(data),
+                                                 system=system), key['initial'])
+        # Make both generations contain all four admitted currents.
+        self.integer(1, 0x41820000, 1)
+        self.integer(1, 0x41820000, 1)
+        paths = self.generations()
+        saved = [p.read_bytes() for p in paths]
+        for bad in (0, 1):
+            paths[bad].write_bytes(b'corrupt')
+            self.k.clear_domains()
+            for ident, data in cases:
+                key = keys[ident]
+                self.assertEqual(self.byte_value(2 + 2 * key['type'], ident, len(data),
+                                                 system=False), data)
+            paths[bad].write_bytes(saved[bad])
+        self.assertEqual(self.k.allocated(), 1)
+        self.assertLessEqual(self.k.domain_size(), 192 * 1024)
+
+    def test_system_write_is_shared_with_title_nonsys_alias(self):
+        self.integer(1, 0x02020000, 7)
+        self.k.clear_domains()
+        self.k.reset()
+        self.k.set_identity(1, 0)
+        out = C.c_uint32(0xa5a5a5a5)
+        self.assertEqual(self.k.wrap_nonsys(0x12356328ecf5617b, 0, C.byref(out)), 0)
+        self.assertEqual(out.value, 7)
+        self.assertEqual(self.integer(2, 0x02020000, system=False), 7)
+        self.assertEqual(self.integer(7, 0x02020000, system=False), 18)
+
+    def test_system_admission_uses_authinfo_bit_not_process_type(self):
+        # Deliberately decouple title/ptype bookkeeping from the authinfo word.
+        for title, ptype in ((1, 0), (0, 0), (0, 2), (0, 3)):
+            for caps, status in ((0, 0x800d0219), (1 << 61, 0x800d0219),
+                                 (1 << 60, 0x800d0219), (1 << 62, 0)):
+                self.setUp()
+                self.k.set_identity(title, ptype)
+                self.k.set_caps(caps)
+                buf = self.buffer(4, write=0)
+                self.call(1, 0x41820000, buf, 4, status)
+                self.assertEqual(self.k.allocated(), int(status == 0))
+        # Title restrictions and title-admitted SSID remain unchanged.
+        self.integer(1, 0x41820000, status=0x800d0219, system=False)
+        self.byte_value(5, 0x02bc0100, 8, bytes(8), status=0x800d0219, system=False)
+        self.integer(1, 0x05010000, status=0x800d0219, system=False)
+        self.byte_value(3, 0x142d0200, 3, b'AP\0', system=False)
+
+    def test_system_unknown_type_size_string_and_copy_faults_refuse(self):
+        self.integer(1, 0xdeadbeef, status=0x800d0203)
+        self.byte_value(3, 0x41820000, 4, b'bad\0', status=0x800d0207)
+        self.integer(1, 0x02bc0100, status=0x800d0207)
+        for length in (0, 3, 8, 2**64 - 1):
+            self.integer(1, 0x41820000, size=length, status=0x800d0208)
+        self.byte_value(5, 0x02bc0100, 7, bytes(7), status=0x800d0208)
+        self.byte_value(5, 0x02bc0100, 9, bytes(9), status=0x800d0208)
+        self.byte_value(5, 0x02bc0100, 8, bytes(8), accessible=7, status=0x800d020f)
+        # Previously unadmitted string takes the same canonical validation path.
+        self.byte_value(3, 0x19800000, 4, b'bad!', status=0x800d0202)
+        self.byte_value(3, 0x19800000, 18, bytes(18), status=0x800d0208)
+        self.assertEqual(self.k.allocated(), 0)
+
+    def test_ap_ssid_setstr_readback_reload_and_isolation(self):
+        ident = 0x142d0200
+        initial = b'PlayStation4'.ljust(33, b'\0')
+        self.assertEqual(self.byte_value(4, ident, 33), initial)
+        # r189's op-3 envelope is 17 bytes. Use synthetic test input only.
+        value = b'VM AP test value\0'
+        self.assertEqual(len(value), 17)
+        self.byte_value(3, ident, len(value), value)
+        expected = value.ljust(33, b'\0')
+        self.assertEqual(self.byte_value(4, ident, 33, jail=1), expected)
+        self.assertEqual(self.byte_value(4, ident, 33, jail=2), initial)
+        self.k.clear_domains()  # Model process/jail teardown; keep backing files.
+        self.assertEqual(self.byte_value(4, ident, 33), expected)
+        self.assertEqual(self.byte_value(8, ident, 33), initial)
+        # A shorter subsequent write clears the previous suffix and padding.
+        self.byte_value(3, ident, 2, b'X\0')
+        self.k.clear_domains()
+        self.assertEqual(self.byte_value(4, ident, 33), b'X' + bytes(32))
+
+    def test_ap_ssid_rejects_bad_inputs_unadmitted_and_unknown_settings(self):
+        ident = 0x142d0200
+        self.byte_value(3, ident, 4, b'good', status=0x800d0202)
+        self.byte_value(3, ident, 34, bytes(34), status=0x800d0208)
+        self.byte_value(3, ident, 0, status=0x800d0208)
+        self.byte_value(3, ident, 17, b'VM AP test value\0', accessible=16,
+                        status=0x800d020f)
+        self.integer(1, ident, status=0x800d0207)
+        # A known readable string is not blanket write authorization.
+        for other in (0x142d0300, 0x19800000):
+            self.byte_value(3, other, 1, b'\0', status=0x800d0219, system=False)
+        self.byte_value(3, 0xdeadbeef, 1, b'\0', status=0x800d0203)
+        self.assertEqual(self.k.allocated(), 0)
+        self.assertEqual(self.byte_value(4, ident, 33), b'PlayStation4'.ljust(33, b'\0'))
+
+    def test_ap_ssid_persistence_failure_never_reports_success(self):
+        ident = 0x142d0200
+        self.k.storage_mounted(0)
+        self.byte_value(3, ident, 4, b'New\0', native_error=errno.EAGAIN)
+        self.k.storage_mounted(1)
+        self.byte_value(3, ident, 4, b'Old\0')
+        self.k.storage_fault(3)  # Failed file fsync, before rename.
+        self.byte_value(3, ident, 4, b'New\0', native_error=errno.EIO)
+        self.assertEqual(self.byte_value(4, ident, 33), b'Old'.ljust(33, b'\0'))
+        self.k.clear_domains()
+        self.k.storage_fault(0)
+        self.assertEqual(self.byte_value(4, ident, 33), b'Old'.ljust(33, b'\0'))
+
+    def previous_generation(self, raw, ssid=False):
+        """Encode the exact pre-change OPREG001 layout, independently in Python."""
+        import struct
+        import zlib
+        keys = R.from_repo(REPO)['keys']
+        legacy = (0x02040000, 0x23010000, 0x23020000, 0x23030000,
+                  0x230a0000, 0x230b0000, 0x230c0000)
+        fields, user_offset = bytearray(), 28 + (33 if ssid else 0)
+        for key in keys:
+            offset = 0xffffffff
+            if key['user']:
+                offset = user_offset
+                user_offset += key['size']
+            elif key['id'] in legacy:
+                offset = legacy.index(key['id']) * 4
+            elif ssid and key['id'] == 0x142d0200:
+                offset = 28
+            fields.extend(struct.pack('<4I', key['id'], key['type'], key['size'], offset))
+        start = 32 + (len(keys) + 7) // 8 + 28
+        old = bytearray(raw[:64130] if ssid else raw[:start] + raw[start + 33:64130])
+        struct.pack_into('<I', old, 8, 1)
+        struct.pack_into('<II', old, 12, len(old), zlib.crc32(fields))
+        struct.pack_into('<I', old, 20, zlib.crc32(old[:20] + bytes(4) + old[24:]))
+        return bytes(old)
+
+    def test_migration_preserves_every_current_from_both_v1_layouts(self):
+        import struct
+        import zlib
+        keys = R.from_repo(REPO)['keys']
+        legacy = (0x02040000, 0x23010000, 0x23020000, 0x23030000,
+                  0x230a0000, 0x230b0000, 0x230c0000)
+        prefix = 32 + (len(keys) + 7) // 8
+        for ssid in (False, True):
+            self.setUp()
+            # Independent v1 encoder seeds every old admitted key, including
+            # unavailable fresh USER currents. No production codec is used.
+            self.integer(1, 0x02040000, 7)
+            raw = bytearray(self.previous_generation(self.generations()[0].read_bytes(), ssid))
+            user_offset = 28 + (33 if ssid else 0)
+            expected = []
+            for i, key in enumerate(keys):
+                offset = None
+                if key['user']:
+                    offset = user_offset
+                    user_offset += key['size']
+                elif key['id'] in legacy:
+                    offset = legacy.index(key['id']) * 4
+                elif ssid and key['id'] == 0x142d0200:
+                    offset = 28
+                if offset is None:
+                    continue
+                # Distinct synthetic values exercise every byte/slot/legacy offset.
+                data = bytes([65 + i % 26]) * key['size']
+                if key['type'] == 1:
+                    data = data[:-1] + b'\0'
+                raw[prefix + offset:prefix + offset + key['size']] = data
+                raw[32 + i // 8] |= 1 << (i % 8)
+                expected.append((key, data))
+            struct.pack_into('<I', raw, 20, zlib.crc32(raw[:20] + bytes(4) + raw[24:]))
+            paths = self.generations()
+            for path in paths:
+                path.write_bytes(raw)
+            self.k.clear_domains()
+            for key, data in expected:
+                self.assertEqual(self.byte_value(2 + 2 * key['type'], key['id'], key['size'],
+                                                 system=False), data)
+            self.assertEqual(len(expected), 216 * 16 + 7 + int(ssid))
+            self.assertEqual([p.read_bytes() for p in paths], [raw, raw], 'reads do not rewrite')
+            # Commit v2, compare old/v2 equal sequences, then recover the old
+            # peer when v2 is corrupt; every old current must remain available.
+            self.integer(1, 0x41820000, 7)
+            self.k.clear_domains()
+            self.ready()
+            self.assertEqual(self.integer(2, 0x41820000, system=False), 7)
+            newest = next(p for p in paths if p.stat().st_size == self.k.record_size())
+            new_raw = bytearray(newest.read_bytes())
+            struct.pack_into('<Q', new_raw, 24, 1)
+            # Clear the new presence/value so it represents exactly the old peer.
+            index = next(i for i, k in enumerate(keys) if k['id'] == 0x41820000)
+            new_raw[32 + index // 8] &= ~(1 << (index % 8))
+            # The appended field is zero in the normalized old layout.
+            extra = [k for k in keys if not k['user'] and k['id'] not in legacy and k['id'] != 0x142d0200]
+            offset = prefix + 28 + 33 + 63520 + sum(k['size'] for k in extra if k['id'] < 0x41820000)
+            new_raw[offset:offset + 4] = bytes(4)
+            struct.pack_into('<I', new_raw, 20, zlib.crc32(new_raw[:20] + bytes(4) + new_raw[24:]))
+            newest.write_bytes(new_raw)
+            self.k.clear_domains()
+            self.ready()  # Equal-sequence mixed-format peers normalize identically.
+            newest.write_bytes(b'corrupt')
+            self.k.clear_domains()
+            for key, data in expected:
+                self.assertEqual(self.byte_value(2 + 2 * key['type'], key['id'], key['size']), data)
+            self.assertEqual(self.integer(2, 0x41820000), 0xcc)
+
+    def test_ap_ssid_migrates_existing_currents_and_mixed_generations(self):
+        self.integer(1, 0x02040000, 7)
+        self.byte_value(3, 0x07800200, 9, b'Old user\0')
+        paths = self.generations()
+        old = self.previous_generation(paths[1].read_bytes())
+        self.assertEqual(len(old), 64097)
+        # Equal-sequence old and new representations mean the same currents.
+        paths[0].write_bytes(old)
+        self.k.clear_domains()
+        self.ready()
+        # Now exercise an all-old store, with no eager rewrite on attach/read.
+        paths[1].write_bytes(old)
+        self.k.clear_domains()
+        self.assertEqual(self.integer(2, 0x02040000), 7)
+        self.assertEqual(self.byte_value(4, 0x07800200, 17), b'Old user'.ljust(17, b'\0'))
+        self.assertEqual([p.read_bytes() for p in paths], [old, old])
+        self.byte_value(3, 0x142d0200, 4, b'New\0')
+        self.k.clear_domains()
+        self.assertEqual(self.byte_value(4, 0x142d0200, 33), b'New'.ljust(33, b'\0'))
+        self.assertEqual(self.integer(2, 0x02040000), 7)
+        self.assertEqual(self.byte_value(4, 0x07800200, 17), b'Old user'.ljust(17, b'\0'))
+        self.assertEqual(sorted(p.stat().st_size for p in paths), [64097, self.k.record_size()])
+
+    def test_previous_generations_reject_new_presence_bad_schema_and_bad_string(self):
+        import struct
+        import zlib
+        keys = R.from_repo(REPO)['keys']
+        self.integer(1, 0x02040000, 7)
+        original = self.generations()[0].read_bytes()
+        for ssid in (False, True):
+            old = self.previous_generation(original, ssid)
+            for failure in ('presence', 'schema', 'string', 'version'):
+                raw = bytearray(old)
+                if failure == 'schema':
+                    struct.pack_into('<I', raw, 16, 123)
+                elif failure == 'version':
+                    struct.pack_into('<I', raw, 8, 2)
+                elif failure == 'presence':
+                    ident = 0x41820000 if ssid else 0x142d0200
+                    index = next(i for i, k in enumerate(keys) if k['id'] == ident)
+                    raw[32 + index // 8] |= 1 << (index % 8)
+                else:
+                    index = next(i for i, k in enumerate(keys) if k['id'] == 0x07800200)
+                    offset = 32 + (len(keys) + 7) // 8 + 28 + (33 if ssid else 0) + 4
+                    raw[32 + index // 8] |= 1 << (index % 8)
+                    raw[offset:offset + 17] = b'A' * 17
+                struct.pack_into('<I', raw, 20, zlib.crc32(raw[:20] + bytes(4) + raw[24:]))
+                self.generations()[0].write_bytes(raw)
+                self.k.clear_domains()
+                self.ready(errno.EIO)
 
     def test_user_create_readback_second_slot_and_immutable_templates(self):
         # This replays registry state transitions, not a fabricated service reply.
@@ -999,7 +1257,7 @@ class Handler(unittest.TestCase):
         for slot, user, name in ((0, 0x10000001, b'Local One\0'),
                                  (1, 0x10000002, b'Local Two\0')):
             delta = slot << 16
-            self.byte_value(3, 0x07800200 + delta, len(name), name)
+            self.byte_value(3, 0x07800200 + delta, len(name), name, system=False)
             self.byte_value(3, 0x07800300 + delta, 1, b'\0')
             self.byte_value(5, 0x07800500 + delta, 8, bytes([slot + 1]) * 8)
             for field, value in ((0x800, 1), (0xf00, 0), (0x900, slot + 1),
@@ -1034,11 +1292,11 @@ class Handler(unittest.TestCase):
         for turn in range(3):
             for slot in range(16):
                 delta = slot << 16
-                self.integer(1, 0x07800100 + delta, 0x10000000 + slot + turn)
+                self.integer(1, 0x07800100 + delta, 0x10000000 + slot + turn, system=False)
                 name = f'User {slot} v{turn}'.encode() + b'\0'
-                self.byte_value(3, 0x07800200 + delta, len(name), name)
+                self.byte_value(3, 0x07800200 + delta, len(name), name, system=False)
                 pattern = bytes([slot + turn]) * 16
-                self.byte_value(5, 0x07806c03 + delta, 16, pattern)
+                self.byte_value(5, 0x07806c03 + delta, 16, pattern, system=False)
                 self.assertEqual(self.byte_value(4, 0x07800200 + delta, 17, jail=1),
                                  name.ljust(17, b'\0'))
                 self.assertEqual(self.byte_value(6, 0x07806c03 + delta, 16), pattern)
@@ -1207,6 +1465,40 @@ class StoreBackend(unittest.TestCase):
 
     integer = Handler.integer
     ready = Handler.ready
+    byte_value = Handler.byte_value
+    test_system_unknown_type_size_string_and_copy_faults_refuse = Handler.test_system_unknown_type_size_string_and_copy_faults_refuse
+
+    def test_system_runtime_writes_use_production_vfs(self):
+        self.integer(1, 0x41820000, 1)
+        self.integer(1, 0x05010000, 120)
+        self.byte_value(5, 0x02bc0100, 8, bytes(range(8)))
+        self.byte_value(3, 0x142d0200, 3, b'AP\0')
+        self.k.clear_domains()
+        self.assertEqual(self.integer(2, 0x41820000, system=False), 1)
+        self.assertEqual(self.integer(2, 0x05010000, system=False), 120)
+        self.assertEqual(self.byte_value(6, 0x02bc0100, 8, system=False), bytes(range(8)))
+        self.assertEqual(self.byte_value(4, 0x142d0200, 33, system=False), b'AP' + bytes(31))
+        self.integer(1, 0x41820000, 0, system=False, status=0x800d0219)
+
+    def test_production_vfs_upgrades_both_previous_layouts(self):
+        for ssid in (False, True):
+            self.k.clear_domains()
+            self.setUp()
+            self.integer(1, 0x02040000, 7)
+            self.byte_value(3, 0x07800200, 4, b'Old\0')
+            if ssid:
+                self.byte_value(3, 0x142d0200, 4, b'AP1\0')
+            self.k.backend_previous(ssid)
+            self.k.clear_domains()
+            self.assertEqual(self.integer(2, 0x02040000), 7)
+            self.assertEqual(self.byte_value(4, 0x07800200, 17), b'Old' + bytes(14))
+            self.assertEqual(self.byte_value(4, 0x142d0200, 33),
+                             b'AP1' + bytes(30) if ssid else b'PlayStation4'.ljust(33, b'\0'))
+            self.integer(1, 0x41820000, 1)
+            self.k.clear_domains()
+            self.assertEqual(self.integer(2, 0x41820000, system=False), 1)
+            self.assertEqual(self.integer(2, 0x02040000), 7)
+            self.assertEqual(self.byte_value(4, 0x07800200, 17), b'Old' + bytes(14))
 
     def test_namespace_relookup_once_and_twice_succeeds_without_latching(self):
         # mkdir, create, rename, and the lookups preceding each VOP.
@@ -1260,15 +1552,31 @@ class StoreBackend(unittest.TestCase):
 
 class FreeBSDCompilation(unittest.TestCase):
     def test_production_source(self):
-        from test_start_stubs import FreeBSDCompilation as Start
-        # Reuse the pinned-header compile command setup with the new source.
-        import test_start_stubs
-        old = test_start_stubs.SOURCE
-        try:
-            test_start_stubs.SOURCE = REPO / "kernel/sys/compat/sce/sce_regmgr.c"
-            Start("test_actual_handlers_and_generated_argument_layout").test_actual_handlers_and_generated_argument_layout()
-        finally:
-            test_start_stubs.SOURCE = old
+        from test_metadbg import KERNEL_WARNINGS
+        fb = Path(os.environ.get('FREEBSD_SRC', '~/src/orbkit-dev/freebsd-src')).expanduser()
+        with tempfile.TemporaryDirectory(prefix='regmgr-kernel-headers-') as tmp:
+            subprocess.run(['awk', '-f', str(fb / 'sys/tools/vnode_if.awk'),
+                            str(fb / 'sys/kern/vnode_if.src'), '-h', '-p', '-q'],
+                           cwd=tmp, check=True)
+            flags = [os.environ.get('CC') or shutil.which('clang'),
+                     '-ffreestanding', '-fsyntax-only', '-std=gnu17', '-nostdinc',
+                     *KERNEL_WARNINGS, '-I', tmp, '-I', str(REPO / 'kernel/sys'),
+                     '-I', str(fb / 'sys'), '-I', str(fb / 'include'), '-D_KERNEL',
+                     '-DKLD_MODULE', '-DWITNESS', '-DINVARIANTS',
+                     '-D__printf__=__freebsd_kprintf__']
+            for arch, target in (('amd64', 'x86_64'), ('arm64', 'aarch64')):
+                includes = Path(tmp, arch)
+                includes.mkdir()
+                (includes / 'machine').symlink_to(fb / f'sys/{arch}/include')
+                if arch == 'amd64':
+                    (includes / 'x86').symlink_to(fb / 'sys/x86/include')
+                for name in ('sce_regmgr.c', 'sce_regmgr_store.c'):
+                    with self.subTest(arch=arch, source=name):
+                        result = subprocess.run([*flags, '-target', f'{target}-unknown-freebsd15',
+                                                 '-I', str(includes),
+                                                 str(REPO / 'kernel/sys/compat/sce' / name)],
+                                                capture_output=True, text=True)
+                        self.assertEqual(result.returncode, 0, result.stderr)
 
 
 if __name__ == "__main__":

@@ -54,6 +54,22 @@ static struct { struct ucred *p_ucred; } proc0;
 /* root, system_data, settings, temporary file, generation 0, generation 1 */
 static struct vnode nodes[3][6];
 static struct mount mounts[3];
+/* Make a saved pre-extension generation for the production VFS read path. */
+void backend_previous(int ssid) {
+ for(int slot=4;slot<=5;slot++) {
+ struct vnode *v=&nodes[0][slot];
+ if(!v->present)continue;
+ struct regmgr_record *r=(struct regmgr_record *)(void *)v->bytes;
+ assert(v->size==sizeof(*r));
+ if(!ssid)memmove(r->current+SCE_REGMGR_LEGACY_BYTES,
+         r->current+SCE_REGMGR_FIXED_BYTES,SCE_REGMGR_USER_BYTES);
+ v->size=ssid?SCE_REGMGR_V1_SSID_SIZE:SCE_REGMGR_V1_BASE_SIZE;
+ le32enc(r->header+8,1);
+ le32enc(r->header+12,v->size);
+ le32enc(r->header+16,regmgr_layout_schema(v->size));
+ le32enc(r->header+20,regmgr_crc_size(r,v->size));
+ }
+}
 static int retry_op, retry_left, retry_error, retry_signal, op_calls[8], sig_calls;
 static void vref(struct vnode *v) { assert(v);v->refs++; }
 static void vrele(struct vnode *v) { assert(v->refs>0);v->refs--; }

@@ -167,12 +167,14 @@ sce_regmgr_store_read(struct vnode *dir, unsigned int slot, struct regmgr_record
 	if (error != 0)
 		return (error);
 	error = regmgr_regular(vp, &va);
-	if (error == 0 && va.va_size != sizeof(*r))
+	if (error == 0 && !regmgr_record_size(va.va_size))
 		error = EFTYPE;
 	if (error == 0) {
-		error = vn_rdwr(UIO_READ, vp, r, sizeof(*r), 0, UIO_SYSSPACE,
+		memset(r, 0, sizeof(*r));
+		error = vn_rdwr(UIO_READ, vp, r, va.va_size, 0, UIO_SYSSPACE,
 		    IO_NODELOCKED, proc0.p_ucred, NOCRED, &resid, curthread);
-		if (error == 0 && resid != 0)
+		if (error == 0 && (resid != 0 ||
+		    le32dec(r->header + 12) != va.va_size))
 			error = EFTYPE;
 	}
 	vput(vp);

@@ -7,7 +7,7 @@
 
 typedef unsigned (*reguser_call_fn)(void *, unsigned, unsigned, void *, unsigned long);
 struct reguser_snapshot {
-    unsigned char values[SCE_REGMGR_LEGACY_BYTES + SCE_REGMGR_USER_BYTES];
+    unsigned char values[SCE_REGMGR_FIXED_BYTES + SCE_REGMGR_USER_BYTES];
     unsigned char available[(SCE_REGMGR_NPOLICIES + 7) / 8];
 };
 
