@@ -367,7 +367,7 @@ impl Runtime {
                     if let Some(trace) = run.trace {
                         trace.borrow_mut().root_index = index;
                     }
-                    stacks[index].push(run.load(ib, 0, Some(bytes))?);
+                    stacks[index].push(run.load(ib, 0, Some(bytes), None)?);
                 }
                 let before = run.sum.packets;
                 match run.ib(index, &mut stacks[index], runnable.is_some()) {
@@ -393,6 +393,9 @@ impl Runtime {
         self.lane.checkpoints = VecDeque::new();
         match result {
             Ok(()) => {
+                if let Some(trace) = trace {
+                    self.fault_dump.recycle(trace.into_inner());
+                }
                 if let Some(engine) = &mut self.lane.draws {
                     engine.end_submit();
                 }
@@ -453,6 +456,7 @@ fn validate_ib(ib: Ib) -> Result<(), Fault> {
     Ok(())
 }
 struct Frame {
+    trace_ib: Option<usize>,
     bytes: Vec<u8>,
     ib: Ib,
     depth: u8,
@@ -551,12 +555,16 @@ impl<B: Backing> Backing for CommandBacking<'_, B> {
         let region = self.inner.shared_region(id, offset, len);
         if let Some(trace) = self.trace {
             trace.borrow_mut().access(
-                "import",
+                if region.is_some() {
+                    "import"
+                } else {
+                    "import_unavailable"
+                },
                 id,
                 offset,
                 len,
                 None,
-                region.is_none().then(|| "import_unavailable".into()),
+                None,
             );
         }
         region
@@ -604,7 +612,7 @@ impl<B: Backing> Backing for CommandBacking<'_, B> {
                 offset,
                 out.len(),
                 result.as_ref().ok().map(|_| &*out),
-                result.as_ref().err().cloned(),
+                result.as_ref().err().map(|_| "backing_read_failed"),
             );
         }
         result
@@ -622,7 +630,7 @@ impl<B: Backing> Backing for CommandBacking<'_, B> {
                 offset,
                 out.len(),
                 result.as_ref().ok().map(|_| &*out),
-                result.as_ref().err().cloned(),
+                result.as_ref().err().map(|_| "backing_read_failed"),
             );
         }
         result
@@ -653,6 +661,9 @@ thread_local! {
 }
 
 struct DrawCheckpoint {
+    trace_ib: Option<usize>,
+    trace_ib_count: usize,
+    trace_packet_order: u64,
     serial: u64,
     state: State,
     summary: Summary,
@@ -757,6 +768,9 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
                         let mut trace = trace.borrow_mut();
                         trace.serial = serial;
                         trace.packet_va = checkpoint.log.packet_va;
+                        trace.packet_ib = checkpoint.trace_ib;
+                        trace.packet_ib_count = checkpoint.trace_ib_count;
+                        trace.packet_order = checkpoint.trace_packet_order;
                     }
                     self.reported_shader_fault = Some(serial);
                 }
@@ -767,7 +781,7 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
     fn flush_draws(&mut self, reason: &'static str) -> Result<(), Fault> {
         if let Some(engine) = self.draws.as_mut() {
             if let Some(trace) = self.trace {
-                trace.borrow_mut().interval_state = engine.fault_dump_state();
+                trace.borrow_mut().interval_state = Some(engine.fault_dump_snapshot());
             }
             let result = engine.flush_for(reason, self.maps, self.backing);
             self.restore_fault_state();
@@ -791,6 +805,7 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
         ib: Ib,
         depth: u8,
         prepared: Option<Result<Vec<u8>, Fault>>,
+        parent_ib: Option<usize>,
     ) -> Result<Frame, Fault> {
         self.flush_command_dependency(ib)?;
         validate_ib(ib).map_err(|_| Fault::packet(ib.va, "invalid indirect buffer"))?;
@@ -815,13 +830,14 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
                 .read(self.backing, self.submit.ctx, ib.va, &mut bytes)
                 .map(|()| bytes)
         };
-        if let Some(trace) = self.trace {
+        let trace_ib = self.trace.and_then(|trace| {
             trace
                 .borrow_mut()
-                .ib(ib, depth, bytes.as_ref().map(Vec::as_slice));
-        }
+                .ib(ib, depth, bytes.as_ref().map(Vec::as_slice), parent_ib)
+        });
         let bytes = bytes?;
         Ok(Frame {
+            trace_ib,
             bytes,
             ib,
             depth,
@@ -858,6 +874,10 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
                     action: "state",
                     selectors: None,
                 };
+                if let Some(trace) = self.trace {
+                    let mut trace = trace.borrow_mut();
+                    trace.packet(top.trace_ib, item.va());
+                }
                 let result = self.packet(&item, top.ib.kind, &mut log, top);
                 // A later host decode/admission failure cannot outrank a queued
                 // shader fault. Resolve and publish the earlier GPU prefix first.
@@ -935,10 +955,11 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
                 dwords: j.size_dw(),
                 kind: if j.engine == Engine::Constant { 1 } else { 0 },
             };
+            let parent_ib = top.trace_ib;
             if j.chain() {
                 stack.pop();
             }
-            stack.push(self.load(target, depth, None)?);
+            stack.push(self.load(target, depth, None, parent_ib)?);
         }
         Ok(true)
     }
@@ -970,7 +991,7 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
     fn barrier(&mut self, reason: &'static str) -> Result<(), Fault> {
         if let Some(engine) = self.draws.as_mut() {
             if let Some(trace) = self.trace {
-                trace.borrow_mut().interval_state = engine.fault_dump_state();
+                trace.borrow_mut().interval_state = Some(engine.fault_dump_snapshot());
             }
             let result = engine.flush_for(reason, self.maps, self.backing);
             self.restore_fault_state();
@@ -1601,10 +1622,17 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
                         if let Some(trace) = self.trace {
                             let mut trace = trace.borrow_mut();
                             trace.serial = engine.next_serial();
-                            trace.packet_va = at;
-                            trace.interval_state = engine.fault_dump_state();
+                            trace.packet(frame.trace_ib, at);
+                            trace.interval_state = Some(engine.fault_dump_snapshot());
                         }
                         self.checkpoints.push_back(DrawCheckpoint {
+                            trace_ib: frame.trace_ib,
+                            trace_ib_count: self
+                                .trace
+                                .map_or(0, |trace| trace.borrow().packet_ib_count),
+                            trace_packet_order: self
+                                .trace
+                                .map_or(0, |trace| trace.borrow().packet_order),
                             serial: engine.next_serial(),
                             state: self.state.clone(),
                             summary: *self.sum,
@@ -1737,6 +1765,9 @@ mod import_capability_tests {
                 .unwrap()
                 .test_seal_checkpoint_interval(serial);
             run.checkpoints.push_back(DrawCheckpoint {
+                trace_ib: None,
+                trace_ib_count: 0,
+                trace_packet_order: 0,
                 serial,
                 state: run.state.clone(),
                 summary: *run.sum,
@@ -1769,6 +1800,90 @@ mod import_capability_tests {
         *run.draws = None;
         run.prune_checkpoints();
         assert!(run.checkpoints.is_empty());
+    }
+
+    #[test]
+    fn deferred_fault_restores_the_exact_ib_load_identity() {
+        struct NullSink;
+        impl Sink for NullSink {
+            fn event(&mut self, _: Event) {}
+            fn log(&mut self, _: Log) {}
+        }
+        let maps = Mappings::default();
+        let mut state = State::default();
+        let mut backing = crate::PageImages::default();
+        let mut clock = clock::HostClock::default();
+        let mut sink = NullSink;
+        let submit = Submit {
+            ctx: 1,
+            queue: 0,
+            submit_id: 1,
+            flip_token: 0,
+            flags: 0,
+            ibs: vec![],
+        };
+        let mut sum = Summary::default();
+        let mut last_ns = None;
+        let mut draws = Some(crate::draw::DrawEngine::default());
+        draws.as_mut().unwrap().fault_serial = Some(7);
+        let trace = std::cell::RefCell::new(crate::fault_dump::Trace::default());
+        trace.borrow_mut().serial = 8;
+        trace.borrow_mut().packet_ib = Some(3);
+        trace.borrow_mut().packet_ib_count = 4;
+        trace.borrow_mut().packet_order = 8;
+        let mut checkpoints = VecDeque::new();
+        for (serial, trace_ib) in [(7, Some(1)), (8, Some(3))] {
+            checkpoints.push_back(DrawCheckpoint {
+                trace_ib,
+                trace_ib_count: trace_ib.unwrap() + 1,
+                trace_packet_order: serial,
+                serial,
+                state: state.clone(),
+                summary: sum,
+                log: Log {
+                    ctx: 1,
+                    submit_id: 1,
+                    ib_index: 0,
+                    kind: 0,
+                    depth: 1,
+                    packet_va: 0x8000,
+                    opcode: None,
+                    action: "draw",
+                    selectors: None,
+                },
+                ib: Ib {
+                    va: 0x8000,
+                    dwords: 6,
+                    kind: 0,
+                },
+                consumed: None,
+            });
+        }
+        let mut run = Run {
+            maps: &maps,
+            state: &mut state,
+            backing: &mut backing,
+            clock: &mut clock,
+            sink: &mut sink,
+            submit: &submit,
+            sum: &mut sum,
+            limits: Limits::default(),
+            budget: 0,
+            last_ns: &mut last_ns,
+            draws: &mut draws,
+            draw_base: 0,
+            refusal_base: 0,
+            other_skipped_draws: 0,
+            checkpoints: &mut checkpoints,
+            reported_shader_fault: None,
+            trace: Some(&trace),
+        };
+        run.restore_fault_state();
+        assert_eq!(trace.borrow().serial, 7);
+        assert_eq!(trace.borrow().packet_ib, Some(1));
+        assert_eq!(trace.borrow().packet_ib_count, 2);
+        assert_eq!(trace.borrow().packet_order, 7);
+        assert_eq!(trace.borrow().packet_va, 0x8000);
     }
 
     #[test]

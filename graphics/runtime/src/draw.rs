@@ -371,6 +371,9 @@ impl Resident {
     }
 }
 impl DrawEngine {
+    pub(crate) fn fault_dump_snapshot(&self) -> (u64, usize, usize) {
+        (self.serial, self.pending.len(), self.intervals.len())
+    }
     pub(crate) fn fault_dump_state(&self) -> String {
         // Used only by opt-in diagnostics. Bound formatting independently of
         // the number of sealed intervals; never complete or mutate GPU work.
