@@ -209,12 +209,14 @@ impl FaultDump {
             let mut other_maps_written = false;
             let mut exhausted = false;
             loop {
+                // General MAP metadata must follow every executed IB and
+                // higher-priority range, just like lower-priority MAP bytes.
                 if !other_maps_written
                     && (exhausted
                         || plan
                             .ranges
                             .get(plan.cursor)
-                            .is_none_or(|r| range_priority(r.3) >= 4))
+                            .is_none_or(|r| range_priority(r.3) > 4))
                     && plan.pending.is_empty()
                 {
                     let mut omitted = 0;
@@ -1740,6 +1742,15 @@ mod tests {
 
     #[test]
     fn returned_child_ib_precedes_unrelated_map_and_replays_as_read() {
+        returned_child_ib_capture(3);
+    }
+
+    #[test]
+    fn returned_child_ib_precedes_general_map_metadata_under_budget_pressure() {
+        returned_child_ib_capture(65_536);
+    }
+
+    fn returned_child_ib_capture(mapping_count: usize) {
         use opgpu_pm4::{header::pkt3, opcode, words::to_bytes};
         const ROOT: u64 = 0x2000_0000;
         const CHILD: u64 = ROOT + 0x4000;
@@ -1840,6 +1851,23 @@ mod tests {
                 pages.insert(id, 0, bytes).unwrap();
             }
         }
+        // Extra aliases add unrelated authority metadata without requiring
+        // additional backing storage. Together with root/child there are
+        // exactly mapping_count MAPs competing for the 8 MiB budget.
+        for n in 3..mapping_count {
+            maps.map(
+                1,
+                crate::Map {
+                    va: 0x0100_4000 + (n - 3) as u64 * 4096,
+                    size: 4096,
+                    backing: 0,
+                    backing_offset: 0,
+                    attr: crate::GPU_READ,
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!(maps.entries(1).unwrap().len(), mapping_count);
         let submit = Submit {
             ctx: 1,
             queue: 0,
@@ -1889,7 +1917,9 @@ mod tests {
             }
         }
         let mut bytes = vec![0; child.len()];
-        captured.read(2, 0, &mut bytes).unwrap();
+        captured
+            .read(2, 0, &mut bytes)
+            .expect("general MAP metadata starved returned child's replay bytes");
         assert_eq!(
             bytes, child,
             "returned child's consumed bytes must survive later edits/reloads"
@@ -1910,6 +1940,19 @@ mod tests {
         let evidence = std::fs::read_to_string(path.join("evidence.txt")).unwrap();
         assert!(evidence.contains("ib=1 parent=Some(0) selected=true"));
         assert!(evidence.contains("ib=2 parent=Some(0) selected=false"));
+        if mapping_count == 65_536 {
+            assert!(
+                evidence.contains("skipped_budget priority=map_metadata requests="),
+                "unrelated MAP metadata must yield to executed IBs: {evidence}"
+            );
+            assert!(!evidence.contains("skipped_budget priority=executed_ib"));
+            let total: usize = std::fs::read_dir(&path)
+                .unwrap()
+                .map(|entry| entry.unwrap().metadata().unwrap().len() as usize)
+                .sum();
+            assert!(total <= 8 * MIB);
+            assert_eq!(diagnostics.remaining, 8 * MIB - total);
+        }
         std::fs::remove_dir_all(directory).unwrap();
     }
 
