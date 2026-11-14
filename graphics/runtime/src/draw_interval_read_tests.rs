@@ -632,6 +632,96 @@ fn certified_imports_keep_sealed_cpu_read_barriers_and_refresh_after_completion(
 }
 
 #[test]
+fn mixed_residency_excludes_the_adjacent_active_target_from_sealed_dependencies() {
+    use crate::mirror::{Mirror, MirrorStats, PAGE};
+    for submitted in [false, true] {
+        for native in [false, true] {
+            let (mut maps, mut pages, mut engine) = memory(8);
+            maps.map(
+                2,
+                Map {
+                    va: 0x9000,
+                    size: PAGE as u64,
+                    attr: GPU_READ | GPU_WRITE,
+                    backing: 3,
+                    backing_offset: PAGE as u64,
+                },
+            )
+            .unwrap();
+            pages.pages.insert(3, PAGE as u64, vec![41; PAGE]).unwrap();
+            engine.intervals[0].spans = vec![(3, 0, PAGE)];
+            engine.intervals[0].submitted = submitted;
+            engine.intervals[0].keep_native = native;
+            let mut target = host_tests::resident_fixture(2);
+            target.ctx = 2;
+            target.surface.base = 0x9000;
+            target.surface.bytes = PAGE as u64;
+            target.colour = true;
+            target.dirty = true;
+            target.aliases = vec![(0x9000, 0xa000)];
+            engine.resident = Some(target);
+
+            let mut mirror = Mirror::layout_with_probe(
+                &maps,
+                2,
+                None,
+                |_, off, _| (off < PAGE as u64).then_some(0x80000000 + off),
+                |_, _| {},
+            )
+            .unwrap_or_else(|_| panic!("mixed resident mirror"));
+            let mut stats = MirrorStats::default();
+            let both = [(0x8000, 0xa000)];
+            let copied = [(0x9000, 0xa000)];
+            // Seed B's copied LOAD baseline before its GPU writes. A is an
+            // imported sealed output and must never be snapshotted by the CPU.
+            mirror
+                .refresh_ranges(&maps, &pages, 2, Some(&copied), &mut stats)
+                .unwrap_or_else(|_| panic!("copied baseline"));
+            assert!(!mirror.imports_cover(&both));
+            assert_eq!(engine.pending_aliases(&maps, 2), both);
+            assert!(engine.sealed_overlap(&maps, 2, 0x8000, 2 * PAGE as u64));
+            let guarded = DrawBacking::new(
+                &mut pages,
+                engine.pending_physical(&maps).unwrap(),
+                engine.in_flight_physical(),
+            );
+            let baseline = mirror.bytes.clone();
+            let addresses = mirror.addresses.clone();
+            // Cold and cached aliases, bounded and full-MAP shader reads, all
+            // use the same selector as the copied_mirror_payload draw branch.
+            for ranges in [Some(both.as_slice()), None, Some(both.as_slice())] {
+                mirror
+                    .refresh_ranges(&maps, &guarded.mirror(), 2, ranges, &mut stats)
+                    .unwrap_or_else(|_| panic!("pending mirror refresh"));
+                let dependencies = engine.sealed_read_dependencies(&maps, 2, ranges);
+                assert!(
+                    mirror.imports_cover(&dependencies),
+                    "copied_mirror_payload must not wait for the active copied target"
+                );
+                assert_eq!(dependencies, [(0x8000, 0x9000)]);
+                assert_eq!(mirror.bytes, baseline, "copied LOAD bytes stay identical");
+                assert_eq!(
+                    mirror.addresses, addresses,
+                    "shader bindings stay identical"
+                );
+                assert!(!guarded.blocked());
+            }
+            assert!(engine
+                .sealed_read_dependencies(&maps, 2, Some(&copied))
+                .is_empty());
+            // Once B is sealed too, its copied bytes still require completion.
+            engine.intervals[0].spans.push((3, PAGE as u64, PAGE));
+            let dependencies = engine.sealed_read_dependencies(&maps, 2, Some(&both));
+            assert_eq!(dependencies, both);
+            assert!(!mirror.imports_cover(&dependencies));
+            // The import proof never grants a CPU read of sealed A.
+            assert!(maps.read(&guarded, 2, 0x8008, &mut [0; 4]).is_err());
+            assert!(guarded.blocked());
+        }
+    }
+}
+
+#[test]
 fn certified_switch_cannot_mark_pending_copies_current_in_mixed_or_copied_selections() {
     use crate::mirror::{Mirror, MirrorStats, PAGE};
     for (tracked, submitted) in [(false, false), (false, true), (true, false), (true, true)] {

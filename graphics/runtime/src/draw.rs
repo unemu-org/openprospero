@@ -2032,6 +2032,44 @@ impl DrawEngine {
             .unwrap_or_default()
     }
 
+    fn sealed_read_dependencies(
+        &self,
+        maps: &Mappings,
+        ctx: u32,
+        ranges: Option<&[(u64, u64)]>,
+    ) -> Vec<(u64, u64)> {
+        // Select sealed physical bytes before coalescing their readable aliases.
+        // Including active outputs first can join an imported sealed output to
+        // an adjacent copied target and spuriously require host completion.
+        let sealed: Vec<_> = self
+            .intervals
+            .iter()
+            .flat_map(|i| {
+                i.spans
+                    .iter()
+                    .map(|&(id, off, n)| (id, off, off + n as u64))
+            })
+            .collect();
+        maps.physical_aliases(ctx, &sealed)
+            .unwrap_or_default()
+            .into_iter()
+            .flat_map(|(lo, hi)| {
+                if let Some(ranges) = ranges {
+                    ranges
+                        .iter()
+                        .filter_map(move |&(a, z)| {
+                            let start = lo.max(a);
+                            let end = hi.min(z);
+                            (start < end).then_some((start, end))
+                        })
+                        .collect::<Vec<_>>()
+                } else {
+                    vec![(lo, hi)]
+                }
+            })
+            .collect()
+    }
+
     fn flush_draw_for_consumer(
         &mut self,
         reason: &'static str,
@@ -3657,25 +3695,7 @@ impl DrawEngine {
             }
         };
         let dependency_prep = self.prep_mark();
-        let pending_reads: Vec<_> = self
-            .pending_aliases(maps, ctx)
-            .into_iter()
-            .flat_map(|(lo, hi)| {
-                if let Some(ranges) = reads.bounded() {
-                    ranges
-                        .iter()
-                        .filter_map(move |&(a, z)| {
-                            let start = lo.max(a);
-                            let end = hi.min(z);
-                            (start < end).then_some((start, end))
-                        })
-                        .collect::<Vec<_>>()
-                } else {
-                    vec![(lo, hi)]
-                }
-            })
-            .filter(|&(lo, hi)| self.sealed_overlap(maps, ctx, lo, hi - lo))
-            .collect();
+        let pending_reads = self.sealed_read_dependencies(maps, ctx, reads.bounded());
         self.prep_finish(dependency_prep, PrepPhase::VertexDependencies);
         let coverage_prep = self.prep_mark();
         let copied_dependency = !pending_reads.is_empty()
