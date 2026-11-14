@@ -682,9 +682,15 @@ test = "tests/orbis/images/freebsd_sockets.c#104 bind accepts BSD length and fam
 nr = 105
 name = "setsockopt"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xc30]"   # stub @0xc30 (export a4KKvF-ME4M, fFxGkxF2bVo)
-class = "freebsd"
+class = "adapter"
+overrides_freebsd = true
+override_reason = "PS4 11.00 measured SOL_SOCKET 0x04000000 per-socket boolean; all other options use FreeBSD"
+proto = "int orbis_setsockopt(int s, int level, int name, const void *val, __socklen_t valsize);"
 status = "partial"
 test = "tests/orbis/images/freebsd_sockets.c#105 setsockopt accepts BSD SOL_SOCKET SO_KEEPALIVE"
+
+# MEASURED option state/size: tests/experiments/t8_rpd_sockopt.expected.
+# Production-path host coverage: tests/orbis/test_sockopt.py.
 
 [[syscall]]
 nr = 106
@@ -734,9 +740,15 @@ test = "tests/orbis/images/freebsd_state.c#117 getrusage writes the 144 byte old
 nr = 118
 name = "getsockopt"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0xcf0]"   # stub @0xcf0 (export 6O8EwYOgH9Y, cL2QUlo9Vnk)
-class = "freebsd"
+class = "adapter"
+overrides_freebsd = true
+override_reason = "PS4 11.00 measured SOL_SOCKET 0x04000000 per-socket boolean; all other options use FreeBSD"
+proto = "int orbis_getsockopt(int s, int level, int name, void *val, __socklen_t *avalsize);"
 status = "partial"
 test = "tests/orbis/images/freebsd_sockets.c#118 getsockopt returns the enabled BSD option"
+
+# MEASURED option state/size: tests/experiments/t8_rpd_sockopt.expected.
+# Production-path host coverage: tests/orbis/test_sockopt.py.
 
 [[syscall]]
 nr = 120

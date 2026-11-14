@@ -454,9 +454,9 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 		*n_args = 3;
 		break;
 	}
-	/* setsockopt */
+	/* orbis_setsockopt */
 	case 105: {
-		struct setsockopt_args *p = params;
+		struct orbis_setsockopt_args *p = params;
 		iarg[a++] = p->s; /* int */
 		iarg[a++] = p->level; /* int */
 		iarg[a++] = p->name; /* int */
@@ -506,9 +506,9 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 		*n_args = 2;
 		break;
 	}
-	/* getsockopt */
+	/* orbis_getsockopt */
 	case 118: {
-		struct getsockopt_args *p = params;
+		struct orbis_getsockopt_args *p = params;
 		iarg[a++] = p->s; /* int */
 		iarg[a++] = p->level; /* int */
 		iarg[a++] = p->name; /* int */
@@ -2765,7 +2765,7 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 			break;
 		};
 		break;
-	/* setsockopt */
+	/* orbis_setsockopt */
 	case 105:
 		switch (ndx) {
 		case 0:
@@ -2855,7 +2855,7 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 			break;
 		};
 		break;
-	/* getsockopt */
+	/* orbis_getsockopt */
 	case 118:
 		switch (ndx) {
 		case 0:
@@ -5719,7 +5719,7 @@ systrace_return_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 		if (ndx == 0 || ndx == 1)
 			p = "int";
 		break;
-	/* setsockopt */
+	/* orbis_setsockopt */
 	case 105:
 		if (ndx == 0 || ndx == 1)
 			p = "int";
@@ -5749,7 +5749,7 @@ systrace_return_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 		if (ndx == 0 || ndx == 1)
 			p = "int";
 		break;
-	/* getsockopt */
+	/* orbis_getsockopt */
 	case 118:
 		if (ndx == 0 || ndx == 1)
 			p = "int";

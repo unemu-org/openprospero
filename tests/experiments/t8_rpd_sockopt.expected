@@ -1,0 +1,20 @@
+# Retail 2026-11-14, PS4 11.00, ps4-abi run (GoldHEN host process ScePartyDaemon pid 45), binary sha256 f754be4016095c3137d243d0ce1cd98756b776446033d4dd3030395e5d6ad6da.
+stamp    firmware 11.008.001 (0x11008001), rc 0
+sce.t8_rpd_sockopt begin level ffff option 04000000 sockets 2 loopback_bind 1 traffic 0
+sce.t8_rpd_sockopt socket rc 23 errno 0 carry 0
+sce.t8_rpd_sockopt get fresh rc 0 errno 0 carry 0 len 4 value 00000000 guards 1
+sce.t8_rpd_sockopt reuseaddr rc 0 errno 0 carry 0
+sce.t8_rpd_sockopt bind rc 0 errno 0 carry 0
+sce.t8_rpd_sockopt set bound value 1 size 4 rc 0 errno 0 carry 0 guards 1
+sce.t8_rpd_sockopt get after_set_1 rc 0 errno 0 carry 0 len 4 value 04000000 guards 1
+sce.t8_rpd_sockopt set bound value 0 size 4 rc 0 errno 0 carry 0 guards 1
+sce.t8_rpd_sockopt get after_set_0 rc 0 errno 0 carry 0 len 4 value 00000000 guards 1
+sce.t8_rpd_sockopt set bound_short value 1 size 2 rc -1 errno 22 carry 1 guards 1
+sce.t8_rpd_sockopt set bound_again value 1 size 4 rc 0 errno 0 carry 0 guards 1
+sce.t8_rpd_sockopt get final rc 0 errno 0 carry 0 len 4 value 04000000 guards 1
+sce.t8_rpd_sockopt close rc 0 errno 0 carry 0
+sce.t8_rpd_sockopt socket2 rc 23 errno 0 carry 0
+sce.t8_rpd_sockopt set unbound value 1 size 4 rc 0 errno 0 carry 0 guards 1
+sce.t8_rpd_sockopt get unbound_after rc 0 errno 0 carry 0 len 4 value 04000000 guards 1
+sce.t8_rpd_sockopt close2 rc 0 errno 0 carry 0
+sce.t8_rpd_sockopt done

@@ -62,13 +62,13 @@
 #define	ORBIS_SYS_orbis_netcontrol	99
 #define	ORBIS_SYS_getpriority	100
 #define	ORBIS_SYS_bind	104
-#define	ORBIS_SYS_setsockopt	105
+#define	ORBIS_SYS_orbis_setsockopt	105
 #define	ORBIS_SYS_listen	106
 #define	ORBIS_SYS_orbis_socketex	113
 #define	ORBIS_SYS_orbis_socketclose	114
 #define	ORBIS_SYS_gettimeofday	116
 #define	ORBIS_SYS_getrusage	117
-#define	ORBIS_SYS_getsockopt	118
+#define	ORBIS_SYS_orbis_getsockopt	118
 #define	ORBIS_SYS_readv	120
 #define	ORBIS_SYS_writev	121
 #define	ORBIS_SYS_fchown	123

@@ -1111,6 +1111,49 @@ class IPMI(unittest.TestCase):
         self.call(0,5,session);self.call(0,1,server)
         self.assertEqual(self.lib.bytes(0),0)
 
+    def test_rpd_null_receivers_ignore_other_disconnect_and_wake_on_own_close(self):
+        # DESIGN regression on production code, not a console errno oracle.
+        # RPD retries disconnect LoginMgr, while its receive uses a persistent
+        # messaging client. A domain-wide CV wake must not cancel that client.
+        for ending in ('disconnect', 'client_destroy', 'session_destroy'):
+            with self.subTest(ending=ending):
+                server,client,session=self.connected()
+                other=self.create(1,False)
+                connected,_,_=self.start_connect(other)
+                self.receive(server);self.session()
+                self.call(0,0x212,other,C.c_int32(0));connected.result(1)
+                buffers=[C.create_string_buffer(b'\xa5'*8216) for _ in range(2)]
+                actuals=[U64(0xdeadbeef) for _ in buffers]
+                args=[(U64*5)(0,addr(buf),addr(actual),8216,0)
+                      for buf,actual in zip(buffers,actuals)]
+                waiting=[self.pool.submit(self.call,1,0x251,client,a,
+                                         error=errno.ECONNRESET) for a in args]
+                self.wait_for_waiters(2)
+                closing=self.pool.submit(self.call,1,0x310,other,U64(0))
+                self.wait_for_waiters(3)
+                control,_=self.receive(server)
+                self.assertEqual(struct.unpack_from('<II',control,8),(3,other))
+                self.call(0,0x222,other,C.c_int32(0));closing.result(1)
+                self.call(1,3,other)
+                self.wait_for_waiters(2)
+                self.assertTrue(all(not f.done() for f in waiting))
+                if ending=='disconnect':
+                    closing=self.pool.submit(self.call,1,0x310,client,U64(0))
+                    control,_=self.receive(server)
+                    self.assertEqual(struct.unpack_from('<II',control,8),(3,client))
+                    self.call(0,0x222,client,C.c_int32(0));closing.result(1)
+                elif ending=='client_destroy':
+                    self.call(1,3,client)
+                else:
+                    self.call(0,5,session)
+                for f in waiting:f.result(1)
+                self.assertEqual([a.value for a in actuals],[0xdeadbeef]*2)
+                self.assertTrue(all(b.raw[:8216]==b'\xa5'*8216 for b in buffers))
+                self.assertEqual(self.lib.waiters(1),0)
+                if ending!='client_destroy':self.call(1,3,client)
+                self.call(0,1,server)
+                self.assertEqual((self.lib.bytes(0),self.lib.bytes(1)),(0,0))
+
     def test_step57_disconnect_delete_before_reply_and_reconnect_beyond_object_cap(self):
         # Same long-lived owners, >4096 sessions. No process exit may hide a
         # leak; both the ID namespace and charged bytes must return each time.

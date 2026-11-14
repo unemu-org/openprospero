@@ -14,6 +14,7 @@
 
 KMOD=	orbis
 SRCS=	orbis_sysvec.c orbis_misc.c orbis_sysent.c orbis_syscalls.c
+SRCS+=	orbis_socket.c
 # The native amd64 signal frame and 417; on arm64 they come from XI (S32 M4).
 .if ${MACHINE_CPUARCH} == "amd64"
 SRCS+=	orbis_signal.c
