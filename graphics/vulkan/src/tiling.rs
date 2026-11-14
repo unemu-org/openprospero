@@ -280,7 +280,7 @@ impl TransferPlan {
 pub(super) struct ComputeStore {
     module: vk::ShaderModule,
     layout: vk::PipelineLayout,
-    pipelines: BTreeMap<[u32; 19], vk::Pipeline>,
+    pipelines: BTreeMap<[u32; 20], vk::Pipeline>,
     counters: std::sync::Arc<SurfaceCounters>,
 }
 impl ComputeStore {
@@ -295,7 +295,7 @@ impl ComputeStore {
             self.module = vk::ShaderModule::null();
         }
     }
-    fn pipeline(&mut self, d: &ash::Device, key: [u32; 19]) -> Result<vk::Pipeline, String> {
+    fn pipeline(&mut self, d: &ash::Device, key: [u32; 20]) -> Result<vk::Pipeline, String> {
         unsafe {
             if let Some(p) = self.pipelines.get(&key) {
                 return Ok(*p);
@@ -321,7 +321,7 @@ impl ComputeStore {
                     )
                     .map_err(err("surface compute layout"))?;
             }
-            let entries: Vec<_> = (0..19)
+            let entries: Vec<_> = (0..20)
                 .map(|i| vk::SpecializationMapEntry {
                     constant_id: i,
                     offset: i * 4,
@@ -434,7 +434,7 @@ pub(super) struct SurfaceDispatch {
     pipeline: vk::Pipeline,
     layout: vk::PipelineLayout,
     push: Vec<u8>,
-    groups: [u32; 2],
+    groups: [u32; 3],
     direction: u32,
     role: TransferRole,
     bytes: u64,
@@ -482,7 +482,7 @@ impl SurfaceDispatch {
                 0,
                 &self.push,
             );
-            d.cmd_dispatch(cmd, self.groups[0], self.groups[1], 1);
+            d.cmd_dispatch(cmd, self.groups[0], self.groups[1], self.groups[2]);
             if let Some((pool, i)) = timing {
                 d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::COMPUTE_SHADER, pool, i + 1);
             }
@@ -549,6 +549,19 @@ impl Vk {
         dst: u64,
         lut: u64,
     ) -> Result<SurfaceDispatch, String> {
+        self.surface_dispatch_impl(plan, direction, src, dst, lut, true)
+    }
+    // The reference mode is private to the test harness; production always
+    // selects the fast profile when its word ownership requirements hold.
+    fn surface_dispatch_impl(
+        &self,
+        plan: &TransferPlan,
+        direction: u32,
+        src: u64,
+        dst: u64,
+        lut: u64,
+        allow_fast: bool,
+    ) -> Result<SurfaceDispatch, String> {
         plan.key(direction)?;
         let stencil = if let Some(layout) = plan.stencil_layout {
             let mut child = TransferPlan::new(layout, plan.width, plan.height, plan.slices)?;
@@ -556,12 +569,13 @@ impl Vk {
             let tiled = plan.layout.size_bytes(plan.slices);
             let linear =
                 u64::from(plan.width) * u64::from(plan.height) * u64::from(plan.slices) * 4;
-            Some(Box::new(self.surface_dispatch(
+            Some(Box::new(self.surface_dispatch_impl(
                 &child,
                 direction,
                 src + if direction == 0 { tiled } else { linear },
                 dst + if direction == 0 { linear } else { tiled },
                 0,
+                allow_fast,
             )?))
         } else {
             None
@@ -570,7 +584,22 @@ impl Vk {
             .compute
             .lock()
             .map_err(|_| "surface compute cache poisoned")?;
-        let pipeline = store.pipeline(&self.device, plan.key(direction)?)?;
+        let base = plan.key(direction)?;
+        let tile_groups = [plan.width.div_ceil(8), plan.height.div_ceil(8), plan.slices];
+        // Packed detiles own complete linear words; expanded vector stores
+        // require 16-byte alignment. Other profiles keep the original dispatch.
+        let fast = allow_fast
+            && base[2] != 0
+            && (direction != 2 || dst & 15 == 0)
+            && (direction == 2 || (plan.width * base[1]).is_multiple_of(4))
+            && tile_groups
+                .iter()
+                .zip(self.limits.max_compute_work_group_count)
+                .all(|(&groups, limit)| groups <= limit);
+        let mut key = [0; 20];
+        key[..19].copy_from_slice(&base);
+        key[19] = u32::from(fast);
+        let pipeline = store.pipeline(&self.device, key)?;
         let mut push: Vec<_> = [src, dst, lut]
             .into_iter()
             .flat_map(u64::to_le_bytes)
@@ -588,17 +617,22 @@ impl Vk {
             .into_iter()
             .flat_map(u32::to_le_bytes),
         );
-        let groups = plan.invocations(direction).div_ceil(64);
-        let gx = groups.min(self.limits.max_compute_work_group_count[0]);
-        let gy = groups.div_ceil(gx);
-        if gy > self.limits.max_compute_work_group_count[1] {
-            return Err("surface dispatch extent".into());
-        }
+        let groups = if fast {
+            tile_groups
+        } else {
+            let groups = plan.invocations(direction).div_ceil(64);
+            let gx = groups.min(self.limits.max_compute_work_group_count[0]);
+            let gy = groups.div_ceil(gx);
+            if gy > self.limits.max_compute_work_group_count[1] {
+                return Err("surface dispatch extent".into());
+            }
+            [gx, gy, 1]
+        };
         Ok(SurfaceDispatch {
             pipeline,
             layout: store.layout,
             push,
-            groups: [gx, gy],
+            groups,
             direction,
             role: plan.role,
             bytes: u64::from(plan.width)
@@ -1065,3 +1099,7 @@ mod htile_plan_tests {
         assert!(plan.key(0).is_err());
     }
 }
+
+#[cfg(test)]
+#[path = "tiling_throughput_tests.rs"]
+mod throughput_tests;

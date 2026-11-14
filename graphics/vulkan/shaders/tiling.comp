@@ -23,7 +23,10 @@ layout(constant_id=15) const uint COMPONENT_BITS=8;
 layout(constant_id=16) const uint COMPONENTS=4;
 layout(constant_id=17) const uint INTEGER=0;
 layout(constant_id=18) const uint LOOKUP=0;
+// Zero retains the original byte-at-a-time shader for differential tests/timing.
+layout(constant_id=19) const uint FAST=0;
 layout(buffer_reference, std430, buffer_reference_align=4) buffer Words { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align=16) buffer Quads { uvec4 v[]; };
 layout(buffer_reference, std430, buffer_reference_align=8) readonly buffer Frames { uint64_t v[]; };
 uint source_word(uint at);
 layout(push_constant, std430) uniform Params {
@@ -69,6 +72,35 @@ uint tile_offset(uint x, uint y, uint z, uint el) {
     uint bank_bits=uint(findLSB(BANKS));
     return (total&255)|(pipe<<8)|(bank<<11)|((total>>8)<<(11+bank_bits));
 }
+uint fast_tile_offset(uint x, uint y, uint z, uint el) {
+    if (KIND == 0) return ((z*p.padded_height+y)*p.pitch+x)*E;
+    if (KIND == 1) return z*p.pitch*p.padded_height*E + ((y>>3)*(p.pitch>>3)+(x>>3))*64*E+el;
+    uint tile_bytes=min(64*E,SPLIT);
+    uint per_tile=max(64*E/SPLIT,1);
+    uint split=el>>uint(findLSB(SPLIT));
+    el&=SPLIT-1;
+    uint mp=8*BW*8*ASPECT, mh=8*BH*BANKS/ASPECT;
+    uint macro_bytes=tile_bytes*(mp/8)*(mh/8)/(8*BANKS);
+    uint per_row=p.pitch>>uint(findLSB(mp));
+    uint macro_off=((y>>uint(findLSB(mh)))*per_row+(x>>uint(findLSB(mp))))*macro_bytes;
+    uint slice_bytes=per_row*(p.padded_height>>uint(findLSB(mh)))*macro_bytes;
+    uint slice_off=slice_bytes*(split+per_tile*z);
+    uint tile_off=((((y>>3)&(BH-1))*BW)+((x>>6)&(BW-1)))*tile_bytes;
+    uint total=slice_off+macro_off+el+tile_off;
+    uint tx=x>>3, ty=y>>3;
+    uint pipe = PIPE_CFG==0
+       ? (bit(tx,0)^bit(ty,0)^bit(tx,1))|((bit(tx,1)^bit(ty,1))<<1)|((bit(tx,2)^bit(ty,2))<<2)
+       : (bit(tx,1)^bit(ty,0)^bit(tx,2))|((bit(tx,0)^bit(ty,1))<<1)|((bit(tx,2)^bit(ty,2))<<2);
+    tx=x>>(6+uint(findLSB(BW))); ty=y>>(3+uint(findLSB(BH)));
+    uint bank;
+    if (BANKS==16) bank=(bit(tx,0)^bit(ty,3))|((bit(tx,1)^bit(ty,2)^bit(ty,3))<<1)|((bit(tx,2)^bit(ty,1))<<2)|((bit(tx,3)^bit(ty,0))<<3);
+    else if (BANKS==8) bank=(bit(tx,0)^bit(ty,2))|((bit(tx,1)^bit(ty,1)^bit(ty,2))<<1)|((bit(tx,2)^bit(ty,0))<<2);
+    else if (BANKS==4) bank=(bit(tx,0)^bit(ty,1))|((bit(tx,1)^bit(ty,0))<<1);
+    else bank=bit(tx,0)^bit(ty,0);
+    bank=(bank^((BANKS/2-1)*z)^((BANKS/2+1)*split))&(BANKS-1);
+    uint bank_bits=uint(findLSB(BANKS));
+    return (total&255)|(pipe<<8)|(bank<<11)|((total>>8)<<(11+bank_bits));
+}
 // Low bit tags an immutable 4 KiB translation table, never guest payload.
 uint source_word(uint at) {
     uint64_t address=p.src;
@@ -82,7 +114,109 @@ uint tiled_byte(uint x,uint y,uint z,uint channel) {
     return (source_word(at)>>((at%4)*8))&255;
 }
 uint linear_byte(uint at) { return (source_word(at)>>((at%4)*8))&255; }
+// Each run is contained in one split and one 256-byte pipe interleave.
+// Resolve its macro address and (when possible) its frame exactly once per tile.
+const uint RUN=SPLIT<256 ? (SPLIT<64*E ? SPLIT : 64*E) : (256<64*E ? 256 : 64*E);
+shared uint bases[16];
+shared uint64_t sources[16];
+uint64_t source_run(uint at, uint bytes) {
+    if((p.src&uint64_t(1))==uint64_t(0)) return p.src+uint64_t(at);
+    Frames frames=Frames(p.src&~uint64_t(1));
+    uint offset=uint(frames.v[0])+at;
+    if((offset&4095)+bytes>4096) return uint64_t(0);
+    return frames.v[1+(offset>>12)]+uint64_t(offset&4095);
+}
+uint tile_word(uint local) {
+    uint run=local>>uint(findLSB(RUN)), within=local&(RUN-1);
+    uint64_t address=sources[run];
+    return address!=uint64_t(0) ? Words(address).v[within>>2]
+                              : source_word(bases[run]+within);
+}
+uint swap_word(uint v) {
+    return p.swap_rb!=0 && E==4 ? (v&0xff00ff00u)|((v&255)<<16)|((v>>16)&255) : v;
+}
+void micro_transfer() {
+    // Host dispatches exactly one group per micro-tile, with slices in Z.
+    // No visible-width/height integer division occurs in this path.
+    uint tx=gl_WorkGroupID.x<<3, ty=gl_WorkGroupID.y<<3, z=gl_WorkGroupID.z;
+    uint lane=gl_LocalInvocationIndex;
+    if(lane<64*E/RUN) {
+        uint at=fast_tile_offset(tx,ty,z,lane*RUN);
+        bases[lane]=at;
+        if(DIRECTION!=1) sources[lane]=source_run(at,RUN);
+    }
+    if(DIRECTION==1 && lane<8) {
+        uint y=ty+lane;
+        sources[lane]=y<p.height ? source_run(((z*p.height+y)*p.width+tx)*E,
+                                            min(8u,p.width-tx)*E) : uint64_t(0);
+    }
+    barrier();
+    if(DIRECTION==2) {
+        uint x=tx+(lane&7), y=ty+(lane>>3);
+        if(x>=p.width || y>=p.height) return;
+        uint local=element(x,y)*E;
+        uint values[4]=uint[4](0,0,0,INTEGER!=0?1:0x3f800000);
+        uint packed[4];
+        for(uint w=0;w<(E+3)/4;w++) packed[w]=tile_word((local&~3u)+w*4);
+        for(uint c=0;c<COMPONENTS;c++) {
+            uint at=(local&3)+c*(COMPONENT_BITS/8);
+            uint raw=(packed[at>>2]>>((at&3)*8))&(0xffffffffu>>(32-COMPONENT_BITS));
+            values[c]=LOOKUP!=0?p.lut.v[raw]:raw;
+        }
+        uint i=(z*p.height+y)*p.width+x;
+        if(INTEGER==0 || COMPONENT_BITS==32) {
+            Quads(p.dst).v[i]=uvec4(values[0],values[1],values[2],values[3]);
+        } else if(COMPONENT_BITS==16) {
+            p.dst.v[i*2]=values[0]|(values[1]<<16);
+            p.dst.v[i*2+1]=values[2]|(values[3]<<16);
+        } else p.dst.v[i]=values[0]|(values[1]<<8)|(values[2]<<16)|(values[3]<<24);
+        return;
+    }
+    for(uint word=lane;word<64*E/4;word+=64) {
+        uint local=word*4;
+        if(DIRECTION==0) {
+            // Lanes walk linear rows. Packed rows are admitted only when their
+            // visible byte count is a whole word, so no two tiles share a store.
+            uint x=tx+(local%(8*E))/E, y=ty+local/(8*E);
+            if(x>=p.width || y>=p.height) continue;
+            uint value=0;
+            if(E>=4) value=tile_word(element(x,y)*E+local%E);
+            else for(uint b=0;b<4;b++) {
+                uint at=element(x+b/E,y)*E+b%E;
+                value|=((tile_word(at&~3u)>>((at&3)*8))&255)<<(b*8);
+            }
+            p.dst.v[(((z*p.height+y)*p.width+x)*E+local%E)>>2]=swap_word(value);
+        } else {
+            // One writer per physical word, including partially visible tiles.
+            uint at=bases[local/RUN]+(local&(RUN-1));
+            uvec2 xy=inverse_element(local/E)+uvec2(tx,ty);
+            if(E>=4) {
+                if(xy.x<p.width && xy.y<p.height) {
+                    uint src=((z*p.height+xy.y)*p.width+xy.x)*E+local%E;
+                    uint64_t address=sources[xy.y-ty];
+                    uint value=address!=uint64_t(0) ? Words(address).v[((xy.x-tx)*E+local%E)>>2]
+                                                    : source_word(src);
+                    p.dst.v[at>>2]=swap_word(value);
+                }
+            } else {
+                uint value=p.dst.v[at>>2];
+                for(uint b=0;b<4;b++) {
+                    uvec2 q=inverse_element((local+b)/E)+uvec2(tx,ty);
+                    if(q.x>=p.width || q.y>=p.height) continue;
+                    uint src=((z*p.height+q.y)*p.width+q.x)*E+(local+b)%E;
+                    uint64_t address=sources[q.y-ty];
+                    uint word=address!=uint64_t(0) ? Words(address).v[((q.x-tx)*E+(local+b)%E)>>2]
+                                                   : source_word(src);
+                    uint v=(word>>((src&3)*8))&255;
+                    value=(value&~(255u<<(b*8)))|(v<<(b*8));
+                }
+                p.dst.v[at>>2]=value;
+            }
+        }
+    }
+}
 void main() {
+    if(FAST!=0) { micro_transfer(); return; }
     uint i=gl_GlobalInvocationID.x+gl_GlobalInvocationID.y*gl_NumWorkGroups.x*64;
     uint visible=p.width*p.height*p.slices;
     if (DIRECTION==2) {
