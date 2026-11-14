@@ -97,6 +97,7 @@ pub struct Device {
 /// private through confirmed completion; heap/target scratch caches may not.
 #[derive(Default)]
 struct Lane {
+    attachment_copy_reference: bool,
     identity: LaneIdentity,
     preparation_profile: std::sync::Arc<PreparationProfile>,
     heap_cache: std::sync::Mutex<Option<CachedBuffer>>,
@@ -202,6 +203,10 @@ impl Device {
 }
 
 impl Vk {
+    /// Differential oracle for deferred colour rendering. Configure before use.
+    pub fn set_attachment_copy_reference(&mut self, enabled: bool) {
+        self.lane.attachment_copy_reference = enabled;
+    }
     pub fn set_preparation_profile(&mut self, profile: std::sync::Arc<PreparationProfile>) {
         self.lane.preparation_profile = profile;
     }
@@ -979,8 +984,9 @@ impl Vk {
         self.read_target(pixels)?;
         Ok(depth)
     }
-    /// Render into the scratch image. The caller inspects its shader status
-    /// before commit_target; refusals/faults leave the committed image intact.
+    /// Immediate draws render into scratch; inspect shader status before commit.
+    /// Deferred draws with an interval LOAD render in place and recover failures
+    /// by restoring that LOAD and replaying the valid prefix before publication.
     /// Returns depth/stencil transfer bytes when attachment writes were enabled;
     /// the caller must discard them with the colour result on a shader refusal.
     pub fn draw_resident(&self, info: &Draw<'_>) -> Result<Option<Vec<u8>>, String> {
@@ -1086,6 +1092,19 @@ impl Vk {
         if self.deferred() {
             let prep = self.lane.preparation_profile.mark();
             let mut batch = self.lane.batch.lock().map_err(|_| "batch poisoned")?;
+            // No shader binds the ping-pong source: destination reads belong to
+            // fixed-function blending. LOAD and blending can use the same image.
+            // Deferred failures restore LOAD snapshots and replay the valid
+            // prefix; the immediate path still needs its speculative scratch.
+            let replayable = batch
+                .commands
+                .iter()
+                .any(|c| matches!(c, Command::Load { front, .. } if *front == target.front.image));
+            let destination = if !self.lane.attachment_copy_reference && replayable {
+                &target.front
+            } else {
+                &target.scratch
+            };
             let (renderpass, framebuffer, depth_image) = if let Some(depth) = info.depth_buffer {
                 if depth.compare > 7
                     || depth
@@ -1121,7 +1140,7 @@ impl Vk {
                 }
                 let depth = batch.depth.as_ref().unwrap();
                 let key = preparation::FramebufferKey {
-                    color: target.scratch.view,
+                    color: destination.view,
                     depth: depth.view,
                     format: info.depth_buffer.unwrap().format.vk(),
                     width: info.width,
@@ -1131,7 +1150,7 @@ impl Vk {
                 let (pass, framebuffer) = self.depth_framebuffer(&mut batch, key)?;
                 (pass.handle, framebuffer, Some(depth_image))
             } else {
-                (target.scratch.renderpass, target.scratch.framebuffer, None)
+                (destination.renderpass, destination.framebuffer, None)
             };
             // Release the batch mutex while the pipeline cache compiles.
             drop(batch);
@@ -1151,7 +1170,7 @@ impl Vk {
             batch.commands.push(Command::Draw {
                 prepared,
                 source: target.front.image,
-                image: target.scratch.image,
+                image: destination.image,
                 renderpass,
                 framebuffer,
                 width: info.width,
@@ -1711,7 +1730,12 @@ impl Vk {
             .lock()
             .map_err(|_| "target cache poisoned")?;
         let target = guard.as_mut().ok_or("no resident target")?;
-        std::mem::swap(&mut target.front, &mut target.scratch);
+        let in_place = self.deferred()
+            && matches!(self.lane.batch.lock().unwrap().commands.last(),
+                Some(Command::Draw { source, image, .. }) if source == image);
+        if !in_place {
+            std::mem::swap(&mut target.front, &mut target.scratch);
+        }
         Ok(())
     }
     pub fn read_target(&self, pixels: &mut [u8]) -> Result<(), String> {

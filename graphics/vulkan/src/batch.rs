@@ -2633,7 +2633,7 @@ impl Vk {
         if requested && self.timestamp_bits == 0 {
             return Err("GPU timestamps unavailable on graphics queue".into());
         }
-        let timed = count != 0 && requested;
+        let timed = requested;
         let timing = if timed {
             Some(Timestamps {
                 device: self.device.clone(),
@@ -2652,7 +2652,7 @@ impl Vk {
         };
         let queries = timing.as_ref().map_or(vk::QueryPool::null(), |t| t.pool);
         let mut surface_timer = if timed {
-            Some(self.surface_timer((commands.len() * 4 + count * 32 + 8) as u32)?)
+            Some(self.surface_timer((commands.len() * 8 + count * 48 + 32) as u32)?)
         } else {
             None
         };
@@ -2726,8 +2726,12 @@ impl Vk {
             // Publish before the new LOAD snapshots and shader reads, even if
             // this interval later fails. Recovery must not publish it twice.
             if let Some(publication) = held_publication {
+                let _span =
+                    tiling::SurfaceTimer::span(surface_timer.as_mut(), d, cmd, "held_publication");
                 publication.record(d, cmd);
             }
+            let setup_span =
+                tiling::SurfaceTimer::span(surface_timer.as_mut(), d, cmd, "batch_setup_backup");
             let host = [vk::MemoryBarrier::default()
                 .src_access_mask(vk::AccessFlags::HOST_WRITE | vk::AccessFlags::SHADER_WRITE)
                 .dst_access_mask(
@@ -2783,6 +2787,7 @@ impl Vk {
                 &[],
                 &[],
             );
+            drop(setup_span);
             let mut seen_textures = std::collections::HashSet::new();
             let mut draw = 0;
             let mut final_image = vk::Image::null();
@@ -2791,8 +2796,35 @@ impl Vk {
                 if redundant[i] {
                     continue;
                 }
+                if let Some(t) = surface_timer.as_mut() {
+                    t.command = Some(i);
+                }
+                // Draw groups have individual spans below. A non-draw command
+                // owns its complete operation, including source snapshots and
+                // dependencies. RAII also ends the interval on early continue.
+                let operation = match c {
+                    Command::Load { clear: true, .. } => Some("target_clear"),
+                    Command::Load { .. } | Command::DepthLoad { .. } => {
+                        Some(if native_sources[i].is_some() {
+                            "target_load_native"
+                        } else if load_dispatch[i].is_some() {
+                            "target_load_detile"
+                        } else {
+                            "target_load_upload"
+                        })
+                    }
+                    Command::Clear { .. } => Some("buffer_clear"),
+                    Command::Upload { .. } => Some("buffer_upload"),
+                    Command::SurfaceConversion(_) => Some("surface_conversion"),
+                    Command::Draw { .. } => None,
+                };
+                let _operation_span = operation.and_then(|role| {
+                    tiling::SurfaceTimer::span(surface_timer.as_mut(), d, cmd, role)
+                });
                 match c {
-                    Command::SurfaceConversion(work) => work.record(d, cmd),
+                    Command::SurfaceConversion(work) => {
+                        work.record_timed(d, cmd, surface_timer.as_mut())
+                    }
                     Command::Upload { buffer, offset, .. }
                     | Command::Clear { buffer, offset, .. } => {
                         let len = c.written_range().unwrap().2;
@@ -3147,9 +3179,9 @@ impl Vk {
                         let Command::Draw { source, .. } = &commands[indices[0]] else {
                             unreachable!()
                         };
-                        // Admission still uses front/scratch handles. Choose the
-                        // final draw's destination so commit and recovery retain
-                        // exactly their existing meaning; even groups draw in place.
+                        // Stable-image draws stay in place. The reference and
+                        // non-replayable paths alternate front/scratch: choose
+                        // the final destination to preserve their commit parity.
                         let Command::Draw {
                             image,
                             renderpass,
@@ -3162,6 +3194,12 @@ impl Vk {
                         else {
                             unreachable!()
                         };
+                        let texture_span = tiling::SurfaceTimer::span(
+                            surface_timer.as_mut(),
+                            d,
+                            cmd,
+                            "texture_upload",
+                        );
                         for &index in indices {
                             let Command::Draw { prepared, .. } = &commands[index] else {
                                 unreachable!()
@@ -3175,7 +3213,14 @@ impl Vk {
                                 );
                             }
                         }
+                        drop(texture_span);
                         if source != image {
+                            let _span = tiling::SurfaceTimer::span(
+                                surface_timer.as_mut(),
+                                d,
+                                cmd,
+                                "attachment_copy",
+                            );
                             image_barrier(
                                 d,
                                 cmd,
@@ -3211,6 +3256,12 @@ impl Vk {
                                     })],
                             );
                         }
+                        let barrier_span = tiling::SurfaceTimer::span(
+                            surface_timer.as_mut(),
+                            d,
+                            cmd,
+                            "draw_barriers",
+                        );
                         image_barrier(
                             d,
                             cmd,
@@ -3235,9 +3286,13 @@ impl Vk {
                                     | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
                             );
                         }
+                        drop(barrier_span);
                         // Texture snapshots and guest reads are immutable until
                         // publication. All producers may run before this pass.
                         for (n, &index) in indices.iter().enumerate() {
+                            if let Some(t) = surface_timer.as_mut() {
+                                t.command = Some(index);
+                            }
                             let Command::Draw { prepared, .. } = &commands[index] else {
                                 unreachable!()
                             };
@@ -3249,7 +3304,15 @@ impl Vk {
                                     ((draw + n) * 4) as u32,
                                 );
                             }
-                            prepared.record_vertex_prepass_push(d, cmd, &pushes[index]);
+                            if prepared.vertex_prepass.is_some() {
+                                let _span = tiling::SurfaceTimer::span(
+                                    surface_timer.as_mut(),
+                                    d,
+                                    cmd,
+                                    "vertex_prepass",
+                                );
+                                prepared.record_vertex_prepass_push(d, cmd, &pushes[index]);
+                            }
                             if timed {
                                 d.cmd_write_timestamp(
                                     cmd,
@@ -3262,6 +3325,10 @@ impl Vk {
                                     ((draw + n) * 4 + 1) as u32,
                                 );
                             }
+                        }
+                        // The pass and status capture belong to the whole group.
+                        if let Some(t) = surface_timer.as_mut() {
+                            t.command = Some(i);
                         }
                         let area = vk::Rect2D {
                             offset: vk::Offset2D::default(),
@@ -3278,6 +3345,12 @@ impl Vk {
                                 (draw * 4 + 2) as u32,
                             );
                         }
+                        let pass_span = tiling::SurfaceTimer::span(
+                            surface_timer.as_mut(),
+                            d,
+                            cmd,
+                            "render_pass",
+                        );
                         d.cmd_begin_render_pass(
                             cmd,
                             &vk::RenderPassBeginInfo::default()
@@ -3309,6 +3382,7 @@ impl Vk {
                             }
                         }
                         d.cmd_end_render_pass(cmd);
+                        drop(pass_span);
                         if timed {
                             d.cmd_write_timestamp(
                                 cmd,
@@ -3317,6 +3391,12 @@ impl Vk {
                                 ((draw + indices.len() - 1) * 4 + 3) as u32,
                             );
                         }
+                        let _span = tiling::SurfaceTimer::span(
+                            surface_timer.as_mut(),
+                            d,
+                            cmd,
+                            "status_capture",
+                        );
                         let barrier = [vk::MemoryBarrier::default()
                             .src_access_mask(vk::AccessFlags::SHADER_WRITE)
                             .dst_access_mask(vk::AccessFlags::TRANSFER_READ)];
@@ -3368,6 +3448,11 @@ impl Vk {
                     }
                 }
             }
+            if let Some(t) = surface_timer.as_mut() {
+                t.command = None;
+            }
+            let readback_span =
+                tiling::SurfaceTimer::span(surface_timer.as_mut(), d, cmd, "target_readback");
             if let Some(native) = native_colour_image {
                 copy_native_image(
                     d,
@@ -3483,9 +3568,14 @@ impl Vk {
                     dispatch.record_timed(d, cmd, surface_timer.as_mut());
                 }
             }
+            drop(readback_span);
             for publication in publications.iter().flatten() {
+                let _span =
+                    tiling::SurfaceTimer::span(surface_timer.as_mut(), d, cmd, "publication");
                 publication.record(d, cmd);
             }
+            let host_span =
+                tiling::SurfaceTimer::span(surface_timer.as_mut(), d, cmd, "host_barrier");
             let host = [vk::MemoryBarrier::default()
                 .src_access_mask(vk::AccessFlags::TRANSFER_WRITE | vk::AccessFlags::SHADER_WRITE)
                 .dst_access_mask(vk::AccessFlags::HOST_READ)];
@@ -3498,6 +3588,7 @@ impl Vk {
                 &[],
                 &[],
             );
+            drop(host_span);
             if timed {
                 d.cmd_write_timestamp(
                     cmd,
@@ -3576,8 +3667,38 @@ impl Vk {
             .depth_readback
             .take()
             .map(|b| Buffer::from_cached(self, b));
+        if recording.timing.is_some() {
+            // Recording several eager intervals may precede processing any of
+            // them. Attribute plans here, alongside the actual timestamp batch.
+            let redundant = redundant_writes(commands);
+            let groups = render_groups(commands, &redundant);
+            let mut group_at = vec![None; commands.len()];
+            for (g, draws) in groups.iter().enumerate() {
+                group_at[draws[0]] = Some(g);
+            }
+            for (i, c) in commands.iter().enumerate() {
+                match c {
+                    Command::Load { width, height, clear, tiling, .. } => eprintln!(
+                        "opgpu: phase=gpu_operation_plan batch={} recovery={} command={i} operation=target_load aspect=colour extent={width}x{height} clear={clear} tiled={} imported={}",
+                        self.phase_stats().batches, prefix.is_some(), tiling.is_some(),
+                        tiling.as_ref().is_some_and(|p| p.source.is_some())),
+                    Command::DepthLoad { width, height, format, tiling, .. } => eprintln!(
+                        "opgpu: phase=gpu_operation_plan batch={} recovery={} command={i} operation=target_load aspect={format:?} extent={width}x{height} tiled={}",
+                        self.phase_stats().batches, prefix.is_some(), tiling.is_some()),
+                    Command::Draw { source, .. } => {
+                        if let Some(g) = group_at[i] {
+                            let indices = &groups[g];
+                            let Command::Draw { image, width, height, .. } = &commands[*indices.last().unwrap()] else { unreachable!() };
+                            eprintln!("opgpu: phase=gpu_operation_plan batch={} recovery={} command={i} operation=render_group draws={} attachment_copy={} extent={width}x{height}",
+                                self.phase_stats().batches, prefix.is_some(), indices.len(), source != image);
+                        }
+                    }
+                    _ => (),
+                }
+            }
+        }
         if let Some(t) = &recording.surface_timer {
-            t.finish()?;
+            t.finish_batch(self.phase_stats().batches, prefix.is_some())?;
         }
         if let Some(timing) = &recording.timing {
             let queries = timing.pool;
@@ -3604,21 +3725,25 @@ impl Vk {
                         as u64;
                     let ns = prepass_ns + raster_ns;
                     total += ns;
-                    let Command::Draw {
-                        prepared,
-                        width,
-                        height,
-                        ..
-                    } = commands
+                    let (
+                        command,
+                        Command::Draw {
+                            prepared,
+                            width,
+                            height,
+                            ..
+                        },
+                    ) = commands
                         .iter()
-                        .filter(|c| matches!(c, Command::Draw { .. }))
+                        .enumerate()
+                        .filter(|(_, c)| matches!(c, Command::Draw { .. }))
                         .nth(draw)
                         .unwrap()
                     else {
                         unreachable!()
                     };
                     eprintln!(
-                        "opgpu: phase=gpu_draw batch={} draw={draw} pipeline={:?} profile_key={:016x} guest_key={:016x} vertices={} instances={} extent={}x{} recovery={} gpu_ns={ns} prepass_ns={prepass_ns} raster_ns={raster_ns}",
+                        "opgpu: phase=gpu_draw batch={} draw={draw} command={command} pipeline={:?} profile_key={:016x} guest_key={:016x} vertices={} instances={} extent={}x{} recovery={} gpu_ns={ns} prepass_ns={prepass_ns} raster_ns={raster_ns}",
                         self.phase_stats().batches,
                         prepared.pipeline,
                         prepared.profile_key,

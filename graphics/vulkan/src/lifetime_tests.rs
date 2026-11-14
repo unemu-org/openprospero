@@ -1759,3 +1759,107 @@ fn shared_device_keeps_surface_token_authority_local_to_each_lane() {
     b.discard_surface(second);
     a.destroy_resource_pools();
 }
+
+// Exercise admission, commit, grouping and the real recorder without a loader.
+// Raster byte equivalence is checked by runtime's GPU differential corpus.
+#[test]
+fn deferred_in_place_requires_an_interval_load_and_keeps_immediate_rollback() {
+    for (deferred, load_in_interval, reference, expected_copies) in [
+        (true, true, false, 0),
+        (true, true, true, 3),
+        (true, false, false, 3),
+        (false, false, false, 3),
+    ] {
+        let mut gpu = gpu_with_native_images();
+        gpu.set_attachment_copy_reference(reference);
+        let heap = gpu.heap(16).unwrap();
+        // Establish initialized images outside the interval for the negative
+        // case: their contents alone do not provide a rollback snapshot.
+        if !load_in_interval {
+            gpu.load_target(1, 1, &[17; 4]).unwrap();
+        }
+        gpu.set_deferred(deferred);
+        if load_in_interval {
+            gpu.load_target(1, 1, &[17; 4]).unwrap();
+        }
+        let mut push = [0; 96];
+        push[8..16].copy_from_slice(&heap.address().to_le_bytes());
+        let info = Draw {
+            profile_key: 0,
+            guest_key: 0,
+            raster_discard: false,
+            pipeline_fallback: None,
+            vs: &[],
+            ps: &[],
+            push: &push,
+            width: 1,
+            height: 1,
+            viewport: [0., 0., 1., 1.],
+            depth: [0., 1.],
+            scissor: [0, 0, 1, 1],
+            cull: 0,
+            clockwise: false,
+            write_mask: 15,
+            count: 3,
+            instances: 1,
+            blend: BlendState::decode(0x40000108, false).unwrap(),
+            blend_constants: [0.; 4],
+            depth_buffer: None,
+            textures: [&[], &[]],
+        };
+        for _ in 0..3 {
+            let front = gpu
+                .lane
+                .target_cache
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .front
+                .image;
+            gpu.draw_resident(&info).unwrap();
+            if deferred {
+                let batch = gpu.lane.batch.lock().unwrap();
+                let Command::Draw { source, image, .. } = batch.commands.last().unwrap() else {
+                    unreachable!()
+                };
+                assert_eq!(source == image, load_in_interval && !reference);
+            }
+            gpu.commit_target().unwrap();
+            let after = gpu
+                .lane
+                .target_cache
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .front
+                .image;
+            assert_eq!(front == after, deferred && load_in_interval && !reference);
+        }
+        if deferred {
+            let result = gpu.finish_batch(&mut [0; 4]);
+            if load_in_interval {
+                result.unwrap();
+                assert_eq!(gpu.phase_stats().attachment_copies, expected_copies);
+            } else {
+                assert_eq!(result.err().unwrap(), "batch missing retained target LOAD");
+            }
+        }
+        assert_eq!(
+            events()
+                .iter()
+                .filter(|e| matches!(e, Event::Object("native_copy", _)))
+                .count(),
+            if deferred && !load_in_interval {
+                0
+            } else {
+                expected_copies as usize
+            }
+        );
+        drop(heap);
+        unsafe {
+            ManuallyDrop::drop(&mut gpu);
+        }
+    }
+}

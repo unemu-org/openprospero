@@ -1267,6 +1267,16 @@ impl Conversion {
         .sum()
     }
     pub(super) unsafe fn record(&self, d: &ash::Device, cmd: vk::CommandBuffer) {
+        unsafe {
+            self.record_timed(d, cmd, None);
+        }
+    }
+    pub(super) unsafe fn record_timed(
+        &self,
+        d: &ash::Device,
+        cmd: vk::CommandBuffer,
+        timer: Option<&mut tiling::SurfaceTimer>,
+    ) {
         let (image, baseline, output, format) =
             (self.image, self.baseline, self.output, self.format);
         let (plan, linear, dispatch) = (&self.plan, &self.linear, &self.dispatch);
@@ -1339,7 +1349,7 @@ impl Conversion {
                 &[],
                 &[],
             );
-            dispatch.record_timed(d, cmd, None);
+            dispatch.record_timed(d, cmd, timer);
             let host = [vk::MemoryBarrier::default()
                 .src_access_mask(vk::AccessFlags::SHADER_WRITE)
                 .dst_access_mask(vk::AccessFlags::HOST_READ | vk::AccessFlags::MEMORY_READ)];

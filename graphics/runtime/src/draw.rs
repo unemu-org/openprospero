@@ -161,6 +161,8 @@ pub struct DrawEngine {
     pub separate_dependency_intervals: bool,
     intervals: Vec<DrawInterval>,
     pub eager_submit: opgpu_vulkan::EagerSubmit,
+    /// Differential oracle: retain deferred colour ping-pong and full copies.
+    pub attachment_copy_reference: bool,
     eager_pins: Vec<opgpu_vulkan::SurfaceResult>,
     preparation_epoch: draw_backing::PreparationEpoch,
     resolved_interval: Option<opgpu_vulkan::CompletedInterval>,
@@ -501,6 +503,10 @@ impl DrawEngine {
         let mark = self.preparation_profile.mark();
         let mut gpu = opgpu_vulkan::Vk::new().map_err(gpu_fault)?;
         gpu.set_preparation_profile(self.preparation_profile.clone());
+        gpu.set_attachment_copy_reference(
+            self.attachment_copy_reference
+                || std::env::var_os("OPGPU_ATTACHMENT_COPY_REFERENCE").is_some(),
+        );
         gpu.prepare_wait_draw(self.serial);
         self.preparation_profile.finish(mark, PrepPhase::Device, 0);
         Ok(gpu)

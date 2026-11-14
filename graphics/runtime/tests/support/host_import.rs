@@ -1415,3 +1415,6 @@ mod interval_regression_fixtures;
 
 #[path = "interval_depth_reuse.rs"]
 mod interval_depth_reuse;
+
+#[path = "gpu_copies.rs"]
+mod gpu_copies;

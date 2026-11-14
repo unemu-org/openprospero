@@ -376,7 +376,8 @@ pub(super) struct SurfaceTimer {
     device: ash::Device,
     pool: vk::QueryPool,
     capacity: u32,
-    roles: Vec<u32>,
+    roles: Vec<(&'static str, Option<usize>)>,
+    pub command: Option<usize>,
     bits: u32,
     period: f32,
     counters: std::sync::Arc<SurfaceCounters>,
@@ -394,13 +395,34 @@ impl SurfaceTimer {
             d.cmd_reset_query_pool(cmd, self.pool, 0, self.capacity);
         }
     }
-    fn slot(&mut self, role: u32) -> (vk::QueryPool, u32) {
+    fn slot(&mut self, role: &'static str) -> (vk::QueryPool, u32) {
         let i = self.roles.len() as u32 * 2;
         assert!(i + 2 <= self.capacity, "surface timestamp budget");
-        self.roles.push(role);
+        self.roles.push((role, self.command));
         (self.pool, i)
     }
-    pub fn finish(&self) -> Result<(), String> {
+    /// Coarse operation intervals include their dependencies. Nested detile,
+    /// tile and expand intervals remain details, not additive operation costs.
+    pub fn span(
+        timer: Option<&mut Self>,
+        d: &ash::Device,
+        cmd: vk::CommandBuffer,
+        operation: &'static str,
+    ) -> Option<OperationSpan> {
+        timer.map(|t| {
+            let (pool, index) = t.slot(operation);
+            unsafe {
+                d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::TOP_OF_PIPE, pool, index);
+            }
+            OperationSpan {
+                device: d.clone(),
+                cmd,
+                pool,
+                index,
+            }
+        })
+    }
+    pub fn finish_batch(&self, batch: u64, recovery: bool) -> Result<(), String> {
         if self.roles.is_empty() {
             return Ok(());
         }
@@ -416,18 +438,42 @@ impl SurfaceTimer {
             (1u64 << self.bits) - 1
         };
         let mut total = 0;
-        for (&role, pair) in self.roles.iter().zip(ticks.chunks_exact(2)) {
+        for (event, (&(role, command), pair)) in
+            self.roles.iter().zip(ticks.chunks_exact(2)).enumerate()
+        {
             let ns = ((pair[1].wrapping_sub(pair[0]) & mask) as f64 * self.period as f64) as u64;
-            total += ns;
+            let detail = matches!(role, "detile" | "tile" | "expand");
+            if detail {
+                total += ns;
+            }
             eprintln!(
-                "opgpu: phase=gpu_surface operation={} gpu_ns={ns}",
-                ["detile", "tile", "expand"][role as usize]
+                "opgpu: phase=gpu_surface operation={role} gpu_ns={ns} scope={} batch={batch} recovery={recovery} command={} event={event}",
+                if detail { "detail" } else { "operation" },
+                command.map_or_else(|| "end".into(), |i| i.to_string())
             );
         }
         self.counters
             .gpu_ns
             .fetch_add(total, std::sync::atomic::Ordering::Relaxed);
         Ok(())
+    }
+}
+pub(super) struct OperationSpan {
+    device: ash::Device,
+    cmd: vk::CommandBuffer,
+    pool: vk::QueryPool,
+    index: u32,
+}
+impl Drop for OperationSpan {
+    fn drop(&mut self) {
+        unsafe {
+            self.device.cmd_write_timestamp(
+                self.cmd,
+                vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                self.pool,
+                self.index + 1,
+            );
+        }
     }
 }
 pub(super) struct SurfaceDispatch {
@@ -507,7 +553,7 @@ impl SurfaceDispatch {
                     .fetch_add(self.bytes, std::sync::atomic::Ordering::Relaxed);
             }
         }
-        let timing = timer.map(|t| t.slot(self.direction));
+        let timing = timer.map(|t| t.slot(["detile", "tile", "expand"][self.direction as usize]));
         self.counters.calls[self.direction as usize]
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         unsafe {
@@ -576,6 +622,7 @@ impl Vk {
             pool,
             capacity,
             roles: Vec::new(),
+            command: None,
             bits: self.timestamp_bits,
             period: self.limits.timestamp_period,
             counters: self.compute.lock().unwrap().counters.clone(),

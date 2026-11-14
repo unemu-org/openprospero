@@ -10253,19 +10253,27 @@ fn preparation_caches_repeat_depth_draws_without_stale_parameters() {
     assert_eq!(engine.executed, 4);
     let cold = engine.preparation_stats();
     assert_eq!(cold[1].misses, 1, "one immutable depth render pass");
-    assert_eq!(cold[2].misses, 2, "front/scratch each own a framebuffer");
-    assert_eq!(cold[2].hits, 2);
+    // Each attachment view needs its own framebuffer, then repeated draws
+    // reuse it. The number of views depends on the colour copy strategy.
+    assert!(
+        cold[2].misses > 0,
+        "cold attachment views need framebuffers"
+    );
+    assert!(cold[2].hits > 0, "repeated draws must reuse framebuffers");
+    assert_eq!(cold[2].misses + cold[2].hits, 4);
     let (warm_pixels, engine) = hybrid_run_pixels(dump.clone(), engine);
     assert_eq!(cold_pixels, warm_pixels);
     let warm = engine.preparation_stats();
     assert_eq!(warm[0].misses, cold[0].misses);
     assert_eq!(warm[0].hits - cold[0].hits, 8);
     assert_eq!(warm[1].misses, cold[1].misses);
-    assert_eq!(warm[1].hits - cold[1].hits, 2);
+    // Each framebuffer miss makes one immutable depth render-pass lookup.
+    let warm_render_pass_lookups = warm[2].misses - cold[2].misses;
+    assert_eq!(warm[1].hits - cold[1].hits, warm_render_pass_lookups);
     // The previous batch's depth view was retired. Never carry its framebuffer
     // through a batch boundary, even if a driver recycles the handle value.
-    assert_eq!(warm[2].misses - cold[2].misses, 2);
-    assert_eq!(warm[2].hits - cold[2].hits, 2);
+    assert_eq!(warm[2].misses - cold[2].misses, cold[2].misses);
+    assert_eq!(warm[2].hits - cold[2].hits, cold[2].hits);
     let mut changed = dump;
     edit_register(
         &mut changed,
