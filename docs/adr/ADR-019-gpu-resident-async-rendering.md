@@ -127,6 +127,25 @@ This does not replace the host-side completion service or the v2 tickets of deci
 remain the path to overlapping GPU execution with host preparation. Details: chapter 09
 amendment 2026-11-12 and `docs/research/t8-early-return.md`.
 
+**Amendment 2026-11-14 (GPU-owned surfaces with trap-driven materialization, owner decision):**
+the faithful model is too expensive as the default ("model faithful jest zbyt kosztowny, może za
+20 lat jak jeszcze sprzęt przyspieszy", owner, 2026-11-14). On the Mac it costs ~12-15 ms of GPU
+time per Celeste frame for detile, tile, HTILE expand, publication, readbacks and re-uploads that
+no CPU consumer needs (MEASURED with per-operation GPU timestamps, chapter 09 amendments
+2026-11-14). The target default becomes resident mode (decision 2) with guards instead of
+eager publication:
+
+- Decision 5 is implemented through ADR-020: CPU writes are trapped by the carried QEMU HVF
+  tracker and recorded in the backend's per-granule version ledger, not reported through XI.
+- Decision 4's access guards are taken now, not later: pages whose current content is held only
+  by a GPU image are read-protected through the same tracker. A guest CPU read (or a non-GPU
+  consumer) traps and the backend materializes the GCN bytes on demand before the read
+  continues. The accepted stale-read risk of decision 4 then closes.
+- Decision 6 stays: a flip presents the native image.
+- Faithful mode remains as the verify and fallback path (decision 8). Resident with guards becomes
+  the default only after a check mode that compares it with faithful passes on Celeste and on
+  the first 3D title (S35, Little Nightmares).
+
 ## Sources
 
 - `docs/architecture/09-graphics.md` (publication rules, host import, S33 decision).
