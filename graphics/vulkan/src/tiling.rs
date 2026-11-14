@@ -441,6 +441,46 @@ pub(super) struct SurfaceDispatch {
     stencil: Option<Box<SurfaceDispatch>>,
     counters: std::sync::Arc<SurfaceCounters>,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DispatchMode {
+    #[cfg(test)]
+    Reference,
+    #[cfg(test)]
+    RoundOne,
+    Optimized,
+}
+fn dispatch_profile(
+    plan: &TransferPlan,
+    base: &[u32; 19],
+    direction: u32,
+    dst: u64,
+    mode: DispatchMode,
+) -> (u32, [u32; 3]) {
+    let mut groups = [plan.width.div_ceil(8), plan.height.div_ceil(8), plan.slices];
+    #[cfg(test)]
+    if mode == DispatchMode::Reference {
+        return (0, groups);
+    }
+    if base[2] == 0
+        || (direction == 2 && dst & 15 != 0)
+        || (direction != 2 && !(plan.width * base[1]).is_multiple_of(4))
+    {
+        return (0, groups);
+    }
+    if mode == DispatchMode::Optimized {
+        // Supervisor timestamps: original S8 stores take 0.032 ms versus
+        // 0.070 ms for one micro-tile/group. D32 keeps its faster mapping,
+        // including when a combined transfer recursively dispatches S8.
+        if direction == 1 && base[1] == 1 {
+            return (0, groups);
+        }
+        if direction == 2 && base[1] == 4 && base[15..18] == [8, 4, 0] && base[7] >= 64 {
+            groups[0] = plan.width.div_ceil(32);
+            return (2, groups);
+        }
+    }
+    (1, groups)
+}
 impl SurfaceDispatch {
     pub fn record(&self, d: &ash::Device, cmd: vk::CommandBuffer) {
         self.record_timed(d, cmd, None)
@@ -549,10 +589,10 @@ impl Vk {
         dst: u64,
         lut: u64,
     ) -> Result<SurfaceDispatch, String> {
-        self.surface_dispatch_impl(plan, direction, src, dst, lut, true)
+        self.surface_dispatch_impl(plan, direction, src, dst, lut, DispatchMode::Optimized)
     }
-    // The reference mode is private to the test harness; production always
-    // selects the fast profile when its word ownership requirements hold.
+    // Reference and round-one modes are private to the differential/timing
+    // harness. Production selects the measured mapping for each transfer kind.
     fn surface_dispatch_impl(
         &self,
         plan: &TransferPlan,
@@ -560,7 +600,7 @@ impl Vk {
         src: u64,
         dst: u64,
         lut: u64,
-        allow_fast: bool,
+        mode: DispatchMode,
     ) -> Result<SurfaceDispatch, String> {
         plan.key(direction)?;
         let stencil = if let Some(layout) = plan.stencil_layout {
@@ -575,7 +615,7 @@ impl Vk {
                 src + if direction == 0 { tiled } else { linear },
                 dst + if direction == 0 { linear } else { tiled },
                 0,
-                allow_fast,
+                mode,
             )?))
         } else {
             None
@@ -585,20 +625,17 @@ impl Vk {
             .lock()
             .map_err(|_| "surface compute cache poisoned")?;
         let base = plan.key(direction)?;
-        let tile_groups = [plan.width.div_ceil(8), plan.height.div_ceil(8), plan.slices];
+        let (profile, tile_groups) = dispatch_profile(plan, &base, direction, dst, mode);
         // Packed detiles own complete linear words; expanded vector stores
         // require 16-byte alignment. Other profiles keep the original dispatch.
-        let fast = allow_fast
-            && base[2] != 0
-            && (direction != 2 || dst & 15 == 0)
-            && (direction == 2 || (plan.width * base[1]).is_multiple_of(4))
+        let fast = profile != 0
             && tile_groups
                 .iter()
                 .zip(self.limits.max_compute_work_group_count)
                 .all(|(&groups, limit)| groups <= limit);
         let mut key = [0; 20];
         key[..19].copy_from_slice(&base);
-        key[19] = u32::from(fast);
+        key[19] = if fast { profile } else { 0 };
         let pipeline = store.pipeline(&self.device, key)?;
         let mut push: Vec<_> = [src, dst, lut]
             .into_iter()

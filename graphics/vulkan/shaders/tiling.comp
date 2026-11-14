@@ -23,7 +23,7 @@ layout(constant_id=15) const uint COMPONENT_BITS=8;
 layout(constant_id=16) const uint COMPONENTS=4;
 layout(constant_id=17) const uint INTEGER=0;
 layout(constant_id=18) const uint LOOKUP=0;
-// Zero retains the original byte-at-a-time shader for differential tests/timing.
+// 0: original byte shader; 1: one micro-tile/group; 2: batched RGBA8 expansion.
 layout(constant_id=19) const uint FAST=0;
 layout(buffer_reference, std430, buffer_reference_align=4) buffer Words { uint v[]; };
 layout(buffer_reference, std430, buffer_reference_align=16) buffer Quads { uvec4 v[]; };
@@ -135,6 +135,58 @@ uint tile_word(uint local) {
 uint swap_word(uint v) {
     return p.swap_rb!=0 && E==4 ? (v&0xff00ff00u)|((v&255)<<16)|((v>>16)&255) : v;
 }
+void expand_rgba8(uint packed, uint pixel, uint tx, uint ty, uint z) {
+    uvec2 xy=inverse_element(pixel)+uvec2(tx,ty);
+    if(xy.x>=p.width || xy.y>=p.height) return;
+    uvec4 raw=uvec4(packed,packed>>8,packed>>16,packed>>24)&255u;
+    // Preserve the interpreter's exact conversion table, including arbitrary
+    // payload bits. Explicit components avoid dynamically indexed local arrays.
+    uvec4 value=LOOKUP!=0 ? uvec4(p.lut.v[raw.x],p.lut.v[raw.y],
+                                 p.lut.v[raw.z],p.lut.v[raw.w]) : raw;
+    Quads(p.dst).v[(z*p.height+xy.y)*p.width+xy.x]=value;
+}
+void batched_rgba8_expand() {
+    // Four horizontal micro-tiles/group, sixteen lanes/tile, four pixels/lane.
+    // Every vector stays within one split/interleave run. Resolve frame BDAs
+    // once per run; a page-crossing run retains per-word translation.
+    uint lane=gl_LocalInvocationIndex;
+    uint ty=gl_WorkGroupID.y<<3, z=gl_WorkGroupID.z;
+    uint group_x=gl_WorkGroupID.x<<5;
+    const uint runs=256/RUN;
+    if(lane<4*runs) {
+        uint tile=lane/runs, run=lane%runs;
+        uint tx=group_x+tile*8;
+        if(tx<p.width) {
+            uint at=fast_tile_offset(tx,ty,z,run*RUN);
+            bases[lane]=at;
+            sources[lane]=source_run(at,RUN);
+        }
+    }
+    barrier();
+    uint tile=lane>>4, local=(lane&15)*16;
+    uint tx=group_x+tile*8;
+    if(tx>=p.width) return;
+    uint run=tile*runs+local/RUN, within=local&(RUN-1);
+    uint64_t address=sources[run];
+    uvec4 packed;
+    if(address!=uint64_t(0)) {
+        address+=uint64_t(within);
+        // Tagged initial offsets may only be word-aligned. Do not strengthen
+        // their alignment or infer physical adjacency across a logical page.
+        if((address&uint64_t(15))==uint64_t(0)) packed=Quads(address).v[0];
+        else packed=uvec4(Words(address).v[0],Words(address).v[1],
+                          Words(address).v[2],Words(address).v[3]);
+    } else {
+        uint at=bases[run]+within;
+        packed=uvec4(source_word(at),source_word(at+4),
+                     source_word(at+8),source_word(at+12));
+    }
+    uint pixel=local>>2;
+    expand_rgba8(packed.x,pixel,tx,ty,z);
+    expand_rgba8(packed.y,pixel+1,tx,ty,z);
+    expand_rgba8(packed.z,pixel+2,tx,ty,z);
+    expand_rgba8(packed.w,pixel+3,tx,ty,z);
+}
 void micro_transfer() {
     // Host dispatches exactly one group per micro-tile, with slices in Z.
     // No visible-width/height integer division occurs in this path.
@@ -216,6 +268,7 @@ void micro_transfer() {
     }
 }
 void main() {
+    if(FAST==2) { batched_rgba8_expand(); return; }
     if(FAST!=0) { micro_transfer(); return; }
     uint i=gl_GlobalInvocationID.x+gl_GlobalInvocationID.y*gl_NumWorkGroups.x*64;
     uint visible=p.width*p.height*p.slices;

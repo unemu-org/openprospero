@@ -171,6 +171,82 @@ fn micro_tile_runs_match_addrlib_layout_and_frame_boundaries() {
     assert!(checked > 1_000_000);
 }
 
+#[test]
+fn batched_expansion_owns_each_visible_pixel_once() {
+    // Exercise every partial micro-tile/group width, split planes, orders,
+    // padded pitches/heights and slices against the independent CPU layout.
+    for row in [RowSize::Kib2, RowSize::Kib4] {
+        for slot in [0, 1, 2, 3, 4, 5, 8, 9, 10, 13, 14, 27, 28] {
+            for width in 1..=65 {
+                let mut p =
+                    TransferPlan::new(layout(row, slot, 4, width, 11, 1), width, 11, 2).unwrap();
+                p.conversion = Some(TransferConversion {
+                    bits: 8,
+                    components: 4,
+                    integer: false,
+                    lookup: true,
+                });
+                let k = p.key(2).unwrap();
+                let (profile, groups) = dispatch_profile(&p, &k, 2, 16, DispatchMode::Optimized);
+                if k[2] == 0 {
+                    assert_eq!(profile, 0);
+                    continue;
+                }
+                assert_eq!(profile, 2);
+                assert_eq!(groups, [width.div_ceil(32), 2, 2]);
+                let run = k[7].min(256);
+                assert!(run >= 64 && 4 * 256 / run <= 16);
+                let xy = inverse(&p);
+                let mut owners = vec![0u8; (width * 11 * 2) as usize];
+                for z in 0..groups[2] {
+                    for gy in 0..groups[1] {
+                        for gx in 0..groups[0] {
+                            for lane in 0..64 {
+                                let tx = gx * 32 + (lane >> 4) * 8;
+                                if tx >= width {
+                                    continue;
+                                }
+                                let local = (lane & 15) * 16;
+                                assert_eq!(local / run, (local + 15) / run);
+                                let base = fast_offset(&k, &p, tx, gy * 8, z, local & !(run - 1));
+                                for j in 0..4 {
+                                    let (x, y) = xy[(local / 4 + j) as usize];
+                                    let (x, y) = (tx + x, gy * 8 + y);
+                                    assert_eq!(
+                                        u64::from(base + (local & (run - 1)) + j * 4),
+                                        p.layout.offset(x, y, z)
+                                    );
+                                    if x < width && y < 11 {
+                                        owners[((z * 11 + y) * width + x) as usize] += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                assert!(owners.iter().all(|&n| n == 1), "{p:?}");
+                // The vector output profile must fall back for word-only BDA alignment.
+                assert_eq!(dispatch_profile(&p, &k, 2, 4, DispatchMode::Optimized).0, 0);
+            }
+        }
+    }
+    for slot in [0, 5, 9, 14, 27, 28] {
+        let p = TransferPlan::new(layout(RowSize::Kib2, slot, 1, 32, 9, 0), 32, 9, 1).unwrap();
+        let k = p.key(1).unwrap();
+        assert_eq!(
+            dispatch_profile(&p, &k, 1, 16, DispatchMode::Optimized).0,
+            0
+        );
+        if k[2] != 0 {
+            assert_eq!(dispatch_profile(&p, &k, 1, 16, DispatchMode::RoundOne).0, 1);
+            assert_eq!(
+                dispatch_profile(&p, &k, 0, 16, DispatchMode::Optimized).0,
+                1
+            );
+        }
+    }
+}
+
 struct Fixture<'a> {
     // Retain both the payload and translation table until queue completion.
     _source: Buffer<'a>,
@@ -179,6 +255,7 @@ struct Fixture<'a> {
     dst: Buffer<'a>,
     dispatch: SurfaceDispatch,
     output: usize,
+    dst_offset: usize,
 }
 impl<'a> Fixture<'a> {
     fn new(
@@ -189,7 +266,20 @@ impl<'a> Fixture<'a> {
         baseline: &[u8],
         lookup: &[u32],
         first: Option<usize>,
-        fast: bool,
+        mode: DispatchMode,
+    ) -> Self {
+        Self::with_dst_offset(gpu, p, direction, source, baseline, lookup, first, mode, 0)
+    }
+    fn with_dst_offset(
+        gpu: &'a Vk,
+        p: &TransferPlan,
+        direction: u32,
+        source: &[u8],
+        baseline: &[u8],
+        lookup: &[u32],
+        first: Option<usize>,
+        mode: DispatchMode,
+        dst_offset: usize,
     ) -> Self {
         let usage =
             vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
@@ -228,11 +318,12 @@ impl<'a> Fixture<'a> {
         } else {
             p.output_bytes()
         };
-        let mut dst = Buffer::new(gpu, output.next_multiple_of(4) + 16, usage).unwrap();
-        dst.write(0, &vec![0xa5; output.next_multiple_of(4) + 16])
+        let mut dst =
+            Buffer::new(gpu, dst_offset + output.next_multiple_of(4) + 16, usage).unwrap();
+        dst.write(0, &vec![0xa5; dst_offset + output.next_multiple_of(4) + 16])
             .unwrap();
         if !baseline.is_empty() {
-            dst.write(0, baseline).unwrap();
+            dst.write(dst_offset, baseline).unwrap();
         }
         let mut lut = Buffer::new(gpu, (lookup.len() * 4).max(4), usage).unwrap();
         if !lookup.is_empty() {
@@ -246,7 +337,14 @@ impl<'a> Fixture<'a> {
             .unwrap();
         }
         let dispatch = gpu
-            .surface_dispatch_impl(p, direction, address, dst.address(), lut.address(), fast)
+            .surface_dispatch_impl(
+                p,
+                direction,
+                address,
+                dst.address() + dst_offset as u64,
+                lut.address(),
+                mode,
+            )
             .unwrap();
         Self {
             _source: src,
@@ -255,19 +353,23 @@ impl<'a> Fixture<'a> {
             dst,
             dispatch,
             output,
+            dst_offset,
         }
     }
     fn read(&mut self) -> Vec<u8> {
-        let mut data = vec![0; self.output.next_multiple_of(4) + 16];
+        let mut data = vec![0; self.dst_offset + self.output.next_multiple_of(4) + 16];
         self.dst.read(0, &mut data).unwrap();
         assert!(
-            data[self.output.next_multiple_of(4)..]
+            data[..self.dst_offset].iter().all(|&v| v == 0xa5),
+            "output prefix overwritten"
+        );
+        assert!(
+            data[self.dst_offset + self.output.next_multiple_of(4)..]
                 .iter()
                 .all(|&v| v == 0xa5),
             "output guard overwritten"
         );
-        data.truncate(self.output);
-        data
+        data[self.dst_offset..self.dst_offset + self.output].to_vec()
     }
 }
 fn bytes(seed: &mut u64, n: usize) -> Vec<u8> {
@@ -321,8 +423,26 @@ fn gpu_randomized_transfers_and_expansion_match_reference() {
             } else {
                 Some([4, 252, 256, 4092][case % 4])
             };
-            let mut old = Fixture::new(&gpu, &p, direction, source, dest, &[], first, false);
-            let mut new = Fixture::new(&gpu, &p, direction, source, dest, &[], first, true);
+            let mut old = Fixture::new(
+                &gpu,
+                &p,
+                direction,
+                source,
+                dest,
+                &[],
+                first,
+                DispatchMode::Reference,
+            );
+            let mut new = Fixture::new(
+                &gpu,
+                &p,
+                direction,
+                source,
+                dest,
+                &[],
+                first,
+                DispatchMode::Optimized,
+            );
             gpu.commands(|d, cmd| {
                 old.dispatch.record(d, cmd);
                 new.dispatch.record(d, cmd);
@@ -386,8 +506,26 @@ fn gpu_randomized_transfers_and_expansion_match_reference() {
                 }
             }
             for first in [None, Some(4092)] {
-                let mut old = Fixture::new(&gpu, &p, 2, &baseline, &[], &lookup, first, false);
-                let mut new = Fixture::new(&gpu, &p, 2, &baseline, &[], &lookup, first, true);
+                let mut old = Fixture::new(
+                    &gpu,
+                    &p,
+                    2,
+                    &baseline,
+                    &[],
+                    &lookup,
+                    first,
+                    DispatchMode::Reference,
+                );
+                let mut new = Fixture::new(
+                    &gpu,
+                    &p,
+                    2,
+                    &baseline,
+                    &[],
+                    &lookup,
+                    first,
+                    DispatchMode::Optimized,
+                );
                 gpu.commands(|d, cmd| {
                     old.dispatch.record(d, cmd);
                     new.dispatch.record(d, cmd);
@@ -400,6 +538,150 @@ fn gpu_randomized_transfers_and_expansion_match_reference() {
         }
     }
     eprintln!("randomized compute differential profiles={count}");
+}
+
+#[test]
+#[ignore = "requires Vulkan compute; round-two batched RGBA8 and independent D32/S8 old/round-one/new/CPU differential"]
+fn gpu_randomized_batched_expansion_and_s8_stores_match_reference() {
+    let gpu = Vk::new().unwrap();
+    let _queue = gpu.submission.lock().unwrap();
+    let mut seed = 0x63f0_eda1_523b_947c;
+    let mut count = 0;
+    for row in [RowSize::Kib2, RowSize::Kib4] {
+        for slot in [0, 1, 2, 3, 4, 5, 8, 9, 10, 13, 14, 27, 28] {
+            for (case, width) in [1, 7, 8, 9, 31, 32, 33, 65].into_iter().enumerate() {
+                let height = 1 + random(&mut seed) % 21;
+                let slices = 1 + random(&mut seed) % 3;
+                let mut p = TransferPlan::new(
+                    layout(row, slot, 4, width, height, random(&mut seed) % 2),
+                    width,
+                    height,
+                    slices,
+                )
+                .unwrap();
+                // Include exact UNORM/SNORM/scaled lookup tables and arbitrary
+                // table bits (NaNs included), plus the non-lookup profile.
+                let lut: Vec<_> = match case % 5 {
+                    0..=2 => (0..256)
+                        .map(|v| {
+                            opgpu_gcn::interp::texture::component(v, 8, [0, 1, 2][case % 5])
+                                .unwrap()
+                        })
+                        .collect(),
+                    3 => (0..256).map(|_| random(&mut seed)).collect(),
+                    _ => vec![],
+                };
+                p.conversion = Some(TransferConversion {
+                    bits: 8,
+                    components: 4,
+                    integer: false,
+                    lookup: !lut.is_empty(),
+                });
+                let tiled = bytes(&mut seed, p.tiled_bytes());
+                let mut linear = vec![0; p.linear_bytes()];
+                p.layout
+                    .detile(&tiled, width, height, slices, &mut linear)
+                    .unwrap();
+                let expected: Vec<_> = linear
+                    .iter()
+                    .flat_map(|&v| {
+                        if lut.is_empty() {
+                            u32::from(v)
+                        } else {
+                            lut[v as usize]
+                        }
+                        .to_le_bytes()
+                    })
+                    .collect();
+                // Offsets cover vector alignment and both crossing/non-crossing
+                // runs in fragmented physical frames. One mode also checks the
+                // destination alignment fallback and its prefix guard.
+                for first in [None, Some([4, 12, 252, 256, 4080, 4092][case % 6])] {
+                    for mode in [
+                        DispatchMode::Reference,
+                        DispatchMode::RoundOne,
+                        DispatchMode::Optimized,
+                    ] {
+                        let mut fixture = Fixture::new(&gpu, &p, 2, &tiled, &[], &lut, first, mode);
+                        gpu.commands(|d, cmd| fixture.dispatch.record(d, cmd))
+                            .unwrap();
+                        assert_eq!(
+                            fixture.read(),
+                            expected,
+                            "RGBA8 {row:?} slot={slot} width={width} first={first:?}"
+                        );
+                        count += 1;
+                    }
+                }
+                let mut fallback = Fixture::with_dst_offset(
+                    &gpu,
+                    &p,
+                    2,
+                    &tiled,
+                    &[],
+                    &lut,
+                    Some(4092),
+                    DispatchMode::Optimized,
+                    4,
+                );
+                gpu.commands(|d, cmd| fallback.dispatch.record(d, cmd))
+                    .unwrap();
+                assert_eq!(
+                    fallback.read(),
+                    expected,
+                    "word-aligned destination fallback"
+                );
+                count += 1;
+            }
+        }
+        for depth_slot in 0..=5 {
+            for width in [4, 12, 32, 65, 128] {
+                let height = 1 + random(&mut seed) % 37;
+                let z = layout(row, depth_slot, 4, width, height, 1);
+                let s = layout(row, (random(&mut seed) % 6) as u8, 1, width, height, 1);
+                let p = TransferPlan::depth_planes(z, Some(s), width, height).unwrap();
+                let linear = bytes(&mut seed, p.linear_bytes());
+                let baseline = bytes(&mut seed, p.tiled_bytes());
+                let mut expected = baseline.clone();
+                let depth_linear = (width * height * 4) as usize;
+                let depth_tiled = z.size_bytes(1) as usize;
+                z.tile(
+                    &linear[..depth_linear],
+                    width,
+                    height,
+                    1,
+                    &mut expected[..depth_tiled],
+                )
+                .unwrap();
+                s.tile(
+                    &linear[depth_linear..],
+                    width,
+                    height,
+                    1,
+                    &mut expected[depth_tiled..],
+                )
+                .unwrap();
+                for mode in [
+                    DispatchMode::Reference,
+                    DispatchMode::RoundOne,
+                    DispatchMode::Optimized,
+                ] {
+                    let mut fixture =
+                        Fixture::new(&gpu, &p, 1, &linear, &baseline, &[], None, mode);
+                    gpu.commands(|d, cmd| fixture.dispatch.record(d, cmd))
+                        .unwrap();
+                    assert_eq!(
+                        fixture.read(),
+                        expected,
+                        "D32/S8 {row:?} depth_slot={depth_slot} width={width}"
+                    );
+                    count += 1;
+                }
+            }
+        }
+    }
+    eprintln!("round-two randomized compute differential profiles={count}");
+    assert_eq!(count, 1636);
 }
 
 fn median(v: &mut [f64]) -> f64 {
@@ -465,9 +747,26 @@ fn gpu_tiling_timestamp_microbenchmark() {
             (1, linear.as_slice(), tiled.as_slice()),
         ] {
             for first in [None, Some(256)] {
-                let mut old =
-                    Fixture::new(&gpu, &p, direction, source, baseline, &[], first, false);
-                let mut new = Fixture::new(&gpu, &p, direction, source, baseline, &[], first, true);
+                let mut old = Fixture::new(
+                    &gpu,
+                    &p,
+                    direction,
+                    source,
+                    baseline,
+                    &[],
+                    first,
+                    DispatchMode::Reference,
+                );
+                let mut new = Fixture::new(
+                    &gpu,
+                    &p,
+                    direction,
+                    source,
+                    baseline,
+                    &[],
+                    first,
+                    DispatchMode::Optimized,
+                );
                 benchmark(
                     &gpu,
                     &format!(
@@ -479,32 +778,100 @@ fn gpu_tiling_timestamp_microbenchmark() {
                     &new.dispatch,
                 );
                 assert_eq!(old.read(), new.read(), "benchmark output {name}");
+                if name == "stencil_s8" && direction == 1 {
+                    let mut round_one = Fixture::new(
+                        &gpu,
+                        &p,
+                        direction,
+                        source,
+                        baseline,
+                        &[],
+                        first,
+                        DispatchMode::RoundOne,
+                    );
+                    benchmark(
+                        &gpu,
+                        &format!(
+                            "stencil_s8_tile_{}_round1",
+                            if first.is_some() { "frames" } else { "direct" }
+                        ),
+                        &round_one.dispatch,
+                        &new.dispatch,
+                    );
+                    assert_eq!(round_one.read(), new.read());
+                }
             }
         }
-        if name == "colour" {
-            let mut p = p.clone();
+    }
+    // Both address kinds, split/non-split runs, exact lookup/raw expansion,
+    // and aligned/word-only/cross-page sources for the new vector-load path.
+    for (name, slot) in [("rgba8", 14), ("rgba8_split64", 0), ("rgba8_micro", 13)] {
+        let mut p = TransferPlan::new(layout(RowSize::Kib2, slot, 4, 1920, 1088, 0), 1920, 1088, 1)
+            .unwrap();
+        let tiled = bytes(&mut seed, p.tiled_bytes());
+        for lookup in [true, false] {
             p.conversion = Some(TransferConversion {
                 bits: 8,
                 components: 4,
                 integer: false,
-                lookup: true,
+                lookup,
             });
-            let lut: Vec<_> = (0..256)
-                .map(|v| opgpu_gcn::interp::texture::component(v, 8, 0).unwrap())
-                .collect();
-            for first in [None, Some(256)] {
-                let mut old = Fixture::new(&gpu, &p, 2, &tiled, &[], &lut, first, false);
-                let mut new = Fixture::new(&gpu, &p, 2, &tiled, &[], &lut, first, true);
+            let lut: Vec<_> = if lookup {
+                (0..256)
+                    .map(|v| opgpu_gcn::interp::texture::component(v, 8, 0).unwrap())
+                    .collect()
+            } else {
+                vec![]
+            };
+            for first in [None, Some(256), Some(4092)] {
+                let label = format!(
+                    "{name}_expand_{}{}",
+                    match first {
+                        None => "direct",
+                        Some(256) => "frames",
+                        _ => "crossing",
+                    },
+                    if lookup { "" } else { "_raw" }
+                );
+                let mut old = Fixture::new(
+                    &gpu,
+                    &p,
+                    2,
+                    &tiled,
+                    &[],
+                    &lut,
+                    first,
+                    DispatchMode::Reference,
+                );
+                let mut round_one = Fixture::new(
+                    &gpu,
+                    &p,
+                    2,
+                    &tiled,
+                    &[],
+                    &lut,
+                    first,
+                    DispatchMode::RoundOne,
+                );
+                let mut new = Fixture::new(
+                    &gpu,
+                    &p,
+                    2,
+                    &tiled,
+                    &[],
+                    &lut,
+                    first,
+                    DispatchMode::Optimized,
+                );
+                benchmark(&gpu, &label, &old.dispatch, &new.dispatch);
                 benchmark(
                     &gpu,
-                    &format!(
-                        "rgba8_expand_{}",
-                        if first.is_some() { "frames" } else { "direct" }
-                    ),
-                    &old.dispatch,
+                    &format!("{label}_round1"),
+                    &round_one.dispatch,
                     &new.dispatch,
                 );
-                assert_eq!(old.read(), new.read());
+                assert_eq!(old.read(), new.read(), "{label}");
+                assert_eq!(round_one.read(), new.read(), "{label} round1");
             }
         }
     }
@@ -517,8 +884,26 @@ fn gpu_tiling_timestamp_microbenchmark() {
         (0, tiled.as_slice(), &[][..]),
         (1, linear.as_slice(), tiled.as_slice()),
     ] {
-        let mut old = Fixture::new(&gpu, &p, direction, source, baseline, &[], None, false);
-        let mut new = Fixture::new(&gpu, &p, direction, source, baseline, &[], None, true);
+        let mut old = Fixture::new(
+            &gpu,
+            &p,
+            direction,
+            source,
+            baseline,
+            &[],
+            None,
+            DispatchMode::Reference,
+        );
+        let mut new = Fixture::new(
+            &gpu,
+            &p,
+            direction,
+            source,
+            baseline,
+            &[],
+            None,
+            DispatchMode::Optimized,
+        );
         benchmark(
             &gpu,
             &format!("depth_d32_s8_{}", ["detile", "tile"][direction as usize]),
@@ -526,6 +911,25 @@ fn gpu_tiling_timestamp_microbenchmark() {
             &new.dispatch,
         );
         assert_eq!(old.read(), new.read());
+        if direction == 1 {
+            let mut round_one = Fixture::new(
+                &gpu,
+                &p,
+                direction,
+                source,
+                baseline,
+                &[],
+                None,
+                DispatchMode::RoundOne,
+            );
+            benchmark(
+                &gpu,
+                "depth_d32_s8_tile_round1",
+                &round_one.dispatch,
+                &new.dispatch,
+            );
+            assert_eq!(round_one.read(), new.read());
+        }
     }
     // Actual HTILE metadata expansion is a Vulkan fill, outside the existing
     // gpu_surface expand timer (which measures texture component expansion).
