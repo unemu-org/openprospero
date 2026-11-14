@@ -1,0 +1,577 @@
+--- a/accel/hvf/hvf-all.c
++++ b/accel/hvf/hvf-all.c
+@@ -21,6 +21,7 @@
+ #include "hw/core/cpu.h"
+ #include "hw/core/boards.h"
+ #include "trace.h"
++#include "system/s34.h"
+ 
+ bool hvf_allowed;
+ bool hvf_kernel_irqchip;
+@@ -84,8 +85,15 @@
+ 
+ void hvf_unprotect_dirty_range(hwaddr addr, size_t size)
+ {
+-    do_hv_vm_protect(addr, size,
+-                     HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC);
++    size_t page = qemu_real_host_page_size();
++    if (!getenv("OPGPU_TRACK_FILE")) {
++        do_hv_vm_protect(addr, size, HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC);
++        return;
++    }
++    for (hwaddr at = addr; at < addr + size; at += page) {
++        do_hv_vm_protect(at, page, HV_MEMORY_READ | HV_MEMORY_EXEC |
++                        (s34_needs_protection(at) ? 0 : HV_MEMORY_WRITE));
++    }
+ }
+ 
+ static void hvf_set_phys_mem(MemoryRegionSection *section, bool add)
+@@ -171,11 +179,13 @@
+                            MemoryRegionSection *section)
+ {
+     hvf_set_phys_mem(section, true);
++    s34_region(section, true);
+ }
+ 
+ static void hvf_region_del(MemoryListener *listener,
+                            MemoryRegionSection *section)
+ {
++    s34_region(section, false);
+     hvf_set_phys_mem(section, false);
+ }
+ 
+@@ -225,6 +235,7 @@
+     QTAILQ_INIT(&s->hvf_sw_breakpoints);
+ 
+     hvf_state = s;
++    s34_init();
+     memory_listener_register(&hvf_memory_listener, &address_space_memory);
+ 
+     return hvf_arch_init();
+--- a/accel/hvf/meson.build
++++ b/accel/hvf/meson.build
+@@ -1,4 +1,5 @@
+ system_ss.add(when: 'CONFIG_HVF', if_true: files(
+   'hvf-all.c',
++  's34.c',
+   'hvf-accel-ops.c',
+ ))
+--- a/accel/hvf/s34-core.h
++++ b/accel/hvf/s34-core.h
+@@ -0,0 +1,22 @@
++/* S34 prototype core, GPL-2.0-or-later. Shared with host tests. */
++#ifndef S34_CORE_H
++#define S34_CORE_H
++#include <stdint.h>
++#include <stdbool.h>
++static inline bool s34_overlap(uint64_t a, uint64_t n, uint64_t b, uint64_t m)
++{
++    /* Overflow or zero extents cannot qualify a topology. */
++    if (!n || !m || a > UINT64_MAX - n || b > UINT64_MAX - m) { return true; }
++    return a < b + m && b < a + n;
++}
++static inline bool s34_write_allowed(bool subscribed, bool dirty)
++{
++    return !subscribed || dirty;
++}
++static inline uint64_t s34_take(uint64_t *dirty, uint64_t bits,
++                               void (*protect)(void *, uint64_t), void *ctx)
++{
++    protect(ctx, bits);
++    return __atomic_fetch_and(dirty, ~bits, __ATOMIC_ACQ_REL) & bits;
++}
++#endif
+--- a/accel/hvf/s34.c
++++ b/accel/hvf/s34.c
+@@ -0,0 +1,316 @@
++/* S34 spike only. GPL-2.0-or-later. BQL owns topology and protection. */
++#include "qemu/osdep.h"
++#include "system/s34.h"
++#include "system/hvf.h"
++#include "system/hvf_int.h"
++#include "system/ramblock.h"
++#include "system/cpus.h"
++#include "qemu/main-loop.h"
++#include "qemu/error-report.h"
++#include "qemu/timer.h"
++#include "s34-core.h"
++#include "qom/object.h"
++#include "net/net.h"
++#include "qemu/thread.h"
++#include <sys/socket.h>
++#include <sys/un.h>
++
++#define S34_PAGES (1u << 22)
++#define S34_WORDS (S34_PAGES / 64)
++#define S34_SIZE (4096 + 3 * S34_WORDS * 8)
++#define S34_MAGIC UINT64_C(0x533334545241434c)
++/* Header words: magic, granule, pages, status, epoch, harvest_us, dirty, faults.
++ * status 1 means qualified. All other states are unknown. Native LE arm64 ABI.
++ * Words 8/9: last rearmed granules / whether a vCPU barrier was needed.
++ * Word 10: backend's monotone subscription word watermark (phase-3 ABI).
++ * Subscription and result bitmaps start at 4096 and 4096+S34_WORDS*8. */
++static uint64_t *shared, *subs, *result;
++static uint64_t *dirty;
++/* BQL-owned: pages whose initial protection has been installed. Clean pages
++ * stay protected by the common HVF arbiter; only new/dirty pages need re-arm. */
++static uint64_t armed[S34_WORDS];
++static size_t granule;
++static int peer = -1;
++typedef struct Slot {
++    MemoryRegion *mr;
++    uint64_t gpa, size, off, ram_off;
++    uintptr_t host;
++    dev_t dev;
++    ino_t ino;
++    uint64_t file_off;
++    bool file;
++} Slot;
++static GArray *slots;
++static bool started;
++typedef struct DmaLease { ram_addr_t off, len; } DmaLease;
++static GArray *dma_leases;
++static QemuMutex dma_mutex;
++
++static void reject(const char *reason)
++{
++    if (__atomic_exchange_n(&shared[3], 0, __ATOMIC_ACQ_REL)) {
++        error_report("S34 unknown: %s", reason);
++    }
++}
++typedef struct WriterGate { unsigned opgpu; bool ok; } WriterGate;
++static int check_writer(Object *obj, void *opaque)
++{
++    WriterGate *g = opaque;
++    const char *name = object_get_typename(obj);
++    if (g_str_has_prefix(name, "vhost-user") || g_str_has_prefix(name, "vfio") ||
++        g_str_has_prefix(name, "vhost-vdpa")) {
++        if (!strcmp(name, "vhost-user-test-device")) { g->opgpu++; }
++        else if (!g_str_has_prefix(name, "vhost-user-test-device-pci")) { g->ok = false; }
++    }
++    return 0;
++}
++static bool writers_ok(void)
++{
++    WriterGate g = { .ok = true };
++    NetClientState *nc;
++    QTAILQ_FOREACH(nc, &net_clients, next) {
++        if (nc->info->type == NET_CLIENT_DRIVER_VHOST_USER ||
++            nc->info->type == NET_CLIENT_DRIVER_VHOST_VDPA) { g.ok = false; }
++    }
++    object_child_foreach_recursive(object_get_root(), check_writer, &g);
++    return g.ok && g.opgpu <= 1;
++}
++static bool watched(uint64_t page)
++{
++    return shared && page < S34_PAGES &&
++        (__atomic_load_n(&subs[page / 64], __ATOMIC_ACQUIRE) &
++         (UINT64_C(1) << (page % 64)));
++}
++static void mark(uint64_t gpa, uint64_t len)
++{
++    uint64_t end = (gpa + len + granule - 1) / granule;
++    for (uint64_t i = gpa / granule; i < MIN(end, S34_PAGES); i++) {
++        if (watched(i)) {
++            __atomic_fetch_or(&dirty[i / 64], UINT64_C(1) << (i % 64),
++                              __ATOMIC_RELEASE);
++        }
++    }
++}
++bool s34_needs_protection(hwaddr gpa)
++{
++    uint64_t i;
++    if (!shared || __atomic_load_n(&shared[3], __ATOMIC_ACQUIRE) == 0) { return false; }
++    i = gpa / granule;
++    bool hit = watched(i);
++    bool changed = hit && (__atomic_load_n(&dirty[i / 64], __ATOMIC_ACQUIRE) &
++                           (UINT64_C(1) << (i % 64)));
++    return !s34_write_allowed(hit, changed);
++}
++bool s34_fault(hwaddr gpa)
++{
++    if (!shared || !watched(gpa / granule)) { return false; }
++    mark(gpa, granule);
++    __atomic_fetch_add(&shared[7], 1, __ATOMIC_RELAXED);
++    return true;
++}
++void s34_host_write(ram_addr_t off, ram_addr_t len)
++{
++    /* DMA dirty callbacks may run outside BQL. Topology is immutable once
++     * qualified: any later add/del revokes qualification and the slot array
++     * stays allocated and unchanged. */
++    if (!shared || __atomic_load_n(&shared[3], __ATOMIC_ACQUIRE) != 1) { return; }
++    for (unsigned i = 0; i < slots->len; i++) {
++        Slot *s = &g_array_index(slots, Slot, i);
++        uint64_t lo = MAX(off, s->ram_off), hi = MIN(off + len, s->ram_off + s->size);
++        if (lo < hi) { mark(s->gpa + lo - s->ram_off, hi - lo); }
++    }
++}
++static void dma_map(ram_addr_t off, ram_addr_t len, bool map)
++{
++    DmaLease lease = { off, len };
++    /* Register before granting a writable RAM pointer. End after dirty marking.
++     * An active lease can keep writing, so every harvest re-dirties its range. */
++    qemu_mutex_lock(&dma_mutex);
++    if (map) { g_array_append_val(dma_leases, lease); }
++    else {
++        for (unsigned i = 0; i < dma_leases->len; i++) {
++            DmaLease *l = &g_array_index(dma_leases, DmaLease, i);
++            if (l->off == off && l->len == len) {
++                g_array_remove_index(dma_leases, i); break;
++            }
++        }
++    }
++    s34_host_write(off, len);
++    qemu_mutex_unlock(&dma_mutex);
++}
++void s34_region(MemoryRegionSection *sec, bool add)
++{
++    struct stat st;
++    if (!shared || !memory_region_is_ram(sec->mr)) { return; }
++    if (started) {
++        reject("RAM topology changed after first harvest");
++        return; /* permanent unknown after topology mutation */
++    }
++    Slot s = { .mr = sec->mr, .gpa = sec->offset_within_address_space,
++        .size = int128_get64(sec->size), .off = sec->offset_within_region };
++    s.ram_off = memory_region_get_ram_addr(s.mr) + s.off;
++    s.host = (uintptr_t)memory_region_get_ram_ptr(s.mr) + s.off;
++    int fd = qemu_ram_get_fd(s.mr->ram_block);
++    if (fd >= 0 && fstat(fd, &st) == 0) {
++        s.file = true; s.dev = st.st_dev; s.ino = st.st_ino;
++        s.file_off = qemu_ram_get_fd_offset(s.mr->ram_block) + s.off;
++    } else if (fd >= 0 || (s.mr->ram_block->flags & RAM_PREALLOC)) {
++        /* Unknown external pointer or uninspectable file is not certifiable.
++         * QEMU-allocated anonymous blocks are disjoint host allocations. */
++        reject("external/uninspectable RAM backing");
++    }
++    if (!add) {
++        for (unsigned i = 0; i < slots->len; i++) {
++            Slot *old = &g_array_index(slots, Slot, i);
++            if (old->gpa == s.gpa && old->size == s.size) {
++                g_array_remove_index(slots, i); break;
++            }
++        }
++        return;
++    }
++    if (s.gpa % granule || s.size % granule ||
++        s.gpa / granule >= S34_PAGES || s.size / granule > S34_PAGES - s.gpa / granule) {
++        reject("unaligned or out-of-aperture RAM topology");
++    }
++    for (unsigned i = 0; i < slots->len; i++) {
++        Slot *a = &g_array_index(slots, Slot, i);
++        if (s34_overlap(a->gpa, a->size, s.gpa, s.size) ||
++            s34_overlap(a->host, a->size, s.host, s.size) ||
++            (a->file && s.file && a->dev == s.dev && a->ino == s.ino &&
++             s34_overlap(a->file_off, a->size, s.file_off, s.size))) {
++            reject("non-injective GPA/host/file-byte RAM topology");
++        }
++    }
++    g_array_append_val(slots, s);
++}
++static bool covered(uint64_t gpa)
++{
++    for (unsigned i = 0; i < slots->len; i++) {
++        Slot *s = &g_array_index(slots, Slot, i);
++        if (gpa >= s->gpa && gpa + granule <= s->gpa + s->size &&
++            !s->mr->readonly && !s->mr->rom_device) { return true; }
++    }
++    return false;
++}
++static void protect_word(void *opaque, uint64_t scan)
++{
++    uint64_t w = *(uint64_t *)opaque;
++    while (scan) {
++        unsigned first = ctz64(scan), last = first;
++        while (last < 64 && (scan & (UINT64_C(1) << last))) { last++; }
++        bool ok = true;
++        for (unsigned bit = first; bit < last; bit++) {
++            uint64_t gpa = (w * 64 + bit) * granule;
++            scan &= ~(UINT64_C(1) << bit);
++            if (!covered(gpa)) { ok = false; }
++        }
++        if (!ok) {
++            reject("subscription outside writable aligned RAM"); continue;
++        }
++        /* One syscall per contiguous run within a bitmap word, not per page. */
++        hvf_protect_clean_range((w * 64 + first) * granule,
++                               (last - first) * granule);
++    }
++}
++static void doorbell(void *opaque)
++{
++    uint8_t byte;
++    int64_t before = g_get_monotonic_time();
++    if (read(peer, &byte, 1) != 1) {
++        qemu_set_fd_handler(peer, NULL, NULL, NULL); close(peer); peer = -1;
++        __atomic_store_n(&shared[3], 0, __ATOMIC_RELEASE); return;
++    }
++    started = true;
++    if (!writers_ok()) { reject("unsupported external RAM writer device"); }
++    if (shared[3] == 2) { __atomic_store_n(&shared[3], 1, __ATOMIC_RELEASE); }
++    uint64_t words = __atomic_load_n(&shared[10], __ATOMIC_ACQUIRE);
++    if (words > S34_WORDS) { reject("subscription watermark outside aperture"); words = 0; }
++    memset(result, 0, words * 8);
++    uint64_t count = 0, rearmed = 0;
++    bool barrier = false;
++    if (__atomic_load_n(&shared[3], __ATOMIC_ACQUIRE) != 0) {
++        for (uint64_t w = 0; w < words; w++) {
++            uint64_t bits = __atomic_load_n(&subs[w], __ATOMIC_ACQUIRE);
++            uint64_t rearm = bits & (~armed[w] |
++                __atomic_load_n(&dirty[w], __ATOMIC_ACQUIRE));
++            barrier |= rearm != 0;
++        }
++        /* No mapping change on an empty harvest: every subscribed page is
++         * already read-only. A CPU store after this scan remains live-dirty for
++         * the next harvest, never cleared here. Otherwise keep the conservative
++         * exit barrier: Apple does not document live stale-permission completion.
++         * No vCPU is held through backend preparation or GPU execution. */
++        if (barrier) { pause_all_vcpus(); }
++        /* pause_all_vcpus drops BQL while waiting; topology may have changed. */
++        if (__atomic_load_n(&shared[3], __ATOMIC_ACQUIRE) != 0) {
++            if (barrier) {
++                for (uint64_t w = 0; w < words; w++) {
++                    /* Include stores/faults serviced while the barrier dropped
++                     * BQL. Never touch dirty words on the no-barrier path. */
++                    uint64_t bits = __atomic_load_n(&subs[w], __ATOMIC_ACQUIRE);
++                    uint64_t take = bits & (~armed[w] |
++                        __atomic_load_n(&dirty[w], __ATOMIC_ACQUIRE));
++                    if (!take) { continue; }
++                    uint64_t got = s34_take(&dirty[w], take, protect_word, &w);
++                    armed[w] |= take;
++                    result[w] = got;
++                    count += ctpop64(got);
++                    rearmed += ctpop64(take);
++                }
++            }
++            qemu_mutex_lock(&dma_mutex);
++            for (unsigned i = 0; i < dma_leases->len; i++) {
++                DmaLease *l = &g_array_index(dma_leases, DmaLease, i);
++                s34_host_write(l->off, l->len);
++            }
++            qemu_mutex_unlock(&dma_mutex);
++        }
++        if (barrier) { resume_all_vcpus(); }
++    }
++    __atomic_store_n(&shared[8], rearmed, __ATOMIC_RELEASE);
++    __atomic_store_n(&shared[9], barrier, __ATOMIC_RELEASE);
++    __atomic_fetch_add(&shared[4], 1, __ATOMIC_RELEASE);
++    __atomic_store_n(&shared[5], g_get_monotonic_time() - before, __ATOMIC_RELEASE);
++    __atomic_store_n(&shared[6], count, __ATOMIC_RELEASE);
++    __atomic_thread_fence(__ATOMIC_RELEASE);
++    /* socket reply is the release/acquire completion doorbell. */
++    if (write(peer, &byte, 1) != 1) {
++        __atomic_store_n(&shared[3], 0, __ATOMIC_RELEASE);
++    }
++}
++static void accept_peer(void *opaque)
++{
++    int listener = GPOINTER_TO_INT(opaque);
++    int fd = accept(listener, NULL, NULL);
++    if (fd < 0) { return; }
++    if (peer >= 0 || started) { close(fd); return; } /* one backend/session */
++    peer = fd;
++    qemu_set_fd_handler(peer, doorbell, NULL, NULL);
++}
++void s34_init(void)
++{
++    const char *path = getenv("OPGPU_TRACK_FILE");
++    struct sockaddr_un addr = { .sun_family = AF_UNIX };
++    if (!path) { return; }
++    if (snprintf(addr.sun_path, sizeof(addr.sun_path), "%s.sock", path) >= sizeof(addr.sun_path)) {
++        error_report("S34 path too long"); exit(1);
++    }
++    int fd = open(path, O_RDWR | O_CREAT | O_EXCL, 0600);
++    if (fd < 0 || ftruncate(fd, S34_SIZE)) { perror("S34 file"); exit(1); }
++    shared = mmap(NULL, S34_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++    close(fd);
++    if (shared == MAP_FAILED) { perror("S34 mmap"); exit(1); }
++    granule = qemu_real_host_page_size();
++    shared[0] = S34_MAGIC; shared[1] = granule; shared[2] = S34_PAGES;
++    shared[3] = 2; subs = shared + 512; result = subs + S34_WORDS; dirty = result + S34_WORDS;
++    slots = g_array_new(false, false, sizeof(Slot));
++    dma_leases = g_array_new(false, false, sizeof(DmaLease));
++    qemu_mutex_init(&dma_mutex);
++    s34_host_write_hook = s34_host_write;
++    s34_dma_map_hook = dma_map;
++    int listener = socket(AF_UNIX, SOCK_STREAM, 0);
++    if (listener < 0 || bind(listener, (void *)&addr, sizeof(addr)) || listen(listener, 1)) {
++        perror("S34 socket"); exit(1);
++    }
++    qemu_set_fd_handler(listener, accept_peer, NULL, GINT_TO_POINTER(listener));
++}
+--- a/include/system/s34.h
++++ b/include/system/s34.h
+@@ -0,0 +1,12 @@
++/* S34 spike: private HVF write tracking, GPL-2.0-or-later. */
++#ifndef SYSTEM_S34_H
++#define SYSTEM_S34_H
++#include "system/memory.h"
++void s34_init(void);
++void s34_region(MemoryRegionSection *s, bool add);
++bool s34_fault(hwaddr gpa);
++void s34_host_write(ram_addr_t off, ram_addr_t len);
++bool s34_needs_protection(hwaddr gpa);
++extern void (*s34_dma_map_hook)(ram_addr_t off, ram_addr_t len, bool map);
++extern void (*s34_host_write_hook)(ram_addr_t off, ram_addr_t len);
++#endif
+--- a/system/memory_ldst.c.inc
++++ b/system/memory_ldst.c.inc
+@@ -85,8 +85,10 @@
+         r = memory_region_dispatch_write(mr, addr1, val, mop, attrs);
+     } else {
+         /* RAM case */
++        s34_ram_write_lease(mr, addr1, size, true);
+         stm_p(qemu_map_ram_ptr(mr->ram_block, addr1), mop, val);
+         invalidate_and_set_dirty(mr, addr1, size);
++        s34_ram_write_lease(mr, addr1, size, false);
+         r = MEMTX_OK;
+     }
+     if (result) {
+--- a/system/physmem.c
++++ b/system/physmem.c
+@@ -18,6 +18,7 @@
+  */
+ 
+ #include "qemu/osdep.h"
++#include "system/s34.h"
+ #include "exec/page-vary.h"
+ #include "qapi/error.h"
+ 
+@@ -1008,6 +1009,9 @@
+     set_bit_atomic(offset, blocks->blocks[idx]);
+ }
+ 
++void (*s34_dma_map_hook)(ram_addr_t off, ram_addr_t len, bool map);
++void (*s34_host_write_hook)(ram_addr_t off, ram_addr_t len);
++
+ void physical_memory_set_dirty_range(ram_addr_t start, ram_addr_t length,
+                                          uint8_t mask)
+ {
+@@ -1016,6 +1020,8 @@
+     unsigned long idx, offset, base;
+     int i;
+ 
++    /* S34 must see DMA/host writes even with no ordinary dirty-log client. */
++    if (s34_host_write_hook) { s34_host_write_hook(start, length); }
+     if (!mask && !xen_enabled()) {
+         return;
+     }
+@@ -3227,6 +3233,17 @@
+     return false;
+ }
+ 
++/* S34: a writable operation can run outside BQL. Register before its first
++ * store, keep it live through ordinary dirty accounting, then mark and retire.
++ * A harvest that overtakes a descheduled writer must leave its range unknown. */
++static void s34_ram_write_lease(MemoryRegion *mr, hwaddr addr,
++                                hwaddr len, bool begin)
++{
++    if (s34_dma_map_hook) {
++        s34_dma_map_hook(memory_region_get_ram_addr(mr) + addr, len, begin);
++    }
++}
++
+ static MemTxResult flatview_write_continue_step(MemTxAttrs attrs,
+                                                 const uint8_t *buf,
+                                                 hwaddr len, hwaddr mr_addr,
+@@ -3270,8 +3287,10 @@
+         uint8_t *ram_ptr = qemu_ram_ptr_length(mr->ram_block, mr_addr, l,
+                                                false, true);
+ 
++        s34_ram_write_lease(mr, mr_addr, *l, true);
+         memmove(ram_ptr, buf, *l);
+         invalidate_and_set_dirty(mr, mr_addr, *l);
++        s34_ram_write_lease(mr, mr_addr, *l, false);
+ 
+         return MEMTX_OK;
+     }
+@@ -3503,8 +3522,10 @@
+         } else {
+             /* ROM/RAM case */
+             void *ram_ptr = qemu_map_ram_ptr(mr->ram_block, addr1);
++            s34_ram_write_lease(mr, addr1, l, true);
+             memcpy(ram_ptr, buf, l);
+             invalidate_and_set_dirty(mr, addr1, l);
++            s34_ram_write_lease(mr, addr1, l, false);
+         }
+         len -= l;
+         addr += l;
+@@ -3763,7 +3784,11 @@
+     *plen = flatview_extend_translation(fv, addr, len, mr, xlat,
+                                         l, is_write, attrs);
+     fuzz_dma_read_cb(addr, *plen, mr);
+-    return qemu_ram_ptr_length(mr->ram_block, xlat, plen, true, is_write);
++    void *ptr = qemu_ram_ptr_length(mr->ram_block, xlat, plen, true, is_write);
++    if (ptr && is_write && s34_dma_map_hook) {
++        s34_dma_map_hook(memory_region_get_ram_addr(mr) + xlat, *plen, true);
++    }
++    return ptr;
+ }
+ 
+ /* Unmaps a memory region previously mapped by address_space_map().
+@@ -3780,6 +3805,9 @@
+     if (mr != NULL) {
+         if (is_write) {
+             invalidate_and_set_dirty(mr, addr1, access_len);
++            if (s34_dma_map_hook) {
++                s34_dma_map_hook(memory_region_get_ram_addr(mr) + addr1, len, false);
++            }
+         }
+         if (xen_map_cache_enabled()) {
+             xen_invalidate_map_cache_entry(buffer);
+@@ -3826,6 +3854,16 @@
+ #define RCU_READ_UNLOCK(...)     rcu_read_unlock()
+ #include "memory_ldst.c.inc"
+ 
++/* Cached virtio/device scalar stores happen before cache_invalidate(). Keep
++ * the complete writable pointer leased, including that publication window. */
++static void s34_cache_lease(const MemoryRegionCache *cache, bool map)
++{
++    if (cache->ptr && cache->is_write && s34_dma_map_hook) {
++        s34_dma_map_hook(memory_region_get_ram_addr(cache->mrs.mr) + cache->xlat,
++                         cache->len, map);
++    }
++}
++
+ int64_t address_space_cache_init(MemoryRegionCache *cache,
+                                  const AddressSpace *as,
+                                  hwaddr addr,
+@@ -3871,6 +3909,7 @@
+ 
+     cache->len = l;
+     cache->is_write = is_write;
++    s34_cache_lease(cache, true);
+     return l;
+ }
+ 
+@@ -3890,6 +3929,7 @@
+         return;
+     }
+ 
++    s34_cache_lease(cache, false);
+     if (xen_map_cache_enabled()) {
+         xen_invalidate_map_cache_entry(cache->ptr);
+     }
+--- a/target/arm/hvf/hvf.c
++++ b/target/arm/hvf/hvf.c
+@@ -10,6 +10,7 @@
+  */
+ 
+ #include "qemu/osdep.h"
++#include "system/s34.h"
+ #include "qemu/error-report.h"
+ #include "qemu/log.h"
+ 
+@@ -2484,8 +2485,11 @@
+                 /* TODO: Inject exception to the guest. */
+                 assert(!mr->readonly);
+ 
++                bool private_dirty = s34_fault(ipa_page);
+                 if (memory_region_get_dirty_log_mask(mr)) {
+                     memory_region_set_dirty(mr, xlat, page_size);
++                }
++                if (private_dirty || memory_region_get_dirty_log_mask(mr)) {
+                     hvf_unprotect_dirty_range(ipa_page, page_size);
+                 }
+ 

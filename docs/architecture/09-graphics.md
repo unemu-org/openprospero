@@ -712,6 +712,18 @@ Strategy: S10 (`op-5ry.14`).
     observables stay byte-identical.
   - Measured on the Mac: the title's typical frame falls from four display ticks to three,
     15.4 fps instead of 13.1.
+- **Amendment 2026-11-14 (guest write tracking, ADR-020, S34 `op-1y2.3`,
+  `docs/research/s34-write-tracking.md`):**
+  - The backend may learn which guest-physical granules changed between submits from a private
+    dirty tracker in our patched QEMU (HVF write protection, protect-then-harvest at submit
+    ingress). Stores ordered before a submit are visible to it; stores racing with its GPU
+    execution may be missed by that submit and invalidate the next one, as on a console.
+  - A per-granule version ledger, fed by harvests and by the backend's own writes, lets faithful
+    mode reuse a texture image, a retained attachment or a mirror range whose granules did not
+    change. Unknown state takes the existing faithful path; tracking is opt-in until the
+    implementation task qualifies it with a byte-oracle check mode.
+  - Measured on the Mac (spike prototype): title submit 34.3 -> ~30 ms, texture re-uploads 5x
+    fewer, ~0.15 ms per harvest, no missed write in ~36k harvests.
 
 ## Elements
 
