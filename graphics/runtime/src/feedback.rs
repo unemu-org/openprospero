@@ -16,9 +16,55 @@ const MASK_BYTES: usize = PAGE as usize / 4 / 8;
 /// pointer. One bit per aligned four-byte read: any dirty byte marks that word.
 /// This metadata grants no guest read permission; the normal MAP walk and byte
 /// coverage check still decide whether the read is allowed.
+#[derive(Clone)]
 pub(crate) struct Table {
     pub bytes: Vec<u8>,
     fixups: Vec<(usize, usize)>,
+}
+/// Canonical, unrelocated address metadata. Exact alias-union equality is its
+/// complete proof: neither guest bytes nor a shader result are retained.
+#[derive(Default)]
+pub(crate) struct Cache {
+    entries: std::collections::VecDeque<(Vec<(u64, u64)>, Table)>,
+    bytes: usize,
+}
+impl Cache {
+    pub fn get(
+        &mut self,
+        aliases: &[(u64, u64)],
+        profile: &opgpu_vulkan::PreparationProfile,
+    ) -> Table {
+        if let Some((_, table)) = self.entries.iter().find(|(a, _)| a == aliases) {
+            profile.count(opgpu_vulkan::PrepCounter::FeedbackHits, 1);
+            return table.clone();
+        }
+        profile.count(opgpu_vulkan::PrepCounter::FeedbackMisses, 1);
+        let table = Table::new(aliases);
+        const BUDGET: usize = 8 * 1024 * 1024;
+        if table.bytes.len()
+            + table.fixups.len() * std::mem::size_of::<(usize, usize)>()
+            + aliases.len() * std::mem::size_of::<(u64, u64)>()
+            > BUDGET
+        {
+            return table;
+        }
+        let cached = table.clone();
+        let key = aliases.to_vec();
+        let size = cached.bytes.capacity()
+            + cached.fixups.capacity() * std::mem::size_of::<(usize, usize)>()
+            + key.capacity() * std::mem::size_of::<(u64, u64)>();
+        if size <= BUDGET {
+            while self.entries.len() >= 64 || self.bytes + size > BUDGET {
+                let (a, t) = self.entries.pop_front().unwrap();
+                self.bytes -= t.bytes.capacity()
+                    + t.fixups.capacity() * std::mem::size_of::<(usize, usize)>()
+                    + a.capacity() * std::mem::size_of::<(u64, u64)>();
+            }
+            self.bytes += size;
+            self.entries.push_back((key, cached));
+        }
+        table
+    }
 }
 impl Table {
     pub fn new(aliases: &[(u64, u64)]) -> Self {
@@ -211,6 +257,30 @@ pub(crate) fn page_clean(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn feedback_cache_preserves_canonical_bits_relocation_changes_and_budget() {
+        let mut cache = Cache::default();
+        let profile = opgpu_vulkan::PreparationProfile::default();
+        let aliases = [(0x4001, 0x4002), (0x10000, 0x14000)];
+        for base in [0x800000, 0x1000000, 0x800000] {
+            let mut cached = cache.get(&aliases, &profile);
+            let mut fresh = Table::new(&aliases);
+            cached.relocate(base);
+            fresh.relocate(base);
+            assert_eq!(cached.bytes, fresh.bytes);
+            assert_eq!(cached.fixups(), fresh.fixups());
+        }
+        assert_eq!(cache.entries.len(), 1);
+        for n in 0..100 {
+            let changed = [(0x4001 + n * 4, 0x4002 + n * 4)];
+            assert_eq!(
+                cache.get(&changed, &profile).bytes,
+                Table::new(&changed).bytes
+            );
+        }
+        assert!(cache.entries.len() <= 64 && cache.bytes <= 8 * 1024 * 1024);
+        assert!(cache.get(&[], &profile).bytes.is_empty());
+    }
     use opgpu_gcn_spirv::rspirv::{
         dr::{Function, Module, Operand},
         spirv::FunctionControl,

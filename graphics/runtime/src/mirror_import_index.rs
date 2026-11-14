@@ -95,6 +95,13 @@ impl ImportedRangeIndex {
         }
         count
     }
+    /// Catalogue ordinals only. The caller separately proves that the selected
+    /// catalogue contains every virtual page, including pages without reads.
+    pub fn covers_pages(&self, first: usize, end: usize) -> bool {
+        end < self.imported.len()
+            && first <= end
+            && self.rank(end) - self.rank(first) == (end - first) as u64
+    }
 
     /// Input must be normalized. Union piece ordinals, then page ordinals:
     /// disjoint byte ranges can touch the same piece or different fragments

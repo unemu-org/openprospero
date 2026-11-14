@@ -1548,6 +1548,9 @@ fn recovery_ownership(context_eviction: bool) {
         let output = Buffer::scratch(&gpu, 16, vk::BufferUsageFlags::TRANSFER_DST).unwrap();
         protected_buffers.push(output.buffer.as_raw());
         let textures = texture::tests::prepared_descriptors(&gpu);
+        // Exercise eviction with speculative and recovery owners still live.
+        // The immutable-set cache itself must not be the lifetime proof here.
+        texture::tests::evict_descriptor_lookups(&gpu);
         let pool = events()
             .iter()
             .rev()

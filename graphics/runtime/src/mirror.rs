@@ -279,6 +279,31 @@ impl Mirror {
     /// The current selected pages are direct GPU readers of guest backing.
     /// Copied pages need host completion before consuming an earlier output.
     pub(crate) fn imports_cover(&self, ranges: &[(u64, u64)]) -> bool {
+        if let Some(index) = &self.import_index {
+            return ranges.iter().all(|&(lo, hi)| {
+                let first_page = lo / PAGE as u64;
+                let end_page = hi.div_ceil(PAGE as u64);
+                if first_page >= end_page {
+                    return true;
+                }
+                let first = self
+                    .pages
+                    .partition_point(|p| p.va / (PAGE as u64) < first_page);
+                let Some(end) = usize::try_from(end_page - first_page)
+                    .ok()
+                    .and_then(|n| first.checked_add(n))
+                    .filter(|&end| end <= self.pages.len())
+                else {
+                    return false;
+                };
+                // Counting imported readable pieces alone would skip holes.
+                // Exact page endpoints plus catalogue cardinality prove there
+                // are no omitted pages before using the residency rank proof.
+                self.pages[first].va / PAGE as u64 == first_page
+                    && self.pages[end - 1].va / PAGE as u64 == end_page - 1
+                    && index.covers_pages(first, end)
+            });
+        }
         ranges.iter().all(|&(lo, hi)| {
             (lo / PAGE as u64..hi.div_ceil(PAGE as u64))
                 .all(|page| self.imported.contains_key(&((page * PAGE as u64) as usize)))
@@ -3353,11 +3378,16 @@ mod interval_import_tests {
         .unwrap();
         let mut pages = crate::PageImages::default();
         pages.insert(1, 0, vec![0; 3 * PAGE]).unwrap();
-        let mut mirror =
-            Mirror::build(&maps, &pages, 1).unwrap_or_else(|_| panic!("fixture mirror"));
+        let mirror = Mirror::build(&maps, &pages, 1).unwrap_or_else(|_| panic!("fixture mirror"));
         assert!(!mirror.imports_cover(&[(0x4000, 0x4004)]));
-        mirror.imported.insert(0x4000, (0, 0x1000));
-        mirror.imported.insert(0x5000, (0, 0x2000));
+        let mirror = Mirror::layout_with_probe(
+            &maps,
+            1,
+            Some(&[(0x4000, 0x6000)]),
+            |_, off, _| Some(0x1000 + off),
+            |_, _| {},
+        )
+        .unwrap_or_else(|_| panic!("fixture imports"));
         assert!(mirror.imports_cover(&[(0x4001, 0x6000)]));
         assert!(!mirror.imports_cover(&[(0x5fff, 0x6001)]));
         assert!(mirror.imports_cover(&[]));

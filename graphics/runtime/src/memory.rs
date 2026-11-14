@@ -112,6 +112,32 @@ pub struct Map {
 type AliasEntry = ((u32, u64, usize), Vec<(u64, u64)>);
 const ALIAS_CACHE_ENTRIES: usize = 16;
 const ALIAS_CACHE_RANGES: usize = 4096;
+type PhysicalAliasEntry = (u32, Vec<(u32, u64, u64)>, Vec<(u64, u64)>);
+type SpanKey = (u32, u64, u64, u32);
+#[derive(Default)]
+struct SpanCache {
+    entries: std::collections::VecDeque<(SpanKey, Vec<(u32, u64, usize)>)>,
+    bytes: usize,
+}
+impl SpanCache {
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.bytes = 0;
+    }
+    fn insert(&mut self, key: SpanKey, spans: &[(u32, u64, usize)]) {
+        let bytes = std::mem::size_of_val(spans);
+        const BUDGET: usize = 8 * 1024 * 1024;
+        if bytes > BUDGET {
+            return;
+        }
+        while self.entries.len() >= 128 || self.bytes + bytes > BUDGET {
+            let (_, old) = self.entries.pop_front().unwrap();
+            self.bytes -= std::mem::size_of_val(old.as_slice());
+        }
+        self.bytes += bytes;
+        self.entries.push_back((key, spans.to_vec()));
+    }
+}
 #[derive(Default)]
 pub struct Mappings {
     // Concurrent lane readers retain immutable Arc tables, not lock guards.
@@ -122,6 +148,8 @@ pub struct Mappings {
     // Pure MAP metadata, never backing contents or generations. At most 1 MiB
     // of ranges; every successful table mutation invalidates the whole cache.
     alias_cache: std::sync::Mutex<std::collections::VecDeque<AliasEntry>>,
+    physical_alias_cache: std::sync::Mutex<std::collections::VecDeque<PhysicalAliasEntry>>,
+    span_cache: std::sync::Mutex<SpanCache>,
 }
 
 fn end(va: u64, size: u64) -> Result<u64, Fault> {
@@ -186,6 +214,8 @@ impl Mappings {
     pub fn snapshot(&self, ctx: u32) -> Self {
         Self {
             alias_cache: Default::default(),
+            physical_alias_cache: Default::default(),
+            span_cache: Default::default(),
             contexts: self
                 .contexts
                 .read()
@@ -202,6 +232,8 @@ impl Mappings {
             return Err(Fault::BadMessage("context already exists".into()));
         }
         self.alias_cache.get_mut().unwrap().clear();
+        self.physical_alias_cache.get_mut().unwrap().clear();
+        self.span_cache.get_mut().unwrap().clear();
         self.contexts
             .get_mut()
             .unwrap()
@@ -215,6 +247,8 @@ impl Mappings {
             .remove(&ctx)
             .ok_or(Fault::NoContext(ctx))?;
         self.alias_cache.get_mut().unwrap().clear();
+        self.physical_alias_cache.get_mut().unwrap().clear();
+        self.span_cache.get_mut().unwrap().clear();
         Ok(())
     }
     pub fn map(&mut self, ctx: u32, map: Map) -> Result<(), Fault> {
@@ -238,6 +272,8 @@ impl Mappings {
         }
         Arc::make_mut(maps).insert(index, map);
         self.alias_cache.get_mut().unwrap().clear();
+        self.physical_alias_cache.get_mut().unwrap().clear();
+        self.span_cache.get_mut().unwrap().clear();
         Ok(())
     }
 
@@ -250,6 +286,24 @@ impl Mappings {
         len: u64,
         permission: u32,
     ) -> Result<Vec<(u32, u64, usize)>, Fault> {
+        // Repeated large attachment/import/dependency ranges otherwise walk
+        // thousands of unchanged MAPs per draw. This caches authority/layout
+        // only; every caller still checks backing extents, guards and contents.
+        // Tiny dynamic shader reads keep their direct binary-search path.
+        let cacheable = len >= 64 * 1024;
+        let key = (ctx, va, len, permission);
+        if cacheable {
+            if let Some((_, spans)) = self
+                .span_cache
+                .lock()
+                .unwrap()
+                .entries
+                .iter()
+                .find(|(k, _)| *k == key)
+            {
+                return Ok(spans.clone());
+            }
+        }
         let contexts = self.contexts.read().unwrap();
         let maps = contexts.get(&ctx).ok_or(Fault::NoContext(ctx))?;
         let stop = end(va, len)?;
@@ -273,6 +327,9 @@ impl Mappings {
                 usize::try_from(n).map_err(|_| Fault::address(pos, n, "host extent overflow"))?;
             spans.push((m.backing, m.backing_offset + (pos - m.va), n));
             pos += n as u64;
+        }
+        if cacheable {
+            self.span_cache.lock().unwrap().insert(key, &spans);
         }
         Ok(spans)
     }
@@ -308,6 +365,8 @@ impl Mappings {
         }
         *maps = Arc::new(changed);
         self.alias_cache.get_mut().unwrap().clear();
+        self.physical_alias_cache.get_mut().unwrap().clear();
+        self.span_cache.get_mut().unwrap().clear();
         Ok(())
     }
     pub fn attr(&mut self, ctx: u32, va: u64, size: u64, attr: u32) -> Result<(), Fault> {
@@ -315,6 +374,64 @@ impl Mappings {
     }
     pub fn unmap(&mut self, ctx: u32, va: u64, size: u64) -> Result<(), Fault> {
         self.change(ctx, va, size, None)
+    }
+
+    /// Address metadata only. Every MAP/ATTR/UNMAP/context mutation clears this
+    /// cache; physical pending ranges name the exact publication dependencies.
+    /// CPU/CP writes do not change aliases and cannot certify cached contents.
+    pub(crate) fn physical_aliases(
+        &self,
+        ctx: u32,
+        pending: &[(u32, u64, u64)],
+    ) -> Result<Vec<(u64, u64)>, Fault> {
+        let entries = self.entries(ctx)?;
+        if pending.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut pending = pending.to_vec();
+        pending.sort_unstable();
+        let mut physical: Vec<(u32, u64, u64)> = Vec::new();
+        for (id, lo, hi) in pending {
+            if lo >= hi {
+                continue;
+            }
+            if let Some(last) = physical.last_mut().filter(|r| r.0 == id && lo <= r.2) {
+                last.2 = last.2.max(hi);
+            } else {
+                physical.push((id, lo, hi));
+            }
+        }
+        let mut cache = self.physical_alias_cache.lock().unwrap();
+        if let Some((_, _, result)) = cache.iter().find(|(c, p, _)| *c == ctx && *p == physical) {
+            return Ok(result.clone());
+        }
+        let mut result = Vec::new();
+        for m in entries.iter().filter(|m| m.attr & GPU_READ != 0) {
+            let end = m.backing_offset + m.size;
+            let first = physical.partition_point(|&(id, _, hi)| {
+                id < m.backing || id == m.backing && hi <= m.backing_offset
+            });
+            for &(id, lo, hi) in physical[first..]
+                .iter()
+                .take_while(|&&(id, lo, _)| id == m.backing && lo < end)
+            {
+                debug_assert_eq!(id, m.backing);
+                result.push((
+                    m.va + lo.max(m.backing_offset) - m.backing_offset,
+                    m.va + hi.min(end) - m.backing_offset,
+                ));
+            }
+        }
+        merge_ranges(&mut result);
+        // At most 32 * 4096 physical/virtual ranges, independent of guest MAP
+        // size. Oversized inventories still use the checked uncached path.
+        if physical.len() + result.len() <= ALIAS_CACHE_RANGES {
+            if cache.len() >= 32 {
+                cache.pop_front();
+            }
+            cache.push_back((ctx, physical, result.clone()));
+        }
+        Ok(result)
     }
 
     /// All readable VA intervals aliasing any backing byte in this range.
@@ -625,6 +742,141 @@ impl Backing for PageImages {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn large_span_cache_reuses_layout_only_and_invalidates_all_authority_changes() {
+        use super::*;
+        let mut maps = Mappings::default();
+        for ctx in [1, 2] {
+            maps.create(ctx).unwrap();
+            for n in 0..32 {
+                maps.map(
+                    ctx,
+                    Map {
+                        va: 4096 + n * 4096,
+                        size: 4096,
+                        attr: GPU_READ | GPU_WRITE,
+                        backing: ctx,
+                        backing_offset: n * 4096,
+                    },
+                )
+                .unwrap();
+            }
+        }
+        let first = maps.read_segments(1, 4096, 131072).unwrap();
+        assert_eq!(first.len(), 32);
+        assert_eq!(maps.read_segments(1, 4096, 131072).unwrap(), first);
+        assert_eq!(maps.span_cache.lock().unwrap().entries.len(), 1);
+        assert_ne!(maps.read_segments(2, 4096, 131072).unwrap(), first);
+        // Cached layout still feeds current bytes, and never replaces backing
+        // extent checks. CPU/CP writes require no address-cache invalidation.
+        let mut pages = PageImages::default();
+        pages.insert(1, 0, vec![17; 131072]).unwrap();
+        for value in [17, 91] {
+            pages.write(1, 0, &vec![value; 131072]).unwrap();
+            let mut output = vec![0; 131072];
+            maps.read(&pages, 1, 4096, &mut output).unwrap();
+            assert_eq!(output, vec![value; 131072]);
+        }
+        let empty = PageImages::default();
+        assert!(maps.read(&empty, 1, 4096, &mut vec![0; 131072]).is_err());
+        maps.attr(1, 8192, 4096, GPU_WRITE).unwrap();
+        assert!(maps.span_cache.lock().unwrap().entries.is_empty());
+        assert!(maps.read_segments(1, 4096, 131072).is_err());
+        assert_eq!(maps.write_segments(1, 4096, 131072).unwrap(), first);
+        maps.unmap(1, 8192, 4096).unwrap();
+        assert!(maps.read_segments(1, 4096, 131072).is_err());
+        maps.map(
+            1,
+            Map {
+                va: 8192,
+                size: 4096,
+                attr: GPU_READ | GPU_WRITE,
+                backing: 2,
+                backing_offset: 0,
+            },
+        )
+        .unwrap();
+        assert_ne!(maps.read_segments(1, 4096, 131072).unwrap(), first);
+        maps.attr(1, 4096, 131072, GPU_READ | GPU_WRITE).unwrap();
+        assert_ne!(maps.read_segments(1, 4096, 131072).unwrap(), first);
+        let snapshot = maps.snapshot(1);
+        maps.destroy(1).unwrap();
+        assert!(maps.read_segments(1, 4096, 131072).is_err());
+        assert!(snapshot.read_segments(1, 4096, 131072).is_ok());
+        for offset in 0..256 {
+            maps.read_segments(2, 4096 + offset, 65536).unwrap();
+        }
+        let cache = maps.span_cache.lock().unwrap();
+        assert!(cache.entries.len() <= 128 && cache.bytes <= 8 * 1024 * 1024);
+    }
+    #[test]
+    fn physical_alias_cache_exact_unions_mutations_contexts_and_bound() {
+        use super::*;
+        let mut maps = Mappings::default();
+        for ctx in [1, 2] {
+            maps.create(ctx).unwrap();
+            for n in 0..100 {
+                maps.map(
+                    ctx,
+                    Map {
+                        va: 4096 + n * 64,
+                        size: 32,
+                        attr: GPU_READ | GPU_WRITE,
+                        backing: (n % 3) as u32,
+                        backing_offset: n % 5 * 32 + u64::from(ctx),
+                    },
+                )
+                .unwrap();
+            }
+        }
+        let pending: Vec<_> = (0..20)
+            .map(|n| ((n % 3) as u32, n * 9, n * 9 + 17))
+            .collect();
+        for ctx in [1, 2] {
+            let mut expected = Vec::new();
+            for m in maps.entries(ctx).unwrap().iter() {
+                for &(id, lo, hi) in &pending {
+                    let lo = lo.max(m.backing_offset);
+                    let hi = hi.min(m.backing_offset + m.size);
+                    if id == m.backing && lo < hi {
+                        expected.push((m.va + lo - m.backing_offset, m.va + hi - m.backing_offset));
+                    }
+                }
+            }
+            merge_ranges(&mut expected);
+            assert_eq!(maps.physical_aliases(ctx, &pending).unwrap(), expected);
+            let before = maps.physical_alias_cache.lock().unwrap().len();
+            let reversed: Vec<_> = pending
+                .iter()
+                .rev()
+                .copied()
+                .chain(pending.iter().copied())
+                .collect();
+            assert_eq!(maps.physical_aliases(ctx, &reversed).unwrap(), expected);
+            assert_eq!(
+                maps.physical_alias_cache.lock().unwrap().len(),
+                before,
+                "exact normalized hit"
+            );
+        }
+        maps.attr(1, 4096, 32, GPU_WRITE).unwrap();
+        assert!(maps.physical_alias_cache.lock().unwrap().is_empty());
+        assert!(maps
+            .physical_aliases(1, &pending)
+            .unwrap()
+            .iter()
+            .all(|r| r.0 >= 4160));
+        maps.unmap(1, 4160, 32).unwrap();
+        assert!(maps.physical_alias_cache.lock().unwrap().is_empty());
+        for n in 0..100 {
+            maps.physical_aliases(2, &[(0, n, n + 1)]).unwrap();
+        }
+        assert!(maps.physical_alias_cache.lock().unwrap().len() <= 32);
+        maps.destroy(2).unwrap();
+        assert!(maps.physical_aliases(2, &pending).is_err());
+        maps.create(2).unwrap();
+        assert!(maps.physical_aliases(2, &pending).unwrap().is_empty());
+    }
     #[test]
     fn retained_tables_release_metadata_lock_and_keep_their_original_authority() {
         use super::*;

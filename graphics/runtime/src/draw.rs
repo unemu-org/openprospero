@@ -17,12 +17,17 @@ use opgpu_gcn::{
 mod cache;
 #[path = "draw_backing.rs"]
 mod draw_backing;
+#[path = "draw_geometry.rs"]
+mod geometry;
 use draw_backing::DrawBacking;
 #[cfg(test)]
 #[path = "draw_host_tests.rs"]
 mod host_tests;
 #[path = "draw_htile.rs"]
 mod htile;
+#[cfg(test)]
+#[path = "draw_preparation_tests.rs"]
+mod preparation_tests;
 #[path = "draw_refusals.rs"]
 mod refusal_summary;
 pub use cache::{KeyHistogramStats, TranslationStats};
@@ -138,6 +143,8 @@ pub struct DrawEngine {
     pub host: HostStats,
     gpu: Option<opgpu_vulkan::Vk>,
     translations: cache::Translations,
+    geometry: geometry::Cache,
+    feedback_cache: crate::feedback::Cache,
     native_textures: crate::native_textures::Cache,
     pub texture_mode: crate::native_textures::TextureMode,
     #[cfg(test)]
@@ -2020,22 +2027,11 @@ impl DrawEngine {
         })
     }
     fn pending_aliases(&self, maps: &Mappings, ctx: u32) -> Vec<(u64, u64)> {
-        let mut result = Vec::new();
-        if let (Ok(pending), Ok(entries)) = (self.pending_physical(maps), maps.entries(ctx)) {
-            for m in entries.iter().filter(|m| m.attr & crate::GPU_READ != 0) {
-                for &(id, lo, hi) in &pending {
-                    let lo = lo.max(m.backing_offset);
-                    let hi = hi.min(m.backing_offset + m.size);
-                    if id == m.backing && lo < hi {
-                        result.push((m.va + lo - m.backing_offset, m.va + hi - m.backing_offset));
-                    }
-                }
-            }
-        }
-        result.sort_unstable();
-        result.dedup();
-        result
+        self.pending_physical(maps)
+            .and_then(|pending| maps.physical_aliases(ctx, &pending))
+            .unwrap_or_default()
     }
+
     fn flush_draw_for_consumer(
         &mut self,
         reason: &'static str,
@@ -2599,6 +2595,8 @@ impl DrawEngine {
         d: &DrawState,
         preparation_epoch: u64,
     ) -> Result<(), DrawError> {
+        let detail_before =
+            (self.profile_sync && self.verbose).then(|| self.preparation_profile.stats());
         let mut prep = self.prep_mark();
         let mut mark = self.other_mark();
         self.native_textures.gpu_tiling = !self.cpu_tiling && self.batching;
@@ -3578,8 +3576,15 @@ impl DrawEngine {
         prep = self.prep_mark();
         mark = self.other_mark();
         let translated = std::time::Instant::now();
-        let vertices = triangle_vertices(maps, backing, ctx, d)?;
+        let geometry_prep = self.prep_mark();
+        let geometry = self
+            .geometry
+            .prepare(maps, backing, ctx, d, &self.preparation_profile)?;
+        let vertices = &geometry.vertices;
+        self.prep_finish(geometry_prep, PrepPhase::VertexGeometry);
+        let alias_prep = self.prep_mark();
         let aliases = backing.aliases(maps, ctx)?;
+        self.prep_finish(alias_prep, PrepPhase::VertexAliases);
         let read_prep = self.prep_mark();
         let buffer_started = std::time::Instant::now();
         let host_aliases = self.pending_aliases(maps, ctx);
@@ -3612,7 +3617,9 @@ impl DrawEngine {
             .as_ref()
             .filter(|_| !self.cpu_tiling && !self.disable_host_import);
         let parameters_bytes: usize = runtime_parameters.iter().map(|v| v.len() * 4).sum();
-        let mut feedback = crate::feedback::Table::new(&aliases);
+        let feedback_prep = self.prep_mark();
+        let mut feedback = self.feedback_cache.get(&aliases, &self.preparation_profile);
+        self.prep_finish(feedback_prep, PrepPhase::VertexFeedback);
         let launch_bytes = 16384
             + ((vertices.len() * 4).next_multiple_of(8) + parameters_bytes).next_multiple_of(8)
             + feedback.bytes.len();
@@ -3624,6 +3631,7 @@ impl DrawEngine {
         // Import certification covers layout/residency only. CPU snapshots
         // still go through DrawBacking; copied sealed dependencies below still
         // complete and retry preparation before recording this draw.
+        let mirror_prep = self.prep_mark();
         let construction = self.mirrors.refresh_cached(
             maps,
             &backing.mirror(),
@@ -3632,6 +3640,7 @@ impl DrawEngine {
             &mut self.mirror_stats,
             import_gpu,
         );
+        self.prep_finish(mirror_prep, PrepPhase::VertexMirror);
         if self.mirror_stats.certification_hits + self.mirror_stats.certification_misses
             != certifications_before
         {
@@ -3647,6 +3656,7 @@ impl DrawEngine {
                 return Err(error);
             }
         };
+        let dependency_prep = self.prep_mark();
         let pending_reads: Vec<_> = self
             .pending_aliases(maps, ctx)
             .into_iter()
@@ -3666,12 +3676,15 @@ impl DrawEngine {
             })
             .filter(|&(lo, hi)| self.sealed_overlap(maps, ctx, lo, hi - lo))
             .collect();
+        self.prep_finish(dependency_prep, PrepPhase::VertexDependencies);
+        let coverage_prep = self.prep_mark();
         let copied_dependency = !pending_reads.is_empty()
             && self
                 .mirrors
                 .entry(ctx)
                 .as_ref()
                 .is_some_and(|m| !m.imports_cover(&pending_reads));
+        self.prep_finish(coverage_prep, PrepPhase::VertexCoverage);
         if copied_dependency {
             self.flush_draw_for_consumer(
                 "copied_mirror_payload",
@@ -3998,8 +4011,7 @@ impl DrawEngine {
                 heap.write(aligned + off, bytes).map_err(gpu_fault)
             }
         };
-        let indices: Vec<u8> = vertices.iter().flat_map(|v| v.to_le_bytes()).collect();
-        write_launch(indices_offset, &indices)?;
+        write_launch(indices_offset, &geometry.bytes)?;
         // Reset status for this draw, independently of the cached mirror prefix.
         write_launch(fault_offset, &[0; 4])?;
 
@@ -4348,8 +4360,7 @@ impl DrawEngine {
             programs,
             subroutines,
             native_bindings,
-            vertices,
-            indices,
+            geometry,
             runtime_parameters,
             feedback,
             reads,
@@ -4359,6 +4370,39 @@ impl DrawEngine {
             heap,
         ));
         self.prep_finish(cleanup, PrepPhase::RunCleanup);
+        if let Some(before) = detail_before {
+            let log = std::time::Instant::now();
+            let fields = self.preparation_profile.stats().selected_fields_since(
+                before,
+                &[
+                    PrepPhase::VertexGeometry,
+                    PrepPhase::VertexInput,
+                    PrepPhase::VertexAliases,
+                    PrepPhase::VertexFeedback,
+                    PrepPhase::VertexMirror,
+                    PrepPhase::VertexDependencies,
+                    PrepPhase::VertexCoverage,
+                    PrepPhase::Descriptor,
+                    PrepPhase::DescriptorUpdate,
+                    PrepPhase::ImportView,
+                    PrepPhase::ImportAssembly,
+                    PrepPhase::ImportJoin,
+                ],
+                &[
+                    opgpu_vulkan::PrepCounter::GeometryHits,
+                    opgpu_vulkan::PrepCounter::GeometryMisses,
+                    opgpu_vulkan::PrepCounter::FeedbackHits,
+                    opgpu_vulkan::PrepCounter::FeedbackMisses,
+                    opgpu_vulkan::PrepCounter::DescriptorCacheHits,
+                    opgpu_vulkan::PrepCounter::DescriptorCacheMisses,
+                ],
+            );
+            eprintln!(
+                "opgpu: phase=draw_preparation ctx={ctx} draw={} primitive={} count={} {fields}",
+                self.serial, d.primitive_type, d.draw.count
+            );
+            self.host.log_us += log.elapsed().as_micros() as u64;
+        }
         Ok(())
     }
 }
@@ -4509,36 +4553,32 @@ fn draw_input_count(d: &DrawState) -> u32 {
 }
 /// Read MAP-backed indices, apply offsets, and build triangle source streams.
 /// RECTLIST repeats each source triple; the export prepass synthesizes v3.
+#[cfg(test)]
 fn triangle_vertices(
     maps: &Mappings,
     backing: &impl Backing,
     ctx: u32,
     d: &DrawState,
 ) -> Result<Vec<u32>, DrawError> {
+    let bytes = geometry::index_range(d)?
+        .map(|(va, len)| {
+            let mut bytes = vec![0; len];
+            maps.read(backing, ctx, va, &mut bytes)?;
+            Ok::<_, DrawError>(bytes)
+        })
+        .transpose()?;
+    triangle_vertices_from(d, bytes.as_deref().unwrap_or_default())
+}
+fn triangle_vertices_from(d: &DrawState, bytes: &[u8]) -> Result<Vec<u32>, DrawError> {
     let output_count = draw_vertex_count(d)?;
     if output_count == 0 {
         return Ok(Vec::new());
     }
-    // Trailing RECTLIST vertices cannot form a rectangle and must not fetch
-    // guest attributes or unused index-buffer entries during expansion.
     let input_count = draw_input_count(d);
     let mut input = match d.draw.kind {
         DrawKind::Auto => (0..input_count).collect::<Vec<_>>(),
         DrawKind::IndexOffset2 { .. } | DrawKind::Index2 { .. } => {
-            let (offset, max_size) = match d.draw.kind {
-                DrawKind::IndexOffset2 { offset, max_size } => (offset, max_size),
-                DrawKind::Index2 { max_size, .. } => (0, max_size),
-                _ => unreachable!(),
-            };
-            if d.draw.index_type & !1 != 0 || d.restart_index.is_some() {
-                return skip("skipped_index_type_or_restart");
-            }
-            if offset.checked_add(input_count).is_none_or(|n| n > max_size) {
-                return skip("skipped_index_extent");
-            }
             let size = d.draw.index_bytes() as usize;
-            let mut bytes = vec![0; input_count as usize * size];
-            maps.read(backing, ctx, d.draw.first_index_addr().unwrap(), &mut bytes)?;
             bytes
                 .chunks_exact(size)
                 .map(|b| {
@@ -6511,16 +6551,29 @@ fn import_range_inner(
             return Ok(None);
         }
     }
-    let shared_layout = if write {
-        None
-    } else {
-        backing.shared_regions()
-    };
+    // A write hit still obtains the direct-store capability for every current
+    // physical span. In particular AdmittedBacking must reject root-IB overlaps
+    // before cached address assembly can bypass its CPU patch bookkeeping.
+    let shared_layout = backing.shared_regions().filter(|_| {
+        !write
+            || segments.iter().all(|&(id, off, n)| {
+                backing
+                    .shared_write_region(id, off, n)
+                    .ok()
+                    .zip(backing.shared_region(id, off, n))
+                    .is_some_and(|(w, r)| {
+                        std::sync::Arc::ptr_eq(&w.file, &r.file)
+                            && (w.region_offset, w.region_len, w.offset, w.len)
+                                == (r.region_offset, r.region_len, r.offset, r.len)
+                    })
+            })
+    });
     if let Some(layout) = &shared_layout {
         if let Some(view) = gpu.cached_read_import(&segments, (va & 4095) as usize, layout) {
             return Ok(Some(view));
         }
     }
+    let assembly = profile.mark();
     let mut parts = Vec::new();
     let mut offset = 0usize;
     for &(id, off, n) in &segments {
@@ -6551,9 +6604,12 @@ fn import_range_inner(
             offset += count;
         }
     }
+    profile.finish(assembly, PrepPhase::ImportAssembly, 0);
+    let join = profile.mark();
     let result = gpu
         .join_imports(&parts, (va & 4095) as usize)
         .map_err(|e| Fault::packet(va, e))?;
+    profile.finish(join, PrepPhase::ImportJoin, 0);
     if let (Some(layout), Some(view)) = (shared_layout, result) {
         gpu.cache_read_import(&segments, (va & 4095) as usize, layout, view)
             .map_err(|e| Fault::packet(va, e))?;

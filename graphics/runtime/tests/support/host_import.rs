@@ -1364,6 +1364,10 @@ fn imported_texture_generation_cache() {
                     assert_eq!(after.images_updated, before.images_updated);
                     assert_eq!(after.image_hits - before.image_hits, 2);
                     assert_eq!(after.image_full_overwrites, before.image_full_overwrites);
+                    assert_eq!(
+                        after.descriptor_updates, before.descriptor_updates,
+                        "unchanged native image bindings reuse immutable descriptor sets"
+                    );
                 } else if frame >= 2 {
                     assert_eq!(
                         after.image_full_overwrites - before.image_full_overwrites,
@@ -1381,6 +1385,8 @@ fn imported_texture_generation_cache() {
                         after.image_full_overwrites - before.image_full_overwrites,
                         2
                     );
+                    assert_eq!(after.descriptor_updates, before.descriptor_updates,
+                        "new untracked pixels must refresh images without rewriting unchanged view/sampler sets");
                 }
             }
             let mut output = vec![0; 16384];

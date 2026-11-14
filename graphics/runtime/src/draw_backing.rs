@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause
 //! Draw preparation's physical read barrier. A blocked read unwinds preparation;
 //! its owner publishes and retries before any draw can be recorded.
-use crate::{Backing, Fault, Mappings, GPU_READ};
+use crate::{Backing, Fault, Mappings};
 use std::cell::Cell;
 
 pub(super) struct DrawBacking<'a, B> {
@@ -55,20 +55,9 @@ impl<'a, B: Backing> DrawBacking<'a, B> {
         self.baseline_blocked.set(false);
     }
     pub fn aliases(&self, maps: &Mappings, ctx: u32) -> Result<Vec<(u64, u64)>, Fault> {
-        let mut aliases = Vec::new();
-        for m in maps.entries(ctx)?.iter().filter(|m| m.attr & GPU_READ != 0) {
-            for &(id, lo, hi) in &self.pending {
-                let lo = lo.max(m.backing_offset);
-                let hi = hi.min(m.backing_offset + m.size);
-                if id == m.backing && lo < hi {
-                    aliases.push((m.va + lo - m.backing_offset, m.va + hi - m.backing_offset));
-                }
-            }
-        }
-        aliases.sort_unstable();
-        aliases.dedup();
-        Ok(aliases)
+        maps.physical_aliases(ctx, &self.pending)
     }
+
     pub fn ensure_current(&self) -> Result<(), Fault> {
         if self.blocked() {
             Err(Fault::packet(

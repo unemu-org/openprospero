@@ -65,8 +65,18 @@ pub enum PrepPhase {
     ImmediateRecord,
     ImmediateRelease,
     ImmediateReadback,
+    VertexGeometry,
+    VertexInput,
+    VertexAliases,
+    VertexFeedback,
+    VertexMirror,
+    DescriptorUpdate,
+    ImportAssembly,
+    ImportJoin,
+    VertexDependencies,
+    VertexCoverage,
 }
-const N: usize = 56;
+const N: usize = 66;
 const NAMES: [&str; N] = [
     "state",
     "program",
@@ -124,6 +134,16 @@ const NAMES: [&str; N] = [
     "immediate_record",
     "immediate_release",
     "immediate_readback",
+    "vertex_geometry",
+    "vertex_input",
+    "vertex_aliases",
+    "vertex_feedback",
+    "vertex_mirror",
+    "descriptor_update",
+    "import_assembly",
+    "import_join",
+    "vertex_dependencies",
+    "vertex_coverage",
 ];
 #[derive(Clone, Copy)]
 #[repr(usize)]
@@ -155,8 +175,14 @@ pub enum PrepCounter {
     BufferPoolTrimAge,
     BufferPoolRejectBytes,
     BufferPoolRejectCount,
+    GeometryHits,
+    GeometryMisses,
+    FeedbackHits,
+    FeedbackMisses,
+    DescriptorCacheHits,
+    DescriptorCacheMisses,
 }
-const COUNTERS: [&str; 27] = [
+const COUNTERS: [&str; 33] = [
     "descriptor_pools",
     "descriptor_sets",
     "descriptor_writes",
@@ -184,6 +210,12 @@ const COUNTERS: [&str; 27] = [
     "buffer_pool_trim_age",
     "buffer_pool_reject_bytes",
     "buffer_pool_reject_count",
+    "geometry_hits",
+    "geometry_misses",
+    "feedback_hits",
+    "feedback_misses",
+    "descriptor_cache_hits",
+    "descriptor_cache_misses",
 ];
 #[derive(Clone, Copy)]
 pub struct PrepStats {
@@ -287,6 +319,35 @@ impl PreparationProfile {
     }
 }
 impl PrepStats {
+    /// Small opt-in per-draw reports use the same exclusive clocks as submit
+    /// totals, so the 22 draws can be inspected without another timing system.
+    pub fn selected_fields_since(
+        &self,
+        before: Self,
+        phases: &[PrepPhase],
+        counters: &[PrepCounter],
+    ) -> String {
+        phases
+            .iter()
+            .map(|p| {
+                let i = *p as usize;
+                format!(
+                    "prep_{}_us={}",
+                    NAMES[i],
+                    self.ns[i].saturating_sub(before.ns[i]) / 1000
+                )
+            })
+            .chain(counters.iter().map(|c| {
+                let i = *c as usize;
+                format!(
+                    "prep_{}={}",
+                    COUNTERS[i],
+                    self.counters[i].saturating_sub(before.counters[i])
+                )
+            }))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
     /// The budget is the unchanged legacy other_us. Independent microsecond
     /// clocks can round across boundaries. Keep raw attribution and use a signed
     /// remainder; a negative remainder also appears as prep_overlap_us.

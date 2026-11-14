@@ -40,6 +40,51 @@ fn seed(m: &mut Mirror, backing: &impl Backing, ranges: &[(u64, u64)]) {
     assert!(m.import_selection(&normalized(ranges)).is_some());
 }
 
+#[test]
+fn indexed_import_coverage_matches_page_walk_with_holes_copies_and_authority_changes() {
+    let (mut maps, backing, _) = fixture();
+    let page = PAGE as u64;
+    let mut m = Mirror::layout_with_probe(
+        &maps,
+        1,
+        None,
+        |_, off, _| (off != page).then_some(0x80000000 + off),
+        |_, _| {},
+    )
+    .unwrap_or_else(|_| panic!("mirror"));
+    for mutation in 0..3 {
+        if mutation == 1 {
+            maps.unmap(1, 2 * page, page).unwrap();
+        }
+        if mutation == 2 {
+            maps.attr(1, 0, page, GPU_WRITE).unwrap();
+        }
+        if mutation != 0 {
+            m.refresh_ranges(&maps, &backing, 1, None, &mut MirrorStats::default())
+                .unwrap_or_else(|_| panic!("refresh"));
+        }
+        for n in 0..512 {
+            let lo = n * 73 % (10 * page);
+            let hi = lo + n * 97 % (6 * page);
+            let ranges = [(lo, hi), (3 * page, 4 * page)];
+            let fast = m.imports_cover(&ranges);
+            let index = m.import_index.take();
+            let walked = m.imports_cover(&ranges);
+            m.import_index = index;
+            assert_eq!(fast, walked, "mutation={mutation} ranges={ranges:?}");
+        }
+        assert!(
+            !m.imports_cover(&[(0, 2 * page)]),
+            "copied or revoked page cannot certify"
+        );
+        assert!(
+            !m.imports_cover(&[(3 * page, 9 * page)]),
+            "catalogue holes cannot be skipped"
+        );
+        assert!(m.imports_cover(&[(3 * page, 4 * page)]));
+    }
+}
+
 struct NoPayloadAccess;
 impl Backing for NoPayloadAccess {
     fn revision(&self) -> Option<u64> {
@@ -487,6 +532,42 @@ fn imported_selection_title_shaped_batch_host_cost() {
         index_bytes,
         walk_stats.residency_walk_pages,
         walk_stats.refresh_walk_pieces,
+    );
+}
+
+#[test]
+#[ignore = "CPU-only import coverage microbenchmark; run in release mode with --nocapture"]
+fn indexed_import_coverage_hot_benchmark() {
+    let mut maps = Mappings::default();
+    maps.create(1).unwrap();
+    maps.map(1, map(0, 8192 * PAGE as u64, GPU_READ, 1))
+        .unwrap();
+    let mut m = Mirror::layout_with_probe(
+        &maps,
+        1,
+        None,
+        |_, off, _| Some(0x80000000 + off),
+        |_, _| {},
+    )
+    .unwrap_or_else(|_| panic!("mirror"));
+    let mut index = m.import_index.take();
+    let mut timings = Vec::new();
+    for fast in [false, true] {
+        if fast {
+            m.import_index = index.take();
+        }
+        let start = std::time::Instant::now();
+        for _ in 0..64 {
+            for i in 0..22 {
+                let ranges = std::hint::black_box([(i * PAGE as u64, (i + 5788) * PAGE as u64)]);
+                assert!(std::hint::black_box(&m).imports_cover(&ranges));
+            }
+        }
+        timings.push(start.elapsed().as_nanos() / 64);
+    }
+    eprintln!(
+        "import_coverage_bench submits=64 draws=22 pages_per_draw=5788 walked_us={:.3} indexed_us={:.3}",
+        timings[0] as f64 / 1000.0, timings[1] as f64 / 1000.0
     );
 }
 
