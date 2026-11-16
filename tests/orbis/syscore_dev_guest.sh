@@ -1,5 +1,5 @@
 #!/bin/sh
-# Prison0 only. Stock sh on COM2 and read-only virtio-9p directory exports.
+# Prison0 only. Stock sh on the command port and read-only virtio-9p exports.
 # No service in the Sony jail. LNC owns launch and exit observation. A labelled
 # prison0 SIGKILL shortcut handles the missing original termination boundary.
 set -eu
@@ -660,15 +660,28 @@ deploy() {
     echo "dev-launched $title"
 }
 
+serve() {
+    audio_snapshot up || return 1
+    case $(sysctl -n hw.machine_arch) in
+    aarch64) control_port=/dev/ttyV0.2 ;;  # results stay on ttyV0.1 (tools/qemu/run.sh)
+    amd64) control_port=/dev/cuau1 ;;
+    *) echo 'unsupported dev command port architecture'; return 1 ;;
+    esac
+    # amd64 reuses the bidirectional results chardev (COM2). arm64 uses its own
+    # control port: QEMU drops virtio serial output while no client is connected.
+    # Hold the port open across stty; close the temporary fd after dup so
+    # jexec/lnc_kick and translated titles inherit only the usual 0/1/2.
+    exec 3<> "$control_port"
+    stty -f "$control_port" 115200 raw -echo -ixon -ixoff clocal || return 1
+    exec sh <&3 >&3 2>&1 3>&-
+}
+
 case ${1:-} in
 fallback-candidates) fallback_candidates ;;
 fallback-signal) [ "$#" -eq 4 ]; fallback_signal "$2" "$3" "$4" ;;
 terminal) terminal ;;
 shutdown-diagnostics) shutdown_diagnostics ;;
-serve)
-    audio_snapshot up || exit 1
-    stty -f /dev/cuau1 115200 raw -echo -ixon -ixoff clocal
-    exec sh < /dev/cuau1 > /dev/cuau1 2>&1 ;;
+serve) serve ;;
 deploy) [ "$#" -eq 3 ] || [ "$#" -eq 4 ]; deploy "$2" "$3" "${4:-0}" ;;
 pad-source)
     if [ "$2" = ready ]; then [ "$#" -eq 2 ]; else [ "$#" -eq 3 ]; fi

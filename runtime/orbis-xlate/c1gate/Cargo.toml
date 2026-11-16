@@ -1,0 +1,20 @@
+[package]
+name = "c1gate"
+version = "0.1.0"
+edition = "2021"
+license = "BSD-2-Clause"
+# R's clean dependency-pin check; skipped when engine is disabled.
+build = "../c1run/build.rs"
+
+[features]
+default = []
+engine = ["dep:x86jit-core"]
+
+[dependencies]
+xi-abi = { path = "../xi-abi" }
+x86jit-core = { path = "../x86jit/x86jit-core", default-features = false, optional = true }
+
+[[bin]]
+name = "c1gate"
+path = "src/main.rs"
+required-features = ["engine"]

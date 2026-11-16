@@ -23,6 +23,17 @@
 
 MALLOC_DECLARE(M_SCE_DYNLIB);
 static eventhandler_tag sce_fork_tag;
+#if defined(SCE_HOST_AMD64) || defined(SCE_HOST_ARM64)
+static eventhandler_tag sce_xi_exit_tag;
+
+static void
+sce_xi_process_exit(void *arg __unused, struct proc *p)
+{
+
+	if (p->p_sysent == sce_exec_sysvec)
+		sce_xi_lifecycle_proc_exit(p);
+}
+#endif
 
 /* Recheck the copying-fork gate with the exclusive lock already held.
  * Returns locked, including on interruption. A successful wait can drop the
@@ -201,6 +212,8 @@ sce_process_fork(void *arg __unused, struct proc *parent, struct proc *child,
 	sce_budget_hold(copy->budget);
 	copy->proc_type_flags = sp->proc_type_flags;
 	copy->title = sp->title;
+	/* Native-oracle descendants stay selected without XI bootstrap. */
+	copy->xi.selected = sp->xi.selected;
 	memcpy(copy->sandbox_word, sp->sandbox_word, sizeof(copy->sandbox_word));
 	memcpy(copy->sandbox_path, sp->sandbox_path, sizeof(copy->sandbox_path));
 	memcpy(copy->appinfo, sp->appinfo, sizeof(copy->appinfo));
@@ -235,6 +248,10 @@ sce_process_fork(void *arg __unused, struct proc *parent, struct proc *child,
 	child->p_emuldata = copy;
 	PROC_UNLOCK(child);
 	sce_thread_fork(curthread, FIRST_THREAD_IN_PROC(child));
+#if defined(SCE_HOST_AMD64) || defined(SCE_HOST_ARM64)
+	if (!sce_xi_shared_fork(curthread, child, copy))
+		sce_xi_lifecycle_fork(curthread, child, copy);
+#endif
 }
 
 int
@@ -243,6 +260,16 @@ sce_fork_load(void)
 
 	sce_fork_tag = EVENTHANDLER_REGISTER(process_fork, sce_process_fork,
 	    NULL, EVENTHANDLER_PRI_ANY);
+#if defined(SCE_HOST_AMD64) || defined(SCE_HOST_ARM64)
+	if (sce_fork_tag == NULL)
+		return (ENOMEM);
+	sce_xi_exit_tag = EVENTHANDLER_REGISTER(process_exit, sce_xi_process_exit,
+	    NULL, EVENTHANDLER_PRI_ANY);
+	if (sce_xi_exit_tag == NULL) {
+		EVENTHANDLER_DEREGISTER(process_fork, sce_fork_tag);
+		return (ENOMEM);
+	}
+#endif
 	return (sce_fork_tag == NULL ? ENOMEM : 0);
 }
 
@@ -251,6 +278,9 @@ sce_fork_unload(void)
 {
 
 	EVENTHANDLER_DEREGISTER(process_fork, sce_fork_tag);
+#if defined(SCE_HOST_AMD64) || defined(SCE_HOST_ARM64)
+	EVENTHANDLER_DEREGISTER(process_exit, sce_xi_exit_tag);
+#endif
 }
 
 /* Called with sa locked, before any child or VM is allocated. The provisional
@@ -321,6 +351,25 @@ sys_orbis_fork(struct thread *td, struct orbis_fork_args *uap __unused)
 
 	return (sce_fork(td, RFPROC | RFFDG));
 }
+
+#if defined(SCE_HOST_AMD64) || defined(SCE_HOST_ARM64)
+/* The lifecycle adapter has already consumed native authority. Keep the
+ * original Sony dmem/pool/GPU gate and process_fork metadata ownership. */
+int
+sce_xi_fork_shared(struct thread *td, int flags)
+{
+	return (sce_fork(td, flags));
+}
+
+int
+sce_xi_fork_copy(struct thread *td, int flags)
+{
+
+	if (flags != (RFPROC | RFFDG) && flags != (RFPROC | RFCFDG))
+		return (EINVAL);
+	return (sce_fork(td, flags));
+}
+#endif
 
 int
 sys_orbis_vfork(struct thread *td, struct orbis_vfork_args *uap __unused)

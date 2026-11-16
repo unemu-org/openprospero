@@ -43,6 +43,7 @@
 #include <vm/vm_extern.h>
 
 #include <compat/sce/sce.h>
+#include <compat/sce/sce_xi_exec.h>
 #include <compat/sce/sce_net.h>
 #include <compat/sce/sce_budget.h>
 #include <compat/sce/sce_dipsw.h>
@@ -205,6 +206,8 @@ imgact_sce(struct image_params *imgp)
 	uint8_t appinfo[SCE_APPINFO_SIZE];
 	struct sysentvec *sv;
 	struct sce_proc *sp;
+	struct vnode *xvp = NULL;
+	struct sce_xi_exec_selection selection;
 	struct sce_budget *budget;
 	char sandbox_word[SCE_SANDBOX_WORD_LEN + 1];
 	struct sce_obj *obj, *libkernel = NULL;
@@ -283,6 +286,12 @@ imgact_sce(struct image_params *imgp)
 	}
 
 	VOP_UNLOCK(imgp->vp);
+	error = sce_xi_exec_select_image(imgp, &selection);
+	xvp = selection.translator;
+	if (error != 0) {
+		vn_lock(imgp->vp, LK_SHARED | LK_RETRY);
+		return (error);
+	}
 	/* Explicit budget and firmware launch identity survive the old sysvec
 	 * hook. Fresh image/address-space state still follows ADR-013. */
 	sce_sandbox_exec_word(imgp->proc, sandbox_word);
@@ -291,6 +300,8 @@ imgact_sce(struct image_params *imgp)
 	error = exec_new_vmspace(imgp, sv);
 	if (error != 0) {
 		sce_budget_drop(budget);
+		if (xvp != NULL)
+			vrele(xvp);
 		vn_lock(imgp->vp, LK_SHARED | LK_RETRY);
 		return (error);
 	}
@@ -305,6 +316,11 @@ imgact_sce(struct image_params *imgp)
 	 * under the aspace lock.
 	 */
 	sp = sce_proc_exec(imgp->proc);
+	/* The selected mode/flags cannot change after VM replacement. */
+	sp->xi.start.xs_flags = selection.start_flags;
+	sp->xi.selected = selection.selected;
+	/* Capture the immutable birth projection before libkernel startup. */
+	sce_clock_proc_init(imgp->proc, sp);
 	sx_xlock(&sp->lock);
 	sp->budget = budget; /* transfer the temporary exec reference */
 	sp->budget_set = budget != NULL;
@@ -384,6 +400,17 @@ imgact_sce(struct image_params *imgp)
 		    imgp->proc->p_vmspace->vm_stacktop - sizeof(cpusetid_t));
 		vn_lock(imgp->vp, LK_SHARED | LK_RETRY);
 	}
+	if (error == 0 && xvp != NULL) {
+		VOP_UNLOCK(imgp->vp);
+		error = sce_xi_exec_map(td, imgp, sp, xvp);
+		vrele(xvp);
+		xvp = NULL;
+		vn_lock(imgp->vp, LK_SHARED | LK_RETRY);
+		/* Format refusals already carry the mapper's precise reason. */
+		if (error != 0 && error != ENOEXEC)
+			uprintf("imgact_sce: translator: mapping failed (error %d)\n",
+			    error);
+	}
 	if (error != 0) {
 		/*
 		 * The new table belongs to this image only. Depending on where
@@ -393,6 +420,8 @@ imgact_sce(struct image_params *imgp)
 		 * both cases rather than leak it (sv_onexit then finds NULL).
 		 */
 		VOP_UNLOCK(imgp->vp);
+		if (xvp != NULL)
+			vrele(xvp);
 		sx_xlock(&sp->aspace->lock);
 		sce_dynlib_unload_after(td, sp, NULL);
 		sx_xunlock(&sp->aspace->lock);

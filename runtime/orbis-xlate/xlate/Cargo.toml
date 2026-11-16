@@ -1,0 +1,21 @@
+[package]
+name = "orbis-xlate"
+version = "0.1.0"
+edition = "2021"
+license = "BSD-2-Clause"
+
+[lib]
+name = "orbis_xlate"
+crate-type = ["staticlib"]
+
+# Standalone native arm64 engine smoke program; lib.rs owns translated entry.
+[[example]]
+name = "arm64-smoke"
+path = "src/arm64_smoke.rs"
+crate-type = ["staticlib"]
+
+[dependencies]
+xi-abi = { path = "../xi-abi" }
+# No default features: the library then reads no environment and opens no files.
+x86jit-core = { path = "../x86jit/x86jit-core", default-features = false }
+x86jit-cranelift = { path = "../x86jit/x86jit-cranelift", default-features = false, features = ["jit"] }

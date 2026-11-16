@@ -1,7 +1,7 @@
 #!/bin/sh
 # S24: direct SysCore launch, or opt-in original mini-syscore boot in "sony".
 # Run by tests/orbis/syscore_explore.py from a read-only ISO mounted at /mnt, as root in prison0,
-# with stdout on the result port (/dev/cuau1). NOT part of the gate (tests/orbis/run.py).
+# with stdout on the result port (amd64 /dev/cuau1; arm64 /dev/ttyV0.1). NOT part of the gate (tests/orbis/run.py).
 #
 # /mnt/s24.conf sets:
 #   LAUNCH       direct (default) or mini (original supervisor, storage required)
@@ -15,6 +15,7 @@
 #   PAD_SCRIPT  opt-in test-only KLD and authored /mnt/pad-script.sh (default 0)
 #   PAD_LOGIN_BUDGET  capped login seconds from Sony launch (default 0: timed script)
 #   PAD_NATIVE_TRACE opt-in fingerprinted ShellUI pid probes (default 0)
+#   XLATE_START_FLAGS optional arm64 XI start flags (decimal or hex; default 0)
 #   AUDIO        opt-in native sound(4)/snd_hda output (default 0)
 #   OBSERVER     opt-in /mnt/observer.d, PID/TID arguments (default 0)
 #   OBSERVER_AT  absolute DTrace monotonic guest uptime, seconds
@@ -64,6 +65,36 @@ DEV=0
 DEV_TITLES=
 DEV_TITLE_DIRS=
 . /mnt/s24.conf
+# Begin architecture setup. Fail before any Sony prelaunch or supervisor.
+S24_ARCH=$(sysctl -n hw.machine_arch) || exit 1
+case "$S24_ARCH" in
+ aarch64)
+    [ "$AUDIO" = 0 ] && [ "$NP_SNAPSHOT" = 0 ] &&
+        [ "$PAD_NATIVE_TRACE" = 0 ] || {
+        echo 'ERROR: arm64-host-features: audio/pid probes/debugger are unavailable'
+        exit 1
+    }
+    [ -x /root/orbis/orbis-xlate ] || { echo 'ERROR: arm64-translator-missing'; exit 1; }
+    sysctl debug.sce_xlate.translator=/root/orbis/orbis-xlate >/dev/null || exit 1
+    sysctl debug.sce_xlate.guest_signals=1 "debug.sce_xlate.start_flags=${XLATE_START_FLAGS:-0}" >/dev/null || exit 1
+    sysctl debug.sce_xlate.exec_translate_all=1 >/dev/null || exit 1
+    # An inherited allowlist/match must not select only the first Sony image.
+    sysctl debug.sce_xlate.exec_manifest= debug.sce_xlate.match= >/dev/null || exit 1
+    GNM_PAYLOAD=0
+    echo "arm64-translation: all Sony execs, guest_signals=1 start_flags=${XLATE_START_FLAGS:-0}"
+    if [ "$OPGPU_NO_DRAW" = 1 ]; then
+        echo 'SKIP gpu-byte-captures: arm64 GPU byte observers are not validated'
+    else
+        echo 'SKIP gpu-captures: GPU runtime disabled; opt in with --opgpu-draws/--opgpu-no-draw'
+    fi
+    echo 'SKIP pad-ipmi-metadata: amd64 SMAP copy probes are unavailable'
+    echo 'SKIP gnm-payload: arm64 compositor payload observation is not validated'
+    echo 'SKIP amd64-register-observers: native registers hold translator state'
+    echo 'SKIP userspace-stacks: native ustack cannot unwind translated x86 frames'
+    echo 'SKIP x86-core-lldb: translated process core reading is not validated'
+    ;;
+esac
+# End architecture setup.
 if [ "$DEV" = 1 ]; then
     # Refuse an image without the stock transport before starting Sony code.
     kldload -n virtio_p9fs || exit 1
@@ -72,7 +103,24 @@ fi
 # in setup.txt; host labels/events/skipped packets/flips in opgpu-backend.log.
 if [ "$OPGPU_NO_DRAW" = 1 ]; then
     echo "opgpu-mode=$OPGPU_MODE (synthetic 27 MHz clock, 59.94 Hz; optional host scanout)"
-    if ! kldload /mnt/opgpu.ko || ! sysctl dev.opgpu.0.ping=8; then
+    if kldstat -q -n opgpu.ko; then
+        # Snapshot image: its boot module must match the ISO selection. Do not
+        # accept a different installed module just because the name matches.
+        cmp -s /boot/kernel/opgpu.ko /mnt/opgpu.ko || {
+            echo 'ERROR: loaded opgpu module differs from selected module'; echo '=== end ==='; exit 1
+        }
+        echo 'opgpu-module=already-loaded matching-image'
+    elif ! kldload /mnt/opgpu.ko; then
+        echo 'ERROR: opgpu load failed before Sony startup'; echo '=== end ==='; exit 1
+    fi
+    if [ "$S24_ARCH" = aarch64 ]; then
+        # Eight PINGs and a single 1 MiB checksum, each control request bounded
+        # by 2 s. Require interrupts rather than masking a broken IRQ with poll.
+        sysctl dev.opgpu.0.wait=0 dev.opgpu.0.timeout_ms=2000 >/dev/null || exit 1
+        opgpu_intr_before=$(sysctl -n dev.opgpu.0.intrs) || exit 1
+        case $opgpu_intr_before in ''|*[!0-9]*) exit 1;; esac
+    fi
+    if ! sysctl dev.opgpu.0.ping=8; then
         echo 'ERROR: opgpu load/PING failed before Sony startup'; echo '=== end ==='; exit 1
     fi
     opgpu_result=$(sysctl -n dev.opgpu.0.result) || exit 1
@@ -85,6 +133,23 @@ if [ "$OPGPU_NO_DRAW" = 1 ]; then
         echo 'ERROR: opgpu device is dead'; echo '=== end ==='; exit 1;
     }
     echo 'OPGPU-PING-VERIFIED before Sony startup'
+    if [ "$S24_ARCH" = aarch64 ]; then
+        sysctl dev.opgpu.0.ram_bench=1 >/dev/null || exit 1
+        opgpu_ram=$(sysctl -n dev.opgpu.0.bench_result) || exit 1
+        echo "opgpu-ram: $opgpu_ram"
+        case $opgpu_ram in
+        'ram len=1048576 '*' sum_ok=1 error=0') ;;
+        *) echo 'ERROR: opgpu RAM checksum failed'; echo '=== end ==='; exit 1;;
+        esac
+        opgpu_intr_after=$(sysctl -n dev.opgpu.0.intrs) || exit 1
+        case $opgpu_intr_after in ''|*[!0-9]*) exit 1;; esac
+        [ "$opgpu_intr_after" -gt "$opgpu_intr_before" ] &&
+            [ "$(sysctl -n dev.opgpu.0.wait)" = 0 ] &&
+            [ "$(sysctl -n dev.opgpu.0.dead)" = 0 ] || {
+            echo 'ERROR: opgpu interrupt/RAM preflight failed'; echo '=== end ==='; exit 1
+        }
+        echo "OPGPU-RAM-IRQ-VERIFIED intrs=$opgpu_intr_before->$opgpu_intr_after before Sony startup"
+    fi
 fi
 case $LAUNCH in
 mini)
@@ -318,7 +383,11 @@ ifconfig -a
 echo '--- sony interfaces before Sony startup'
 jexec sony ifconfig -a
 kldload -n systrace_orbis sdt dtraceall; echo kldload-rc=$?
-sysctl kern.corefile="$W/%N.%P.core" kern.coredump=1 kern.logsigexit=1
+if [ "$S24_ARCH" = aarch64 ]; then
+    sysctl kern.coredump=0 kern.logsigexit=1 || exit 1
+else
+    sysctl kern.corefile="$W/%N.%P.core" kern.coredump=1 kern.logsigexit=1
+fi
 for w in $WORKAROUNDS; do
 	echo "workaround: $w"
 	case $w in
@@ -728,6 +797,23 @@ sce:::mdbg-out-text { printf("%6d %d %s mdbg %s\n", (timestamp - t0) / 1000000, 
 END { printa("count %s %s %@d\n", @calls); printa("failcount %s %s errno %d: %@d\n", @fail); }
 EOF
 cat /mnt/evf_trace.d >> $R/trace.d || exit 1
+if [ "$S24_ARCH" = aarch64 ]; then
+    # Host composition reuses the base above without native x86 register reads.
+    cp -f /mnt/arm64-trace.d $R/trace.d || exit 1
+    cat /mnt/evf_trace.d >> $R/trace.d || exit 1
+    if [ "$OPGPU_NO_DRAW" = 1 ]; then
+        cat /mnt/gpu_trace.d >> $R/trace.d || exit 1
+        for gpu_probe in sce:::gpu-op sce:::gpu-wire sce:::gpu-phase sce:::kevent-deliver \
+            fbt::graphics_ioctl:entry fbt::graphics_ioctl:return \
+            fbt::codec_ioctl:entry fbt::codec_ioctl:return \
+            fbt::orbis_dce_ioctl:entry fbt::orbis_dce_ioctl:return \
+            fbt::sys_ioctl:entry fbt::sys_ioctl:return fbt::orbis_gpu_send:entry fbt::orbis_gpu_send:return; do
+            dtrace -l -n "$gpu_probe" > "$R/gpu-probes.txt" 2>&1 || exit 1
+            cat "$R/gpu-probes.txt"
+            awk '$1 ~ /^[0-9]+$/ { found=1 } END { exit !found }' "$R/gpu-probes.txt" || exit 1
+        done
+    fi
+else
 cat /mnt/gpu_trace.d >> $R/trace.d || exit 1
 cat /mnt/pad_trace.d >> $R/trace.d || exit 1
 # Fail on missing required observer probes instead of accepting an empty trace
@@ -754,6 +840,14 @@ do
         exit 1
     fi
 done
+fi # Byte captures and SMAP pad/IPMI observers stay on amd64.
+if [ "$S24_ARCH" = aarch64 ]; then
+    for arm_probe in syscall:orbis::entry sce:xi::refused sce:xi::report sce:xi::trap proc:::exec-success; do
+        dtrace -l -n "$arm_probe" > "$R/arm-probes.txt" 2>&1 || exit 1
+        cat "$R/arm-probes.txt"
+        awk '$1 ~ /^[0-9]+$/ { found=1 } END { exit !found }' "$R/arm-probes.txt" || exit 1
+    done
+fi
 if [ "$PAD_SCRIPT" = 1 ]; then
     cat /mnt/pad-script-trace.d >> $R/trace.d || exit 1
     for pad_feed_probe in fbt:orbis:sce_hid_pad_set:entry fbt:orbis:sce_hid_pad_set:return; do
@@ -773,6 +867,11 @@ fi
 if [ "$GNM_PAYLOAD" = 1 ]; then
     cat /mnt/gnm_trace.d >> $R/trace.d || exit 1
     dtrace -l -n 'fbt::soreceive:' -n 'fbt::sousrsend:' || exit 1
+fi
+if [ "$S24_ARCH" = aarch64 ]; then
+    # Compile the final composition, including the native test producer, before
+    # starting Sony. Listing probes alone cannot check CTF or argument types.
+    dtrace -e -s "$R/trace.d" "$ncpu" "$JID" || exit 1
 fi
 # $1 is the CPU count (per-CPU budgets); $2 scopes pad/IPMI to this exact jail.
 if [ "$DEV" = 1 ]; then
@@ -824,6 +923,19 @@ if [ "$PAD_SCRIPT" = 1 ]; then
     fi
 fi
 jexec -d $W sony $PROG > $R/out.txt 2>&1 < /dev/null & P=$!
+MEMS=
+if [ "$S24_ARCH" = aarch64 ]; then
+    # Translated processes are much larger than native ones (op-xe1.26.28):
+    # sample resident sizes and the page counters every 10 s until teardown.
+    ( while :; do
+        echo "--- mem epoch $(date +%s)"
+        sysctl -n vm.stats.vm.v_free_count vm.stats.vm.v_wire_count \
+            vm.stats.vm.v_active_count vm.stats.vm.v_inactive_count \
+            vm.stats.vm.v_laundry_count 2>/dev/null | tr '\n' ' '; echo
+        ps -axo pid,rss,vsz,comm -J sony 2>/dev/null | sort -k2 -n -r | head -20
+        sleep 10
+      done ) > $R/mem.txt 2>&1 & MEMS=$!
+fi
 if [ -n "$LAUNCH_TITLE" ] && [ "$DEV" = 0 ]; then
     lnc_worker > "$R/lnc_kick.txt" 2>&1 & LNC_PID=$!
 fi
@@ -980,6 +1092,11 @@ if [ -n "$LAUNCH_TITLE" ] && [ "$DEV" = 0 ]; then
     cat "$R/lnc_kick.txt"
 fi
 if [ "$DEV" = 0 ] && [ "$dev_failed" = 0 ]; then
+if [ -n "$MEMS" ]; then
+    kill "$MEMS" 2>/dev/null; wait "$MEMS" 2>/dev/null
+    echo "=== memory ==="
+    cat $R/mem.txt
+fi
 echo "=== final ==="
 snap final
 if [ "$LAUNCH" = mini ]; then
@@ -997,9 +1114,29 @@ for p in $(jpids); do
 	timeout -k 2 10 procstat -f $p 2>&1; echo "procstat-f-rc=$?"
 	timeout -k 2 10 procstat -t $p 2>&1; echo "procstat-t-rc=$?"
 	timeout -k 2 10 procstat -v $p 2>&1 | head -150
+	if [ "$S24_ARCH" = aarch64 ]; then
+	    # Translator mappings sit above the guest window, past the first 150.
+	    echo "--- procstat -v by resident pages $p"
+	    timeout -k 2 30 procstat -v $p > $R/vm-$p.txt 2>&1
+	    sort -k5 -n -r $R/vm-$p.txt | head -15
+	    # Totals: guest window (< 0x800000000000) versus translator mappings,
+	    # and resident pages by mapping size class (log2 pages).
+	    awk -v pid=$p '$1 == pid && $5 ~ /^[0-9]+$/ {
+	        side = (length($2) > 14 || ($2 >= "0x800000000000" && length($2) == 14)) ? "host" : "guest"
+	        n[side]++; r[side] += $5
+	        len = 0; sz = $5; while (sz > 1) { sz /= 2; len++ }
+	        h[side " res2^" len] += $5; c[side " res2^" len]++ }
+	        END { for (k in n) printf "total %s maps %d resident %d pages\n", k, n[k], r[k]
+	              for (k in h) printf "class %s maps %d resident %d pages\n", k, c[k], h[k] }' \
+	        $R/vm-$p.txt | sort
+	fi
 done
 echo "=== stacks ==="
-. /mnt/stacks.sh
+if [ "$S24_ARCH" = aarch64 ]; then
+    echo 'SKIP userspace-stacks: native ustack cannot unwind translated x86 frames'
+else
+    . /mnt/stacks.sh
+fi
 # End the observation before cleanup can wake supervisors or close AV sockets.
 kill $D; wait $D
 if [ "$PAD_NATIVE_TRACE" = 1 ]; then
@@ -1031,6 +1168,9 @@ cat /var/log/orbis-sony-deci.log
 echo "=== klog ==="
 dmesg
 echo "=== cores ==="
+if [ "$S24_ARCH" = aarch64 ]; then
+    echo 'SKIP x86-core-lldb: translated process core reading is not validated'
+else
 for c in $W/*.core; do
 	[ -e "$c" ] || continue
 	echo "--- core $c"
@@ -1053,6 +1193,7 @@ for c in $W/*.core; do
 		esac
 	fi
 done
+fi
 echo "=== files ==="
 for d in /user /system_data /data /system_tmp; do
 	[ -e "$J$d" ] && find "$J$d" -ls 2>&1 | head -40

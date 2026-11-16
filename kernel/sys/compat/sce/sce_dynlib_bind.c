@@ -25,6 +25,7 @@
 #include <vm/vm_extern.h>
 #include <compat/sce/sce.h>
 #include <compat/sce/sce_dynlib.h>
+#include <compat/sce/sce_xi.h>
 
 MALLOC_DECLARE(M_SCE_DYNLIB);
 
@@ -208,6 +209,7 @@ sce_dynlib_bind_pending(struct thread *td, struct sce_proc *sp,
   }
  }
  for (i = 0; i < n; i++) {
+  sce_xi_dynlib_range(td, writes[i].at, sizeof(uint64_t), 0);
   if ((writes[i].at & 7) != 0) {
    sce_bind_unaligned(&writes[i]);
    continue;
@@ -240,19 +242,15 @@ sce_dynlib_lazy_miss(struct thread *td, uint64_t handle, uint64_t index)
  char nid[12], nid_log[45], mod[256], lib[256], comm[4 * MAXCOMLEN + 1];
  char importer[256];
  const char *provider_state;
+ uint64_t rip;
  ksiginfo_t ksi;
  size_t k;
  int libid, modid, j, error = EINVAL;
 
+ rip = sce_xi_guest_rip(td);
  sx_xlock(&sp->aspace->lock);
  if (sp->aspace->resolver_stub == 0 ||
-#if defined(SCE_HOST_AMD64)
-     td->td_frame->tf_rip != sp->aspace->resolver_stub + 21 ||
-#elif defined(__aarch64__)
-     true ||	/* the guest RIP comes from XI (S32 M4): refuse */
-#else
-#error "sce_dynlib_bind.c: unsupported architecture"
-#endif
+     rip != sp->aspace->resolver_stub + 21 ||
      handle > INT_MAX || index >= SCE_DYNLIB_MAX_JMPREL)
   goto out;
  obj = sce_dynlib_find_handle(sp, (int)handle);
@@ -322,6 +320,10 @@ out:
  ksi.ksi_code = BUS_OBJERR;
  ksi.ksi_trapno = SCE_TRAP_PROTFLT;
  ksi.ksi_addr = (void *)(sp->aspace->resolver_stub + 19);
+#if defined(SCE_HOST_AMD64)
+ sce_xi_guest_trapsignal(td, &ksi, 0, 0);
+#else
  trapsignal(td, &ksi);
+#endif
  return (0);
 }

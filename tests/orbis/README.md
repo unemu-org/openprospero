@@ -337,6 +337,19 @@ To retain a known fixed script, replace `--pad-login` with
 `--pad-script "$S24_PAD_SCRIPT"`; offsets remain relative to the main Sony
 launch as in `run`. Supplying both is an error.
 
+`run --arch arm64` accepts the same `--pad-script`/`--pad-module` pair and
+`--pad-login` with `--wait` as its login budget. The arm64 image recipe supplies
+`<out>/s24_pad_test.ko`; select it explicitly. Native instruction and SMAP copy
+observers remain unavailable on arm64. Persistent `dev` sessions remain amd64 only.
+For slower translation, `--pad-script-scale 2` doubles all script offsets from
+Sony launch, including pulse widths; the default is 1 on both architectures.
+`--pad-script-max-seconds N` explicitly raises the default 600-second duration
+limit (maximum 86400); `--wait` must exceed the final scaled offset. Both options
+require `--pad-script` and do not alter terminal-gated login. The staged
+`pad-script-plan.json` records the effective scaled milliseconds. See the
+[arm64 serial job](../../docs/research/s32-m8a-syscore-arm64.md#scripted-pad-producer-on-arm64-2026-11-10)
+for the suggested stretched S28 plan and evidence checks.
+
 ## Full retail trees: Celeste
 
 Use `--share-app`, **not `--title-app`**, for the owner's dump. The latter

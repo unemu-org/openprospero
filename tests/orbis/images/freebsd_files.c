@@ -131,7 +131,11 @@ int main(long *ap)
     check(success(S(131,fd,6,0)) && success(S(131,fd,8,0)) && error(S(131,-1,8,0),9),
           "131 flock acquires and releases a nonblocking exclusive lock");
     check(success(S(95,fd,0,0)) && error(S(95,-1,0,0),9), "95 fsync flushes a regular file");
-    check(error(S(36,0,0,0),78), "36 sync stays unavailable because kern_sync walks the host mountlist");
+    /* b28ae4c3 replaced the withheld-sync policy with native sync(2), global
+     * mount traversal included (contracts/orbis/syscalls.toml nr 36;
+     * docs/research/s32-m3t4-child.md). It returns 0 and takes no arguments. */
+    i64 synced = S(36,0,0,0);
+    check(success(synced) && synced == 0, "36 sync is native and returns zero");
     i64 oldmask = S(60,0077,0,0);
     check(success(oldmask) && S(60,oldmask,0,0) == 0077 && !failed, "60 umask round trips old permission bits");
     check(success(S(15,"file",0640,0)) && stat_ok(S(188,"file",&st.st,0),0100000,32)

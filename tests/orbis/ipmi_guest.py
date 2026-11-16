@@ -241,7 +241,7 @@ def step3_ok(out, rc_of, public=False):
                  'ipmi step3 dispatcher shutdown', 'ipmi step3 session identity'} <= set(got)))
 
 
-def public_command(jail, command):
+def staged_system(body):
     # Same firmware staging as title_guest, restored even on watchdog failure.
     # This native shell swaps /system in prison0, before starting the Sony pair.
     return ('''(
@@ -254,7 +254,11 @@ restore() {
 }
 trap restore EXIT
 mv -f /root/title/system /system
-''' + jail + ' timeout -k 2 30 sh -c ' + shell_quote(command) + '\n)')
+''' + body + '\n)')
+
+
+def public_command(jail, command, timeout=30):
+    return staged_system(jail + f' timeout -k 2 {timeout} sh -c ' + shell_quote(command))
 
 
 def public_step3_command(jail):

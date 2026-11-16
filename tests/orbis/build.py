@@ -12,16 +12,23 @@ no-writable checks), so the same file can be sent to the console. The toolchain 
 LLVM (pins.toml, ~/.cache/ps4-abi-llvm/<version>/<host>) when present; LLVM_BIN overrides it.
 """
 import argparse
+import contextlib
 import hashlib
+import io
 import json
 import os
 import platform
+import re
 from pathlib import Path
 import struct
 import shutil
 import subprocess
 import sys
 import tempfile
+import m3t1_fixtures
+import m3t2_fixtures
+import m3t3_fixtures
+import m3t3_observer
 
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -73,7 +80,7 @@ def llvm_bin():
 
 
 def sha256(path):
-    return hashlib.sha256(open(path, "rb").read()).hexdigest()
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
 def elf_sections(data):
@@ -124,7 +131,7 @@ def build_payload(cc, lld, name, source, runtime, commit, out):
 
 def make_sce(path):
     """Set e_type to ET_SCE_EXEC_ASLR and require PT_SCE_PROCPARAM and page-aligned PT_LOADs."""
-    data = bytearray(open(path, "rb").read())
+    data = bytearray(Path(path).read_bytes())
     if data[:4] != b"\x7fELF" or struct.unpack_from("<H", data, 16)[0] != 2:
         sys.exit(f"build.py: {path}: not a linked ET_EXEC")
     phoff, = struct.unpack_from("<Q", data, 0x20)
@@ -144,7 +151,7 @@ def make_sce(path):
     if PT_SCE_PROCPARAM not in types:
         sys.exit(f"build.py: {path}: no PT_SCE_PROCPARAM")
     struct.pack_into("<H", data, 16, ET_SCE_EXEC_ASLR)
-    open(path, "wb").write(data)
+    Path(path).write_bytes(data)
     os.chmod(path, 0o755)
 
 
@@ -158,36 +165,477 @@ def build_image(cc, lld, name, sources, out, defines=()):
     run([lld, "-static", "-nostdlib", "--no-dynamic-linker", "--build-id=none",
          "-z", "max-page-size=0x4000", "-z", "noexecstack", "-T", os.path.join(IMAGES, "sce.ld"),
          *objs, "-o", exe])
+    if name.startswith("xlate_"):
+        disassembly = run([os.path.join(os.path.dirname(cc), "llvm-objdump"),
+                           "-d", "--no-show-raw-insn", exe])
+        lint_xlate(name, disassembly)
     make_sce(exe)
     return exe
+
+
+STACK_FIXTURES = {"xlate_stack", "xlate_auxv", "xlate_flags",
+                  "xlate_fetch_read", "xlate_fetch_unmapped"}
+# This own witness alone needs SSE/MXCSR; retain stack and fence restrictions.
+FP_FIXTURES = {"xlate_mxcsr"}
+
+
+def xlate_static_sources():
+    """The M2t-1 standalone images; C1 templates require build_c1."""
+    return [source for source in sorted(Path(IMAGES).glob("xlate_*.S"))
+            if source.stem not in {"xlate_c1_static", "xlate_c1_kernels"}
+            and source.name not in (m3t1_fixtures.ASSEMBLY_UNITS |
+                                    m3t2_fixtures.ASSEMBLY_UNITS |
+                                    m3t3_fixtures.ASSEMBLY_UNITS)]
+
+
+def lint_xlate(name, disassembly):
+    """Check authored objdump text as well as linked images (slice-2 section 5.5)."""
+    c1_static = name.startswith("xlate_c1_static_")
+    c1_sse2 = name.startswith("xlate_c1_static_sse2_")
+    # The M3t-4 shared-VM child fixture is a C fixture with its own stack, like the
+    # M3t-1/2/3 signal fixtures.
+    signal_fixture = name in (m3t1_fixtures.BUILD_NAMES | m3t2_fixtures.BUILD_NAMES |
+                             m3t3_fixtures.BUILD_NAMES | {'xlate_rfork_mem'})
+    for line in disassembly.splitlines():
+        row = re.match(r"\s*([0-9a-fA-F]+):\s+(.+)", line)
+        if not row:
+            continue
+        address, instruction = row.groups()
+        instruction = instruction.lower()
+        words = instruction.split()
+        while words and words[0] in {"rep", "repe", "repne", "repz", "repnz", "lock",
+                                     "data16", "addr32", "rex64", "bnd", "notrack"}:
+            words.pop(0)
+        if not words:
+            continue
+        op = words[0]
+        reason = None
+        if op in {"mfence", "lfence", "sfence"}:
+            reason = "fence-free"
+        elif name not in STACK_FIXTURES and not c1_static and not signal_fixture and (
+                re.match(r"^(push|pop|call|ret|enter|leave)", op)
+                or re.search(r"\([^)]*%(?:rsp|esp|sp)\b", instruction)):
+            reason = "stackless"
+        elif name not in FP_FIXTURES and not c1_sse2 and not signal_fixture and (op.startswith(("f", "v")) or op in {
+                "ldmxcsr", "stmxcsr", "emms", "xsave", "xsave64", "xsaveopt",
+                "xsaveopt64", "xsavec", "xsavec64", "xsaves", "xsaves64",
+                "xrstor", "xrstor64", "xrstors", "xrstors64"}
+                or re.search(r"%(?:[xyz]mm\d+|mm\d+|st(?:\(\d\))?|k[0-7])\b", instruction)):
+            reason = "integer-only"
+        if reason:
+            raise ValueError(f"{name}: {reason}: {address}: {instruction}")
 
 
 ELFOSABI_FREEBSD = 9
 
 
-def build_ipmi_public(cc, lld, orbsdk, out, name="ipmi_step3"):
-    """Real libkernel entry initializes pthread/TLS before the public IPMI API.
-    The freestanding raw fixture deliberately has no such runtime dependency.
+def check_public_load_coverage(linked, converted):
+    """Our SDK conversion must retain every linked LOAD byte in memory.
+
+    In particular, summing NOBITS sizes omits an alignment hole before BSS.
+    Check actual mapped pages (including the converter's RELRO split) without
+    exposing fixture or imported-module addresses in a diagnostic.
     """
+    page = 0x4000
+    spans = sorted((h[3], (h[3]+h[6]+page-1) & -page)
+                   for _, _, h in phdrs(converted)
+                   if h[0] in (PT_LOAD, PT_SCE_RELRO) and h[6])
+    for _, _, h in phdrs(linked):
+        if h[0] != PT_LOAD or not h[6]:
+            continue
+        cursor, end = h[3], h[3]+h[6]
+        for lo, hi in spans:
+            if lo <= cursor < hi:
+                cursor = hi
+        if cursor < end:
+            raise ValueError('public fixture conversion lost linked LOAD/BSS coverage')
+
+
+def build_orbsdk_image(cc, lld, orbsdk, out, source, output, defines=(), extra_sources=()):
+    """Build our dynamic C image with the orbsdk CRT and import stubs."""
     sdk = os.path.join(orbsdk, "build", "sysroot", "usr", "lib")
     objs = [os.path.join(sdk, "crt1.o")]
-    for source in (name + ".c",):
-        obj = os.path.join(out, "public." + source + ".o")
-        run([cc, *IMAGE_CFLAGS, "-fPIC", "-DIPMI_PUBLIC_ENTRY", "-c",
-             os.path.join(IMAGES, source), "-o", obj])
+    obj = os.path.join(out, "public." + source + ".o")
+    run([cc, *IMAGE_CFLAGS, "-fPIC", *defines, "-c",
+         os.path.join(IMAGES, source), "-o", obj])
+    objs.append(obj)
+    for extra in extra_sources:
+        obj = os.path.join(out, "public." + output + "." + os.path.basename(extra) + ".o")
+        run([cc, *IMAGE_CFLAGS, "-fPIC", *defines, "-c",
+             os.path.join(IMAGES, extra), "-o", obj])
         objs.append(obj)
-    elf = os.path.join(out, name + "_public.elf")
+    elf = os.path.join(out, output + ".elf")
     run([lld, "-pie", "--dynamic-linker=/libexec/ld-elf.so.1", "-nostdlib",
          "-z", "max-page-size=0x4000", "-z", "noexecstack", "--eh-frame-hdr",
          "--no-rosegment", "--script=" + os.path.join(sdk, "ldscripts", "orbis.ld"),
          *objs, os.path.join(sdk, "libSceLibcInternal.so"),
          os.path.join(sdk, "libkernel.so"), "-o", elf])
-    exe = os.path.join(out, name + "_public")
+    exe = os.path.join(out, output)
     run([sys.executable, os.path.join(orbsdk, "tools", "orbis-elf.py"), "build", elf,
-         "--oelf", exe, "--eboot", os.path.join(out, name + "_public.self"),
+         "--oelf", exe, "--eboot", os.path.join(out, output + ".self"),
          "--nids", os.path.join(orbsdk, "nids")], stdin=subprocess.DEVNULL)
+    if output in (m3t2_fixtures.BUILD_NAMES | m3t3_fixtures.BUILD_NAMES):
+        check_public_load_coverage(Path(elf).read_bytes(), Path(exe).read_bytes())
     os.chmod(exe, 0o755)
     return exe
+
+
+def stage_xlate_text(executable):
+    """Own static translator RX ranges for the lazy host-RIP witness."""
+    data = Path(executable).read_bytes()
+    ranges = [(h[3], h[3] + h[5]) for _, _, h in phdrs(data)
+              if h[0] == PT_LOAD and h[1] & 1 and h[5]]
+    if not ranges or not all(0x70000000 <= a < b <= 0x80000000 for a, b in ranges):
+        sys.exit('build.py: translator executable text outside the amd64 XI hole')
+    Path(str(executable) + '.text').write_text(''.join(
+        f'xl-host-text {a:#x} {b:#x}\n' for a, b in ranges))
+
+
+def symbol_info(symtab, index):
+    """Offset of st_info for one Elf64_Sym in the dynlib data."""
+    return symtab + index*24 + 4
+
+
+def check_xlate_lazy(path):
+    """Require one authored strong function/JMP_SLOT and its absent provider."""
+    from dynlib_oracle import Image, nid
+    image = Image(path)
+    tags = dict(image.tags)
+    name = nid('xlate_lazy_missing')
+    symtab = tags[0x61000039]
+    # orbis-elf writes weak, unhashed module_start/module_stop into every
+    # module; nothing binds to them. The contract counts strong imports only.
+    imports = [(i, symbol) for i, symbol in enumerate(image.syms)
+               if symbol[0] and not symbol[1]
+               and image.dynlib[symbol_info(symtab, i)] >> 4 != 2]
+    if len(imports) != 1 or not imports[0][1][0].startswith(name + '#'):
+        sys.exit('build.py: xlate_lazy must have exactly one absent import')
+    index = imports[0][0]
+    info = image.dynlib[symbol_info(symtab, index)]
+    jmprel, size = tags[0x61000029], tags[0x6100002d]
+    if info != 0x12 or size != 24:
+        sys.exit('build.py: xlate_lazy import is not one strong FUNC/JMPREL')
+    _, relocation, _ = struct.unpack_from('<QQq', image.dynlib, jmprel)
+    if relocation != index << 32 | 7:
+        sys.exit('build.py: xlate_lazy import is not R_X86_64_JMP_SLOT')
+    for tag in (1, 0x6100000f, 0x61000015):
+        names = [image.cstr(value & 0xffffffff) for key, value in image.tags if key == tag]
+        expected = ['m2t3absent.prx'] if tag == 1 else ['m2t3absent']
+        if names != expected:
+            sys.exit('build.py: xlate_lazy provider/library metadata differs')
+    if tags.get(0x61000031, 0):
+        sys.exit('build.py: xlate_lazy has unexpected non-PLT relocations')
+
+
+def build_xlate_lazy(orbsdk, out, dest, objdir):
+    """Isolated own NID DB; stage only the consumer, never the provider."""
+    sdk = Path(orbsdk) / 'build'
+    binp = sdk / 'bin/llvm/bin'
+    work = Path(objdir) / 'xlate_lazy'
+    # A private database avoids altering the SDK or unrelated fixture imports.
+    # Recreate it on incremental builds so stale provider entries cannot leak.
+    if work.exists():
+        shutil.rmtree(work)
+    work.mkdir(parents=True)
+    db, stubs = work / 'db', work / 'stubs'
+    source = str(Path(HERE) / 'dynlib/xlate_lazy.c')
+    common = ['--target=x86_64-unknown-freebsd11', '-O2', '-ffreestanding',
+              '-fno-builtin', '-fno-stack-protector', '-Wall', '-Wextra', '-Werror',
+              '-fPIC', '-fplt', '-shared', '-Wl,--no-undefined', '-fuse-ld=lld',
+              '-nostdlib', '-Wl,-m,elf_x86_64',
+              '--ld-path=' + str(binp / 'ld.lld'),
+              '-Wl,--script=' + str(sdk / 'sysroot/usr/lib/ldscripts/orbis.ld'),
+              '-Wl,-z,max-page-size=0x4000', '-Wl,--eh-frame-hdr', '-Wl,--no-rosegment']
+    elf_py = str(Path(orbsdk) / 'tools/orbis-elf.py')
+    provider = work / 'provider.elf'
+    run([str(binp / 'clang'), *common, '-DXLATE_LAZY_BUILD_PROVIDER',
+         '-fsemantic-interposition', source, '-o', str(provider)])
+    run([sys.executable, elf_py, 'build', str(provider), '--oelf', str(work / 'provider.oelf'),
+         '--prx', str(work / 'provider.self'), '--module-name', 'm2t3absent',
+         '--export', 'xlate_lazy_missing',
+         '--export', 'xlate_lazy_provider_value', '--emit-import-db', str(db)], stdin=subprocess.DEVNULL)
+    run([sys.executable, str(Path(orbsdk) / 'tools/orbis-nids.py'), 'stubs', '--db', str(db),
+         '--out', str(stubs), '--llvm-bin', str(binp)], stdin=subprocess.DEVNULL)
+    consumer = work / 'consumer.elf'
+    run([str(binp / 'clang'), *common, source, str(stubs / 'm2t3absent.so'), '-o', str(consumer)])
+    target = Path(dest) / 'dynlib/xlate_lazy.prx'
+    target.parent.mkdir(parents=True, exist_ok=True)
+    run([sys.executable, elf_py, 'build', str(consumer), '--oelf', str(target),
+         '--prx', str(work / 'consumer.self'), '--module-name', 'xlate_lazy',
+         '--export', 'xlate_lazy_inspect', '--export', 'xlate_lazy_call', '--nids', str(db)],
+        stdin=subprocess.DEVNULL)
+    check_xlate_lazy(target)
+    # Check all of IMAGE_EXTRA, including prior incremental staging runs.
+    if list((Path(out) / 'extra').rglob('m2t3absent*')):
+        sys.exit('build.py: absent lazy provider was staged in IMAGE_EXTRA')
+    return str(target)
+
+
+def build_xlate_dynamic(cc, lld, orbsdk, out, dest, objdir, wanted=lambda name: True):
+    """Stage the explicit firmware-dependent registry and its own PRX."""
+    import xlate_trace
+    if not any(wanted(name) for name in xlate_trace.SONY_BINARIES):
+        return
+    stage_xlate_text(os.path.join(dest, 'orbis-xlate'))
+    if wanted('xlate_lk_lazy'):
+        build_xlate_lazy(orbsdk, out, dest, objdir)
+    for name in xlate_trace.SONY_BINARIES:
+        if not wanted(name):
+            continue
+        exe = build_orbsdk_image(cc, lld, orbsdk, objdir, name + '.c', name)
+        os.replace(exe, os.path.join(dest, name))
+
+
+def build_c1(cc, lld, orbsdk, out, workloads=None, iterations=None, modes=("warm", "cold")):
+    """Opt-in own fixtures only; no translator, kernel, firmware or VM build.
+
+    Separate from the generic xlate_*.S loop: kernels.S is a shared unit,
+    and static.S requires explicit work/checksum definitions.
+    """
+    import c1_fixtures as c1
+    workloads = list(c1.WORKLOADS if workloads is None else workloads)
+    if not modes or any(mode not in ("warm", "cold") for mode in modes):
+        raise ValueError("C1 modes must be warm or cold")
+    if not workloads or len(workloads) != len(set(workloads)) or len(modes) != len(set(modes)):
+        raise ValueError("C1 workloads/modes must be nonempty and unique")
+    specs = [c1.fixture_spec(workload, iterations, int(mode == "warm"))
+             for workload in workloads for mode in modes]
+    objdir = os.path.join(out, "obj")
+    dest = os.path.join(out, "extra", "root", "orbis")
+    for directory in (objdir, dest):
+        os.makedirs(directory, exist_ok=True)
+    manifest = c1.source_contract()
+    manifest["artifact_state"] = "BUILT_NOT_RUN"
+    manifest["sources"] = {name: sha256(os.path.join(IMAGES, name)) for name in c1.SOURCE_FILES}
+    manifest["contract_sources"] = {name: sha256(os.path.join(HERE, name))
+                                    for name in ("c1_fixtures.py", "build.py", "c1-fixtures.md", "c1.py", "c1.d", "c1-harness.md")}
+    manifest["toolchain"] = {"cc": cc, "lld": lld}
+    manifest["fixtures"] = []
+    for spec in specs:
+        spec = dict(spec)
+        spec["images"] = {}
+        defines = c1.compile_defines(spec)
+        for variant in ("static", "cpu"):
+            name = f"xlate_c1_{variant}_{spec['workload']}_{spec['mode']}"
+            if variant == "static":
+                exe = build_image(cc, lld, name, [os.path.join(IMAGES, source) for source in
+                                  ("xlate_c1_static.S", "xlate_c1_kernels.S")], objdir, defines)
+            else:
+                exe = build_orbsdk_image(cc, lld, orbsdk, objdir, "xlate_c1_cpu.c", name,
+                                         defines, extra_sources=("xlate_c1_kernels.S",))
+            installed = os.path.join(dest, name)
+            os.replace(exe, installed)
+            spec["images"][variant] = {"path": os.path.relpath(installed, out),
+                                        "sha256": sha256(installed)}
+        manifest["fixtures"].append(spec)
+    manifest["init_images"] = {}
+    for name, ident, status in (("xlate_lk_empty", 7, 7), ("xlate_lk_thr", 8, 0)):
+        output = name + "_timing"
+        exe = build_orbsdk_image(cc, lld, orbsdk, objdir, name + ".c", output,
+                                 defines=("-DXLATE_C1_TIMING=1",))
+        installed = os.path.join(dest, output)
+        os.replace(exe, installed)
+        manifest["init_images"][output] = {"path": os.path.relpath(installed, out),
+            "sha256": sha256(installed), "workload_id": ident, "iterations": 0,
+            "warmup": 0, "success_exit_status": status, "checksum_record": False}
+    manifest_path = os.path.join(out, "c1-fixtures.json")
+    Path(manifest_path).write_text(json.dumps(manifest, indent=2) + "\n")
+    shutil.copyfile(manifest_path, os.path.join(dest, "c1-fixtures.json"))
+    return manifest
+
+
+def build_ipmi_public(cc, lld, orbsdk, out, name="ipmi_step3"):
+    """Real libkernel entry initializes pthread/TLS before the public API."""
+    return build_orbsdk_image(cc, lld, orbsdk, out, name + ".c",
+                              name + "_public", ["-DIPMI_PUBLIC_ENTRY"])
+
+
+def stage_m3t1_witnesses(dest):
+    """IMAGE_EXTRA/root/orbis is copied verbatim by mkimage.sh."""
+    source = Path(__file__).with_name("m3t1")
+    for name, target, mode in (("observer.d", "m3t1-observer.d", 0o644),
+                               ("profile", "m3t1-profile", 0o755),
+                               ("run.sh", "m3t1-run.sh", 0o644)):
+        path = Path(dest) / target
+        shutil.copyfile(source / name, path)
+        path.chmod(mode)
+
+
+def build_m3t1_signal_fixtures(cc, lld, orbsdk, out, dest, wanted=lambda name: True):
+    """Authored raw/public pairs; never build a kernel/runtime or boot a VM."""
+    for name, (source, extras, defines) in m3t1_fixtures.IMAGES.items():
+        if not wanted(name) and not wanted(name + '_public'):
+            continue
+        support = ("xlate_signal_support.c", *extras)
+        sources = [os.path.join(IMAGES, unit) for unit in
+                   ("sce_crt.S", source + ".c", *support)]
+        if wanted(name):
+            raw = build_image(cc, lld, name, sources, out, defines)
+            os.replace(raw, os.path.join(dest, name))
+        if not wanted(name + '_public'):
+            continue
+        public = build_orbsdk_image(cc, lld, orbsdk, out, source + ".c",
+                                   name + "_public", (*defines, "-DIPMI_PUBLIC_ENTRY"),
+                                   extra_sources=support)
+        disassembly = run([os.path.join(os.path.dirname(cc), "llvm-objdump"),
+                           "-d", "--no-show-raw-insn", public])
+        lint_xlate(name + "_public", disassembly)
+        os.replace(public, os.path.join(dest, name + "_public"))
+
+
+def build_m3t2_suspend_fixtures(cc, lld, orbsdk, out, dest):
+    """Packet F's authored raw/public pairs, including shared support units."""
+    for name, (source, extras, defines) in m3t2_fixtures.IMAGES.items():
+        support = (*m3t2_fixtures.SUPPORT, *extras)
+        raw = build_image(cc, lld, name, [os.path.join(IMAGES, unit) for unit in
+                          ("sce_crt.S", source + ".c", *support)], out, defines)
+        os.replace(raw, os.path.join(dest, name))
+        public = build_orbsdk_image(cc, lld, orbsdk, out, source + ".c",
+                                   name + "_public", (*defines, m3t2_fixtures.PUBLIC_DEFINE),
+                                   extra_sources=support)
+        lint_xlate(name + "_public", run([os.path.join(os.path.dirname(cc), "llvm-objdump"),
+                                         "-d", "--no-show-raw-insn", public]))
+        os.replace(public, os.path.join(dest, name + "_public"))
+    source = Path(__file__).with_name("m3t2")
+    for name, mode in (("observer.d", 0o644), ("run.sh", 0o644), ("profile", 0o755)):
+        path = Path(dest) / ("m3t2-" + name)
+        shutil.copyfile(source / name, path)
+        path.chmod(mode)
+
+
+def check_m3t3_image(data, *, native=False):
+    """Validate authored lifecycle image layout without printing addresses.
+
+    Retain the public converter's linked LOAD/BSS guard as well: this check
+    cannot detect a converter which silently omitted part of its input.
+    """
+    if len(data) < 64 or data[:6] != b"\x7fELF\x02\x01":
+        raise ValueError("M3t-3 image is not ELF64 little-endian")
+    expected = 2 if native else ET_SCE_EXEC_ASLR
+    if struct.unpack_from("<H", data, 16)[0] != expected:
+        raise ValueError("M3t-3 image personality mismatch")
+    if native and data[7] != ELFOSABI_FREEBSD:
+        raise ValueError("M3t-3 native image missing FreeBSD brand")
+    offset, = struct.unpack_from("<Q", data, 32)
+    stride, count = struct.unpack_from("<HH", data, 54)
+    if stride != 56 or not count or offset < 64 or offset + stride * count > len(data):
+        raise ValueError("M3t-3 truncated program headers")
+    entry, = struct.unpack_from("<Q", data, 24)
+    executable = False
+    loads = []
+    for i in range(count):
+        typ, flags, off, va, _, filesz, memsz, align = struct.unpack_from("<II6Q", data, offset + i * stride)
+        if typ == 0x6474e551 and flags & 1:
+            raise ValueError("M3t-3 executable stack")
+        if typ not in (PT_LOAD, PT_SCE_RELRO):
+            continue
+        if filesz > memsz or off + filesz > len(data) or va + memsz >= 1 << 64:
+            raise ValueError("M3t-3 invalid LOAD extent")
+        if flags & 3 == 3:
+            raise ValueError("M3t-3 writable executable LOAD")
+        if align < 4096 or align & (align - 1) or (va - off) & (align - 1):
+            raise ValueError("M3t-3 invalid LOAD alignment")
+        if flags & 1 and va <= entry < va + filesz:
+            executable = True
+        if memsz:
+            loads.append((va, va + memsz, flags))
+    if not loads or not executable:
+        raise ValueError("M3t-3 entry outside file-backed executable LOAD")
+    # RELRO and LOAD may describe the same pages with different W policy.
+    # They must never give one page both executable and writable coverage.
+    page = 4096 if native else 16384
+    for lo, hi, flags in loads:
+        for other_lo, other_hi, other_flags in loads:
+            if flags & 1 and other_flags & 2 and (lo // page < (other_hi + page - 1) // page and
+                                                 other_lo // page < (hi + page - 1) // page):
+                raise ValueError("M3t-3 executable/writable page overlap")
+
+
+def m3t3_public_prerequisite(orbsdk):
+    """Check open SDK import metadata, never inspect an original library."""
+    symbols = set()
+    for name in ("libkernel.yaml", "libSceLibcInternal.yaml"):
+        path = Path(orbsdk, "nids", name)
+        if not path.is_file():
+            return "SDK import metadata unavailable"
+        symbols.update(re.findall(r'"name"\s*:\s*"([^"]+)"', path.read_text()))
+    required = {"pthread_atfork", "malloc", "free", "scePthreadCreate", "scePthreadJoin",
+                "sceKernelGetModuleList", "sceKernelDlsym"}
+    missing = sorted(required - symbols)
+    return "SDK public imports unavailable: " + ", ".join(missing) if missing else None
+
+
+def build_m3t3_fork_fixtures(cc, lld, orbsdk, out, dest):
+    """Raw invariants first; one separate public guest atfork/allocator rung."""
+    for name, (source, extras, defines) in m3t3_fixtures.RAW_IMAGES.items():
+        raw = build_image(cc, lld, name, [os.path.join(IMAGES, unit) for unit in
+                          ("sce_crt.S", source, *m3t3_fixtures.SUPPORT, *extras)], out, defines)
+        check_m3t3_image(Path(raw).read_bytes())
+        os.replace(raw, os.path.join(dest, name))
+    name = m3t3_fixtures.NATIVE_IMAGE
+    # build_native has no defines parameter; this small helper is a distinct
+    # source so its native personality and marker cannot depend on selection.
+    native = build_native(cc, lld, name, [os.path.join(IMAGES, unit) for unit in
+                          ("native_crt.S", "xlate_fork_native.c", *m3t3_fixtures.SUPPORT)], out)
+    check_m3t3_image(Path(native).read_bytes(), native=True)
+    os.replace(native, os.path.join(dest, name))
+    reason = m3t3_public_prerequisite(orbsdk)
+    if reason is None:
+        public = build_orbsdk_image(cc, lld, orbsdk, out, "xlate_fork_public.c",
+                                   m3t3_fixtures.PUBLIC_IMAGE, ("-DIPMI_PUBLIC_ENTRY",),
+                                   extra_sources=m3t3_fixtures.PUBLIC_SUPPORT)
+        check_m3t3_image(Path(public).read_bytes())
+        lint_xlate(m3t3_fixtures.PUBLIC_IMAGE, run([os.path.join(os.path.dirname(cc), "llvm-objdump"),
+                                                 "-d", "--no-show-raw-insn", public]))
+        os.replace(public, os.path.join(dest, m3t3_fixtures.PUBLIC_IMAGE))
+    else:
+        # Reused output directories must not retain a stale runnable public
+        # image after its prerequisite has become unavailable.
+        Path(dest, m3t3_fixtures.PUBLIC_IMAGE).unlink(missing_ok=True)
+    Path(dest, "xlate_fork_invalid").write_bytes(m3t3_fixtures.INVALID_CONTENT)
+    Path(dest, "xlate_fork_invalid").chmod(0o755)
+    return {"state": "BLOCKED" if reason else "BUILT_NOT_RUN",
+            "route": "RAW_LIBKERNEL_STUB_NO_PUBLIC_FORK",
+            "reason": reason or "Private original-library staging and live execution unverified",
+            "sdk_metadata": {name: sha256(Path(orbsdk, "nids", name))
+                             for name in ("libkernel.yaml", "libSceLibcInternal.yaml")
+                             if Path(orbsdk, "nids", name).is_file()}}
+
+
+def m3t3_fixture_manifest(dest, public_rung=None):
+    """Artifact identity and requested destinations, never a live verdict."""
+    public = public_rung or {"state": "BLOCKED", "reason": "Public prerequisite not bound"}
+    destinations = {}
+    for name, mode in m3t3_fixtures.DESTINATIONS.items():
+        blocked = name == m3t3_fixtures.PUBLIC_IMAGE and public["state"] == "BLOCKED"
+        destinations[name] = {"mode": mode, "state": "BLOCKED" if blocked else "BUILT_NOT_RUN",
+                              "sha256": None if blocked else sha256(os.path.join(dest, name))}
+    return {
+        "schema": m3t3_fixtures.SCHEMA_VERSION,
+        "xi_version": m3t3_fixtures.XI_VERSION,
+        "artifact_state": "BUILT_NOT_RUN",
+        "destination_state": "REQUIRES_EXPLICIT_KERNEL_CONFIGURATION",
+        "public_rung": public,
+        "sources": {name: sha256(os.path.join(IMAGES, name)) for name in m3t3_fixtures.SOURCE_FILES},
+        "contract_sha256": sha256(os.path.join(HERE, "m3t3_fixtures.py")),
+        "build_recipe_sha256": sha256(__file__),
+        "abi_sources": {name: sha256(Path(REPO, "kernel/sys/compat/sce", name)) for name in
+                        ("sce_xi.h", "sce_signal_context.h", "sce_thread_context.h")},
+        "destinations": destinations,
+        "invalid_sha256": sha256(os.path.join(dest, "xlate_fork_invalid")),
+        "required_tiers": m3t3_fixtures.CORE_TIERS,
+        "deferred_tiers": {tier: m3t3_fixtures.DEFERRED for tier in
+                           m3t3_fixtures.ALL_TIERS if tier not in m3t3_fixtures.CORE_TIERS},
+        "cell_requirements": {cell.name: {tier: sorted(required) if (required :=
+                              m3t3_fixtures.requirements(cell, tier)) else m3t3_fixtures.DEFERRED
+                              for tier in m3t3_fixtures.ALL_TIERS} for cell in m3t3_fixtures.CELLS},
+        "dedicated_cell": m3t3_fixtures.DEDICATED_CELL,
+        "external_proof": ("held632/block: compiler products, host libthr/jemalloc atfork and 632 continuity",),
+        "deferred_external_proof": {"state": m3t3_fixtures.DEFERRED,
+                                    "original_scope": m3t3_fixtures.EXTERNAL_PROOF},
+        "pin_unavailable": m3t3_fixtures.PIN_UNAVAILABLE,
+        "observer_sha256": m3t3_observer.bundle_hash(),
+    }
 
 
 def build_static_exec(cc, lld, out):
@@ -1133,6 +1581,62 @@ def build_hid_state_module(cc, lld, out, name="hid_state_test"):
     return str(module)
 
 
+class BuildSelection:
+    """Select the existing build recipes from the runner's dependency-closed plan.
+
+    Script drivers are included transitively: their native/Sony helpers are not
+    necessarily direct commands in run.py. Families with generated fixture names
+    (dynlib, SELF and M3) stay atomic, just like their runner groups.
+    """
+    def __init__(self, selectors):
+        self.groups = None
+        self.text = ''
+        if not selectors:
+            return
+        import run as harness
+        # Include firmware-dependent commands in build dependencies even when
+        # the caller will later report their missing inputs as SKIP.
+        manifest = {"self": {"refused": {}}, "title": {"staged": True}}
+        with contextlib.redirect_stdout(io.StringIO()):
+            plan = harness.make_plan(manifest)
+        self.groups = harness.select_groups(selectors, plan, [])
+        with contextlib.redirect_stdout(io.StringIO()):
+            selected = harness.make_plan(manifest, self.groups)
+        self.text = '\n'.join(cmd for cmd, *_ in selected.commands)
+        self.names = {Path(alias).stem for alias, groups in selected.images.items()
+                      if groups & self.groups}
+        if 'm3t3' in self.groups:
+            self.names.add('m3t3_reaper')
+        if 'm3t2' in self.groups:
+            self.names.update(harness.m3t2_observer.AUTOMATIC_IMAGES)
+        if 'xlate' in self.groups and self.groups.xlate_images is None:
+            self.names.update(harness.xlate_trace.M3_IMAGES)
+            self.names.update(harness.xlate_trace.SONY_BINARIES)
+        elif self.groups.xlate_images is not None:
+            self.names.update(harness.xlate_trace.SONY_COMMANDS.get(name, (name,))[0]
+                              for name in self.groups.xlate_images)
+        if self.family('xlate', 'm3t2', 'm3t3'):
+            self.names.add('orbis-xlate')
+        # Follow only authored guest drivers referenced by the selected plan.
+        remaining = list(Path(HERE).glob('*guest.sh')) + [Path(HERE, 'parallel.sh')]
+        while True:
+            found = [path for path in remaining if path.name in self.text]
+            if not found:
+                break
+            for path in found:
+                self.text += '\n' + path.read_text()
+                remaining.remove(path)
+        self.names.update(Path(name).name for name in re.findall(
+            r'(?:\./|/root/orbis/)([A-Za-z0-9_./-]+)', self.text))
+        self.names.update(Path(name).stem for name in re.findall(r'\b[\w-]+\.ko\b', self.text))
+
+    def wanted(self, name):
+        return self.groups is None or name in self.names
+
+    def family(self, *groups):
+        return self.groups is None or bool(self.groups.intersection(groups))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default=os.path.join(
@@ -1146,7 +1650,32 @@ def main():
         help="orbsdk checkout with build/ (toolchain, orbis-elf.py) for the S04 dynlib test")
     ap.add_argument("--vmlib-only", action="store_true",
                     help="only build/stage the ADR-017 trophy module through build_dynlib")
+    ap.add_argument("--c1-only", action="store_true", help="only build/stage packet F own C1 fixtures")
+    ap.add_argument("--c1-workload", action="append",
+                    choices=("integer", "memory", "sse2", "chain_tiny", "chain_large", "empty", "contention"))
+    ap.add_argument("--c1-iterations", type=int, help="fixed work count, identical on every leg")
+    ap.add_argument("--c1-mode", choices=("warm", "cold"), help="default builds both modes")
+    ap.add_argument("--only", action="append", default=[], metavar="GROUP|IMAGE",
+                    help="build only selected runner groups and their fixture dependencies")
     a = ap.parse_args()
+    if a.only and (a.c1_only or a.vmlib_only):
+        ap.error("--only cannot be combined with --c1-only/--vmlib-only")
+    try:
+        selection = BuildSelection(a.only)
+    except ValueError as error:
+        ap.error(str(error))
+    wanted = selection.wanted
+    if a.c1_only and a.vmlib_only:
+        ap.error("--c1-only and --vmlib-only are mutually exclusive")
+    if not a.c1_only and (a.c1_workload or a.c1_iterations is not None or a.c1_mode):
+        ap.error("--c1-* options require --c1-only")
+    if a.c1_iterations is not None and not 1 <= a.c1_iterations <= 2147483647:
+        ap.error("--c1-iterations must be in [1, 2147483647]")
+    if a.c1_only:
+        binp = llvm_bin()
+        build_c1(os.path.join(binp, "clang"), os.path.join(binp, "ld.lld"), a.orbsdk,
+                 a.out, a.c1_workload, a.c1_iterations, (a.c1_mode,) if a.c1_mode else ("warm", "cold"))
+        return
     if a.vmlib_only:
         print(json.dumps(build_dynlib(a.orbsdk, a.out,
               os.path.join(a.out, "extra/root/orbis"),
@@ -1156,7 +1685,8 @@ def main():
     binp = llvm_bin()
     cc, lld = os.path.join(binp, "clang"), os.path.join(binp, "ld.lld")
     runtime = os.path.join(a.ps4abi, "abi-core", "runtime")
-    head = run(["git", "-C", a.ps4abi, "rev-parse", "--short", "HEAD"]).strip()
+    head = (run(["git", "-C", a.ps4abi, "rev-parse", "--short", "HEAD"]).strip()
+            if selection.family("experiments", "pages") else None)
 
     def commit_for(source):
         """abi-core/src/run.rs commit(): HEAD, -dirty when the runtime or the experiment differ."""
@@ -1183,6 +1713,8 @@ def main():
     }
     manifest = {"toolchain": binp, "ps4abi_head": head, "payloads": {}}
     for name, src in payloads.items():
+        if not wanted("exp-loader-" + name):
+            continue
         commit = commit_for(src)
         elf = build_payload(cc, lld, name, src, runtime, commit, paydir)
         manifest["payloads"][name] = {"source": src, "elf": elf, "sha256": sha256(elf),
@@ -1200,89 +1732,136 @@ def main():
                  "fs_sandbox_type", "authinfo", "authinfo_idps", "ipmi_server", "ipmi_client", "ipmi_step3", "ipmi_step46", "ipmi_step57", "ipmi_step78", "ipmi_step8", "jail_priv",
                  "freebsd_files", "freebsd_sockets", "freebsd_state", "freebsd_ipc", "file_allocate",
                  "freebsd_cleanup_guest", "evf", "sema", "net_init", "netcheck", "regmgr", "start_stubs", "dipsw", "rng", "audio_missing", "audio_sink", "sbl_srv", "lvd", "mkfs", "metadbg", "av_devices", "npdrm", "sshot", "hmd", "icc", "devact", "hid", "hid_pad", "mbus", "devctl", "nmount", "app_sandbox", "trophy_substitute", "mempool", "fpu", "cpusets", "vnet"):
+        if not wanted(name):
+            continue
         exe = build_image(cc, lld, name, [os.path.join(IMAGES, "sce_crt.S"),
                                           os.path.join(IMAGES, f"{name}.c")], objdir,
                           ["-DTEST_COMPILED_SDK=0x07508001"] if name == "spin" else
                           ["-DTEST_COMPILED_SDK=0x01000051"] if name == "sysctl_sony" else [])
         os.replace(exe, os.path.join(dest, name))
 
+    for source in xlate_static_sources():
+        if not wanted(source.stem):
+            continue
+        exe = build_image(cc, lld, source.stem, [str(source)], objdir)
+        os.replace(exe, os.path.join(dest, source.stem))
+    if selection.family("xlate"):
+        stage_m3t1_witnesses(dest)
+        build_m3t1_signal_fixtures(cc, lld, a.orbsdk, objdir, dest, wanted)
+    if selection.family("m3t2"):
+        build_m3t2_suspend_fixtures(cc, lld, a.orbsdk, objdir, dest)
+    m3t3_public = None
+    if selection.family("m3t3"):
+        m3t3_public = build_m3t3_fork_fixtures(cc, lld, a.orbsdk, objdir, dest)
+        for name, mode in (("observer.d", 0o644), ("run.sh", 0o644)):
+            target = Path(dest, "m3t3-" + name)
+            target.write_bytes(Path(HERE, "m3t3", name).read_bytes())
+            target.chmod(mode)
+    if selection.family("xlate", "m3t2", "m3t3"):
+        run([os.path.join(REPO, "runtime", "orbis-xlate", "build.sh"),
+             "--out", os.path.join(dest, "orbis-xlate")])
+
     for name in ("ipmi_step3", "ipmi_step46", "ipmi_step57", "signal_frame"):
+        if not wanted(name + "_public"):
+            continue
         public = build_ipmi_public(cc, lld, a.orbsdk, objdir, name)
         os.replace(public, os.path.join(dest, name + "_public"))
 
+    if selection.family("xlate"):
+        build_xlate_dynamic(cc, lld, a.orbsdk, a.out, dest, objdir, wanted)
+
     for name in ("dmem_share", "ajm_boot", "codec_boot", "gc_boot", "scanin", "fork_orbis", "appinfo_write", "umtx", "budget", "launch", "rdup"):
+        if not wanted(name):
+            continue
         exe = build_image(cc, lld, name, [os.path.join(IMAGES, "sce_crt.S"),
                           os.path.join(IMAGES, "fork_child.S"),
                           os.path.join(IMAGES, name + ".c")], objdir)
         os.replace(exe, os.path.join(dest, name))
     for name in ("fork_native", "fork_driver", "thr_prio_native", "rdup_native", "evf_native"):
+        if not wanted(name):
+            continue
         exe = build_native(cc, lld, name, [os.path.join(IMAGES, "native_crt.S"),
                            os.path.join(IMAGES, name + ".c")], objdir)
         os.replace(exe, os.path.join(dest, name))
 
     # op-5xv.4: the FreeBSD half of the parallel-ABI test and its driver.
-    exe = build_native(cc, lld, "parallel_native", [os.path.join(IMAGES, "native_crt.S"),
-                                                    os.path.join(IMAGES, "parallel_native.c")],
-                       objdir)
-    os.replace(exe, os.path.join(dest, "parallel_native"))
-    exe = build_native(cc, lld, "umtx_native",
-                       [os.path.join(IMAGES, x) for x in
-                        ("native_crt.S", "fork_child.S", "umtx_native.c")], objdir)
-    os.replace(exe, os.path.join(dest, "umtx_native"))
-    exe = build_native(cc, lld, "start_syscalls_native",
-                       [os.path.join(IMAGES, "native_crt.S"),
-                        os.path.join(IMAGES, "start_syscalls_native.c")], objdir)
-    os.replace(exe, os.path.join(dest, "start_syscalls_native"))
-    exe = build_native(cc, lld, "sysctl_sony_native",
-                       [os.path.join(IMAGES, "native_crt.S"),
-                        os.path.join(IMAGES, "sysctl_sony_native.c")], objdir)
-    os.replace(exe, os.path.join(dest, "sysctl_sony_native"))
-    exe = build_native(cc, lld, "mmap_bits_native",
-                       [os.path.join(IMAGES, "native_crt.S"),
-                        os.path.join(IMAGES, "mmap_bits_native.c")], objdir)
-    os.replace(exe, os.path.join(dest, "mmap_bits_native"))
-    exe = build_native(cc, lld, "mname_native",
-                       [os.path.join(IMAGES, "native_crt.S"),
-                        os.path.join(IMAGES, "mname_native.c")], objdir)
-    os.replace(exe, os.path.join(dest, "mname_native"))
-    exe = build_native(cc, lld, "authinfo_native",
-                       [os.path.join(IMAGES, "native_crt.S"),
-                        os.path.join(IMAGES, "authinfo_native.c")], objdir)
-    os.replace(exe, os.path.join(dest, "authinfo_native"))
+    if wanted('parallel_native'):
+        exe = build_native(cc, lld, "parallel_native", [os.path.join(IMAGES, "native_crt.S"),
+                                                        os.path.join(IMAGES, "parallel_native.c")],
+                           objdir)
+        os.replace(exe, os.path.join(dest, "parallel_native"))
+    if wanted('umtx_native'):
+        exe = build_native(cc, lld, "umtx_native",
+                           [os.path.join(IMAGES, x) for x in
+                            ("native_crt.S", "fork_child.S", "umtx_native.c")], objdir)
+        os.replace(exe, os.path.join(dest, "umtx_native"))
+    if wanted('start_syscalls_native'):
+        exe = build_native(cc, lld, "start_syscalls_native",
+                           [os.path.join(IMAGES, "native_crt.S"),
+                            os.path.join(IMAGES, "start_syscalls_native.c")], objdir)
+        os.replace(exe, os.path.join(dest, "start_syscalls_native"))
+    if wanted('sysctl_sony_native'):
+        exe = build_native(cc, lld, "sysctl_sony_native",
+                           [os.path.join(IMAGES, "native_crt.S"),
+                            os.path.join(IMAGES, "sysctl_sony_native.c")], objdir)
+        os.replace(exe, os.path.join(dest, "sysctl_sony_native"))
+    if wanted('mmap_bits_native'):
+        exe = build_native(cc, lld, "mmap_bits_native",
+                           [os.path.join(IMAGES, "native_crt.S"),
+                            os.path.join(IMAGES, "mmap_bits_native.c")], objdir)
+        os.replace(exe, os.path.join(dest, "mmap_bits_native"))
+    if wanted('mname_native'):
+        exe = build_native(cc, lld, "mname_native",
+                           [os.path.join(IMAGES, "native_crt.S"),
+                            os.path.join(IMAGES, "mname_native.c")], objdir)
+        os.replace(exe, os.path.join(dest, "mname_native"))
+    if wanted('authinfo_native'):
+        exe = build_native(cc, lld, "authinfo_native",
+                           [os.path.join(IMAGES, "native_crt.S"),
+                            os.path.join(IMAGES, "authinfo_native.c")], objdir)
+        os.replace(exe, os.path.join(dest, "authinfo_native"))
     for name in ("dmem_native", "dmem_driver", "ipmi_native", "jail_priv_native", "file_allocate_native",
-                 "freebsd_cleanup", "freebsd_signal", "freebsd_state_driver", "process_signal_native", "thread_suspend_debug_native", "fpu_native",
+                 "freebsd_cleanup", "freebsd_signal", "freebsd_state_driver", "m3t3_reaper", "process_signal_native", "thread_suspend_debug_native", "fpu_native",
                  "ajm_boot_native", "codec_boot_native", "gc_boot_native", "console_native", "metadbg_native", "av_devices_native", "npdrm_native", "sshot_native", "hmd_native", "icc_native", "devact_native", "rng_native", "audio_native", "audio_sink_native", "sbl_srv_native", "lvd_native", "mkfs_native", "hid_native", "mbus_native", "devctl_native", "cpusets_native", "budget_native", "launch_native", "vnet_native", "netcheck_native", "netcheck_lifetime_native"):
+        if not wanted(name):
+            continue
         exe = build_native(cc, lld, name, [os.path.join(IMAGES, "native_crt.S"),
                                          os.path.join(IMAGES, name + ".c")], objdir)
         os.replace(exe, os.path.join(dest, name))
     # op-s98.14: the native side of the 16 KiB boundaries check.
-    exe = build_native(cc, lld, "boundaries_native", [os.path.join(IMAGES, "native_crt.S"),
-                                                      os.path.join(IMAGES, "boundaries_native.c")],
-                       objdir)
-    os.replace(exe, os.path.join(dest, "boundaries_native"))
-    exe = build_native(cc, lld, "rlimit_native", [os.path.join(IMAGES, "native_crt.S"),
-                                                  os.path.join(IMAGES, "rlimit_native.c")],
-                       objdir)
-    os.replace(exe, os.path.join(dest, "rlimit_native"))
-    exe = build_native(cc, lld, "exec_errno_native", [os.path.join(IMAGES, "native_crt.S"),
-                                                     os.path.join(IMAGES, "exec_errno_native.c")],
-                       objdir)
-    os.replace(exe, os.path.join(dest, "exec_errno_native"))
-    static_execs = build_static_exec(cc, lld, objdir)
-    fixtures = (static_execs + build_static_tls_bad(static_execs[0], objdir)
-                + build_native_collisions(cc, lld, objdir))
-    for exe in fixtures:
-        os.replace(exe, os.path.join(dest, os.path.basename(exe)))
+    if wanted('boundaries_native'):
+        exe = build_native(cc, lld, "boundaries_native", [os.path.join(IMAGES, "native_crt.S"),
+                                                          os.path.join(IMAGES, "boundaries_native.c")],
+                           objdir)
+        os.replace(exe, os.path.join(dest, "boundaries_native"))
+    if wanted('rlimit_native'):
+        exe = build_native(cc, lld, "rlimit_native", [os.path.join(IMAGES, "native_crt.S"),
+                                                      os.path.join(IMAGES, "rlimit_native.c")],
+                           objdir)
+        os.replace(exe, os.path.join(dest, "rlimit_native"))
+    if wanted('exec_errno_native'):
+        exe = build_native(cc, lld, "exec_errno_native", [os.path.join(IMAGES, "native_crt.S"),
+                                                         os.path.join(IMAGES, "exec_errno_native.c")],
+                           objdir)
+        os.replace(exe, os.path.join(dest, "exec_errno_native"))
+    if selection.family("static-exec"):
+        static_execs = build_static_exec(cc, lld, objdir)
+        fixtures = (static_execs + build_static_tls_bad(static_execs[0], objdir)
+                    + build_native_collisions(cc, lld, objdir))
+        for exe in fixtures:
+            os.replace(exe, os.path.join(dest, os.path.basename(exe)))
     shutil.copy2(os.path.join(HERE, "parallel.sh"), os.path.join(dest, "parallel.sh"))
     shutil.copy2(os.path.join(HERE, "regmgr_guest.sh"), os.path.join(dest, "regmgr_guest.sh"))
     shutil.copy2(os.path.join(HERE, "devctl_guest.sh"), os.path.join(dest, "devctl_guest.sh"))
     shutil.copy2(os.path.join(HERE, "metadbg_guest.sh"), os.path.join(dest, "metadbg_guest.sh"))
     shutil.copy2(os.path.join(HERE, "hid_guest.sh"), os.path.join(dest, "hid_guest.sh"))
     shutil.copy2(os.path.join(HERE, "hid_state_guest.sh"), os.path.join(dest, "hid_state_guest.sh"))
-    shutil.copy2(build_hid_state_module(cc, lld, objdir), os.path.join(dest, "hid_state_test.ko"))
+    if wanted('hid_state_test'):
+        shutil.copy2(build_hid_state_module(cc, lld, objdir), os.path.join(dest, "hid_state_test.ko"))
     shutil.copy2(os.path.join(HERE, "mbus_guest.sh"), os.path.join(dest, "mbus_guest.sh"))
-    shutil.copy2(build_hid_state_module(cc, lld, objdir, name="mbus_state_test"),
-                 os.path.join(dest, "mbus_state_test.ko"))
+    if wanted('mbus_state_test'):
+        shutil.copy2(build_hid_state_module(cc, lld, objdir, name="mbus_state_test"),
+                     os.path.join(dest, "mbus_state_test.ko"))
     shutil.copy2(os.path.join(HERE, "av_devices_guest.sh"), os.path.join(dest, "av_devices_guest.sh"))
     shutil.copy2(os.path.join(HERE, "vnet_guest.sh"), os.path.join(dest, "vnet_guest.sh"))
     shutil.copy2(os.path.join(HERE, "lvd_guest.sh"), os.path.join(dest, "lvd_guest.sh"))
@@ -1293,19 +1872,22 @@ def main():
     shutil.copy2(os.path.join(HERE, "nmount_views.csv"), os.path.join(dest, "nmount_views.csv"))
     shutil.copy2(os.path.join(HERE, "jail_tree_guest.sh"), os.path.join(dest, "jail_tree_guest.sh"))
 
-    # Hardening: invalid entry is now refused in structural preflight, before changing VM.
-    data = bytearray(open(os.path.join(dest, "syscalls"), "rb").read())
-    struct.pack_into("<Q", data, 0x18, 0)
-    open(os.path.join(dest, "badentry"), "wb").write(data)
-    os.chmod(os.path.join(dest, "badentry"), 0o755)
+    if selection.family("hardening"):
+        data = bytearray(open(os.path.join(dest, "syscalls"), "rb").read())
+        struct.pack_into("<Q", data, 0x18, 0)
+        Path(dest, "badentry").write_bytes(data)
+        Path(dest, "badentry").chmod(0o755)
 
-    manifest["dynlib"] = build_dynlib(a.orbsdk, a.out, dest, objdir)
-    # The gate boots with a synthetic trophy replacement, overriding the real
-    # module staged above. Keep this last: mountroot caches this exact vnode.
-    # Dev images use --vmlib-only and retain the real module instead.
-    build_sandbox_dynamic(a.orbsdk, dest, objdir)
-    build_hostile(dest)
-    manifest["self"] = build_self_fixtures(dest)
+    if selection.family("dynlib", "self", "hardening", "authinfo", "fork", "app_sandbox", "dynlib_substitute"):
+        manifest["dynlib"] = build_dynlib(a.orbsdk, a.out, dest, objdir)
+        build_sandbox_dynamic(a.orbsdk, dest, objdir)
+    if selection.family("hardening"):
+        build_hostile(dest)
+    manifest["self"] = (build_self_fixtures(dest) if selection.family("self")
+                        else {"refused": {}})
+    if selection.family("m3t3"):
+        manifest["m3t3_fixtures"] = m3t3_fixture_manifest(dest, m3t3_public)
+        Path(dest, "m3t3-fixtures.json").write_text(json.dumps(manifest["m3t3_fixtures"], indent=2, sort_keys=True) + "\n")
 
     # The ustack() symboliser (S20) goes along, next to the images it is for.
     shutil.copy2(os.path.join(REPO, "tools", "diagnostics", "sce-ustack"), os.path.join(dest, "sce-ustack"))

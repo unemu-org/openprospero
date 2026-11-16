@@ -5,6 +5,7 @@ dmem/aspace destruction directly: production process/device references do it.
 """
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -47,8 +48,10 @@ char sandbox_word[11]; unsigned char appinfo[0x48];''')
                   'void sce_aspace_hold(struct sce_aspace *);')
     s = s.replace('static void sce_aspace_release(struct sce_aspace *sa) { assert(sa==state.aspace && domain_holds>0); domain_holds--; }',
                   'void sce_aspace_release(struct sce_aspace *);')
-    s = s.replace('static struct thread *curthread=&td;', '''static void (*lookup_hook)(void);
-static struct thread *curthread=&td;''')
+    s, hooks = re.subn(r'static struct thread \*curthread\s*=\s*&td;',
+                      r'static void (*lookup_hook)(void);\n\g<0>', s)
+    if hooks != 1:
+        raise ValueError('expected exactly one curthread declaration for lookup_hook')
     # Insert only in the generated host translation unit, outside both locks.
     s = s.replace('*result = target; /* caller releases after publication/unlock */',
                   '*result = target; if(lookup_hook) lookup_hook();')

@@ -47,6 +47,7 @@
 #include <compat/sce/sce.h>
 #include <compat/sce/sce_budget.h>
 #include <compat/sce/sce_dynlib.h>
+#include <compat/sce/sce_xi.h>
 #include <compat/orbis/dev/gc/graphics.h>
 #include <compat/sce/sce_scanin.h>
 #include <compat/sce/sce_hid.h>
@@ -888,7 +889,9 @@ sce_dynlib_load(struct thread *td, struct sce_proc *sp, struct vnode *vp,
 		error = vm_mmap_to_errno(rv);
 		goto out_free;
 	}
+	sce_xi_dynlib_range(td, addr, hi - lo, XI_DYNLIB_FRESH);
 	if (hi > VM_MAXUSER_ADDRESS - obj->base) {
+		sce_xi_dynlib_range(td, addr, hi - lo, 0);
 		(void)vm_map_remove(map, addr, addr + hi - lo);
 		why = "image address overflow";
 		error = ENOEXEC;
@@ -1081,6 +1084,7 @@ sce_dynlib_load(struct thread *td, struct sce_proc *sp, struct vnode *vp,
 		s = obj->base + rounddown2(phdr[i].p_vaddr, SCE_PAGE_SIZE);
 		e = obj->base + roundup2(phdr[i].p_vaddr + phdr[i].p_memsz,
 		    SCE_PAGE_SIZE);
+		sce_xi_dynlib_range(td, s, e - s, XI_DYNLIB_FRESH);
 		rv = vm_map_protect(map, s, e,
 		    phdr[i].p_type == PT_SCE_RELRO ? VM_PROT_READ :
 		    sce_prot(phdr[i].p_flags), 0, VM_MAP_PROTECT_SET_PROT);
@@ -1118,6 +1122,8 @@ sce_dynlib_load(struct thread *td, struct sce_proc *sp, struct vnode *vp,
 	goto out;
 
 out_unmap:
+	sce_xi_dynlib_range(td, obj->map_start,
+	    obj->map_end - obj->map_start, 0);
 	(void)vm_map_remove(map, obj->map_start, obj->map_end);
 out_free:
 	sce_dynlib_obj_free(obj);
@@ -1614,14 +1620,21 @@ sce_dynlib_unload_after(struct thread *td, struct sce_proc *sp,
 	sx_assert(&sp->aspace->lock, SA_XLOCKED);
 	if (last == NULL && (obj = sp->aspace->static_exec) != NULL) {
 		sp->aspace->static_exec = NULL;
+		sce_xi_dynlib_range(td, obj->map_start,
+		    obj->map_end - obj->map_start, 0);
 		(void)vm_map_remove(map, obj->map_start, obj->map_end);
 		sce_dynlib_obj_free(obj);
 	}
 	while ((obj = TAILQ_LAST(&sp->aspace->objs, sce_obj_list)) != NULL &&
 	    obj != last) {
 		TAILQ_REMOVE(&sp->aspace->objs, obj, link);
-		if (obj->plt_thunks != 0)
+		if (obj->plt_thunks != 0) {
+			sce_xi_dynlib_range(td, obj->plt_thunks,
+			    obj->plt_thunks_end - obj->plt_thunks, 0);
 			(void)vm_map_remove(map, obj->plt_thunks, obj->plt_thunks_end);
+		}
+		sce_xi_dynlib_range(td, obj->map_start,
+		    obj->map_end - obj->map_start, 0);
 		(void)vm_map_remove(map, obj->map_start, obj->map_end);
 		sce_dynlib_obj_free(obj);
 	}

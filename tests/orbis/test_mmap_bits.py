@@ -197,6 +197,14 @@ static struct sce_proc state = { .aspace=&aspace };
 static struct vmspace space;
 static struct proc process = { .sp=&state, .p_vmspace=&space };
 static struct thread td = { &process, {0,0} };
+/* These fixtures exercise untranslated processes; XI behaviour has its own tests. */
+static struct thread *curthread = &td;
+#define XI_AMD64_BAND_LO 0x7e0000000000UL
+#define XI_AMD64_BAND_HI 0x7f0000000000UL
+static bool sce_xi_translated(struct proc *p) { (void)p; return false; }
+static int sce_xi_guest_va(struct thread *t, uint64_t start, uint64_t end) {
+ (void)t; (void)start; (void)end; return 0;
+}
 static struct mmap_req seen;
 static uintptr_t placed;
 static int calls, result, logs, logged_prot, logged_flags;
@@ -471,6 +479,8 @@ class Request(C.Structure):
 
 
 class MmapAdapter(unittest.TestCase):
+    ARM64 = False
+
     @classmethod
     def setUpClass(cls):
         cls.tmp = tempfile.TemporaryDirectory(prefix="orbis-mmap-")
@@ -484,7 +494,67 @@ class MmapAdapter(unittest.TestCase):
  (void)fp; (void)p; (void)m; (void)f; return EINVAL;
 }
 int sce_dmem_mmap(struct thread *t, const struct mmap_req *r) { (void)t; (void)r; return EINVAL; }\n'''
-        cfile.write_text(SHIM + attr + AFTER_ATTR + src + API + check_stub)
+        arch = '#define SCE_HOST_ARM64 1\n#define XI_GUEST_MINUSER 0x10000UL\n#define XI_GUEST_MAXUSER (1UL << 47)\n' if cls.ARM64 else ''
+        doubles = AFTER_ATTR
+        api = API
+        if cls.ARM64:
+            doubles = '''static int mmap_calls, retry_configured, retry_result, unmap_error, retry_race;
+static uintptr_t retry_placed;
+#define MAP_32BIT_MAX_ADDR (1UL << 31)
+#define KERN_SUCCESS 0
+#define KERN_NO_SPACE 1
+static int vm_mmap_to_errno(int rv) { return rv ? ENOMEM : 0; }
+''' + doubles
+            doubles += '''
+static uintptr_t vm_map_min(vm_map_t map) { (void)map; return 0; }
+static void vm_map_lock(vm_map_t map) { vm_map_lock_read(map); map->locked=2; }
+static void vm_map_unlock(vm_map_t map) {
+ if(map->locked!=2) abort();
+ vm_map_unlock_read(map);
+}
+static int vm_map_find_aligned(vm_map_t map, uintptr_t *addr, size_t len,
+ uintptr_t limit, uintptr_t alignment) {
+ if(map->locked!=2 || !state.aspace->lock.locked) abort();
+ /* Place using the configured native result; enforce the production API's
+  * alignment, ceiling and collision search contract. No insertion here. */
+ uintptr_t cursor=retry_configured ? retry_placed : *addr;
+ if(cursor<*addr) cursor=*addr;
+ for(vm_map_entry_t e=map->header.next; ; e=e->next) {
+  cursor=roundup2(cursor,alignment);
+  if(cursor>=limit || len>limit-cursor) return KERN_NO_SPACE;
+  if(e==&map->header || cursor+len<=e->start) { *addr=cursor; return 0; }
+  if(cursor<e->end) cursor=e->end;
+ }
+}
+'''
+            api = '''void retry_map(uintptr_t addr, int error, int undo_error) {
+ retry_configured=1; retry_placed=addr; retry_result=error; unmap_error=undo_error;
+}
+int map_attempts(void) { return mmap_calls; }
+void race_retry(void) { retry_race=1; }
+''' + api.replace('void reset(void) {', '''void reset(void) {
+ mmap_calls=retry_configured=retry_result=unmap_error=retry_race=0;''').replace(
+                'calls=logs=0; placed=output;', 'mmap_calls=0; calls=logs=0; placed=output;')
+            doubles = doubles.replace('static bool sce_xi_translated',
+                                      'static bool __attribute__((unused)) sce_xi_translated')
+            doubles = doubles.replace('long td_retval[2];', 'unsigned long td_retval[2];')
+            # Keep the shared doubles' exact-source contract: dmem and XI
+            # tests specialize their native kern_mmap body by substitution.
+            doubles = doubles.replace('calls++; seen=*mr;', '''calls++; seen=*mr;
+ int attempt_result=(mmap_calls++ && retry_configured) ? retry_result : result;
+ if(mmap_calls==2 && retry_race) {
+  if((mr->mr_flags & (MAP_FIXED|MAP_EXCL)) != (MAP_FIXED|MAP_EXCL)) abort();
+  vm_insert(mr->mr_hint,mr->mr_hint+mr->mr_len); return ENOMEM;
+ }''')
+            doubles = doubles.replace('if(result && !delete_on_failure) return result;',
+                                      'if(attempt_result && !delete_on_failure) return attempt_result;')
+            doubles = doubles.replace('if(result) { t->td_retval[0]=0xdead00000UL; return result; }',
+                                      'if(attempt_result) { t->td_retval[0]=0xdead00000UL; return attempt_result; }')
+            doubles = doubles.replace('mr->mr_hint : placed;',
+                                      'mr->mr_hint : (mmap_calls>1 && retry_configured) ? mr->mr_hint : placed;')
+            doubles = doubles.replace('if(!result) vm_delete(addr,addr+len);\n return result;',
+                                      'if(!result && !unmap_error) vm_delete(addr,addr+len);\n return unmap_error ? unmap_error : result;')
+        cfile.write_text(arch + SHIM + attr + doubles + src + api + check_stub)
         cc = os.environ.get("CC") or shutil.which("clang")
         if not cc:
             raise RuntimeError("host clang required")
@@ -495,6 +565,8 @@ int sce_dmem_mmap(struct thread *t, const struct mmap_req *r) { (void)t; (void)r
         cls.lib = C.CDLL(str(lib))
         cls.lib.probe.argtypes = [C.c_ulong, C.c_ulong, C.c_int, C.c_int, C.c_int,
                                  C.c_long, C.c_ulong, C.c_int]
+        if cls.ARM64:
+            cls.lib.retry_map.argtypes = [C.c_ulong, C.c_int, C.c_int]
         cls.lib.unmap_probe.argtypes = [C.c_ulong, C.c_ulong, C.c_int]
         cls.lib.request.restype = C.POINTER(Request)
         cls.lib.returned.restype = C.c_ulong
@@ -1086,6 +1158,110 @@ int sce_dmem_mmap(struct thread *t, const struct mmap_req *r) { (void)t; (void)r
         for error in (errno.ENOMEM, errno.EINVAL, errno.EACCES):
             self.assertEqual(self.mmap(0x3000, error=error), error)
             self.assertEqual(self.lib.count_calls(), 1)
+
+
+class Arm64MmapAdapter(MmapAdapter):
+    ARM64 = True
+
+    def test_retry_starts_at_runtime_identity_floor(self):
+        for flags in (0x1001, 0x1002):
+            with self.subTest(flags=flags):
+                self.lib.reset()
+                self.lib.retry_map(0, 0, 0)
+                self.assertEqual(self.mmap(flags, output=1 << 47), 0)
+                self.assertEqual(self.req.hint, 0x10000)
+                self.assertEqual(self.lib.returned(), 0x10000)
+                self.assertFalse(self.lib.mapped(0x4000))
+                self.assertTrue(self.lib.mapped(0x10000))
+                self.assertEqual(self.req.flags & 3, flags & 3)
+                self.assertEqual(self.lib.map_attempts(), 2)
+
+    def test_native_low_placements_stay_in_runtime_identity_view(self):
+        self.lib.retry_map(0, 0, 0)
+        self.assertEqual(self.mmap(0x1002, output=0x4000), 0)
+        self.assertEqual(self.lib.returned(), 0x10000)
+        self.assertFalse(self.lib.mapped(0x4000))
+        self.assertEqual(self.lib.map_attempts(), 2)
+        self.lib.reset()
+        self.assertEqual(self.mmap(0x1012, addr=0x4000), errno.ENOMEM)
+        self.assertEqual(self.lib.map_attempts(), 0)
+        self.lib.reset()
+        self.assertEqual(self.mmap(2, fd=3, output=0x4000), errno.ENOMEM)
+        self.assertFalse(self.lib.mapped(0x4000))
+        self.assertEqual(self.lib.map_attempts(), 1)
+
+    def test_retry_race_preserves_competing_mapping_and_finds_next_hole(self):
+        ceiling, low, page = 1 << 47, 0x880000000, 0x4000
+        self.lib.title_profile()
+        self.lib.retry_map(low, 0, 0)
+        self.lib.race_retry()
+        self.assertEqual(self.mmap(0x1002, output=ceiling), 0)
+        self.assertEqual(self.lib.map_attempts(), 3)
+        self.assertEqual(self.lib.returned(), low + page)
+        self.assertTrue(self.lib.mapped(low))
+        self.assertEqual(self.lib.attrs(low), 0)
+        self.assert_ledger(page)
+
+    def test_retry_preserves_requested_alignment(self):
+        ceiling, low = 1 << 47, 0x880004000
+        self.lib.retry_map(low, 0, 0)
+        self.assertEqual(self.mmap(0x18001002, output=ceiling), 0)
+        self.assertEqual(self.lib.returned(), (low + (1 << 24) - 1) & ~((1 << 24) - 1))
+
+    def test_zero_and_stack_adjacent_hints_retry_below_guest_ceiling(self):
+        # Authored layout: the initial stack guard occupies the hint. Native
+        # ARM search then finds space above the guest ceiling. The retry models
+        # vm_map_find_min's default-address pass on the amd64 map.
+        ceiling, page = 1 << 47, 0x4000
+        hint = ceiling - page - (2 << 20) - page
+        low = 0x880000000
+        for flags, prot, address in ((f, p, a) for f, p in
+                ((0x1000, 0), (0x1001, 3), (0x1002, 3), (0x100, 0), (0x400, 3)) for a in (0, hint)):
+            with self.subTest(flags=flags, hint=address):
+                self.lib.reset(); self.lib.title_profile()
+                self.lib.retry_map(low, 0, 0)
+                self.assertEqual(self.mmap(flags, prot, addr=address, output=ceiling), 0)
+                self.assertEqual(self.lib.map_attempts(), 2)
+                self.assertEqual(self.req.hint, low)
+                self.assertEqual(self.req.flags & 0x4010, 0x4010)
+                self.assertEqual(self.lib.returned(), low)
+                self.assertFalse(self.lib.mapped(ceiling))
+                self.assertTrue(self.lib.mapped(low))
+                self.assert_ledger(0 if flags == 0x100 else page)
+
+    def test_failed_retry_never_commits_guest_metadata_or_charge(self):
+        ceiling, low = 1 << 47, 0x880000000
+        for retry_address, retry_error, undo_error, expected in (
+                (ceiling, 0, 0, errno.ENOMEM),
+                (low, errno.ENOMEM, 0, errno.ENOMEM),
+                (low, errno.EACCES, 0, errno.EACCES),
+                (low, 0, errno.EIO, errno.EIO)):
+            with self.subTest(error=expected):
+                self.lib.reset(); self.lib.title_profile()
+                self.lib.retry_map(retry_address, retry_error, undo_error)
+                self.assertEqual(self.mmap(0x3000, addr=low, output=ceiling), expected)
+                self.assertEqual(self.lib.map_attempts(), 1 if undo_error or retry_address == ceiling else 2)
+                self.assertEqual(self.lib.attr_count(), 0)
+                self.assert_ledger(0)
+                if not undo_error:
+                    self.assertFalse(self.lib.mapped(ceiling))
+
+    def test_fixed_and_device_maps_never_retry(self):
+        ceiling = 1 << 47
+        self.assertEqual(self.mmap(0x1010, addr=ceiling), errno.ENOMEM)
+        self.assertEqual(self.lib.map_attempts(), 0)
+        self.lib.retry_map(0x880000000, 0, 0)
+        self.assertEqual(self.mmap(2, fd=3, addr=0x880000000, output=ceiling), errno.ENOMEM)
+        self.assertEqual(self.lib.map_attempts(), 1)
+        self.assertFalse(self.lib.mapped(ceiling))
+
+    def test_high_nonfixed_hint_is_ignored_and_fixed_range_rejected(self):
+        for address in ((1 << 47), (1 << 48), (1 << 64) - 1):
+            with self.subTest(address=address):
+                self.assertEqual(self.mmap(addr=address), 0)
+                self.assertEqual(self.req.hint, 0)
+                self.assertEqual(self.mmap(0x1010, addr=address), errno.ENOMEM)
+                self.assertEqual(self.lib.map_attempts(), 0)
 
 
 class KinfoOracle(unittest.TestCase):

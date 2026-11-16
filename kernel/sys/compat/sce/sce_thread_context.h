@@ -47,6 +47,16 @@ _Static_assert(__builtin_offsetof(struct sce_thread_context, fpstate) == 0x120,
 
 #ifdef _KERNEL
 struct thread;
+struct xi_ctx;
+/* Preparation may allocate; entry/leave commit under the caller's PROC_LOCK. */
+void sce_thread_context_prepare(struct thread *);
+int sce_thread_context_xi_enter_locked(struct thread *, const struct xi_ctx *);
+void sce_thread_context_xi_leave_locked(struct thread *);
+/* Current unready request identity, or zero. Never a wire/token sequence. */
+uint64_t sce_thread_context_pending_locked(struct thread *);
+/* Includes ready/held requests: completion must still wait for 633. */
+bool sce_thread_context_service_locked(struct thread *);
+int sce_thread_context_checkpoint(struct thread *, void *);
 void sce_thread_context_exec(struct thread *);
 void sce_thread_context_exit(struct thread *);
 void sce_thread_context_syscall_enter(struct thread *);

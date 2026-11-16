@@ -35,6 +35,17 @@ class GuestMemory(unittest.TestCase):
         self.assertEqual(run.vm_environment({"MEM":"12G"},True,"result")["MEM"],"12G")
 
 
+class GuestCpu(unittest.TestCase):
+    def test_every_orbis_vm_gets_the_reference_cpu_and_keeps_explicit_overrides(self):
+        o6 = Path(run.REPO, "tools/qemu/amd64-cpu.txt").read_text().strip()
+        for title in (True, False):
+            env = run.vm_environment({}, title, "result")
+            self.assertEqual(env["CPU"], o6 + ",family=22,model=19,stepping=1")
+            self.assertEqual(env["SMP"], "8,sockets=1,cores=8,threads=1")
+        explicit = run.vm_environment({"CPU": "max", "SMP": "16"}, False, "result")
+        self.assertEqual((explicit["CPU"], explicit["SMP"]), ("max", "16"))
+
+
 class LogOracle(unittest.TestCase):
     def test_run16_log_passes_and_yields_the_commit(self):
         self.assertEqual(title_guest.log_problems(RUN16, EXPECTED), ([], "e53bd78+op430fce5"))
@@ -177,6 +188,23 @@ class Staging(unittest.TestCase):
             for f in ("common/lib/libkernel.sprx", "common/lib/libc.sprx", "priv/lib/libSceSdma.sprx"):
                 self.assertTrue((extra / "root/title/system" / f).is_file(), f)
             self.assertFalse((extra / "system/common/lib/libkernel.sprx").exists())
+
+    def test_copy_inputs_isolates_firmware_and_kit_modules(self):
+        with tempfile.TemporaryDirectory() as d:
+            fw, app, out = self.fixture(d)
+            with patch.object(title_guest, "build_app", return_value=app) as build:
+                title_guest.stage(out, {"OP_PS4_FW": str(fw), "ORBIS_KIT_DIR": "/kit"},
+                                  "/abi", copy_inputs=True)
+            build.assert_called_once_with(out, {"OP_PS4_FW": str(fw),
+                                               "ORBIS_KIT_DIR": "/kit"}, "/abi")
+            for source, staged in (
+                    (fw / "system/common/lib/libkernel.sprx",
+                     out / "extra/root/title/system/common/lib/libkernel.sprx"),
+                    (app / "sce_module/libc.prx", out / "extra/app0/sce_module/libc.prx")):
+                original = source.read_text()
+                self.assertNotEqual(source.stat().st_ino, staged.stat().st_ino)
+                staged.write_text("changed private staging")
+                self.assertEqual(source.read_text(), original)
 
     def test_stage_preserves_a_contrary_vsh_input(self):
         with tempfile.TemporaryDirectory() as d:

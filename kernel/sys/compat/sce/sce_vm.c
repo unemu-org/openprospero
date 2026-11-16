@@ -44,6 +44,7 @@
 
 #include <vm/vm.h>
 #include <vm/vm_param.h>
+#include <vm/vm_extern.h>
 #include <vm/pmap.h>
 #include <vm/vm_map.h>
 #include <vm/vm_object.h>
@@ -339,7 +340,77 @@ sce_mmap_check(struct file *fp, int prot __unused, int maxprot,
 	return (orbis_graphics_device(fp) && (maxprot & PROT_EXEC) != 0 ? EACCES : 0);
 }
 
+#if defined(SCE_HOST_ARM64)
+/* Retry anonymous/guard placement within the guest window. Native ARM's
+ * no-hint search uses the translator's high data/anonymous cluster, so simply
+ * retrying hint zero can choose host space again. Find an aligned hole under
+ * the guest ceiling, then claim it with FIXED|EXCL: a concurrent native mapping
+ * must cause a retry, never replacement. kern_mmap retains native accounting,
+ * anonymous sharing, protection and guard semantics. No device is retried. */
+static int
+sce_mmap_guest_retry(struct thread *td, const struct mmap_req *mr)
+{
+	struct mmap_req retry = *mr;
+	vm_map_t map = &td->td_proc->p_vmspace->vm_map;
+	vm_map_entry_t entry;
+	vm_offset_t addr, cursor, limit, alignment;
+	bool occupied;
+	int error, rv;
+
+	limit = XI_GUEST_MAXUSER;
+	if ((mr->mr_flags & MAP_32BIT) != 0)
+		limit = MIN(limit, MAP_32BIT_MAX_ADDR);
+	alignment = (vm_offset_t)1 <<
+	    ((u_int)(mr->mr_flags & MAP_ALIGNMENT_MASK) >> MAP_ALIGNMENT_SHIFT);
+	cursor = MAX(vm_map_min(map), XI_GUEST_MINUSER);
+	retry.mr_flags |= MAP_FIXED | MAP_EXCL;
+	while (cursor < limit && mr->mr_len <= limit - cursor) {
+		addr = cursor;
+		/* findspace splays the map tree, requiring the write lock. */
+		vm_map_lock(map);
+		rv = vm_map_find_aligned(map, &addr, mr->mr_len, limit, alignment);
+		vm_map_unlock(map);
+		if (rv != KERN_SUCCESS)
+			return (vm_mmap_to_errno(rv));
+		retry.mr_hint = addr;
+		error = kern_mmap(td, &retry);
+		if (error != ENOMEM)
+			return (error);
+		/* FreeBSD maps an exclusive-placement collision to ENOMEM.
+		 * Retry only if a mapping now overlaps the hole; a real resource
+		 * failure must retain its errno instead of scanning every address. */
+		vm_map_lock_read(map);
+		occupied = vm_map_lookup_entry(map, addr, &entry);
+		if (!occupied) {
+			entry = vm_map_entry_succ(entry);
+			occupied = entry != &map->header &&
+			    entry->start < addr + mr->mr_len;
+		}
+		vm_map_unlock_read(map);
+		if (!occupied)
+			return (error);
+		cursor = addr + alignment;
+	}
+	return (ENOMEM);
+}
+#endif
+
 /* Shared 477/628 translation, admission and metadata, under the same sx. */
+/* x86 page tables grant read with write or execute, so a PS4 process can
+ * read its write-only or execute-only mappings, and the translator may read
+ * such pages (interpreter store paths, instruction fetch). For translated
+ * processes the native protection follows x86; the requested protection is
+ * what the guest asked for and what its metadata records. */
+static int
+sce_host_prot(struct thread *td, int prot)
+{
+
+	if (sce_xi_translated(td->td_proc) &&
+	    (prot & (PROT_WRITE | PROT_EXEC)) != 0)
+		prot |= PROT_READ;
+	return (prot);
+}
+
 static int
 sce_mmap(struct thread *td, struct orbis_mmap_args *uap, bool direct, int mtype)
 {
@@ -409,10 +480,26 @@ sce_mmap(struct thread *td, struct orbis_mmap_args *uap, bool direct, int mtype)
 	if (size < uap->len)
 		return (ENOMEM);
 
+#if defined(SCE_HOST_ARM64)
+	/* The native VM also holds runtime mappings above the guest window.
+	 * A nonfixed hint may be ignored, as on amd64; a fixed range may not. */
+	if ((flags & MAP_FIXED) != 0 && addr - pageoff < XI_GUEST_MINUSER)
+		return (ENOMEM);
+	if (size > XI_GUEST_MAXUSER)
+		return (ENOMEM);
+	if (addr > XI_GUEST_MAXUSER - size) {
+		if ((flags & MAP_FIXED) != 0)
+			return (ENOMEM);
+		addr = 0;
+	}
+#endif
 	if ((flags & MAP_FIXED) != 0) {
 		addr -= pageoff;
 		if ((addr & SCE_PAGE_MASK) != 0)
 			return (EINVAL);
+		error = sce_xi_guest_va(td, addr, addr + size);
+		if (error != 0)
+			return (error);
 	} else {
 		/*
 		 * A placement the kernel chooses lands on a 16 KiB page, by an
@@ -432,12 +519,18 @@ sce_mmap(struct thread *td, struct orbis_mmap_args *uap, bool direct, int mtype)
 			align = MAP_ALIGNED(SCE_PAGE_SHIFT);
 		flags = (flags & ~MAP_ALIGNMENT_MASK) | align;
 		addr = roundup2(addr, SCE_PAGE_SIZE);
+#if !defined(SCE_HOST_ARM64)
+		/* ARM's host band is above the already checked guest limit. */
+		if (sce_xi_translated(td->td_proc) &&
+		    addr >= XI_AMD64_BAND_LO && addr < XI_AMD64_BAND_HI)
+			addr = XI_AMD64_BAND_HI;
+#endif
 	}
 
 	mr = (struct mmap_req){
 		.mr_hint = addr,
 		.mr_len = size,
-		.mr_prot = prot,
+		.mr_prot = sce_host_prot(td, prot),
 		.mr_flags = flags,
 		.mr_fd = uap->fd,
 		.mr_pos = pos,
@@ -529,6 +622,35 @@ sce_mmap(struct thread *td, struct orbis_mmap_args *uap, bool direct, int mtype)
 	sp->aspace->dmem_map_direct = false;
 	sp->aspace->dmem_map_pool = false;
 	error = direct ? sce_dmem_mmap(td, &mr) : kern_mmap(td, &mr);
+#if defined(SCE_HOST_ARM64)
+	/* ARM's native search can succeed outside the runtime identity view.
+	 * Even hint zero can land high among translator mappings. Undo that
+	 * placement and retry using an exclusive hole inside the guest window.
+	 * Only anonymous/guard nonfixed mappings may be retried: repeating a
+	 * device's fo_mmap could have side effects. No FIXED range is replaced.
+	 * The existing aspace lock covers both attempts and metadata commits. */
+	if (error == 0 && (td->td_retval[0] < XI_GUEST_MINUSER ||
+	    td->td_retval[0] >= XI_GUEST_MAXUSER ||
+	    size > XI_GUEST_MAXUSER - td->td_retval[0])) {
+		error = kern_munmap(td, td->td_retval[0], size);
+		if (error == 0) {
+			error = ENOMEM;
+			if (!direct &&
+			    (flags & MAP_FIXED) == 0 &&
+			    (flags & (MAP_ANON | MAP_GUARD)) != 0) {
+				error = sce_mmap_guest_retry(td, &mr);
+				if (error == 0 &&
+				    (td->td_retval[0] < XI_GUEST_MINUSER ||
+				    td->td_retval[0] >= XI_GUEST_MAXUSER ||
+				    size > XI_GUEST_MAXUSER - td->td_retval[0])) {
+					error = kern_munmap(td, td->td_retval[0], size);
+					if (error == 0)
+						error = ENOMEM;
+				}
+			}
+		}
+	}
+#endif
 	sp->aspace->dmem_mapper = NULL;
 	if (error == 0) {
 		addr = td->td_retval[0];
@@ -607,9 +729,13 @@ sce_page_range(uintptr_t addr0, size_t len, uintptr_t *addrp, size_t *sizep)
 {
 	uintptr_t addr = rounddown2(addr0, SCE_PAGE_SIZE);
 	size_t size = roundup2(len + (addr0 - addr), SCE_PAGE_SIZE);
+	int error;
 
 	if (size < len || addr + size < addr)
 		return (EINVAL);
+	error = sce_xi_guest_va(curthread, addr, addr + size);
+	if (error != 0)
+		return (error);
 	*addrp = addr;
 	*sizep = size;
 	return (0);
@@ -788,7 +914,8 @@ sce_protect(struct thread *td, void *uaddr, size_t len, int prot, int mtype)
 		sx_xunlock(&sp->aspace->lock);
 		return (EACCES);
 	}
-	error = kern_mprotect(td, addr, size, prot & ~SCE_PROT_GPU, 0);
+	error = kern_mprotect(td, addr, size,
+	    sce_host_prot(td, prot & ~SCE_PROT_GPU), 0);
 	if (error == 0 && size != 0 &&
 	    ((prot & SCE_PROT_GPU) != 0 || mtype != SCE_MTYPE_NONE))
 		sce_mmap_set_gpu(sp, &td->td_proc->p_vmspace->vm_map, addr,

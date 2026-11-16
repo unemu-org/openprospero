@@ -1,0 +1,153 @@
+Optional ABI signal transport/admission boundaries (ADR-011).
+Raw-trap and post-bookkeeping hooks: owner approval 2026-11-06.
+Caught-admission hook: owner approval 2026-11-07 (c70c6f9e).
+
+NULL callbacks preserve existing behavior. Rebuild the kernel and all
+sysentvec-using modules together. sv_sigadmit runs under PROC + sigacts,
+only for caught delivery; it cannot sleep, drop locks or mutate signals.
+False retains the native pending signal without dequeue, mask/reset/count
+or timer-acceptance side effects. Selection continues past deferred signals
+so fatal/default stop progress and sig_intr remain native. Debugger handling
+and sigwait acceptance precede/bypass caught policy. With an admission hook,
+ptrace-approved signals retain KSI_PTRACE when requeued, so deferral (including
+the selection-to-postsig race) does not repeat a completed debugger exchange.
+postsig rechecks before dequeue; direct traps retain raw recovery first and otherwise post natively
+when caught admission is deferred. Queueing/coalescing/KNOTE stay native.
+
+--- a/sys/sys/sysent.h
++++ b/sys/sys/sysent.h
+@@ -161,6 +161,15 @@
+ 					/* Only used on x86 */
+ 	struct regset	**sv_regset_begin;
+ 	struct regset	**sv_regset_end;
++	/* Optional resolved-trap consumer, before native signal policy/locks.
++	 * Zero leaves state untouched; nonzero retains normal caller userret. */
++	int		(*sv_trapsignal)(struct thread *, struct ksiginfo *);
++	/* After sendsig + postsig_done, with PROC and sigacts locks held.
++	 * May drop/reacquire them for copyout; returns with both held. */
++	void		(*sv_sigpost)(struct thread *);
++	/* Caught admission only, PROC + sigacts held. Zero retains pending;
++	 * no lock drops, allocation or signal side effects. NULL admits. */
++	int		(*sv_sigadmit)(struct thread *, int);
+ };
+ 
+ #define	SV_ILP32	0x000100	/* 32-bit executable. */
+--- a/sys/kern/kern_sig.c
++++ b/sys/kern/kern_sig.c
+@@ -2129,6 +2129,8 @@
+  * caught immediately, deliver it with correct code.  Otherwise, post it
+  * normally.
+  */
++static bool sigadmit(struct thread *, int);
++
+ void
+ trapsignal(struct thread *td, ksiginfo_t *ksi)
+ {
+@@ -2138,6 +2140,9 @@
+ 	int sig;
+ 
+ 	p = td->td_proc;
++	if (p->p_sysent->sv_trapsignal != NULL &&
++	    p->p_sysent->sv_trapsignal(td, ksi))
++		return;
+ 	sig = ksi->ksi_signo;
+ 	KASSERT(_SIG_VALID(sig), ("invalid signal"));
+ 
+@@ -2149,7 +2154,7 @@
+ 	if (td->td_sigblock_val != 0)
+ 		SIGSETOR(sigmask, fastblock_mask);
+ 	if ((p->p_flag & P_TRACED) == 0 && SIGISMEMBER(ps->ps_sigcatch, sig) &&
+-	    !SIGISMEMBER(sigmask, sig)) {
++	    !SIGISMEMBER(sigmask, sig) && sigadmit(td, sig)) {
+ #ifdef KTRACE
+ 		if (KTRPOINT(curthread, KTR_PSIG))
+ 			ktrpsig(sig, ps->ps_sigact[_SIG_IDX(sig)],
+@@ -2158,6 +2163,8 @@
+ 		(*p->p_sysent->sv_sendsig)(ps->ps_sigact[_SIG_IDX(sig)],
+ 		    ksi, &td->td_sigmask);
+ 		postsig_done(sig, td, ps);
++		if (p->p_sysent->sv_sigpost != NULL)
++			p->p_sysent->sv_sigpost(td);
+ 		mtx_unlock(&ps->ps_mtx);
+ 	} else {
+ 		/*
+@@ -2976,6 +2983,14 @@
+ 	if (si != NULL && sig == td->td_xsig) {
+ 		/* Parent wants us to take the original signal unchanged. */
+ 		si->ksi_flags |= KSI_HEAD;
++		/*
++		 * An ABI admission policy can retain this signal across multiple
++		 * issignal()/postsig() calls. Preserve the completed debugger
++		 * exchange, as for a debugger-supplied replacement signal. Keep
++		 * the native behavior for ABIs without an admission policy.
++		 */
++		if (p->p_sysent->sv_sigadmit != NULL)
++			si->ksi_flags |= KSI_PTRACE;
+ 		if (sigqueue_add(&td->td_sigqueue, sig, si) != 0)
+ 			si->ksi_signo = 0;
+ 	} else if (td->td_xsig != 0) {
+@@ -3342,6 +3357,24 @@
+  *	while (sig = cursig(curthread))
+  *		postsig(sig);
+  */
++/* ABI policy only filters caught delivery, never sigwait/default/ignore or
++ * debugger processing. Selection and the final dequeue both hold these locks.
++ * In particular cursig()/sig_intr() must skip deferred caught candidates too. */
++static bool
++sigadmit(struct thread *td, int sig)
++{
++	struct proc *p = td->td_proc;
++	sig_t action;
++
++	PROC_LOCK_ASSERT(p, MA_OWNED);
++	mtx_assert(&p->p_sigacts->ps_mtx, MA_OWNED);
++	action = p->p_sigacts->ps_sigact[_SIG_IDX(sig)];
++	return (action == SIG_DFL || action == SIG_IGN ||
++	    (td->td_flags & TDF_SIGWAIT) != 0 ||
++	    p->p_sysent->sv_sigadmit == NULL ||
++	    p->p_sysent->sv_sigadmit(td, sig));
++}
++
+ static int
+ issignal(struct thread *td)
+ {
+@@ -3398,7 +3431,10 @@
+ 		SIG_FOREACH(sig, &sigpending) {
+ 			switch (sigprocess(td, sig)) {
+ 			case SIGSTATUS_HANDLE:
+-				return (sig);
++				if (sigadmit(td, sig))
++					return (sig);
++				/* Retain in the native queue; scan higher signals. */
++				break;
+ 			case SIGSTATUS_HANDLED:
+ 				goto next;
+ 			case SIGSTATUS_IGNORE:
+@@ -3409,6 +3445,8 @@
+ 				return (-1);
+ 			}
+ 		}
++		/* All candidates ignored or deferred. Do not reselect forever. */
++		return (0);
+ next:;
+ 	}
+ }
+@@ -3455,6 +3493,9 @@
+ 	PROC_LOCK_ASSERT(p, MA_OWNED);
+ 	ps = p->p_sigacts;
+ 	mtx_assert(&ps->ps_mtx, MA_OWNED);
++	/* Close selection -> admission races before accepting timer/queue state. */
++	if (!sigadmit(td, sig))
++		return (0);
+ 	ksiginfo_init(&ksi);
+ 	if (sigqueue_get(&td->td_sigqueue, sig, &ksi) == 0 &&
+ 	    sigqueue_get(&p->p_sigqueue, sig, &ksi) == 0)
+@@ -3506,6 +3547,8 @@
+ 		}
+ 		(*p->p_sysent->sv_sendsig)(action, &ksi, &returnmask);
+ 		postsig_done(sig, td, ps);
++		if (p->p_sysent->sv_sigpost != NULL)
++			p->p_sysent->sv_sigpost(td);
+ 	}
+ 	return (1);
+ }

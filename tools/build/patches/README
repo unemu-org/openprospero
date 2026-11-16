@@ -39,6 +39,16 @@ in6-oaliasreq.patch (all hosts; upstream fix, op-ddb.3)
     the stack-protector canary when SceShellCore issued the command (S24
     r36/r38). Remove this patch once the MFC reaches the pinned stable/15.
 
+
+sysentvec-signal-hooks.patch (all hosts; ADR-011, S32 M3t-1 K)
+    Appends optional sv_trapsignal and sv_sigpost callbacks. The first runs
+    before trapsignal locks/policy, after native trap/VM resolution. The
+    second runs immediately after both postsig_done sites with PROC and
+    sigacts locks held. Null callbacks preserve other ABIs' behavior.
+    Every existing designated sysentvec initializer leaves both NULL.
+    Requires rebuilding the kernel and all modules using sysentvec together;
+    never load a module built against the former structure into this kernel.
+    Compat owns registration/lifetime and returns with the documented locks.
 membarrier-empty-cpuset.patch (all hosts; upstream fix, op-ddb.4, owner decision 2026-11-11)
     sys/kern/kern_membarrier.c passes the CPU set of the expedited commands
     to smp_rendezvous_cpus() unchecked. The set is sampled without pinning

@@ -24,8 +24,7 @@ if [ "${1:-}" = --arch ]; then
 fi
 case "$ARCH" in
 amd64) TARGET_ARCH=amd64; KERNCONF=OPENPROSPERO; IMAGE_DIR=image ;;
-arm64) TARGET_ARCH=aarch64; KERNCONF=OPENPROSPERO_ARM64; IMAGE_DIR=image-arm64
-	[ -z "${RETAIL_FIRMWARE:-}" ] || { echo "mkimage.sh: arm64 retail images need the Orbis port (M8a)" >&2; exit 2; } ;;
+arm64) TARGET_ARCH=aarch64; KERNCONF=OPENPROSPERO_ARM64; IMAGE_DIR=image-arm64 ;;
 *) echo "mkimage.sh: unsupported architecture '$ARCH'" >&2; exit 2 ;;
 esac
 [ "$#" -le 1 ] || { echo "usage: $0 [--arch amd64|arm64] [output-dir]" >&2; exit 2; }
@@ -96,7 +95,9 @@ add etc/fstab 0644 <<'EOT'
 # Device		Mountpoint	FStype	Options		Dump	Pass#
 /dev/gpt/rootfs		/		ufs	rw,noatime	1	1
 EOT
-if [ "$ARCH" = amd64 ]; then
+# Retail arm64 probes use exactly the amd64 Sony jail and root underlay.
+# Ordinary arm64 fixture images keep their existing minimal configuration.
+if [ "$ARCH" = amd64 ] || [ -n "${RETAIL_FIRMWARE:-}" ]; then
 add etc/rc.conf 0644 <<'EOT'
 hostname="openprospero"
 dumpdev="NO"
@@ -128,14 +129,6 @@ add etc/devfs.rules 0644 < "$REPO/config/devfs.orbis.rules"
 mkdir -p "$STAGE/jails/sony"
 echo './jails type=dir uname=root gname=wheel mode=0755' >> "$STAGE/METALOG"
 echo './jails/sony type=dir uname=root gname=wheel mode=0755' >> "$STAGE/METALOG"
-# orbis.ko loads at boot, so /root/orbis binaries run without kldload. systrace_orbis and sdt
-# (DTrace only) stay manual: kldload systrace_orbis sdt.
-add boot/loader.conf 0644 <<'EOT'
-console="comconsole"
-autoboot_delay="1"
-beastie_disable="YES"
-orbis_load="YES"
-EOT
 else
 add etc/rc.conf 0644 <<'EOT'
 hostname="openprospero-arm64"
@@ -143,7 +136,17 @@ dumpdev="NO"
 sendmail_enable="NONE"
 cron_enable="NO"
 EOT
+fi
+# orbis.ko loads at boot; systrace_orbis and sdt stay manual.
 # EFI's console follows the firmware; virt uses a PL011 UART.
+if [ "$ARCH" = amd64 ]; then
+add boot/loader.conf 0644 <<'EOT'
+console="comconsole"
+autoboot_delay="1"
+beastie_disable="YES"
+orbis_load="YES"
+EOT
+else
 add boot/loader.conf 0644 <<'EOT'
 autoboot_delay="1"
 beastie_disable="YES"
@@ -167,7 +170,7 @@ fi
 
 # Retail root underlay: persistent paths exist before Sony startup. Apply after
 # IMAGE_EXTRA so firmware contents survive and directory metadata stays exact.
-if [ "$ARCH" = amd64 ]; then
+if [ "$ARCH" = amd64 ] || [ -n "${RETAIL_FIRMWARE:-}" ]; then
 	sh "$REPO/tools/build/sony-tree.sh" "$STAGE" "$REPO/config/sony-tree.mtree"
 fi
 

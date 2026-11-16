@@ -91,13 +91,16 @@ COMMIT = r"[0-9a-f]{7,40}(?:-dirty)?\+op[0-9a-f]{7,40}(?:-dirty)?"
 WAIT_S = 300  # bound for the app to reach the done line (TCG); run 16 needed well under a minute
 
 
-def _link_tree(src, dst):
+def _link_tree(src, dst, *, copy_inputs=False):
     """Hard links (copies across file systems): each gate run has its own IMAGE_EXTRA, and the
     firmware is about 530 MB."""
     for root, _, files in os.walk(src):
         target = Path(dst, os.path.relpath(root, src))
         target.mkdir(parents=True, exist_ok=True)
         for name in files:
+            if copy_inputs:
+                shutil.copy2(os.path.join(root, name), target / name)
+                continue
             try:
                 os.link(os.path.join(root, name), target / name)
             except OSError:
@@ -128,9 +131,10 @@ def build_app(out, env, ps4abi):
     return obj / "pkg-stage"
 
 
-def stage(out, env, ps4abi):
+def stage(out, env, ps4abi, *, copy_inputs=False):
     """Stage the title's inputs into <out>/extra, or say why not. Returns the record that run.py
-    keeps in <out>/title.json, so the run phase (--no-build) plans the same commands."""
+    keeps in <out>/title.json, so the run phase (--no-build) plans the same commands.
+    copy_inputs isolates writable private staging from the original input files."""
     extra = Path(out, "extra")
     for sub in STAGED:
         shutil.rmtree(extra / sub, ignore_errors=True)
@@ -161,13 +165,14 @@ def stage(out, env, ps4abi):
     # The whole common/lib and priv/lib: which modules a title loads grows with every service
     # that comes up, and a list derived from one run would change the environment silently.
     for sub in ("common/lib", "priv/lib"):
-        _link_tree(system / sub, extra / "root/title/system" / sub)
+        _link_tree(system / sub, extra / "root/title/system" / sub, copy_inputs=copy_inputs)
     # Preserve a contrary input too: otherwise the absent vsh directory in
     # the retail record would pass simply because staging discarded it.
     if (system / "vsh/sce_module").exists():
-        _link_tree(system / "vsh/sce_module", extra / "root/title/system/vsh/sce_module")
+        _link_tree(system / "vsh/sce_module", extra / "root/title/system/vsh/sce_module",
+                   copy_inputs=copy_inputs)
     (extra / "app0").mkdir(parents=True)
-    _link_tree(app / "sce_module", extra / "app0/sce_module")
+    _link_tree(app / "sce_module", extra / "app0/sce_module", copy_inputs=copy_inputs)
     shutil.copy2(app / "eboot.bin", extra / "app0/eboot.bin")
     (extra / "app0/eboot.bin").chmod(0o755)  # mkimage.sh keeps the x bit; the kit leaves it 0644
     (extra / "data").mkdir(parents=True)

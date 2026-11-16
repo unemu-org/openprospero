@@ -76,21 +76,43 @@ static void callback_replay(void)
     struct net_event ev={.ident=(u64)fd[1],.filter=-1,.flags=1};
     struct fb_time zero={0}, limit={2,0};
     struct ifreq32 flags={.name="eth0"};
-    u64 events=0;
-    ok &= success(C(363,q,&ev,1,0,0,0));
+    u64 events=0, seen=0;
+    unsigned int before=0;
+    int bad=0; /* op-c1b.42 diagnostic: source line of the first failing step */
+#define STEP(e) do { int step_=(e); if (!step_ && !bad) bad=__LINE__; ok &= step_; } while (0)
+    STEP(success(C(363,q,&ev,1,0,0,0)));
     /* Source dispatcher polls empty lists before a state-machine request.
      * Both callbacks remain registered; there is no ack/reset workaround. */
     for (int poll=0;poll<3;poll++)
         for (int i=0;i<3;i++) {
-            ok &= replay_dispatch(fd[i],index[i],query,&events);
-            ok &= events==0;
+            STEP(replay_dispatch(fd[i],index[i],query,&events));
+            seen|=events;
+            STEP(events==0);
         }
-    ok &= success(S(54,query,0xc0206911,&flags));
+    STEP(success(S(54,query,0xc0206911,&flags)));
+    before=flags.flags|(unsigned int)flags.high<<16;
     flags.flags|=1;flags.high|=0x100;
-    ok &= success(S(54,query,0x80206910,&flags));
-    ok &= C(363,q,0,0,&ev,1,&limit)==1 && !failed;
-    ok &= replay_dispatch(fd[1],index[1],query,&events) && (events&0x20000000);
-    ok &= C(363,q,0,0,&ev,1,&zero)==0 && !failed;
+    STEP(success(S(54,query,0x80206910,&flags)));
+    STEP(C(363,q,0,0,&ev,1,&limit)==1 && !failed);
+    STEP(replay_dispatch(fd[1],index[1],query,&events) && (events&0x20000000));
+    seen|=events;
+    STEP(C(363,q,0,0,&ev,1,&zero)==0 && !failed);
+#undef STEP
+    if (bad) {
+        /* Not a check: names the failing step for op-c1b.42. */
+        char line[96], *p=line;
+        const char *h="netcheck-diag up-block line ";
+        while (*h) *p++=*h++;
+        for (int d=1000;d;d/=10) *p++='0'+bad/d%10;
+        h=" flags-before 0x";
+        while (*h) *p++=*h++;
+        for (int s=28;s>=0;s-=4) *p++="0123456789abcdef"[before>>s&15];
+        h=" events 0x";
+        while (*h) *p++=*h++;
+        for (int s=60;s>=0;s-=4) *p++="0123456789abcdef"[seen>>s&15];
+        *p++='\n';*p=0;
+        out(line);
+    }
     check(ok,"99 original empty-query sequence admits UP completion without an empty ack");
     for (int i=0;i<3;i++) {
         ok &= replay_dispatch(fd[i],index[i],query,&events);

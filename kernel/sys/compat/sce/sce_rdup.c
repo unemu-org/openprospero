@@ -16,9 +16,23 @@
 #include <sys/ucred.h>
 
 #include <compat/orbis/orbis_proto.h>
+#include <compat/sce/sce.h>
+
+static int sce_rdup(struct thread *td, struct orbis_rdup_args *uap);
 
 int
 sys_orbis_rdup(struct thread *td, struct orbis_rdup_args *uap)
+{
+	int error;
+
+	error = sce_rdup(td, uap);
+	if (error != 0)
+		sce_rdup_log_failure(td, uap->pid, uap->fd, error);
+	return (error);
+}
+
+static int
+sce_rdup(struct thread *td, struct orbis_rdup_args *uap)
 {
 	struct filecaps fcaps;
 	struct file *fp;

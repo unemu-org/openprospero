@@ -22,7 +22,11 @@
 #include <sys/thr.h>
 
 #include <compat/sce/sce.h>
+#include <compat/sce/sce_xi.h>
+#include <compat/sce/sce_xi_dynlib.h>
+#include <compat/sce/sce_thread_context.h>
 #include <compat/orbis/orbis_proto.h>
+#include <compat/orbis/orbis_signal.h>
 
 MALLOC_DEFINE(M_SCE_THREAD, "sce_thread", "Sony thread scheduling and name");
 SDT_PROVIDER_DECLARE(sce);
@@ -39,14 +43,361 @@ _Static_assert(offsetof(struct rtprio, prio) == 2, "Orbis rtprio priority");
 
 /* Protected by PROC_LOCK once published. OSD owns allocation and reclamation,
  * including failed thread_create, process exit and deferred thread reaping.
- * No pointer is borrowed from userspace or retained across PROC_UNLOCK. */
+ * Record pointers never survive PROC_UNLOCK. xi_ctx is a user VA copied
+ * under the lock; readers access user memory only after dropping it. */
 struct sce_thread {
 	struct rtprio requested;
+	uint64_t xi_ctx;
+#if defined(SCE_HOST_AMD64) || defined(SCE_HOST_ARM64)
+	struct sce_xi_sigstate *xi_signal;
+#endif
+	/* S: owner-call image and guest stack; never td_sigstk/host registers. */
+	struct xi_ctx xi_entry;
+	struct xi_dynlib_record xi_dynlib;
+	uint64_t xi_dynlib_sequence;
+	stack_t xi_altstack;
+	bool xi_call_active, xi_context_ready, xi_altstack_set;
+	uint64_t xi_tlsbase;
+	bool xi_has_tlsbase;
 	bool named;
 	char name[MAXCOMLEN + 1];
 };
 
 static u_int sce_thread_slot;
+
+/* Loader record lifetime is the existing OSD owner: fresh exec/fork records
+ * start zero, destruction reclaims it, and registration repair revokes it. */
+void
+sce_thread_xi_dynlib_begin(struct thread *td, uint64_t generation, uint32_t code)
+{
+	struct sce_thread *st;
+
+	PROC_LOCK(td->td_proc);
+	st = osd_thread_get(td, sce_thread_slot);
+	if (st != NULL) {
+		bzero(&st->xi_dynlib, sizeof(st->xi_dynlib));
+		if (st->xi_call_active && (code == 594 || code == 595) &&
+		    generation != 0 && st->xi_dynlib_sequence != UINT64_MAX) {
+			st->xi_dynlib.size = sizeof(st->xi_dynlib);
+			st->xi_dynlib.version = XI_DYNLIB_VERSION;
+			st->xi_dynlib.generation = generation;
+			st->xi_dynlib.sequence = ++st->xi_dynlib_sequence;
+			st->xi_dynlib.syscall = code;
+		}
+	}
+	PROC_UNLOCK(td->td_proc);
+}
+
+void
+sce_xi_dynlib_range(struct thread *td, uint64_t start, uint64_t len, uint32_t flags)
+{
+	struct sce_thread *st;
+
+	PROC_LOCK(td->td_proc);
+	st = osd_thread_get(td, sce_thread_slot);
+	if (st != NULL && st->xi_call_active)
+		xi_dynlib_add(&st->xi_dynlib, start, len, flags);
+	PROC_UNLOCK(td->td_proc);
+}
+
+uint64_t
+sce_thread_xi_dynlib_seal(struct thread *td)
+{
+	struct sce_thread *st;
+	uint64_t sequence = 0;
+
+	PROC_LOCK(td->td_proc);
+	st = osd_thread_get(td, sce_thread_slot);
+	if (st != NULL && st->xi_dynlib.sequence != 0) {
+		st->xi_dynlib.flags |= XI_DYNLIB_SEALED;
+		sequence = st->xi_dynlib.sequence;
+	}
+	PROC_UNLOCK(td->td_proc);
+	return (sequence);
+}
+
+int
+sce_thread_xi_dynlib_take(struct thread *td, uint64_t generation,
+    uint64_t sequence, struct xi_dynlib_record *out)
+{
+	struct sce_thread *st;
+	int error = ESTALE;
+
+	PROC_LOCK(td->td_proc);
+	st = osd_thread_get(td, sce_thread_slot);
+	if (st != NULL && !st->xi_call_active && sequence != 0 &&
+	    generation != 0 && st->xi_dynlib.sequence == sequence &&
+	    st->xi_dynlib.generation == generation &&
+	    (st->xi_dynlib.flags & XI_DYNLIB_SEALED) != 0) {
+		*out = st->xi_dynlib;
+		bzero(&st->xi_dynlib, sizeof(st->xi_dynlib));
+		error = 0;
+	}
+	PROC_UNLOCK(td->td_proc);
+	return (error);
+}
+
+bool
+sce_thread_has_record_locked(struct thread *td)
+{
+	PROC_LOCK_ASSERT(td->td_proc, MA_OWNED);
+	return (osd_thread_get(td, sce_thread_slot) != NULL);
+}
+
+bool
+sce_thread_has_record(struct thread *td)
+{
+	bool present;
+
+	PROC_LOCK(td->td_proc);
+	present = osd_thread_get(td, sce_thread_slot) != NULL;
+	PROC_UNLOCK(td->td_proc);
+	return (present);
+}
+
+uint64_t
+sce_thread_xi_ctx(struct thread *td)
+{
+	struct sce_thread *st;
+	uint64_t ctx;
+
+	PROC_LOCK(td->td_proc);
+	st = osd_thread_get(td, sce_thread_slot);
+	ctx = st != NULL ? st->xi_ctx : 0;
+	PROC_UNLOCK(td->td_proc);
+	return (ctx);
+}
+
+int
+sce_thread_xi_set_ctx(struct thread *td, uint64_t ctx)
+{
+	struct sce_thread *st;
+	int error;
+
+	PROC_LOCK(td->td_proc);
+	st = osd_thread_get(td, sce_thread_slot);
+	error = st != NULL ? 0 : EINVAL;
+	if (error == 0)
+		st->xi_ctx = ctx;
+	PROC_UNLOCK(td->td_proc);
+	return (error);
+}
+
+#if defined(SCE_HOST_AMD64) || defined(SCE_HOST_ARM64)
+struct sce_xi_sigstate *
+sce_thread_xi_signal_locked(struct thread *td)
+{
+	struct sce_thread *st;
+
+	PROC_LOCK_ASSERT(td->td_proc, MA_OWNED);
+	st = osd_thread_get(td, sce_thread_slot);
+	return (st != NULL ? st->xi_signal : NULL);
+}
+
+int
+sce_thread_xi_signal_set_locked(struct thread *td, struct sce_xi_sigstate *ss)
+{
+	struct sce_thread *st;
+
+	PROC_LOCK_ASSERT(td->td_proc, MA_OWNED);
+	st = osd_thread_get(td, sce_thread_slot);
+	if (st == NULL)
+		return (EINVAL);
+	/* Revocation/replacement is a terminal suspend lifetime transition,
+	 * including owners with requests on other guests. */
+	if (st->xi_signal != NULL && st->xi_signal != ss)
+		sce_thread_context_exit(td);
+	bzero(&st->xi_dynlib, sizeof(st->xi_dynlib));
+	st->xi_signal = ss;
+	st->xi_ctx = ss != NULL ? ss->reg.xr_ctx : 0;
+	return (0);
+}
+#endif
+
+uint64_t
+sce_thread_xi_epoch_locked(struct thread *td)
+{
+#if defined(SCE_HOST_AMD64) || defined(SCE_HOST_ARM64)
+	struct sce_thread *st;
+	struct sce_xi_sigstate *ss;
+#endif
+
+	PROC_LOCK_ASSERT(td->td_proc, MA_OWNED);
+#if defined(SCE_HOST_AMD64) || defined(SCE_HOST_ARM64)
+	st = osd_thread_get(td, sce_thread_slot);
+	ss = st != NULL ? st->xi_signal : NULL;
+	if (ss != NULL && ss->ready && ss->owner == td &&
+	    st->xi_ctx != 0 && st->xi_ctx == ss->reg.xr_ctx)
+		return (ss->generation);
+#endif
+	return (0);
+}
+
+bool
+sce_thread_xi_active_call_locked(struct thread *td)
+{
+	struct sce_thread *st;
+
+	PROC_LOCK_ASSERT(td->td_proc, MA_OWNED);
+	st = osd_thread_get(td, sce_thread_slot);
+	return (st != NULL && st->xi_call_active &&
+	    st->xi_entry.xc_state_kind == XI_STATE_SYSCALL &&
+	    sce_thread_xi_epoch_locked(td) != 0);
+}
+
+bool
+sce_thread_xi_checkpoint_locked(struct thread *td, uint64_t *address,
+    uint64_t *epoch)
+{
+#if defined(SCE_HOST_AMD64) || defined(SCE_HOST_ARM64)
+	struct sce_thread *st;
+#endif
+
+	PROC_LOCK_ASSERT(td->td_proc, MA_OWNED);
+	*address = *epoch = 0;
+#if defined(SCE_HOST_AMD64) || defined(SCE_HOST_ARM64)
+	st = osd_thread_get(td, sce_thread_slot);
+	*epoch = sce_thread_xi_epoch_locked(td);
+	if (*epoch != 0 && !st->xi_call_active &&
+	    st->xi_signal->token == 0 && st->xi_signal->dispatcher) {
+		*address = st->xi_ctx;
+		return (true);
+	}
+#endif
+	return (false);
+}
+
+bool
+sce_thread_xi_onstack_locked(struct thread *td, uint64_t rsp)
+{
+	struct sce_thread *st;
+	uint64_t base;
+
+	PROC_LOCK_ASSERT(td->td_proc, MA_OWNED);
+	st = osd_thread_get(td, sce_thread_slot);
+	if (st == NULL || !st->xi_altstack_set ||
+	    (st->xi_altstack.ss_flags & SS_DISABLE) != 0)
+		return (false);
+	base = (uintptr_t)st->xi_altstack.ss_sp;
+	return (rsp >= base && rsp - base < st->xi_altstack.ss_size);
+}
+
+int
+sce_thread_xi_enter(struct thread *td, const struct xi_ctx *ctx)
+{
+	struct sce_thread *st;
+	int error = 0;
+
+	sce_thread_context_prepare(td);
+	PROC_LOCK(td->td_proc);
+	st = osd_thread_get(td, sce_thread_slot);
+	if (st == NULL || st->xi_ctx == 0 || st->xi_call_active)
+		error = EPROTO;
+	else if ((error = sce_thread_context_xi_enter_locked(td, ctx)) == 0) {
+		st->xi_entry = *ctx;
+		st->xi_call_active = true;
+		st->xi_context_ready = false;
+	}
+	PROC_UNLOCK(td->td_proc);
+	return (error);
+}
+
+int
+sce_thread_xi_peek(struct thread *td, struct xi_ctx *ctx)
+{
+	struct sce_thread *st;
+	int error = 0;
+
+	PROC_LOCK(td->td_proc);
+	st = osd_thread_get(td, sce_thread_slot);
+	if (st == NULL || !st->xi_call_active)
+		error = EPROTO;
+	else
+		*ctx = st->xi_entry;
+	PROC_UNLOCK(td->td_proc);
+	return (error);
+}
+
+int
+sce_thread_xi_stage(struct thread *td, const struct xi_ctx *ctx, bool complete)
+{
+	struct sce_thread *st;
+	int error = 0;
+
+	PROC_LOCK(td->td_proc);
+	st = osd_thread_get(td, sce_thread_slot);
+	if (st == NULL || !st->xi_call_active)
+		error = EPROTO;
+	else {
+		st->xi_entry = *ctx;
+		st->xi_context_ready = complete;
+	}
+	PROC_UNLOCK(td->td_proc);
+	return (error);
+}
+
+bool
+sce_thread_xi_leave(struct thread *td, struct xi_ctx *ctx, bool *complete)
+{
+	struct sce_thread *st;
+	bool active;
+
+	PROC_LOCK(td->td_proc);
+	st = osd_thread_get(td, sce_thread_slot);
+	active = st != NULL && st->xi_call_active;
+	if (active) {
+		sce_thread_context_xi_leave_locked(td);
+		*ctx = st->xi_entry;
+		*complete = st->xi_context_ready;
+		st->xi_call_active = st->xi_context_ready = false;
+	}
+	PROC_UNLOCK(td->td_proc);
+	return (active);
+}
+
+int
+sce_thread_xi_altstack(struct thread *td, const stack_t *ss, stack_t *oss)
+{
+	struct sce_thread *st;
+	int error = 0;
+
+	PROC_LOCK(td->td_proc);
+	st = osd_thread_get(td, sce_thread_slot);
+	if (st == NULL || st->xi_ctx == 0)
+		error = EPROTO;
+	else {
+		if (oss != NULL) {
+			*oss = st->xi_altstack;
+			if (!st->xi_altstack_set)
+				oss->ss_flags = SS_DISABLE;
+		}
+		if (ss != NULL) {
+			/* Like kern_sigaltstack, disable retains the old range. */
+			if ((ss->ss_flags & SS_DISABLE) == 0)
+				st->xi_altstack = *ss;
+			else
+				st->xi_altstack.ss_flags = SS_DISABLE;
+			st->xi_altstack_set = true;
+		}
+	}
+	PROC_UNLOCK(td->td_proc);
+	return (error);
+}
+
+bool
+sce_thread_xi_tlsbase(struct thread *td, uint64_t *base)
+{
+	struct sce_thread *st;
+	bool present;
+
+	PROC_LOCK(td->td_proc);
+	st = osd_thread_get(td, sce_thread_slot);
+	present = st != NULL && st->xi_has_tlsbase;
+	if (present)
+		*base = st->xi_tlsbase;
+	PROC_UNLOCK(td->td_proc);
+	return (present);
+}
 
 static void
 sce_thread_free(void *value)
@@ -111,12 +462,58 @@ sce_thread_schedtail(struct thread *td)
 		strlcpy(td->td_name, st->name, sizeof(td->td_name));
 		st->named = false;
 	}
+	if (st == NULL && sce_xi_translated(td->td_proc)) {
+		/* READ: slice-2 section 7.6. Adoption restores the guest mask. */
+		SIGFILLSET(td->td_sigmask);
+		SIG_CANTMASK(td->td_sigmask);
+	}
 	PROC_UNLOCK(td->td_proc);
+}
+
+void
+sce_thread_exit(struct thread *td)
+{
+	PROC_LOCK_ASSERT(td->td_proc, MA_OWNED);
+#if defined(SCE_HOST_AMD64) || defined(SCE_HOST_ARM64)
+	sce_xi_lifecycle_detach_locked(td);
+#endif
+	sce_thread_context_exit(td);
+#if defined(SCE_HOST_AMD64) || defined(SCE_HOST_ARM64)
+	sce_xi_signal_revoke_locked(td);
+#endif
+	osd_thread_del(td, sce_thread_slot);
+	if (sce_xi_translated(td->td_proc)) {
+		/* The remainder of libthr teardown belongs to an internal thread. */
+		SIGFILLSET(td->td_sigmask);
+		SIG_CANTMASK(td->td_sigmask);
+	}
+}
+
+bool
+sce_thread_xi_last(struct thread *td)
+{
+	struct thread *other;
+	struct sce_thread *st;
+
+	PROC_LOCK_ASSERT(td->td_proc, MA_OWNED);
+	FOREACH_THREAD_IN_PROC(td->td_proc, other) {
+		st = osd_thread_get(other, sce_thread_slot);
+		if (other != td && st != NULL && st->xi_ctx != 0)
+			return (false);
+	}
+	return (true);
 }
 
 void
 sce_thread_exec(struct thread *td)
 {
+#if defined(SCE_HOST_AMD64) || defined(SCE_HOST_ARM64)
+	sce_xi_lifecycle_proc_exit(td->td_proc);
+	/* kern_exec.c: pre_execve has stopped siblings at SINGLE_BOUNDARY.
+	 * post_execve retires them only after sv_onexec_old replaces emuldata.
+	 * Revoke the whole old process now, including sibling registrations. */
+	sce_xi_signal_proc_exit(td->td_proc);
+#endif
 	PROC_LOCK(td->td_proc);
 	osd_thread_del(td, sce_thread_slot);
 	PROC_UNLOCK(td->td_proc);
@@ -139,6 +536,9 @@ sce_thread_start(struct thread *td)
 	st->requested.prio = 700;
 	reserve = osd_reserve(sce_thread_slot);
 	PROC_LOCK(td->td_proc);
+#if defined(SCE_HOST_AMD64) || defined(SCE_HOST_ARM64)
+	sce_xi_signal_revoke_locked(td);
+#endif
 	osd_thread_del(td, sce_thread_slot);
 	(void)rtp_to_pri(&normal, td);
 	osd_thread_set_reserved(td, sce_thread_slot, reserve, st);
@@ -162,6 +562,18 @@ sce_thread_fork(struct thread *td, struct thread *child)
 	pri_to_rtp(td, &actual);
 	if (sce_thread_matches(st, &actual))
 		copy->requested = st->requested;
+#if defined(SCE_HOST_AMD64) || defined(SCE_HOST_ARM64)
+	if (st != NULL && sce_xi_translated(td->td_proc)) {
+		/* Guest state only. Native host signal stack/TLS/registration and
+		 * pending admissions belong to fresh child bootstrap resources. */
+		copy->xi_altstack = st->xi_altstack;
+		copy->xi_altstack_set = st->xi_altstack_set;
+		copy->xi_tlsbase = st->xi_tlsbase;
+		copy->xi_has_tlsbase = st->xi_has_tlsbase;
+		child->td_sigmask = td->td_sigmask;
+		SIG_CANTMASK(child->td_sigmask);
+	}
+#endif
 	PROC_UNLOCK(td->td_proc);
 	osd_thread_set_reserved(child, sce_thread_slot, reserve, copy);
 }
@@ -202,8 +614,29 @@ sce_thr_init(struct thread *td, void *thunk)
 	return (0);
 }
 
-int
-sys_orbis_thr_new(struct thread *td, struct orbis_thr_new_args *uap)
+/* sp->lock prevents the prepared waiter from leaving during publication. */
+static void
+sce_thr_adopt_init(struct thread *td, void *thunk, uint64_t ctx)
+{
+	struct sce_thr_init *init = thunk;
+
+	init->state->xi_ctx = ctx;
+	/* Mirror cpu_set_user_tls's guest signal-entry reset policy without
+	 * ever changing libthr's native TLS/PCB. */
+	init->state->xi_tlsbase = (uintptr_t)init->param.tls_base;
+	init->state->xi_has_tlsbase = (init->param.flags & THR_C_RUNTIME) != 0;
+	PROC_LOCK(td->td_proc);
+	osd_thread_set_reserved(td, sce_thread_slot, init->reserve, init->state);
+	if (init->state->named)
+		strlcpy(td->td_name, init->state->name, sizeof(td->td_name));
+	init->state->named = false;
+	PROC_UNLOCK(td->td_proc);
+	init->reserve = NULL;
+	init->state = NULL;
+}
+
+static int
+sce_thr_new(struct thread *td, struct orbis_thr_new_args *uap)
 {
 	struct sce_thr_init init;
 	struct sce_thread *st, *parent;
@@ -258,11 +691,27 @@ sys_orbis_thr_new(struct thread *td, struct orbis_thr_new_args *uap)
 	init.state = st;
 	init.reserve = osd_reserve(sce_thread_slot);
 	/* Out-of-domain requests retain native privilege/type/range checks. */
-	error = thread_create(td, rtp, sce_thr_init, &init);
+	if (sce_xi_translated(td->td_proc))
+		error = sce_xi_thr_adopt(td, rtp, &init.param,
+		    sce_thr_adopt_init, &init);
+	else
+		error = thread_create(td, rtp, sce_thr_init, &init);
 	if (init.state != NULL)
 		free(init.state, M_SCE_THREAD);
 	if (init.reserve != NULL)
 		osd_free_reserved(init.reserve);
+	return (error);
+}
+
+int
+sys_orbis_thr_new(struct thread *td, struct orbis_thr_new_args *uap)
+{
+	int error;
+
+	error = sce_thr_new(td, uap);
+	/* Also cancel failures before adoption (copyin, flags, optional rtprio). */
+	if (error != 0 && sce_xi_translated(td->td_proc))
+		sce_xi_thr_cancel(td);
 	return (error);
 }
 

@@ -128,7 +128,8 @@ class Console:
 
 
 class Channel:
-    """The guest's second serial port (COM2, /dev/cuau1), which tools/qemu/run.sh writes to the host
+    """The guest's results port (amd64 COM2 /dev/cuau1; arm64 virtio /dev/ttyV0.1),
+    which tools/qemu/run.sh writes to the host
     file $RESULTS. Only what the guest writes to that port arrives here: kernel printf, syslog and
     DDB stay on the console. While waiting, the console is drained, and a kernel panic on it ends
     the wait at once instead of after the timeout. The match is not anchored to a line start:

@@ -14,6 +14,7 @@ class LazyBinding(unittest.TestCase):
         shim = r'''
 #include <sys/queue.h>
 #include <stdint.h>
+#include <compat/sce/sce_xi_dynlib.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdlib.h>
@@ -52,7 +53,7 @@ class LazyBinding(unittest.TestCase):
 typedef struct {int ksi_signo,ksi_code,ksi_trapno;void *ksi_addr;} ksiginfo_t;
 static void ksiginfo_init_trap(ksiginfo_t *k) { memset(k,0,sizeof(*k)); }
 static int signals;
-#define trapsignal(t,k) (signals++)
+#define sce_xi_guest_trapsignal(t,k,e,a) (assert((e)==0 && (a)==0), signals++)
 #define MAXCOMLEN 19
 #define LOG_WARNING 1
 #define M_SCE_DYNLIB 0
@@ -79,9 +80,23 @@ struct sx {int held;};
 struct sce_aspace {uintptr_t resolver_stub;struct sx lock;TAILQ_HEAD(,sce_obj) objs;};
 struct sce_proc {struct sce_aspace *aspace;};
 struct vmspace {int vm_map;};
-struct proc {struct vmspace *p_vmspace;int p_pid;char p_comm[20];};
+struct proc {struct vmspace *p_vmspace;int p_pid;char p_comm[20];bool translated;};
 struct frame {uintptr_t tf_rip;int tf_trapno;};
-struct thread {struct proc *td_proc;struct frame *td_frame;};
+struct mock_xi_ctx {uint64_t xc_rip;bool read_error;};
+struct thread {struct proc *td_proc;struct frame *td_frame;struct mock_xi_ctx *xi_ctx;};
+/* sce_xi.c: translated threads read xc_rip via fueword64; absent contexts
+ * and native processes use the trapframe, and a failed read returns -1. */
+static uint64_t sce_xi_guest_rip(struct thread *td) {
+ if(td->td_proc->translated && td->xi_ctx != NULL)
+  return td->xi_ctx->read_error ? UINT64_MAX : td->xi_ctx->xc_rip;
+ return td->td_frame->tf_rip;
+}
+static struct xi_dynlib_record record={.sequence=1};
+static void sce_xi_dynlib_range(struct thread *t,uint64_t a,uint64_t n,uint32_t f){(void)t;xi_dynlib_add(&record,a,n,f);}
+static void covered(uintptr_t a,size_t n){
+ for(unsigned i=0;i<record.count;i++)if(record.ranges[i].start<=a && record.ranges[i].end>=a+n)return;
+ assert(0 && "publication must be recorded first");
+}
 static struct sce_obj provider;
 static struct sce_aspace sa;
 static struct sce_proc sp={&sa};
@@ -110,6 +125,7 @@ static uintptr_t pmap_quick_enter_page(vm_page_t p){return p;}
 static void pmap_quick_remove_page(uintptr_t p){(void)p;}
 static void vm_page_unwire(vm_page_t p,int q){(void)p;(void)q;unpins++;}
 static int atomic_cmpset_rel_64(volatile uint64_t *p,uint64_t old,uint64_t val) {
+ covered((uintptr_t)p,8);
  assert(!((uintptr_t)p&7));assert(!fail_pin || pins<fail_pin);stores++;
  return __atomic_compare_exchange_n(p,&old,val,0,__ATOMIC_RELEASE,__ATOMIC_RELAXED);
 }
@@ -137,8 +153,9 @@ int main(void) {
  obj.text_start=(uintptr_t)mem;obj.text_end=(uintptr_t)mem+64;
  obj.needed[0]=(struct ref){1,"provider"};obj.nneeded=1;
  obj.imports[0]=(struct ref){0,"library"};obj.nimports=1;
- struct vmspace vm={0};struct proc proc={&vm,42,"own"};struct frame frame={(uintptr_t)mem,T_PROTFLT};
- struct thread td={&proc,&frame};provider.base=0x10000;
+ struct vmspace vm={0};struct proc proc={.p_vmspace=&vm,.p_pid=42,.p_comm="own"};
+ struct frame frame={(uintptr_t)mem,T_PROTFLT};
+ struct thread td={.td_proc=&proc,.td_frame=&frame};provider.base=0x10000;
  TAILQ_INIT(&sa.objs);TAILQ_INSERT_TAIL(&sa.objs,&obj,link);sa.lock.held=1;
  obj.plt_cont[0]=(uintptr_t)mem+6;obj.plt_cont[1]=(uintptr_t)mem+22;
  slots[0]=obj.plt_cont[0];slots[1]=obj.plt_cont[1];
@@ -189,6 +206,7 @@ int main(void) {
   }
   pins=unpins=0;
   assert(sce_dynlib_bind_pending(&td,&sp,NULL)==0 && pins==unpins);
+  covered((uintptr_t)mem+off,8);
   memcpy(&value,mem+off,8);assert(value==0x30040+19);
   assert(mem[off-1]==0x5a && mem[off+8]==0x5a);
   assert(sce_dynlib_bind_pending(&td,&sp,&provider)==0);
@@ -238,6 +256,17 @@ int main(void) {
  assert(slots[0]==obj.plt_cont[0]);
  int previous_logs=logs;
  assert(sce_dynlib_lazy_miss(&td,3,0)==0 && signals==9 && logs==previous_logs);
+ /* A translated process traps at a host RIP outside the resolver; only
+  * the XI block's guest RIP authorizes the lazy-miss diagnostic. */
+ struct mock_xi_ctx ctx={.xc_rip=sa.resolver_stub+21};
+ proc.translated=true;td.xi_ctx=&ctx;frame.tf_rip=0x1234;
+ assert(sce_dynlib_lazy_miss(&td,3,0)==0 && signals==10 && logs==previous_logs);
+ frame.tf_rip=sa.resolver_stub+21;ctx.xc_rip++;
+ assert(sce_dynlib_lazy_miss(&td,3,0)==EINVAL && signals==10 && logs==previous_logs);
+ ctx.xc_rip--;ctx.read_error=true;
+ assert(sce_dynlib_lazy_miss(&td,3,0)==EINVAL && signals==10);
+ td.xi_ctx=NULL; /* No XI context falls back to the trapframe. */
+ assert(sce_dynlib_lazy_miss(&td,3,0)==0 && signals==11 && logs==previous_logs);
  puts("late binding transaction, unload and fault observer PASS");
 }
 '''
@@ -245,6 +274,6 @@ int main(void) {
             p = Path(tmp)
             (p / "test.c").write_text(shim + source + adapter)
             subprocess.run([shutil.which("clang"), "-std=c11", "-Wall", "-Wextra", "-Werror",
-                            "-fsanitize=address,undefined", str(p / "test.c"), "-o", str(p / "test")], check=True)
+                            "-I", str(ROOT/"kernel/sys"), "-fsanitize=address,undefined", str(p / "test.c"), "-o", str(p / "test")], check=True)
             result = subprocess.run([str(p / "test")], check=True, capture_output=True, text=True, timeout=20)
             self.assertIn("PASS", result.stdout)

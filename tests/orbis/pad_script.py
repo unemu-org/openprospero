@@ -1,6 +1,7 @@
 """Authored S24 input only; these masks are not a raw HID report layout."""
 import re
 import shlex
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 
 BUTTONS = dict(cross=0x4000, circle=0x2000, triangle=0x1000, options=0x8, up=0x10, right=0x20,
                down=0x40, left=0x80, ps=0x80000000)
@@ -33,24 +34,43 @@ LOGIN_GATES = {
 }
 
 
-def parse(text, wait):
-    """Return bounded, ordered absolute states. Equal deadlines retain order."""
+def parse(text, wait, *, scale=1, max_seconds=MAX_DURATION_SECONDS):
+    """Scale absolute launch offsets to milliseconds, then check both budgets.
+
+    Equal deadlines retain order. The default preserves existing amd64 plans.
+    """
+    try:
+        factor = Decimal(str(scale))
+    except InvalidOperation:
+        raise ValueError('--pad-script-scale must be finite and positive') from None
+    if not factor.is_finite() or factor <= 0:
+        raise ValueError('--pad-script-scale must be finite and positive')
+    if not isinstance(max_seconds, int) or not 1 <= max_seconds <= 86400:
+        raise ValueError('--pad-script-max-seconds must be 1..86400')
+    if text is None and (factor != 1 or max_seconds != MAX_DURATION_SECONDS):
+        raise ValueError('--pad-script-scale/--pad-script-max-seconds requires --pad-script')
     if text is None:
         return []
     fields = text.split(",")
     if not 1 <= len(fields) <= 1024:
         raise ValueError("--pad-script requires 1..1024 steps")
-    steps, attached, buttons, previous = [], False, 0, -1
+    steps, attached, buttons, previous, previous_raw = [], False, 0, -1, -1
     for field in fields:
         match = re.fullmatch(r"([0-9]+)(?:\.([0-9]{1,3}))?:(attach|detach|press|release)(?::([a-z]+))?", field)
         if not match:
             raise ValueError("--pad-script expects SECONDS:attach/detach or SECONDS:press/release:BUTTON")
         seconds, fraction, action, button = match.groups()
         ms = int(seconds) * 1000 + int((fraction or "").ljust(3, "0"))
+        if ms < previous_raw:
+            raise ValueError('--pad-script times must be ordered before scaling')
+        previous_raw = ms
+        # Bound before converting to int, including enormous finite factors.
+        if ms and factor > Decimal(max_seconds * 1000) / ms:
+            raise ValueError(f'--pad-script duration must be at most {max_seconds} seconds after scaling')
+        scaled = ms * factor if ms else Decimal(0)
+        ms = int(scaled.to_integral_value(rounding=ROUND_HALF_UP))
         if not previous <= ms < wait * 1000:
             raise ValueError("--pad-script times must be ordered, nonnegative and less than --wait")
-        if ms > MAX_DURATION_SECONDS * 1000:
-            raise ValueError("--pad-script duration must be at most 600 seconds")
         previous = ms
         if action in ("attach", "detach"):
             if button is not None:
@@ -74,7 +94,7 @@ def parse(text, wait):
     return steps
 
 
-def login_plan(wait):
+def login_plan(wait, heartbeat_lost_ms=16000):
     """Finite home-menu3 login; gates are observed 11.00 terminal messages.
 
     Pulse/release durations describe input sampling, never boot deadlines.
@@ -86,7 +106,7 @@ def login_plan(wait):
     select = '0:press:cross,0:release:cross,' * LOGIN_ATTEMPTS
     steps = parse('0:attach,' + bootstrap + select +
                   '0:press:left,0:release:left,0:press:cross,0:release:cross', wait)
-    steps[0].update(mode='login', budget_ms=wait * 1000)
+    steps[0].update(mode='login', budget_ms=wait * 1000, heartbeat_lost_ms=heartbeat_lost_ms)
     for role, start in (('recovery', 1), ('select', 1 + 2 * LOGIN_ATTEMPTS)):
         for index, step in enumerate(steps[start:start + 2 * LOGIN_ATTEMPTS]):
             step.update(role=role, optional=True, attempt=index // 2 + 1)
@@ -137,6 +157,7 @@ def guest_script(steps):
 def login_guest_script(steps, lines):
     """Only the login path: readiness, scoped recovery and user selection."""
     lines += [f'PAD_DEADLINE=$((PAD_START + {steps[0]["budget_ms"]}))',
+              f'PAD_HEARTBEAT_LOST_MS={int(steps[0].get("heartbeat_lost_ms", 16000))}',
               'PAD_TERMINAL=${PAD_TERMINAL:-/var/log/orbis-sony-console.log}',
               'pad_line=0; pad_attached=0', 'pad_find() {', '    case $1 in']
     for name, (first, second) in LOGIN_GATES.items():
@@ -183,13 +204,13 @@ pad_recovery_current() {
 }
 pad_check_heartbeat() {
     # Stop at watch-start even if both messages arrived in one terminal read.
-    if awk -v after="$pad_ready_line" 'NR > after {
+    if awk -v after="$pad_ready_line" -v limit="$PAD_HEARTBEAT_LOST_MS" 'NR > after {
         if (index($0, "SCE_LOGIN_MGR_EVENT_START_EVENT_WATCH")) exit
         marker="No heart beat of Shell UI has been observed for "
         at=index($0, marker)
         if (at) {
             text=substr($0, at+length(marker))
-            if (text ~ /^[0-9]+ msec/ && text+0 >= 16000) lost=1
+            if (text ~ /^[0-9]+ msec/ && text+0 >= limit) lost=1
         }
     } END {exit !lost}' "$PAD_TERMINAL"; then
         echo 'pad-login ShellUI heartbeat lost: capturing kernel stacks'
@@ -329,6 +350,8 @@ def trace_script():
 
     DTrace timestamp and the KLD's sbinuptime clock need not share an epoch.
     Record the producer's entry on the same t0 clock as the other observers.
+    Native kernel FBT args work on amd64 and arm64: entry arg0/1/2 are
+    prison/attached/buttons; return arg1 is the result on both hosts.
     """
     return r'''
 fbt:orbis:sce_hid_pad_set:entry

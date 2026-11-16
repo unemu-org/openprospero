@@ -1,0 +1,18 @@
+[package]
+name = "c1run"
+version = "0.1.0"
+edition = "2021"
+license = "BSD-2-Clause"
+
+[features]
+default = []
+engine = ["dep:x86jit-core", "dep:x86jit-cranelift"]
+
+[dependencies]
+x86jit-core = { path = "../x86jit/x86jit-core", default-features = false, optional = true }
+x86jit-cranelift = { path = "../x86jit/x86jit-cranelift", default-features = false, features = ["jit"], optional = true }
+
+[[bin]]
+name = "c1run"
+path = "src/main.rs"
+required-features = ["engine"]

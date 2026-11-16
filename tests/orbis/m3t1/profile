@@ -1,0 +1,19 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause
+# Prison0, serialized supervisor use. The harness restores the prior knob.
+set -eu
+[ "$#" -eq 1 ] || { echo 'usage: m3t1-profile ordinary|interpreter|block|region|compiled_helper|lifter_fetch|interpreter_deferral|block_deferral|region_deferral' >&2; exit 2; }
+case "$1" in
+    ordinary) flags=0 ;;
+    interpreter) flags=3072 ;;
+    block|helper|compiled_helper|fetch|lifter_fetch) flags=1024 ;;
+    region) flags=5120 ;;
+    interpreter_deferral) flags=11264 ;;
+    block_deferral) flags=9216 ;;
+    region_deferral) flags=13312 ;;
+    *) echo "m3t1-profile: unknown mode: $1" >&2; exit 2 ;;
+esac
+# Read back the complete value: do not accept a silently ignored request.
+sysctl "debug.sce_xlate.start_flags=$flags" >/dev/null
+actual=$(sysctl -n debug.sce_xlate.start_flags)
+[ "$actual" = "$flags" ] || { echo 'm3t1-profile: start_flags readback differs' >&2; exit 1; }

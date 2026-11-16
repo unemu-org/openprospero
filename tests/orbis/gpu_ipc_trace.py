@@ -273,6 +273,30 @@ END {
 }
 '''
 
+# The ioctl/admission/flip/phase records above read kernel metadata only. Drop
+# the IB record (guest address/header details); no CAPTURE/ADMISSION or IPC byte
+# observers belong in the first translated arm64 GPU rung.
+GPU_ARM64 = (GPU[:GPU.index('sce:::gpu-op /stringof(arg1) == "ib"/')] +
+             GPU[GPU.index('/* DCE has no flip SDT yet.'):]) + r'''
+/* The wire probe runs in the caller, so PID/context attribution survives
+ * interrupt-driven transport completion. A returned orbis_gpu_send reports errno;
+ * success for SUBMIT/FLIP means the transport matched its completion event. */
+sce:::gpu-wire {
+ printf("%6d %d %s gpu-wire ctx %u type %u submit %d tid %d\n",
+     (timestamp-t0)/1000000, pid, execname, arg0, arg1, arg2, tid);
+}
+fbt::orbis_gpu_send:entry {
+ self->meta_ctx = arg1; self->meta_type = arg2; self->meta_submit = arg5;
+ self->meta_send = 1;
+}
+fbt::orbis_gpu_send:return /self->meta_send/ {
+ printf("%6d %d %s gpu-completion ctx %u type %u submit %d result %d tid %d\n",
+     (timestamp-t0)/1000000, pid, execname, self->meta_ctx,
+     self->meta_type, self->meta_submit, (int)arg1, tid);
+ self->meta_ctx = 0; self->meta_type = 0; self->meta_submit = 0; self->meta_send = 0;
+}
+'''
+
 IOV_MAX = 16
 
 

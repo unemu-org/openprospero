@@ -5,5 +5,8 @@
 include 	OPENPROSPERO
 ident		OPENPROSPERO_ARM64
 
+# Dedicated QEMU results port; PL011 remains the system console.
+device		virtio_console
+
 # Not in arm64 std.arm64 (stable/15 lists COMPAT_FREEBSD11-14 only).
 options 	COMPAT_FREEBSD10	# Orbis 42 freebsd10_pipe, 434, 435 (compat10 slots)

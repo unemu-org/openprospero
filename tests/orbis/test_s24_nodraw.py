@@ -18,6 +18,7 @@ class NoDrawS24(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'requires --opgpu-module'):
             s24.nodraw_config(Namespace(opgpu_no_draw=True))
 
+    @patch.dict(os.environ, OP_OPGPU_RAM='file')
     def test_connected_backend_shared_ram_log_and_cleanup(self):
         with tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp); (d/'iso').mkdir(); (d/'iso/opgpu.ko').write_bytes(b'module')
@@ -29,14 +30,31 @@ class NoDrawS24(unittest.TestCase):
                     self.assertEqual(len(popen.call_args.kwargs['pass_fds']), 1)
                     self.assertEqual(len(backend.pass_fds), 1)
                     self.assertIn('memory-backend=opgpu_ram', backend.args)
-                    self.assertTrue(any('size=4G' in a and 'share=on' in a for a in backend.args))
+                    self.assertTrue(any('size=4294967296' in a and 'share=on' in a for a in backend.args))
                     self.assertIn('virtio-id=6,num_vqs=1', backend.args[-1])
-                    (d/'opgpu-ram').touch()
+                    self.assertEqual((d/'opgpu-ram').stat().st_size, 4 * 1024**3)
             process.terminate.assert_called_once()
             process.wait.assert_called_once()
             self.assertTrue((d/'opgpu-backend.log').exists())
             self.assertTrue((d/'opgpu-launch.json').exists())
             self.assertFalse((d/'opgpu-ram').exists())
+
+    def test_macos_default_is_posix_shm_without_a_ram_file(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {}, clear=False):
+            os.environ.pop('OP_OPGPU_RAM', None)
+            d = Path(tmp); (d/'iso').mkdir(); (d/'iso/opgpu.ko').write_bytes(b'module')
+            process = Mock(); process.poll.return_value = None
+            with patch.object(s24.sys, 'platform', 'darwin'), \
+                    patch.object(s24.subprocess, 'Popen', return_value=process):
+                with s24.NoDrawBackend(d, '/built/opgpu', '32G', capture=False) as backend:
+                    self.assertEqual(backend.args[1], 'memory-backend-shm,id=opgpu_ram,size=34359738368,'
+                                                      'share=on,prealloc=off')
+                    self.assertFalse((d/'opgpu-ram').exists())
+            with patch.object(s24.sys, 'platform', 'linux'):
+                self.assertEqual(s24.NoDrawBackend.ram_mode(), 'file')
+            with patch.dict(os.environ, OP_OPGPU_RAM='bogus'):
+                with self.assertRaisesRegex(ValueError, 'OP_OPGPU_RAM'):
+                    s24.NoDrawBackend.ram_mode()
 
     def test_scanout_options_reach_backend_and_launch_record(self):
         import json
@@ -75,11 +93,12 @@ class NoDrawS24(unittest.TestCase):
 
     def test_guest_ping_block_fails_closed_and_default_does_nothing(self):
         guest=Path(s24.HERE,'syscore_guest.sh').read_text()
-        start=guest.index('if [ "$OPGPU_NO_DRAW" = 1 ]; then')
+        start=guest.index('if [ "$OPGPU_NO_DRAW" = 1 ]; then', guest.index('# Fail closed before any Sony'))
         block=guest[start:guest.index('case $LAUNCH in', start)]
         self.assertLess(start,guest.index('for w in $WORKAROUNDS'))
         self.assertLess(start,guest.index('jexec -d $W sony'))
-        fake='''kldload() { echo LOAD; return "$LOAD_FAIL"; }
+        fake='''kldstat() { return 1; }
+kldload() { echo LOAD; return "$LOAD_FAIL"; }
 sysctl() {
  case "$*" in
  dev.opgpu.0.ping=8) echo PING; return "$PING_FAIL" ;;
@@ -98,7 +117,7 @@ sysctl() {
                ('1','0','0','n=8 err=0 timeouts=0 stale=0','1',False)]
         for enabled,load,ping,result,dead,ok in cases:
             with self.subTest(enabled=enabled,load=load,ping=ping,result=result,dead=dead):
-                env=dict(os.environ,OPGPU_NO_DRAW=enabled,OPGPU_MODE='no-draw',
+                env=dict(os.environ,S24_ARCH='amd64',OPGPU_NO_DRAW=enabled,OPGPU_MODE='no-draw',
                          LOAD_FAIL=load,PING_FAIL=ping,RESULT=result,DEAD=dead)
                 proc=subprocess.run(['sh'],input=fake+block+'echo SONY-START\n',text=True,
                                     capture_output=True,env=env,timeout=5)
@@ -107,12 +126,87 @@ sysctl() {
                 self.assertEqual('OPGPU-PING-VERIFIED' in proc.stdout,ok and enabled=='1')
                 if enabled=='0':self.assertNotIn('PING',proc.stdout)
         for mode in ('draws', 'no-draw'):
-            env=dict(os.environ, OPGPU_NO_DRAW='1', OPGPU_MODE=mode, LOAD_FAIL='0',
+            env=dict(os.environ, S24_ARCH='amd64', OPGPU_NO_DRAW='1', OPGPU_MODE=mode, LOAD_FAIL='0',
                      PING_FAIL='0', RESULT='n=8 err=0 timeouts=0 stale=0', DEAD='0')
             proc=subprocess.run(['sh'], input=fake+block, text=True, capture_output=True,
                                 env=env, timeout=5)
             self.assertEqual(proc.returncode, 0, proc.stdout+proc.stderr)
             self.assertIn(f'opgpu-mode={mode} ', proc.stdout)
+
+    @patch.dict(os.environ, OP_OPGPU_RAM='file')
+    def test_sparse_ram_matches_qemu_units_and_is_removed_on_startup_failure(self):
+        for memory, size in (('32G', 32 * 1024**3), ('32768', 32 * 1024**3),
+                             ('512M', 512 * 1024**2), ('1048576K', 1024**3)):
+            with self.subTest(memory=memory), tempfile.TemporaryDirectory() as tmp:
+                d = Path(tmp)
+                (d / 'iso').mkdir()
+                (d / 'iso/opgpu.ko').write_text('authored module')
+                process = Mock(); process.poll.return_value = None
+                with patch.object(s24.subprocess, 'Popen', return_value=process):
+                    with s24.NoDrawBackend(d, '/authored/opgpu', memory, capture=False) as backend:
+                        info = (d / 'opgpu-ram').stat()
+                        self.assertEqual(info.st_size, size)
+                        self.assertLess(info.st_blocks * 512, 1024**2)
+                        self.assertIn(f'size={size},', backend.args[1])
+                        self.assertIn('prealloc=off', backend.args[1])
+                        self.assertNotIn('--capture', json.loads((d / 'opgpu-launch.json').read_text())['backend'])
+                self.assertFalse((d / 'opgpu-ram').exists())
+                manager = s24.NoDrawBackend(d, '/authored/opgpu', memory)
+                with patch.object(s24.subprocess, 'Popen', side_effect=OSError('authored exec failure')):
+                    with self.assertRaisesRegex(OSError, 'authored exec failure'):
+                        manager.__enter__()
+                self.assertFalse((d / 'opgpu-ram').exists())
+                self.assertTrue(manager.log.closed)
+                self.assertTrue(all(fd.fileno() == -1 for fd in manager.pair))
+        for memory in ('0', '0G', 'bogus', '-1G', '32G,share=on'):
+            with self.subTest(memory=memory), self.assertRaises(ValueError):
+                s24.memory_bytes(memory)
+
+    def test_arm_preflight_requires_matching_module_ram_and_interrupts(self):
+        guest = Path(s24.HERE, 'syscore_guest.sh').read_text()
+        start = guest.index('if [ "$OPGPU_NO_DRAW" = 1 ]; then',
+                            guest.index('# Fail closed before any Sony'))
+        block = guest[start:guest.index('case $LAUNCH in', start)]
+        fake = r'''
+kldstat() { [ "$LOADED" = 1 ]; }
+cmp() { [ "$MATCH" = 1 ]; }
+kldload() { echo LOAD; [ "$LOAD_OK" = 1 ]; }
+sysctl() {
+ case "$*" in
+ 'dev.opgpu.0.wait=0 dev.opgpu.0.timeout_ms=2000') echo BOUNDED ;;
+ dev.opgpu.0.ping=8) echo PING; [ "$PING_OK" = 1 ] ;;
+ '-n dev.opgpu.0.result') echo 'n=8 err=0 timeouts=0 stale=0' ;;
+ '-n dev.opgpu.0.dead') echo "$DEAD" ;;
+ dev.opgpu.0.ram_bench=1) echo 1 > "$IRQ_RECORD" ;;
+ '-n dev.opgpu.0.bench_result') echo "ram len=1048576 authored sum_ok=$RAM_OK error=$RAM_ERROR" ;;
+ '-n dev.opgpu.0.intrs')
+    if [ -f "$IRQ_RECORD" ]; then echo "$IRQ_AFTER"; else echo 1; fi ;;
+ '-n dev.opgpu.0.wait') echo "$WAIT_MODE" ;;
+ *) echo "unexpected sysctl $*" >&2; return 9 ;;
+ esac
+}
+'''
+        cases = ({}, {'LOADED': '1'}, {'LOADED': '1', 'MATCH': '0'},
+                 {'LOAD_OK': '0'}, {'PING_OK': '0'}, {'RAM_OK': '0'},
+                 {'RAM_ERROR': '5'}, {'IRQ_AFTER': '1'}, {'IRQ_AFTER': 'garbage'},
+                 {'WAIT_MODE': '1'}, {'DEAD': '1'})
+        with tempfile.TemporaryDirectory() as tmp:
+            for overrides in cases:
+                with self.subTest(overrides=overrides):
+                    irq = Path(tmp, 'irq')
+                    irq.unlink(missing_ok=True)
+                    env = dict(os.environ, S24_ARCH='aarch64', OPGPU_NO_DRAW='1', OPGPU_MODE='draws',
+                               LOADED='0', MATCH='1', LOAD_OK='1', PING_OK='1', DEAD='0',
+                               RAM_OK='1', RAM_ERROR='0', IRQ_AFTER='10', WAIT_MODE='0', IRQ_RECORD=str(irq))
+                    env.update(overrides)
+                    ok = not overrides or overrides == {'LOADED': '1'}
+                    proc = subprocess.run(['sh', '-u'], input=fake + block + 'echo SONY-START\n',
+                                          env=env, text=True, capture_output=True, timeout=5)
+                    self.assertEqual(proc.returncode == 0, ok, proc.stdout + proc.stderr)
+                    self.assertEqual('SONY-START' in proc.stdout, ok)
+                    self.assertEqual('OPGPU-RAM-IRQ-VERIFIED' in proc.stdout, ok)
+                    if overrides.get('LOADED') == '1':
+                        self.assertNotIn('LOAD\n', proc.stdout)
 
     def test_opt_in_run_uses_platform_qemu_and_records_the_launched_binary(self):
         # Both host branches use authored executables and console doubles.

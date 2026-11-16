@@ -17,14 +17,18 @@
 #   QEMU_VHOST=1  use the vhost-user build from tools/qemu/build-qemu-macos.sh
 #           ($QEMU_PREFIX/bin, default ~/src/orbkit-dev/qemu-vhost) unless QEMU is set
 #   PERSIST=1  write to the image (default: -snapshot, image stays unchanged)
-#   RESULTS host file for a second serial port, COM2 (-serial, index 1) (guest /dev/cuau1), that only the test
-#           session writes (tests/orbis/run.py). The kernel console stays on COM1: the loader and
-#           the kernel use port 0x3F8 only, and /etc/ttys starts no getty on ttyu1 (onifconsole).
+#   RESULTS host file for a dedicated results port: amd64 COM2 (/dev/cuau1),
+#           arm64 virtio serial port 1 (/dev/ttyV0.1), that only the test
+#           session writes (tests/orbis/run.py). On amd64 the kernel console stays on COM1:
+#           the loader/kernel use only COM1, and /etc/ttys starts no getty on ttyu1 (onifconsole).
 #           Unset: no second port. The path must not contain a comma (QEMU option syntax).
-#   RESULTS_CONTROL optional stock Unix socket for bidirectional COM2, with
-#           RESULTS retained as QEMU's chardev logfile (S24 persistent dev shell).
+#   RESULTS_CONTROL optional stock Unix socket for the S24 persistent dev shell. amd64: the
+#           bidirectional results port, with RESULTS retained as QEMU's chardev logfile.
+#           arm64: a separate virtio serial port 2 (/dev/ttyV0.2); RESULTS stays a file.
+#           QEMU discards guest writes to a virtio serial port while no client is
+#           connected to its socket, so the results stream cannot share it there.
 #   arm64: defaults to image-arm64, HVF, host CPU and the local qemu-aarch64 prefix.
-#           One PL011 console on stdio; RESULTS and RESULTS_CONTROL are amd64-only.
+#           One PL011 console on stdio; RESULTS uses FreeBSD virtio_console.
 #   EFI_CODE arm64 UEFI code (default: ../share/qemu/edk2-aarch64-code.fd beside QEMU)
 #   EFI_VARS arm64 vars template (default: ../share/qemu/edk2-arm-vars.fd beside QEMU);
 #           copied to efi-vars.fd beside IMAGE for each run.
@@ -38,11 +42,7 @@ if [ "${1:-}" = --arch ]; then
 fi
 case "$ARCH" in
 amd64) IMAGE_DIR=image ;;
-arm64) IMAGE_DIR=image-arm64
-	if [ -n "${RESULTS:-}" ] || [ -n "${RESULTS_CONTROL:-}" ]; then
-		echo "run.sh: RESULTS and RESULTS_CONTROL are amd64-only until the second PL011 is measured" >&2
-		exit 2
-	fi ;;
+arm64) IMAGE_DIR=image-arm64 ;;
 *) echo "run.sh: unsupported architecture '$ARCH'" >&2; exit 2 ;;
 esac
 MAKEOBJDIRPREFIX=${MAKEOBJDIRPREFIX:-$HOME/src/orbkit-dev/obj}
@@ -71,16 +71,36 @@ if [ -z "${QEMU:-}" ] && [ "${QEMU_VHOST:-0}" = 1 ]; then
 	[ -x "$QEMU" ] || { echo "run.sh: $QEMU missing; run tools/qemu/build-qemu-macos.sh" >&2; exit 1; }
 fi
 
+if [ -n "${RESULTS_CONTROL:-}" ] && [ -z "${RESULTS:-}" ]; then
+	echo "run.sh: RESULTS_CONTROL requires RESULTS" >&2
+	exit 2
+fi
 if [ -n "${RESULTS:-}" ]; then
 	case "$RESULTS" in *,*) echo "run.sh: RESULTS must not contain a comma" >&2; exit 1 ;; esac
 	# Name both ports: any explicit serial port drops -nographic's default mon:stdio serial.
 	result_backend=file,id=results,path="$RESULTS"
 	if [ -n "${RESULTS_CONTROL:-}" ]; then
 		case "$RESULTS_CONTROL" in *,*) echo "run.sh: RESULTS_CONTROL must not contain a comma" >&2; exit 1 ;; esac
-		result_backend=socket,id=results,path="$RESULTS_CONTROL",server=on,wait=off,logfile="$RESULTS"
+		[ "$ARCH" = arm64 ] ||
+			result_backend=socket,id=results,path="$RESULTS_CONTROL",server=on,wait=off,logfile="$RESULTS"
 	fi
-	set -- -serial mon:stdio -chardev "$result_backend" \
-	    -serial chardev:results "$@"
+	if [ "$ARCH" = arm64 ]; then
+		# Port 0 is reserved for virtconsole. Use a non-console port so
+		# firmware/kernel/getty output cannot enter the results stream.
+		if [ -n "${RESULTS_CONTROL:-}" ]; then
+			# The guest side of each command session is kept for diagnostics beside the socket.
+			set -- -chardev socket,id=control,path="$RESULTS_CONTROL",server=on,wait=off,logfile="${RESULTS_CONTROL%.sock}.log",logappend=on \
+			    -device virtserialport,bus=resultbus.0,nr=2,chardev=control,name=org.openprospero.control \
+			    "$@"
+		fi
+		set -- -serial mon:stdio -chardev "$result_backend" \
+		    -device virtio-serial-pci,id=resultbus \
+		    -device virtserialport,bus=resultbus.0,nr=1,chardev=results,name=org.openprospero.results \
+		    "$@"
+	else
+		set -- -serial mon:stdio -chardev "$result_backend" \
+		    -serial chardev:results "$@"
+	fi
 fi
 
 # Exercise native sound(4) in the gate without host playback or a capture.

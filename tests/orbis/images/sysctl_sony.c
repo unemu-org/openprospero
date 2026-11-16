@@ -1,7 +1,7 @@
 /* op-gf6.9 / appinfo READ of op-gf6.5. No Sony runtime required.
  * argv: other Orbis pid, native pid, expected native TSC frequency,
  * optional system marker when executed at the listed SysCore path.
- * Unknown ptc/trcmem values must fail visibly, never read a fabricated zero. */
+ * PTC is the process-start TSC; unknown trcmem values must fail visibly. */
 #include "sce_test.h"
 #include "memory_expect.h"
 
@@ -33,6 +33,33 @@ static i64 byname(const char *name, int *mib, u64 *len, int nul, int *f)
     int meta[2] = {0, 3};
     return sc6(202, (i64)meta, 2, (i64)mib, (i64)len,
                (i64)name, slen(name) + nul, f);
+}
+
+static u64 read_tsc(void)
+{
+    unsigned int lo, hi;
+    __asm__ volatile("lfence; rdtsc; lfence" : "=a"(lo), "=d"(hi) :: "memory");
+    return ((u64)hi << 32) | lo;
+}
+
+/* Resolve by name: the adapter MIB is routing, not a measured Sony number. */
+static int process_ptc(void)
+{
+    int mib[24], f;
+    u64 bytes = sizeof(mib), len, ptc[2] = {0, 0};
+    i64 rc = byname("kern.proc.ptc", mib, &bytes, 0, &f);
+    if (f || rc != 0 || bytes < 8 || bytes > sizeof(mib) || bytes % 4) return 0;
+    int count = bytes / 4;
+    len = 0;
+    rc = read_mib(mib, count, 0, &len, &f);
+    if (f || rc != 0 || len != 8) return 0;
+    for (int i = 0; i < 2; i++) {
+        len = sizeof(ptc[i]);
+        rc = read_mib(mib, count, &ptc[i], &len, &f);
+        if (f || rc != 0 || len != 8) return 0;
+    }
+    u64 later = read_tsc();
+    return ptc[0] != 0 && ptc[0] == ptc[1] && ptc[0] <= later;
 }
 
 /* Same short-buffer rules as sysctl_old_user, with a canary past the copy. */
@@ -453,8 +480,9 @@ int main(long *ap)
     check(rng_pseudo(), "kern.rng_pseudo name2oid, name/oidfmt/next, 64-byte reads differ");
     cpusetsize();
     bootmode();
-    const char *unknown[] = {"kern.proc.ptc", "vm.ps4dev.trcmem_total", "vm.ps4dev.trcmem_avail"};
-    for (int i = 0; i < 3; i++) {
+    check(process_ptc(), "kern.proc.ptc is uint64 process-start TSC, constant, nonzero and not after RDTSC");
+    const char *unknown[] = {"vm.ps4dev.trcmem_total", "vm.ps4dev.trcmem_avail"};
+    for (int i = 0; i < 2; i++) {
         len = sizeof(oid);
         rc = byname(unknown[i], oid, &len, 0, &f);
         check(f && rc == ENOENT, unknown[i]);

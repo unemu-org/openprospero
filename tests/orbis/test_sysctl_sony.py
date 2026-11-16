@@ -114,6 +114,11 @@ static int trace_printf(const char *fmt, ...) {
  va_end(ap); trace_logs++; return n;
 }
 #define printf trace_printf
+static int clock_error;
+static int sce_clock_snapshot(struct thread *td, uint64_t *ptc, uint64_t *freq) {
+ (void)td; assert(!proc_locked && !sce_locked && !sce_mutex_depth);
+ *ptc=123456789; *freq=3000000000ULL; return clock_error;
+}
 static int next_error, next_calls;
 static int kinfo_error, kinfo_grow;
 static unsigned char rng_counter;
@@ -221,10 +226,11 @@ void reset(void) {
  native_proc=(struct proc){NULL,0,&other_state,30};
  proc_locked=sce_locked=visibility=native_calls=logs=next_error=next_calls=signals=0;
  rng_counter=0; rng_bytes=0;
- write_locks=0;
+ write_locks=0; clock_error=0;
  trace_logs=0; trace_line[0]=0;
  kinfo_error=kinfo_grow=0;
 }
+void clock_policy(int error) { clock_error=error; }
 void charge(uint64_t value) { self_aspace.flex_charged=value; }
 void memory_profile(int title) { self_aspace.mem=title ? &title_mem : &service_mem; }
 void policy(int err, int dying, int absent) {
@@ -533,6 +539,29 @@ class SonySysctl(unittest.TestCase):
         self.assertEqual(self.lib.signalled(), 2)
         self.assertEqual(self.lib.delegated(), 0)
 
+    def test_process_clock_leaves_errors_and_no_native_fallthrough(self):
+        for mib, value in (([1, 0x5343450c], 123456789),
+                           ([7, 0x5343450d], 3000000000)):
+            # Authored routing IDs, not measured Sony numeric leaves.
+            self.assert_output(mib, value.to_bytes(8, 'little'))
+            self.assert_output([0, 4] + mib, bytes.fromhex('09000480') + b'QU\0')
+            for shape in (mib, mib + [0]):
+                self.assertEqual(self.invoke(shape, new=b'x')[0], errno.EPERM)
+                self.assertEqual(self.invoke(shape, newlen=1)[0], errno.EPERM)
+            self.assertEqual(self.invoke(mib + [0])[0], errno.EINVAL)
+            name = (C.c_int * 2)(*mib)
+            buf, n = C.create_string_buffer(8), C.c_size_t(8)
+            for old, length in ((1, C.pointer(n)),
+                                (C.addressof(buf), C.cast(1, C.POINTER(C.c_size_t)))):
+                self.assertEqual(self.lib.call(C.byref(Args(name, 2, old, length, None, 0))),
+                                 errno.EFAULT)
+            for error in (errno.EIO, errno.EOVERFLOW, errno.EOPNOTSUPP):
+                self.lib.clock_policy(error)
+                self.assertEqual(self.invoke(mib)[0], error)
+                self.assertEqual(self.invoke(mib, old=False)[0], error)
+            self.lib.clock_policy(0)
+        self.assertEqual(self.lib.delegated(), 0)
+
     def test_target_state_and_visibility(self):
         self.lib.pattern(0x5a)
         self.assertEqual(self.invoke([1, 14, 35, 20], data=b'Z'*72)[0], 0)
@@ -554,6 +583,8 @@ class SonySysctl(unittest.TestCase):
                            (b'machdep.idps', bytes.fromhex('0700000002454353')),
                            (b'kern.rng_pseudo', bytes.fromhex('0100000003454353')),
                            (b'kern.sched.cpusetsize', bytes.fromhex('010000000b454353')),
+                           (b'kern.proc.ptc', bytes.fromhex('010000000c454353')),
+                           (b'machdep.tsc_freq', bytes.fromhex('070000000d454353')),
                            (b'kern.backup_restore_mode', bytes.fromhex('0100000004454353')),
                            (b'kern.init_safe_mode', bytes.fromhex('0100000005454353')),
                            (b'machdep.curr_manumode', bytes.fromhex('0700000006454353'))):
@@ -562,13 +593,13 @@ class SonySysctl(unittest.TestCase):
             self.assertEqual(self.invoke([0, 3], new=name, old=False)[:2], (0, len(data)))
             rc, n, buf = self.invoke([0, 3], new=name, size=3)
             self.assertEqual((rc, n, buf[:4]), (errno.ENOMEM, 3, data[:3]+b'\xa5'))
-        for name in (b'kern.proc.ptc', b'vm.ps4dev.trcmem_total', b'vm.ps4dev.trcmem_avail'):
+        for name in (b'vm.ps4dev.trcmem_total', b'vm.ps4dev.trcmem_avail'):
             self.assertEqual(self.invoke([0, 3], new=name)[0], errno.ENOENT)
-        self.assertEqual(self.lib.logged(), 3)
+        self.assertEqual(self.lib.logged(), 2)
         for name in (b'kern.proc.env', b'kern.proc.sigtramp'):
             for suffix in (b'', b'.\0'):
                 self.assertEqual(self.invoke([0, 3], new=name+suffix)[0], errno.ENOENT)
-        for name in (b'machdep.tsc_freq', b'kern.smp.cpus',
+        for name in (b'kern.smp.cpus',
                      b'kern.sdk_version.extra', b'unknown', b'', b'x'*1024):
             self.assertEqual(self.invoke([0, 3], new=name)[0], 1234)
 
@@ -638,12 +669,12 @@ class SonySysctl(unittest.TestCase):
         leaves = [[1, 14, n] for n in (34, 35, 36, 41, 42)] + [[1, 20], [1, 0x53434501],
                                                               [1, 0x53434503],
                                                               [1, 0x53434504],
-                                                              [1, 0x53434505], [1, 0x5343450b],
+                                                              [1, 0x53434505], [1, 0x5343450b], [1, 0x5343450c],
                                                               [2, 0x53434509], [2, 0x5343450a], [6, 7],
                                                               [7, 1075], [7, 1076], [7, 0x53434502],
                                                               [7, 0x53434506],
                                                               *[[7, 0x53434507, 0, i] for i in range(3)],
-                                                              [7, 0x53434508]]
+                                                              [7, 0x53434508], [7, 0x5343450d]]
         for op in (2, 7):
             expected = ([[1], [1, 14]] if op == 7 else []) + leaves
             cursor = []
@@ -667,13 +698,13 @@ class SonySysctl(unittest.TestCase):
                                          data=bytes.fromhex('0100000005454353'))[0], 0)
             self.assertEqual(self.invoke([0, op, 1, 0x53434505],
                                          data=bytes.fromhex('010000000b454353'))[0], 0)
-            self.assertEqual(self.invoke([0, op, 1, 0x5343450b],
+            self.assertEqual(self.invoke([0, op, 1, 0x5343450c],
                                          data=bytes.fromhex('0200000009454353'))[0], 0)
             self.assertEqual(self.invoke([0, op, 2, 0x53434509],
                                          data=bytes.fromhex('020000000a454353'))[0], 0)
             self.assertEqual(self.invoke([0, op, 7, 0x53434502],
                                          data=bytes.fromhex('0700000006454353'))[0], 0)
-            self.assertEqual(self.invoke([0, op, 7, 0x53434508])[0], errno.ENOENT)
+            self.assertEqual(self.invoke([0, op, 7, 0x5343450d])[0], errno.ENOENT)
             self.lib.next_policy(errno.EACCES)
             self.assertEqual(self.invoke([0, op, 1, 20])[0], errno.EACCES)
             self.lib.next_policy(0)
@@ -867,6 +898,67 @@ class SonySysctl(unittest.TestCase):
         ap = Args((C.c_int*2)(0,3),2,C.addressof(buf),C.pointer(n),1,16)
         self.assertEqual(self.lib.call(C.byref(ap)), errno.EFAULT)
         self.assertEqual(self.lib.delegated(), 0)
+
+
+class GuestProcessPtc(unittest.TestCase):
+    """Execute the real guest verdict with synthetic sysctl/TSC responses."""
+    @classmethod
+    def setUpClass(cls):
+        cc = os.environ.get('CC') or shutil.which('clang')
+        if not cc:
+            raise unittest.SkipTest('clang is required')
+        cls.tmp = tempfile.TemporaryDirectory(prefix='sysctl-guest-ptc-')
+        cls.addClassCleanup(cls.tmp.cleanup)
+        path = Path(cls.tmp.name)
+        source = (REPO / 'tests/orbis/images/sysctl_sony.c').read_text()
+        verdict = source[source.index('static int process_ptc(void)'):
+                         source.index('/* Same short-buffer rules')]
+        shim = r'''
+#include <assert.h>
+#include <string.h>
+typedef unsigned long u64;
+typedef long i64;
+static int mode, reads;
+static i64 byname(const char *name, int *mib, u64 *len, int nul, int *f) {
+ assert(!strcmp(name,"kern.proc.ptc") && !nul && *len==24*sizeof(int));
+ mib[0]=101; mib[1]=202; /* Synthetic routing; no Sony numeric MIB claim. */
+ *f=mode==1; *len=mode==2 ? 7 : mode==3 ? 100 : 8;
+ return mode==1 ? 2 : mode==4 ? 22 : 0;
+}
+static i64 read_mib(const int *mib, int count, void *buf, u64 *len, int *f) {
+ assert(count==2 && mib[0]==101 && mib[1]==202);
+ *f=0;
+ if (!buf) {
+  assert(*len==0); *len=mode==5 ? 4 : 8;
+  *f=mode==6; return mode==7 ? 22 : 0;
+ }
+ assert(*len==8); reads++;
+ *(u64 *)buf=mode==8 ? 0 : mode==9 ? 1001 :
+             mode==10 && reads==2 ? 101 : mode==15 ? 1000 : 100;
+ *len=mode==11 ? 4 : mode==12 && reads==2 ? 4 : 8;
+ *f=mode==13 && reads==2;
+ return mode==14 && reads==2 ? 22 : 0;
+}
+static u64 read_tsc(void) { assert(reads==2); return 1000; }
+'''
+        api = '\nint probe(int m) { mode=m; reads=0; return process_ptc(); }\n'
+        (path / 'test.c').write_text(shim + verdict + api)
+        result = subprocess.run([cc, '-shared', '-fPIC', '-std=gnu11',
+                                 '-Wall', '-Wextra', '-Werror', str(path / 'test.c'),
+                                 '-o', str(path / 'test.so')], capture_output=True, text=True)
+        if result.returncode:
+            raise AssertionError(result.stderr)
+        cls.lib = C.CDLL(str(path / 'test.so'))
+
+    def test_constant_nonzero_process_start_at_or_before_later_tsc(self):
+        for mode in (0, 15):  # Before/equal: adjacent counter equality is valid.
+            with self.subTest(mode=mode):
+                self.assertEqual(self.lib.probe(mode), 1)
+
+    def test_missing_malformed_changing_zero_future_and_failed_reads(self):
+        for mode in range(1, 15):
+            with self.subTest(mode=mode):
+                self.assertEqual(self.lib.probe(mode), 0)
 
 
 class FreeBSDCompilation(unittest.TestCase):

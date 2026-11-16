@@ -14,6 +14,10 @@
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/imgact.h>
+#include <sys/exec.h>
+#include <sys/eventhandler.h>
+#include <sys/lock.h>
+#include <sys/mutex.h>
 #include <sys/kernel.h>
 #include <sys/module.h>
 #include <sys/proc.h>
@@ -25,15 +29,27 @@
 #include <sys/sysent.h>
 #include <sys/sysproto.h>
 #include <sys/syslog.h>
+#include <sys/mman.h>
+#include <vm/vm.h>
+#include <vm/pmap.h>
+#include <vm/vm_map.h>
 
+#if defined(__amd64__)
 #include <machine/fpu.h>
+#endif
 #include <machine/frame.h>
 #include <machine/md_var.h>
 #include <machine/pcb.h>
+#if defined(__aarch64__)
+#include <machine/armreg.h>
+#endif
 
 #include <compat/sce/sce.h>
+#include <compat/sce/sce_xi_exec.h>
+#include <compat/sce/sce_xi_signal_lifecycle.h>
 #include <compat/sce/sce_thread_context.h>
 #include <compat/sce/sce_dynlib.h>
+#include <compat/orbis/orbis_exec.h>
 #include <compat/orbis/orbis_proto.h>
 #include <compat/orbis/orbis_syscall.h>
 #include <compat/orbis/orbis_signal.h>
@@ -51,9 +67,11 @@
 
 extern struct sysent orbis_sysent[];
 extern const char *orbis_syscallnames[];
+#if defined(__amd64__)
 extern struct sysentvec elf64_freebsd_sysvec_la48;
 extern struct sysentvec elf64_freebsd_sysvec_la57;
 extern int la57;
+#endif
 
 SDT_PROVIDER_DEFINE(orbis);
 /* orbis:::nosys(int code, uint64_t rip after the syscall instruction) */
@@ -61,7 +79,6 @@ SDT_PROBE_DEFINE2(orbis, , , nosys, "int", "uint64_t");
 
 struct sysentvec orbis_sysvec;
 
-#if defined(SCE_HOST_AMD64)
 /*
  * Unknown or unimplemented system call: ENOSYS (never SIGSYS, never a fake
  * success), one rate-limited kernel log line and an SDT probe.
@@ -77,7 +94,7 @@ orbis_nosys(struct thread *td, void *args __unused)
 
 	p = td->td_proc;
 	code = td->td_sa.original_code;
-	rip = td->td_frame->tf_rip;
+	rip = sce_xi_guest_rip(td);
 
 	SDT_PROBE2(orbis, , , nosys, code, rip);
 	if (ppsratecheck(&last, &curpps, ORBIS_NOSYS_PPS))
@@ -99,22 +116,49 @@ static struct sysent orbis_nosys_sysent = {
 static int
 orbis_fetch_syscall_args(struct thread *td)
 {
+#if defined(SCE_HOST_AMD64)
 	int error;
+#endif
 
+#if defined(SCE_HOST_AMD64)
 	/* amd64 fast entry omits these caller-clobbered slots. Normalize
 	 * them before any AST can export the frame or take a full iret path. */
 	td->td_frame->tf_r10 = td->td_frame->tf_rcx;
 	td->td_frame->tf_r11 = td->td_frame->tf_rflags;
+	/* FreeBSD fast_syscall_common leaves these two slots uninitialized.
+	 * Our full signal context exports them: do not disclose kernel-stack
+	 * residue as guest state. Define the personality's syscall image here,
+	 * before argument fetch, errors, or AST delivery. A trap or successful
+	 * 417 subsequently supplies its own complete metadata. */
+	td->td_frame->tf_trapno = 0;
+	td->td_frame->tf_addr = 0;
+#endif
+	if (sce_xi_translated(td->td_proc))
+		return (sce_xi_fetch_syscall_args(td, orbis_sysent,
+		    ORBIS_SYS_MAXSYSCALL, &orbis_nosys_sysent));
+#if defined(SCE_HOST_ARM64)
+	return (ENOEXEC);
+#else
 	sce_thread_context_syscall_enter(td);
 	error = cpu_fetch_syscall_args(td);
 	if (error == 0 && td->td_sa.callp == &nosys_sysent)
 		td->td_sa.callp = &orbis_nosys_sysent;
 	return (error);
+#endif
 }
 
 static void
 orbis_set_syscall_retval(struct thread *td, int error)
 {
+	/* Test replacement before consulting new-image translated state. */
+	if (sce_xi_exec_replaced(td, error)) {
+		cpu_set_syscall_retval(td, error);
+		return;
+	}
+	if (sce_xi_translated(td->td_proc)) {
+		sce_xi_set_syscall_retval(td, error);
+		return;
+	}
 	cpu_set_syscall_retval(td, error);
 	sce_thread_context_syscall_leave(td);
 }
@@ -129,6 +173,7 @@ orbis_set_syscall_retval(struct thread *td, int error)
  * fork children copy their creator's state, as natively; since every Orbis
  * image starts here, they inherit 0x9fc0 unless the creator changed it.
  */
+#if defined(SCE_HOST_AMD64)
 static void
 orbis_fpu_init(struct thread *td)
 {
@@ -144,13 +189,48 @@ orbis_fpu_init(struct thread *td)
 	critical_exit();
 }
 
+#endif
+
 static void
 orbis_exec_setregs(struct thread *td, struct image_params *imgp,
     uintptr_t stack)
 {
+#if defined(SCE_HOST_ARM64)
+	uint64_t tcr, asid;
+#endif
+
 	exec_setregs(td, imgp, stack);
+#if defined(SCE_HOST_ARM64)
+	/* Guest noncanonical pointers must not alias via ARM top-byte-ignore. */
+	critical_enter();
+	td->td_proc->p_md.md_tcr &= ~TCR_TBI0;
+	tcr = READ_SPECIALREG(tcr_el1);
+	if ((tcr & TCR_TBI0) != 0) {
+		WRITE_SPECIALREG(tcr_el1, tcr & ~TCR_TBI0);
+		isb();
+		/* Like native exec_setregs: TBI0 can be cached in the TLB. */
+		asid = READ_SPECIALREG(ttbr0_el1) & TTBR_ASID_MASK;
+		__asm __volatile("tlbi aside1is, %0; dsb ish; isb" : : "r" (asid));
+	}
+	critical_exit();
+#endif
+	/* Also covers branded static images which bypass imgact_sce. */
+	sce_clock_proc_init(td->td_proc, sce_proc_get(td->td_proc));
 	sce_thread_start(td);
+#if defined(SCE_HOST_AMD64)
 	orbis_fpu_init(td);
+#endif
+	if (sce_xi_translated(td->td_proc))
+		sce_xi_setregs(td, ORBIS_INITIAL_MXCSR, ORBIS_INITIAL_FPUCW);
+}
+
+/* FreeBSD installs p_start after process_fork callbacks. Initialize here,
+ * before the child enters userspace, and preserve the existing thread hook. */
+static void
+orbis_schedtail(struct thread *td)
+{
+	sce_clock_proc_init(td->td_proc, sce_proc_get(td->td_proc));
+	sce_thread_schedtail(td);
 }
 
 /* A handler starts with the initial FPU state, as natively (sendsig drops
@@ -159,14 +239,24 @@ orbis_exec_setregs(struct thread *td, struct image_params *imgp,
 static void
 orbis_sendsig(sig_t catcher, ksiginfo_t *ksi, sigset_t *mask)
 {
+	if (sce_xi_translated(curproc) &&
+	    sce_xi_sendsig_contain(catcher, ksi, mask))
+		return;
+#if defined(SCE_HOST_AMD64)
 	orbis_sendsig_abi(catcher, ksi, mask);
 	orbis_fpu_init(curthread);
+#else
+	/* Every Sony image on this host must be translated. */
+	sce_xi_signal_fatal(curthread, "XI_ARM64_NATIVE_SIGNAL");
+#endif
 }
 
 /* Sony process state owns its sce_aspace through p_emuldata (sys/compat/sce). */
 static void
 orbis_onexit(struct proc *p)
 {
+	sce_xi_exec_proc_exit(p);
+	sce_xi_signal_proc_exit(p);
 	sce_proc_free(p);
 	exit_onexit(p);
 }
@@ -174,11 +264,14 @@ orbis_onexit(struct proc *p)
 static void
 orbis_onexec_old(struct thread *td)
 {
+	sce_xi_exec_commit(td);
 	sce_thread_context_exec(td);
 	sce_thread_exec(td);
 	sce_proc_free(td->td_proc);
 	exec_onexec_old(td);
 }
+
+#include <compat/orbis/orbis_exec_stack.h>
 
 /*
  * The native ELF auxv writer, then the page sizes array AT_PAGESIZES points
@@ -255,21 +348,98 @@ orbis_fixlimit(struct rlimit *rl, int which)
 	rl->rlim_max = orbis_stacklim(rl->rlim_max);
 }
 
+static int
+orbis_sigaltstack(struct thread *td, void *args)
+{
+
+	if (sce_xi_translated(td->td_proc))
+		return (sce_xi_sigaltstack(td, args));
+	return (sys_sigaltstack(td, args));
+}
+
+/* 324/325 in a translated process: its vmspace also holds the translator's
+ * reservations, code caches and allocations, which MCL_CURRENT|MCL_FUTURE
+ * would wire (original mini-syscore's mlockall exhausted a 16 GiB arm64
+ * guest within seconds). ASSUMED: argument checks as FreeBSD, then success
+ * without wiring. Native processes keep FreeBSD's semantics. */
+static int
+orbis_mlockall(struct thread *td, void *args)
+{
+	struct mlockall_args *uap = args;
+
+	if (!sce_xi_translated(td->td_proc))
+		return (sys_mlockall(td, args));
+	if (uap->how == 0 || (uap->how & ~(MCL_CURRENT | MCL_FUTURE)) != 0)
+		return (EINVAL);
+	sce_unsupported(td, "mlockall",
+	    "how %#x: translated process, ASSUMED success without wiring", uap->how);
+	return (0);
+}
+
+static int
+orbis_munlockall(struct thread *td, void *args)
+{
+
+	if (!sce_xi_translated(td->td_proc))
+		return (sys_munlockall(td, args));
+	return (0);
+}
+
+#if defined(SCE_HOST_ARM64)
+/* Only exec's temporary grow-down reservation uses this value. The image
+ * activator replaces it with the fixed 2 MiB stack and 16 KiB guard. */
+static u_long orbis_exec_stacksize = SCE_MAIN_STACK_SIZE + SCE_PAGE_SIZE;
+
 static void
-orbis_sysvec_init(void *arg __unused)
+orbis_arm64_layout(struct sysentvec *sv)
+{
+
+	/* sv_maxuser remains the native 48-bit map ceiling: XI's own mappings
+	 * need its upper half. Guest admission uses XI_GUEST_LIMIT instead.
+	 * All guest stack addresses follow the amd64 LA48 Orbis personality. */
+	sv->sv_usrstack = XI_GUEST_MAXUSER - SCE_PAGE_SIZE;
+	sv->sv_psstrings = sv->sv_usrstack - sizeof(struct ps_strings);
+	sv->sv_maxssiz = &orbis_exec_stacksize;
+	sv->sv_shared_page_base = sv->sv_usrstack;
+	sv->sv_shared_page_len = SCE_PAGE_SIZE;
+	/* XI installs our x86 signal page here after exec_map_stack. Do not
+	 * map ARM instructions or advertise ARM timehands/HWCAP in guest auxv.
+	 * The static native runtime receives its separate, authored auxv. */
+	sv->sv_shared_page_obj = NULL;
+	sv->sv_sigcode = NULL;
+	sv->sv_szsigcode = NULL;
+	sv->sv_sigcode_offset = XI_X86_SIGCODE_OFFSET;
+	sv->sv_flags &= ~(SV_TIMEKEEP | SV_RNG_SEED_VER | SV_DSO_SIG);
+	sv->sv_hwcap = sv->sv_hwcap2 = sv->sv_hwcap3 = sv->sv_hwcap4 = NULL;
+}
+#endif
+
+static void
+orbis_sysvec_install(const struct sysentvec *native)
 {
 	vm_offset_t delta;
 	int i;
 
 	/*
-	 * Start from the native amd64 ELF64 sysentvec (stack layout, signal
-	 * trampoline, shared page, ELF core dumps) and replace only what the
-	 * personality owns.
+	 * Start from the native host ELF64 sysentvec and replace the guest ABI
+	 * fields. ARM's map ceiling and native exec hooks still serve XI.
 	 */
-	orbis_sysvec = la57 ? elf64_freebsd_sysvec_la57 :
-	    elf64_freebsd_sysvec_la48;
+	orbis_sysvec = *native;
+#if !defined(SCE_HOST_AMD64)
+	/* Guest policy is x86-64: MINSIGSTKSZ 2048, as the amd64 personality,
+	 * not the native arm64 minimum. */
+	orbis_sysvec.sv_minsigstksz = 2048;
+#endif
 	orbis_sysvec.sv_size = ORBIS_SYS_MAXSYSCALL;
 	orbis_sysvec.sv_table = orbis_sysent;
+	/* S32 prototype: retain 431's generated ABI and DTrace probe IDs.
+	 * The wrapper delegates untranslated calls to the native handler. */
+	orbis_sysent[431].sy_call = sce_xi_thr_exit;
+	/* Keep 53's generated ABI and live systrace IDs for the XI adapter too. */
+	orbis_sysent[53].sy_call = orbis_sigaltstack;
+	/* Translated processes must not wire the translator's mappings. */
+	orbis_sysent[324].sy_call = orbis_mlockall;
+	orbis_sysent[325].sy_call = orbis_munlockall;
 	orbis_sysvec.sv_syscallnames = orbis_syscallnames;
 	orbis_sysvec.sv_fetch_syscall_args = orbis_fetch_syscall_args;
 	orbis_sysvec.sv_set_syscall_retval = orbis_set_syscall_retval;
@@ -279,11 +449,25 @@ orbis_sysvec_init(void *arg __unused)
 	orbis_sysvec.sv_copyout_auxargs = orbis_copyout_auxargs;
 	orbis_sysvec.sv_onexit = orbis_onexit;
 	orbis_sysvec.sv_onexec_old = orbis_onexec_old;
-	orbis_sysvec.sv_ontdexit = sce_thread_context_exit;
-	orbis_sysvec.sv_schedtail = sce_thread_schedtail;
+	orbis_sysvec.sv_ontdexit = sce_thread_exit;
+	orbis_sysvec.sv_schedtail = orbis_schedtail;
 	orbis_sysvec.sv_fixlimit = orbis_fixlimit;
 	orbis_sysvec.sv_setregs = orbis_exec_setregs;
 	orbis_sysvec.sv_sendsig = orbis_sendsig;
+#if defined(__aarch64__)
+	orbis_arm64_layout(&orbis_sysvec);
+	orbis_sysvec.sv_copyout_strings = orbis_arm64_copyout_strings;
+	/* Native ARM core notes cannot describe XI x86 state. */
+	orbis_sysvec.sv_coredump = NULL;
+	/* Native protect applies BTI/ARM ELF properties, not guest properties. */
+	orbis_sysvec.sv_protect = NULL;
+#endif
+	orbis_sysvec.sv_trapsignal = sce_xi_trapsignal;
+	orbis_sysvec.sv_sigpost = sce_xi_sigpost;
+#if defined(SCE_HOST_ARM64)
+	/* ARM publishes after native ELF activation, later than signal SYSINIT. */
+	orbis_sysvec.sv_sigadmit = sce_xi_sigadmit;
+#endif
 	/* The PS4's main stack is RW (m2_s07_stack, p=3); signal trampolines
 	 * are on the shared page, so nothing needs an executable stack.
 	 * AT_STACKPROT follows (imgact_sce sets no stack_prot). */
@@ -322,41 +506,61 @@ orbis_sysvec_init(void *arg __unused)
 	/* Until Prospero exists, every Sony executable is an Orbis one. */
 	sce_exec_sysvec = &orbis_sysvec;
 }
+#if defined(SCE_HOST_AMD64)
+static void
+orbis_sysvec_init(void *arg __unused)
+{
+	orbis_sysvec_install(la57 ? &elf64_freebsd_sysvec_la57 :
+	    &elf64_freebsd_sysvec_la48);
+}
 SYSINIT(orbis_sysvec, SI_SUB_EXEC, SI_ORDER_ANY, orbis_sysvec_init, NULL);
+#elif defined(__aarch64__)
+/* The native sysvec is static. process_exec exposes imgp->sysent at
+ * exec_new_vmspace, including init's first native ELF. All SI_SUB_EXEC
+ * initializers (and the native shared page) have completed by then.
+ * No native/FreeBSD source patch or symbol export is needed. */
+static eventhandler_tag orbis_native_exec_tag;
+static struct mtx orbis_sysvec_lock;
+MTX_SYSINIT(orbis_sysvec_lock, &orbis_sysvec_lock, "Orbis sysvec", MTX_DEF);
+static void
+orbis_native_exec(void *arg __unused, struct proc *p __unused,
+    struct image_params *imgp)
+{
+	const struct sysentvec *native = imgp->sysent;
+
+	if (native->sv_table != sysent ||
+	    (native->sv_flags & SV_LP64) == 0)
+		return;
+	mtx_lock(&orbis_sysvec_lock);
+	if (sce_exec_sysvec == NULL) {
+		orbis_sysvec_install(native);
+		printf("orbis: arm64 XI personality ready (translation required)\n");
+	}
+	mtx_unlock(&orbis_sysvec_lock);
+}
+static void
+orbis_sysvec_init(void *arg __unused)
+{
+	orbis_native_exec_tag = EVENTHANDLER_REGISTER(process_exec,
+	    orbis_native_exec, NULL, EVENTHANDLER_PRI_FIRST);
+	KASSERT(orbis_native_exec_tag != NULL, ("Orbis native sysvec capture"));
+}
+SYSINIT(orbis_sysvec, SI_SUB_EXEC, SI_ORDER_ANY, orbis_sysvec_init, NULL);
+#else
+#error "orbis_sysvec.c: unsupported architecture"
+#endif
 
 static void
 orbis_sysvec_uninit(void *arg __unused)
 {
+#if defined(__aarch64__)
+	if (orbis_native_exec_tag != NULL)
+		EVENTHANDLER_DEREGISTER(process_exec, orbis_native_exec_tag);
+#endif
 	if (sce_exec_sysvec == &orbis_sysvec)
 		sce_exec_sysvec = NULL;
 }
 SYSUNINIT(orbis_sysvec, SI_SUB_EXEC, SI_ORDER_ANY, orbis_sysvec_uninit, NULL);
-
-#elif defined(__aarch64__)
-/*
- * arm64 (S32, ADR-018): an Orbis thread's x86-64 state lives in XI, which
- * arrives with M4 (op-xe1.26.7). Until then no Orbis sysentvec is built and
- * sce_exec_sysvec stays NULL, so imgact_sce refuses every Sony executable
- * with ENOEXEC; the module still loads (M7a-1, op-xe1.26.10.1).
- */
-static void
-orbis_sysvec_init(void *arg __unused)
-{
-	printf("orbis: arm64: no Orbis sysentvec before XI (S32 M4); "
-	    "Sony executables are refused\n");
-}
-SYSINIT(orbis_sysvec, SI_SUB_EXEC, SI_ORDER_ANY, orbis_sysvec_init, NULL);
-
-/* 417 restores an x86-64 guest frame, which comes from XI (S32 M4). */
-int
-sys_orbis_sigreturn(struct thread *td __unused,
-    struct orbis_sigreturn_args *uap __unused)
-{
-	return (ENOSYS);
-}
-#else
-#error "orbis_sysvec.c: unsupported architecture"
-#endif
 
 /* DECLARE_MODULE(sce) is in imgact_sce.c; this names the file's version. */
 MODULE_VERSION(orbis, 1);

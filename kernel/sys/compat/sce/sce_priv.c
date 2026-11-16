@@ -28,6 +28,7 @@
 #include <machine/sysarch.h>
 
 #include <compat/sce/sce.h>
+#include <compat/sce/sce_xi.h>
 #include <compat/orbis/orbis_proto.h>
 
 #if defined(SCE_HOST_AMD64)
@@ -47,11 +48,13 @@ sys_orbis_sysarch(struct thread *td, struct orbis_sysarch_args *uap)
 	switch (uap->op) {
 	case SCE_SYSARCH_GET_FSBASE:
 	case SCE_SYSARCH_SET_FSBASE:
+		if (sce_xi_translated(td->td_proc))
+			return (sce_xi_sysarch_fsbase(td, uap->op, uap->parms));
 #if defined(SCE_HOST_AMD64)
 		return (sysarch(td, (struct sysarch_args *)uap));
 #elif defined(__aarch64__)
-		/* The guest FS base lives in XI (S32 M4). */
-		sce_unsupported(td, "sysarch", "op %d (FS base before XI): ENOSYS",
+		/* arm64 has no untranslated x86 execution. */
+		sce_unsupported(td, "sysarch", "op %d (native x86 FS base on arm64): ENOSYS",
 		    uap->op);
 		return (ENOSYS);
 #else

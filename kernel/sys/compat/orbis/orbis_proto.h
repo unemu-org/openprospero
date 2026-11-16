@@ -45,6 +45,9 @@ struct orbis_ioctl_args {
 	char com_l_[PADL_(u_long)]; u_long com; char com_r_[PADR_(u_long)];
 	char data_l_[PADL_(char *)]; char * data; char data_r_[PADR_(char *)];
 };
+struct orbis_reboot_args {
+	char opt_l_[PADL_(int)]; int opt; char opt_r_[PADR_(int)];
+};
 struct orbis_chroot_args {
 	char path_l_[PADL_(char *)]; char * path; char path_r_[PADR_(char *)];
 };
@@ -523,6 +526,7 @@ struct orbis_reserve_2mb_page_args {
 int	sys_orbis_fork(struct thread *, struct orbis_fork_args *);
 int	sys_orbis_unmount(struct thread *, struct orbis_unmount_args *);
 int	sys_orbis_ioctl(struct thread *, struct orbis_ioctl_args *);
+int	sys_orbis_reboot(struct thread *, struct orbis_reboot_args *);
 int	sys_orbis_chroot(struct thread *, struct orbis_chroot_args *);
 int	sys_orbis_vfork(struct thread *, struct orbis_vfork_args *);
 int	sys_orbis_munmap(struct thread *, struct orbis_munmap_args *);
@@ -685,6 +689,7 @@ int	sys_orbis_reserve_2mb_page(struct thread *, struct orbis_reserve_2mb_page_ar
 #define	ORBIS_SYS_AUE_orbis_fork	AUE_FORK
 #define	ORBIS_SYS_AUE_orbis_unmount	AUE_UMOUNT
 #define	ORBIS_SYS_AUE_orbis_ioctl	AUE_IOCTL
+#define	ORBIS_SYS_AUE_orbis_reboot	AUE_REBOOT
 #define	ORBIS_SYS_AUE_orbis_chroot	AUE_CHROOT
 #define	ORBIS_SYS_AUE_orbis_vfork	AUE_VFORK
 #define	ORBIS_SYS_AUE_orbis_munmap	AUE_MUNMAP

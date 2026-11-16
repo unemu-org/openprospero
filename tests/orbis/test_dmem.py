@@ -120,7 +120,6 @@ static int sce_net_ioctl(struct thread *td, int fd, const void *data) {
 '''
 
 EXTRA = r'''
-static struct thread *curthread=&td;
 static struct proc *host_target;
 static struct proc *pfind(int pid) { return host_target && host_target->p_pid==pid ? host_target : NULL; }
 static int p_cansee(struct thread *t, struct proc *p) { (void)t;(void)p;return 0; }

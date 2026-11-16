@@ -1,0 +1,13 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause
+set -eu
+case "${1:-}" in
+    native) flags=0 ;;
+    interpreter) flags=3072 ;;
+    block|chain|helper) flags=1024 ;;
+    region) flags=5120 ;;
+    compile-deferral) flags=9216 ;;
+    *) echo 'm3t2-profile: expected native|interpreter|block|chain|region|helper|compile-deferral' >&2; exit 2 ;;
+esac
+sysctl "debug.sce_xlate.start_flags=$flags" >/dev/null
+[ "$(sysctl -n debug.sce_xlate.start_flags)" = "$flags" ]

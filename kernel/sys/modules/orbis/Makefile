@@ -15,10 +15,13 @@
 KMOD=	orbis
 SRCS=	orbis_sysvec.c orbis_misc.c orbis_sysent.c orbis_syscalls.c
 SRCS+=	orbis_socket.c
-# The native amd64 signal frame and 417; on arm64 they come from XI (S32 M4).
+# XI guest-state adapters are shared. Host signal transport is MD.
+SRCS+= orbis_signal.c sce_xi_exec.c sce_xi.c sce_xi_decode.c sce_xi_signal.c sce_xi_trap.c
 .if ${MACHINE_CPUARCH} == "amd64"
-SRCS+=	orbis_signal.c
-.elif ${MACHINE_CPUARCH} != "aarch64"
+SRCS+= sce_xi_host_signal.c
+.elif ${MACHINE_CPUARCH} == "aarch64"
+SRCS+= sce_xi_host_signal_arm64.c
+.else
 .error orbis: unsupported MACHINE_CPUARCH ${MACHINE_CPUARCH}
 .endif
 SRCS+=	imgact_sce.c sce_mdbg.c sce_dynlib.c sce_dynlib_sys.c sce_vm.c sce_dbg.c

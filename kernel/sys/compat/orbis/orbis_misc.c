@@ -110,6 +110,16 @@ sys_orbis_randomized_path(struct thread *td,
 	return (0);
 }
 
+/* 55 is a known call, but no guest may restart the native host. */
+int
+sys_orbis_reboot(struct thread *td, struct orbis_reboot_args *uap)
+{
+
+	sce_unsupported(td, "reboot", "host reboot refused (opt %#x): EPERM",
+	    uap->opt);
+	return (EPERM);
+}
+
 /*
  * S06 E1 (PS4 11.00): thr_kill(-1, 0) and thr_set_name(-1, "x")
  * succeed. In FreeBSD -1 in thr_kill means every other thread; when

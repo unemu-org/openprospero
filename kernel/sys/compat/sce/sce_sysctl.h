@@ -41,4 +41,11 @@
 /* Adapter-private name2oid result, NOT a Sony MIB number. */
 #define SCE_KERN_SCHED_CPUSETSIZE 0x5343450b
 
+/* M2t-3: adapter-private routing, NOT measured Sony numeric MIBs.
+ * orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json records name-based
+ * calls only. These two-component results report 8 BYTES of MIB, not leaf
+ * numbers or a measured Sony MIB length. Never register in the native tree. */
+#define SCE_KERN_PROC_PTC 0x5343450c
+#define SCE_MACHDEP_TSC_FREQ 0x5343450d
+
 #endif /* !_COMPAT_SCE_SCE_SYSCTL_H_ */

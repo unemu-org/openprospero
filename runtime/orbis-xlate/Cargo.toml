@@ -1,0 +1,7 @@
+[workspace]
+members = ["xi-abi", "xlate", "c1run", "c1gate"]
+exclude = ["x86jit"]
+resolver = "2"
+
+[profile.release]
+panic = "abort"

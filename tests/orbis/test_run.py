@@ -748,5 +748,251 @@ class Results(unittest.TestCase):
                                        'unsupported mmap'))
 
 
+class SonyPlan(unittest.TestCase):
+    def test_xlate_checks_persist_pass_and_fail_details_privately(self):
+        with tempfile.TemporaryDirectory() as out:
+            runner = run.Run(None)
+            runner.out = out
+            runner.group('xlate')
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                runner.check('accepted stop', True, 'T0 common prefix 6/9; exec→exit=42 ns',
+                             private_detail='full accepted detail; join normalization: measured')
+                runner.check('differential', True, 'T0 common prefix 9/9; exec→marker=12 ns',
+                             private_detail='full differential timings; join normalization: measured')
+                runner.check('failed differential', False, 'return mmap ok; records 8/9',
+                             private_detail='private address 0x76543210abcd')
+            path = Path(out, 'xlate-checks.log')
+            saved = path.read_text()
+            for detail in ('full accepted detail', 'full differential timings', 'join normalization',
+                           'private address 0x76543210abcd'):
+                self.assertIn(detail, saved)
+            public = output.getvalue()
+            self.assertIn('T0 common prefix 6/9', public)
+            self.assertIn('exec→marker=12 ns', public)
+            self.assertIn(str(path), public)
+            self.assertNotIn('0x76543210abcd', public)
+            self.assertEqual(len(public.splitlines()), 3)
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            for _, _, detail in runner.results:
+                self.assertNotIn('0x76543210abcd', detail)
+            # Own-fixture checks use the same private artifact on both outcomes.
+            with contextlib.redirect_stdout(io.StringIO()):
+                runner.check('own fixture pass', True, 'bench recorded: native=12 ns/call')
+                runner.check('own fixture fail', False, 'fixture mismatch')
+            saved = path.read_text()
+            self.assertIn('bench recorded: native=12 ns/call', saved)
+            self.assertIn('fixture mismatch', saved)
+
+    def test_staged_plan_has_all_sony_checks_and_independent_budgets(self):
+        import xlate_trace as xl
+        plan = run.make_plan({'title': {'staged': True}}, {'xlate'})
+        checks = {name for (source, name), groups in plan.anchors.items() if 'xlate' in groups}
+        self.assertTrue({xl.sony_check_name(image) for image in xl.SONY_IMAGES} <= checks)
+        commands = [row for row in plan.commands if 'timeout -k 20 1140 sh -c' in row[0]]
+        self.assertEqual(len(commands), len(xl.SONY_IMAGES))
+        for command, timeout, kernel, group in commands:
+            self.assertEqual((timeout, kernel, group), (1260, False, 'xlate'))
+            self.assertIn('trap restore EXIT', command)
+            self.assertIn('xl_timeout=300', command)
+
+    def test_unstaged_plan_skips_both_sony_checks_without_guest_work(self):
+        import xlate_trace as xl
+        with patch.object(run.Plan, 'skip', autospec=True) as skipped:
+            plan = run.make_plan({'title': {'staged': False}}, {'xlate'})
+        self.assertEqual([c.args[1] for c in skipped.call_args_list],
+                         [xl.sony_check_name(image) for image in xl.SONY_IMAGES])
+        self.assertEqual(len([row for row in plan.commands if row[3] == 'xlate']),
+                         2 + sum(not image.endswith('_public') for image in xl.M3_IMAGES))
+
+    def test_xlate_raw_evidence_destination_is_outside_checkout(self):
+        # Model sibling source/output trees even when TMPDIR is in the checkout.
+        with tempfile.TemporaryDirectory() as tmp:
+            checkout, out = Path(tmp, 'checkout'), Path(tmp, 'output')
+            checkout.mkdir()
+            out.mkdir()
+            alias = out / 'checkout-alias'
+            alias.symlink_to(checkout, target_is_directory=True)
+            with patch.object(run, 'REPO', str(checkout)):
+                inside = checkout / 'out/private-xlate'
+                for selected in (None, {'setup', 'xlate'}):
+                    self.assertFalse(run.xlate_private_output(inside, selected))
+                    self.assertTrue(run.xlate_private_output(out, selected))
+                    self.assertFalse(run.xlate_private_output(alias / 'evidence', selected))
+                self.assertTrue(run.xlate_private_output(inside, {'setup', 'ipmi'}))
+
+    def test_m3_plan_requires_all_cells_and_bounds_every_session(self):
+        import xlate_trace as xl
+        plan = run.make_plan({'title': {'staged': True}}, {'xlate'})
+        names = {name for (source, name), groups in plan.anchors.items() if 'xlate' in groups}
+        for image in xl.M3_IMAGES:
+            self.assertIn(f'S32 M3t-1: {image} exact-state matrix', names)
+            rows = [row for row in plan.commands
+                    if f'xl_run {image} native1' in row[0]]
+            self.assertEqual(len(rows), 1)
+            command, timeout, kernel, group = rows[0]
+            self.assertIn(f'timeout -k 20 {xl.m3_budget(image)} sh -c', command)
+            self.assertEqual((timeout, kernel, group), (xl.m3_budget(image) + 120, False, 'xlate'))
+            for mode in xl.m3_modes(image):
+                if xl.m3_skip_reason(image, mode):
+                    self.assertNotIn(f'xl_run {image} {mode}', command)
+                    self.assertIn(f'XL-M3-NOT-EXERCISED {image} {mode}', command)
+                else:
+                    self.assertIn(f'xl_run {image} {mode}', command)
+        self.assertIn('S32 M3t-1: complete raw/public exact-state matrix', names)
+
+    def test_m3_missing_public_fails_and_raw_evidence_stays_private(self):
+        import xlate_trace as xl
+        with tempfile.TemporaryDirectory() as out:
+            runner = run.Run(None, selected={'xlate'})
+            runner.out = out
+            secret = 'private own sample 0x76543210abcd'
+            def reply(command, *args, **kwargs):
+                if command == xl.SMOKE:
+                    return 'orbis-xlate smoke: jit ok\nxl-smoke-rc=0'
+                return secret if 'm3t1-observer.d' in command else ''
+            public = io.StringIO()
+            with patch.object(runner, 'sh', side_effect=reply), contextlib.redirect_stdout(public):
+                run.guest_checks(runner, {'title': {'staged': False}, 'self': {'refused': {}}})
+            m3 = [(name, ok, detail) for name, ok, detail in runner.results if name.startswith('S32 M3t-1:')]
+            self.assertEqual(len(m3), len(xl.M3_IMAGES) + 1)
+            self.assertTrue(all(not ok for _, ok, _ in m3))
+            self.assertFalse(any(name.startswith('S32 M3t-1:') for name, _ in runner.skipped))
+            self.assertNotIn('76543210abcd', public.getvalue())
+            self.assertIn(secret, Path(out, 'xlate-checks.log').read_text())
+            self.assertEqual(Path(out, 'xlate-checks.log').stat().st_mode & 0o777, 0o600)
+
+    def test_m3_plan_collects_async_symbols_from_each_executed_artifact(self):
+        plan = run.make_plan({'title': {'staged': True}}, {'xlate'})
+        for image in ('xlate_sig_async', 'xlate_sig_async_public'):
+            command = next(command for command, _, _, _ in plan.commands
+                           if f'xl_run {image} native1' in command)
+            # The command is sh -c quoted; inspect its actual shell payload.
+            payload = next(word for word in shlex.split(command)
+                           if f'nm -n /root/orbis/{image}' in word)
+            self.assertIn(f'nm -n /root/orbis/{image} > /tmp/m3-symbols || exit 1', payload)
+            self.assertIn(f'XL-M3-SYMBOL {image}', payload)
+            self.assertLess(payload.index('nm -n '), payload.index(f'xl_run {image} native1'))
+
+    def test_title_required_covers_xlate_full_and_title_selections(self):
+        for selected in (None, {'setup', 'xlate'}, {'title'}, {'xlate', 'title'}):
+            self.assertTrue(run.title_required_missing({'title': {'staged': False}}, selected, '1'))
+            self.assertFalse(run.title_required_missing({'title': {'staged': True}}, selected, '1'))
+            self.assertFalse(run.title_required_missing({'title': {'staged': False}}, selected, None))
+        self.assertFalse(run.title_required_missing({'title': {'staged': False}}, {'setup', 'ipmi'}, '1'))
+
+
+    def test_m2t3_registry_totals_sources_and_modes(self):
+        import xlate_trace as xl
+        plan = run.make_plan({'title': {'staged': True}}, {'xlate'})
+        self.assertEqual(len(xl.SONY_IMAGES), 8)
+        self.assertEqual(len(xl.SONY_BINARIES), 6)
+        checks = [name for (_, name), groups in plan.anchors.items() if 'xlate' in groups]
+        self.assertEqual(sum(not name.startswith('S32 M3t-1:') for name in checks), 56)
+        self.assertEqual(len(checks), 56 + len(xl.M3_IMAGES) + 1)
+        self.assertEqual(len([row for row in plan.commands if row[3] == 'xlate']),
+                         10 + len(xl.M3_IMAGES))
+        for binary in xl.SONY_BINARIES:
+            self.assertIn('xlate', plan.images[f'tests/orbis/images/{binary}.c'])
+        for mode in ('observe', 'forged', 'real'):
+            self.assertEqual(xl.SONY_COMMANDS['xlate_lk_lazy_' + mode], ('xlate_lk_lazy', mode))
+        for image in xl.SONY_IMAGES:
+            subprocess.run(['sh', '-n'], input=xl.xlate_sony(image), text=True, check=True)
+        self.assertEqual(set(xl.SONY_VALIDATORS), set(xl.SONY_IMAGES) - set(xl.M2T1_IMAGES))
+
+    def test_runner_uses_real_m2t3_verdicts_and_keeps_each_failure(self):
+        # Execute the actual runner/oracles over authored transcript framing.
+        # A failed new witness must not be hidden by old green M2t-1 checks.
+        from test_xlate_trace import M2t3Trace, SonyTrace
+        from test_m3t1_full_gate import PublicGateCoverage
+        import xlate_trace as xl
+        helper, old = M2t3Trace(), SonyTrace()
+        m3_replies = [PublicGateCoverage().capture(image) for image in xl.M3_IMAGES]
+        cases = [('valid', None), ('equal-prefix', None), ('missing', 'xlate_lk_time'),
+                 ('native-prefix-diff', 'xlate_lk_time'), ('missing-prefixed', 'xlate_lk_lazy_real'),
+                 *[('prefix-diff', image) for image in xl.SONY_VALIDATORS],
+                 ('wrong-libc', 'xlate_lk_mxcsr'), ('numeric', 'xlate_lk_mxcsr'),
+                 ('forged-accepted', 'xlate_lk_lazy_forged'), ('wrong-cpu', 'xlate_lk_cpuid'),
+                 *[('exit70', image) for image in xl.SONY_IMAGES if image not in xl.M2T1_IMAGES]]
+        for change, failed_image in cases:
+            with self.subTest(change=change, image=failed_image), tempfile.TemporaryDirectory() as directory:
+                replies = ['orbis-xlate smoke: jit ok\nxl-smoke-rc=0', '']
+                for image in xl.SONY_IMAGES:
+                    if image in xl.M2T1_IMAGES:
+                        transcript = old.out(old.runs(image))
+                    else:
+                        lazy = image.startswith('xlate_lk_lazy_')
+                        rs = helper.lazy_runs(image.removeprefix('xlate_lk_lazy_')) if lazy else helper.runs(image)
+                        if change in ('equal-prefix', 'prefix-diff', 'native-prefix-diff', 'missing-prefixed'):
+                            for leg in rs.values():
+                                helper.prefix_stdout(leg)
+                        r = rs[image, 'xlate']
+                        if image == failed_image:
+                            if change == 'missing':
+                                r.stdout = b''
+                            elif change in ('wrong-libc', 'numeric'):
+                                helper.set_word(r, 6*8 if change == 'wrong-libc' else 19*8, 0)
+                            elif change == 'wrong-cpu':
+                                r.stdout = helper.record(image, 'native1')
+                            elif change == 'forged-accepted':
+                                r.events = [(t, s, e, (*f[:2], 0) if e == 'lazy-result' else f)
+                                            for t, s, e, f in r.events]
+                            elif change == 'exit70':
+                                r.status = 70
+                            elif change in ('prefix-diff', 'native-prefix-diff'):
+                                leg = rs[image, 'native2'] if change == 'native-prefix-diff' else r
+                                leg.stdout = b'A' + leg.stdout[1:]
+                            elif change == 'missing-prefixed':
+                                r.stdout = r.stdout[:len(b'authored module diagnostic\xff\n')]
+                        transcript = helper.lazy_out(rs) if lazy else helper.out(rs)
+                    replies.append(transcript)
+                replies.extend(m3_replies)
+                replies.append('')  # shared final-plan cleanup
+                runner = run.Run(None, selected={'xlate'})
+                runner.out = directory
+                with patch.object(runner, 'sh', side_effect=replies), \
+                        patch.object(xl, 'verdict', return_value=(True, 'static fixtures covered separately')), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    run.guest_checks(runner, {'title': {'staged': True}})
+                failures = [name for name, ok, _ in runner.results if not ok]
+                expected = [] if failed_image is None else [xl.sony_check_name(failed_image)]
+                self.assertEqual(failures, expected)
+                # Simplify (owner, 2026-11-08): the public variants' planned compiled-tier
+                # omissions are NOT EXERCISED rows of their own, neither passes nor failures.
+                deferred = [name for name, _ in runner.deferred]
+                for image in xl.M3_IMAGES:
+                    if image.endswith('_public'):
+                        self.assertTrue(any(name.startswith(f'S32 M3t-1: {image} ')
+                                            for name in deferred), image)
+                self.assertEqual(sum(not name.startswith('S32 M3t-1:')
+                                     for name, _, _ in runner.results), 56)
+                self.assertEqual(len(runner.results), 56 + len(xl.M3_IMAGES) + 1)
+                saved = Path(directory, 'xlate-checks.log').read_text()
+                for image in xl.SONY_IMAGES:
+                    self.assertIn(xl.sony_check_name(image), saved)
+
+
+class M3Simplify(unittest.TestCase):
+    PASS = dict(fixture='wait', cell='eintr', tier='native1', status='PASS', reasons=[])
+    NE = dict(fixture='wait', cell='eintr', tier='block', status='NOT EXERCISED',
+              reasons=['M3 NOT EXERCISED: missing execution witness for this nonfaulting cell'])
+    FAIL = dict(fixture='wait', cell='eintr', tier='interpreter', status='FAIL',
+                reasons=['M3 exact-state divergence: rip'])
+
+    def test_no_fail_cell_closes_on_pass_cells_and_reports_each_not_exercised_cell(self):
+        r = Mock()
+        self.assertTrue(run.m3_simplify(r, 'S32 M3t-1: xlate_sig_wait', False, [self.PASS, self.NE]))
+        r.defer.assert_called_once_with('S32 M3t-1: xlate_sig_wait wait/eintr block',
+                                        self.NE['reasons'][0])
+        self.assertTrue(run.m3_simplify(None, None, False, [self.PASS, self.NE]))
+
+    def test_a_fail_cell_or_no_pass_cell_keeps_the_check_red(self):
+        for rows in ([self.PASS, self.NE, self.FAIL], [self.NE], []):
+            r = Mock()
+            self.assertFalse(run.m3_simplify(r, 'S32 M3t-1: x', False, rows))
+            r.defer.assert_not_called()
+        self.assertTrue(run.m3_simplify(Mock(), 'S32 M3t-1: x', True, [self.PASS]))
+
+
 if __name__ == '__main__':
     unittest.main()

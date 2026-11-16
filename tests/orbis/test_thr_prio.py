@@ -26,6 +26,8 @@ SHIM = r'''
 #include <errno.h>
 #include <sys/types.h>
 #include <signal.h>
+#include "compat/sce/sce_xi.h"
+#include "compat/sce/sce_xi_dynlib.h"
 #ifndef __unused
 #define __unused __attribute__((unused))
 #endif
@@ -52,11 +54,17 @@ SHIM = r'''
 #define SYSUNINIT(a,b,c,d,e) static void (*fini_hook)(void *) = d
 struct rtprio { unsigned short type, prio; };
 struct proc { void *p_sysent; int locked; };
+#define MA_OWNED 1
+#define PROC_LOCK_ASSERT(p, how) assert((p)->locked)
+#define FOREACH_THREAD_IN_PROC(p, t) for ((t) = &creator; (t) != NULL; (t) = (t) == &creator ? &created : NULL)
+#define SIGFILLSET(s) ((s) = ~0UL)
+#define SIG_CANTMASK(s) ((s) &= ~0x10100UL)
 struct thread {
     struct proc *td_proc;
     long td_tid;
     char td_name[MAXCOMLEN+1];
     void *osd;
+    unsigned long td_sigmask;
     struct rtprio native;
 };
 struct thr_param {
@@ -79,6 +87,27 @@ static struct proc proc = {&sysvec,0}, otherproc = {&sysvec,0};
 static struct thread creator = {.td_proc=&proc,.td_tid=1,.native={3,0}};
 static struct thread created = {.td_proc=&proc,.td_tid=2,.native={3,0}};
 static struct thread foreign = {.td_proc=&otherproc,.td_tid=3,.native={3,0}};
+
+static bool translated;
+static int adopt_error, cancels __unused, context_exits __unused;
+static bool sce_xi_translated(struct proc *p) { (void)p; return translated; }
+static void sce_thread_context_exit(struct thread *td) { assert(td->td_proc->locked); context_exits++; }
+static void sce_thread_context_prepare(struct thread *td) { assert(!td->td_proc->locked); }
+static int sce_thread_context_xi_enter_locked(struct thread *td,const struct xi_ctx *c) {
+    (void)c;assert(td->td_proc->locked);return 0;
+}
+static void sce_thread_context_xi_leave_locked(struct thread *td) { assert(td->td_proc->locked); }
+static void sce_xi_thr_cancel(struct thread *td) { (void)td; cancels++; }
+static int sce_xi_thr_adopt(struct thread *td, struct rtprio *rtp, struct thr_param *param,
+    void (*install)(struct thread *, void *, uint64_t), void *arg) {
+    (void)rtp; (void)param;
+    if(adopt_error) return adopt_error;
+    assert(td == &creator);
+    install(&created, arg, 0x7e0000000040);
+    created.td_sigmask = td->td_sigmask;
+    return 0;
+}
+
 static void (*destructor)(void *);
 static int allocations, delegated, native_sets, cansee, cansched;
 static int upcall_error, tls_error, create_error, before_run;
@@ -211,6 +240,7 @@ static int spawn(struct thr_param *p,int size) {
 }
 static void clear_created(void) {osd_thread_del(&created,1); before_run=0;}
 int main(int argc,char **argv) {
+    assert(xi_start_flags_valid(0));
     assert(argc==2); init_hook(NULL);
     int which=atoi(argv[1]);
     struct rtprio r={10,700},got={0};
@@ -391,6 +421,7 @@ class ThreadPriorities(unittest.TestCase):
         cfile.write_text(SHIM + source + CASES)
         cc = os.environ.get("CC") or shutil.which("clang")
         subprocess.run([cc, "-std=gnu17", "-Wall", "-Wextra", "-Werror", "-Wcast-qual",
+                        "-I" + str(REPO / "kernel/sys"),
                         "-fsanitize=address,undefined",
                         str(cfile), "-o", str(cls.exe)], check=True)
 

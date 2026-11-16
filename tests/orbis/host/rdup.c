@@ -113,6 +113,10 @@ static void filecaps_free(struct filecaps *caps)
     caps_freed++;
 }
 
+static void sce_rdup_log_failure(struct thread *t, int pid, int fd, int error)
+{
+    (void)t; (void)pid; (void)fd; (void)error;
+}
 /* PRODUCTION_HANDLER */
 
 static void reset(void)

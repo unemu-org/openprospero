@@ -6,7 +6,7 @@ It requires at least eight guest CPUs before running Sony code, then records
 how far the original firmware gets and what it hits
 (docs/research/s24-syscore-blockers.md). Stdlib only.
 
-  tests/orbis/syscore_explore.py image [--kernel]   stage the firmware, build the image
+  tests/orbis/syscore_explore.py image [--arch arm64] [--kernel]   stage/build the image
   tests/orbis/syscore_explore.py run --label r1 [--wait 60] [--workaround userdirs ...]
                                                     start SysCore once, collect
   tests/orbis/syscore_explore.py dev up <run options>  wait for home, keep VM alive
@@ -47,6 +47,9 @@ GnmCompositor, ShellUI/eboot.bin and ShellCore. Core/debugger failure falls back
 to a DTrace ustack snapshot, with an inventory to identify unscheduled sleepers.
 Bounded GnmCompositor Unix stream hex capture is enabled by default; --no-gnm-payload
 disables it. gpu-ipc-summary.json summarizes emitted records and trace diagnostics.
+memory-xlate.json records translated-process allocation snapshots and observed
+maxima from XI reports; the run prints a compact table alongside its status.
+These categories do not sum to RSS; the procstat memory sampler is unchanged.
 pad-ipmi-summary.json aggregates bounded HID/Mbus and IPMI metadata from the
 exact Sony jail: successful and failed open/ioctl/read, actual copy extents,
 caller PCs, and request sequence/endpoint/method/result correlation. No pad or
@@ -55,6 +58,8 @@ extension. Its raw trace and the existing klog observers remain private.
 --pad-script with --pad-module adds a test-only native producer bound to the
 existing exact sony prison. Steps use absolute monotonic deadlines from the
 main Sony launch and are recorded in pad-script.txt and the summary's script.
+--pad-script-scale stretches those offsets; --pad-script-max-seconds explicitly
+raises the default 600-second script budget. --wait must cover the scaled plan.
 --observer FILE --observer-at SECONDS --observer-target NAME adds one bounded
 DTrace capture at absolute guest monotonic uptime. The first live exact-name
 process in the Sony jail and its initial thread are passed as $1/$2. Output
@@ -128,6 +133,8 @@ import pad_trace  # noqa: E402
 import pad_native_trace  # noqa: E402
 import build  # noqa: E402
 import pad_script  # noqa: E402
+import memory_xlate  # noqa: E402
+import time_xlate  # noqa: E402
 
 OBJ = os.environ.get("MAKEOBJDIRPREFIX", os.path.expanduser("~/src/orbkit-dev/obj"))
 LOCK = os.path.join(OBJ, "image.lock")
@@ -268,6 +275,8 @@ class Lock:
 
 
 def image(a):
+    if getattr(a, 'arch', 'amd64') == 'arm64':
+        return arm64_image(a)
     fw = Path(a.firmware).expanduser()
     extra = Path(a.out, "extra")
     shutil.rmtree(extra, ignore_errors=True)
@@ -299,6 +308,62 @@ def image(a):
                            capture_output=True, text=True).stdout.strip()
     Path(a.out, "image", "source.txt").write_text(f"{head}{'-dirty' if dirty else ''}\n")
     print(f"image: {a.out}/image (source {head}{' dirty kernel' if dirty else ''})")
+
+
+def arm64_image(a):
+    """A1's private source snapshot and build recipe; no generated source edits."""
+    sys.path.insert(0, str(Path(REPO, 'tools/s32')))
+    from a1_hvf import snapshot
+    out = Path(a.out).resolve()
+    fw = Path(a.firmware).expanduser().resolve()
+    source, extra = out / 'source', out / 'extra'
+    # Never use an output tree inside a snapshot input directory.
+    if out.is_relative_to(Path(REPO).resolve()):
+        raise ValueError('--arch arm64 image requires --out outside the repository')
+    for sub in ('system', 'system_ex', 'preinst'):
+        if not (fw / sub).is_dir():
+            raise ValueError(f'missing firmware tree: {fw / sub}')
+    for directory in (source, extra):
+        shutil.rmtree(directory, ignore_errors=True)
+    snapshot(Path(REPO), source)
+    # Private copies, as in the A1 boot probe; never mutate firmware hardlinks.
+    for sub in ('system', 'system_ex', 'preinst'):
+        shutil.copytree(fw / sub, extra / sub)
+    for name in ('mini-syscore.elf', 'SceSysAvControl.elf'):
+        shutil.copy2(fw / name, extra / name)
+    env = dict(os.environ, IMAGE_EXTRA=str(extra), IMAGE_SIZE=a.size,
+               RETAIL_FIRMWARE=str(fw), JOBS=os.environ.get('JOBS', '4'),
+               LOCAL_MODULES='orbis systrace_orbis opgpu s24_pad_test')
+    env.pop('MEM', None)
+    with Lock():
+        subprocess.run(['sh', str(source / 'tools/s32/arm64-build.sh'), str(source), str(out)],
+                       env=env, check=True)
+        runtime = extra / 'root/orbis/orbis-xlate'
+        runtime.parent.mkdir(parents=True)
+        shutil.copy2(out / 'orbis-xlate', runtime)
+        runtime.chmod(0o755)
+        vmlib = out / 'vmlib'
+        shutil.rmtree(vmlib, ignore_errors=True)
+        subprocess.run([sys.executable, str(source / 'tests/orbis/build.py'),
+                        '--vmlib-only', '--out', str(vmlib)], env=env,
+                       check=True, stdout=subprocess.DEVNULL)
+        shutil.copytree(vmlib / 'extra/usr', extra / 'usr')
+        with (out / 'mkimage.log').open('w') as log:
+            subprocess.run([str(source / 'tools/build/mkimage.sh'), '--arch', 'arm64',
+                            str(out / 'image')], env=env, check=True,
+                           stdout=log, stderr=subprocess.STDOUT)
+    (out / 'image/source.txt').write_text((source / '.op-source-commit').read_text())
+    for module in ('opgpu', 's24_pad_test'):
+        shutil.copy2(out / f'image/stage/boot/kernel/{module}.ko', out / f'{module}.ko')
+    (out / 'image/arch.txt').write_text('arm64\n')
+    print(f'image: {out}/image (arm64; source {(out / "image/source.txt").read_text().strip()})')
+
+
+# Serial queue example (private output, warm arm64 world; VM budget 14 minutes):
+# A1_ACCEL=hvf python3 tests/orbis/syscore_explore.py --out /private/tmp/s32-m8a image --arch arm64
+# A1_ACCEL=hvf python3 tests/orbis/syscore_explore.py --out /private/tmp/s32-m8a run --arch arm64 --label direct-r1 --wait 180
+# Add --launch mini for the original supervisor. Direct needs no workarounds:
+# S24 r9/r14 and S27 use the implemented kernel contracts, not kernelsys/userdirs.
 
 
 # Keep the oracle feature set; only leaf 1's identity differs for the retail SoC check.
@@ -419,7 +484,13 @@ def pad_config(a):
         raise ValueError('--pad-login and --pad-script are mutually exclusive')
     if getattr(a, 'dev_cmd', None) == 'up' and module and script is None:
         login = True
-    steps = pad_script.login_plan(a.wait) if login else pad_script.parse(script, a.wait)
+    scale = getattr(a, 'pad_script_scale', 1)
+    max_seconds = getattr(a, 'pad_script_max_seconds', pad_script.MAX_DURATION_SECONDS)
+    timed = pad_script.parse(script, a.wait, scale=scale, max_seconds=max_seconds)
+    # Translated ShellUI on arm64 reports heartbeat gaps beyond the amd64
+    # 16 s guard while it keeps rendering; allow two minutes there.
+    heartbeat_ms = 120000 if getattr(a, 'arch', 'amd64') == 'arm64' else 16000
+    steps = pad_script.login_plan(a.wait, heartbeat_lost_ms=heartbeat_ms) if login else timed
     if bool(steps) != bool(module) or (module and not Path(module).is_file()):
         raise ValueError('--pad-script/--pad-login requires --pad-module pointing to s24_pad_test.ko (and vice versa)')
     return steps
@@ -761,9 +832,22 @@ def guest_status(exit_code, transcript, *, observer_required=False, launch_requi
     return "ok"
 
 
+def memory_bytes(memory):
+    """QEMU -m uses MiB for bare integers; backend-file sizes use bytes."""
+    match = re.fullmatch(r'([0-9]+)([KMGT]?)', str(memory), re.I)
+    if not match:
+        raise ValueError('MEM must be a positive integer with optional K/M/G/T suffix')
+    size = int(match[1]) * (1024 ** ('KMGT'.index(match[2].upper()) + 1)
+                            if match[2] else 1024 ** 2)
+    if size <= 0:
+        raise ValueError('MEM must be positive')
+    return size
+
+
 class NoDrawBackend:
     """Per-run vhost connection and shared RAM; never touches the base image."""
-    def __init__(self, directory, executable, memory, frames=None, frame_interval_ms=None, window=False, draws=False, capture_draw_class=None, capture_after_submit=None, capture_window=None, capture_window_bytes=None):
+    def __init__(self, directory, executable, memory, frames=None, frame_interval_ms=None, window=False, draws=False, capture_draw_class=None, capture_after_submit=None, capture_window=None, capture_window_bytes=None, capture=True):
+        self.capture = capture
         self.directory, self.executable, self.memory = Path(directory), Path(executable), memory
         self.frames, self.frame_interval_ms, self.window = frames, frame_interval_ms, window
         self.draws = draws
@@ -775,15 +859,32 @@ class NoDrawBackend:
         self.pair = None
         self.log = None
 
+    @staticmethod
+    def ram_mode():
+        """macOS: POSIX shm guest RAM (chapter 09, S09). A shared file mapping makes the
+        host write dirty guest pages back to disk; a 32 GiB guest on the private USB
+        volume wrote 13 GiB in minutes and the Mac panicked in the storage stack
+        (2026-11-10). OP_OPGPU_RAM=file keeps the sparse file for diagnosis."""
+        mode = os.environ.get("OP_OPGPU_RAM") or ("shm" if sys.platform == "darwin" else "file")
+        if mode not in ("shm", "file"):
+            raise ValueError("OP_OPGPU_RAM must be shm or file")
+        return mode
+
     def __enter__(self):
         ram = self.directory / "opgpu-ram"
         if any("," in str(v) for v in (ram, self.memory)):
             raise ValueError("opgpu shared RAM path and MEM cannot contain commas")
+        shm = self.ram_mode() == "shm"
         try:
+            if not shm:
+                # ftruncate leaves holes; never write/preallocate tens of GiB of zeros.
+                with ram.open("xb") as backing:
+                    backing.truncate(memory_bytes(self.memory))
             self.log = (self.directory / "opgpu-backend.log").open("wb")
             self.pair = socket.socketpair()
-            command = [str(self.executable), "vhost", "--draws" if self.draws else "--no-draw", "--fd", str(self.pair[0].fileno()),
-                       "--capture", str(self.directory / "opgpu-ibs")]
+            command = [str(self.executable), "vhost", "--draws" if self.draws else "--no-draw", "--fd", str(self.pair[0].fileno())]
+            if self.capture:
+                command.extend(["--capture", str(self.directory / "opgpu-ibs")])
             if self.capture_draw_class:
                 command.extend(["--capture-draw-class", self.capture_draw_class])
             if self.capture_after_submit is not None:
@@ -803,7 +904,9 @@ class NoDrawBackend:
             self.pair[0].close()
             if self.process.poll() is not None:
                 raise RuntimeError("opgpu backend exited before QEMU startup; see opgpu-backend.log")
-            self.args = ["-object", f"memory-backend-file,id=opgpu_ram,size={self.memory},mem-path={ram},share=on",
+            backend = (f"memory-backend-shm,id=opgpu_ram,size={memory_bytes(self.memory)},share=on,prealloc=off" if shm else
+                       f"memory-backend-file,id=opgpu_ram,size={memory_bytes(self.memory)},mem-path={ram},share=on,prealloc=off")
+            self.args = ["-object", backend,
                          "-machine", "memory-backend=opgpu_ram", "-chardev",
                          f"socket,id=opgpu_vhost,fd={self.pair[1].fileno()}", "-device",
                          "vhost-user-test-device-pci,chardev=opgpu_vhost,virtio-id=6,num_vqs=1,config_size=8"]
@@ -878,6 +981,8 @@ def nodraw_config(a):
     if interval is not None and not (getattr(a, "opgpu_frames", None) or getattr(a, "opgpu_window", False)):
         raise ValueError("--opgpu-frame-interval-ms requires --opgpu-frames or --opgpu-window")
     module = getattr(a, "opgpu_module", None)
+    if module is None and getattr(a, 'arch', 'amd64') == 'arm64':
+        module = a.opgpu_module = Path(a.out, 'opgpu.ko')
     if module is None or not Path(module).is_file():
         raise ValueError("--opgpu-no-draw/--opgpu-draws requires --opgpu-module pointing to the built opgpu.ko")
     backend = getattr(a, "opgpu_backend", None) or Path(REPO, "graphics/runtime/target/release/opgpu")
@@ -906,6 +1011,18 @@ def audio_config(a, directory):
 
 def vm_environment(environ, a):
     env = dict(environ)
+    if getattr(a, 'arch', 'amd64') == 'arm64':
+        accel = env.get('A1_ACCEL', env.get('ACCEL', 'hvf'))
+        if accel != 'hvf':
+            raise ValueError('arm64-hvf-required: set A1_ACCEL=hvf; no TCG fallback')
+        env.update(ACCEL='hvf', CPU='host')
+        # 8 GiB (native size) OOM-killed Celeste in 3 of 8 runs (op-xe1.26.34, 2026-11-11).
+        env.setdefault('MEM', '16G')
+        env.setdefault('SMP', '8')
+        env.setdefault('QEMU', str(Path(env.get('QEMU_PREFIX') or
+                       Path.home() / 'src/orbkit-dev/qemu-aarch64', 'bin/qemu-system-aarch64')))
+        env.pop('RESULTS_CONTROL', None)
+        env.pop('QEMU_VHOST', None)
     # ASSUMED host policy, owner 2026-11-02; match opgpu's RAM backend too.
     title = (getattr(a, "title_app", None) or getattr(a, "launch_title", None)
              or getattr(a, "dev_worker", False))
@@ -913,7 +1030,65 @@ def vm_environment(environ, a):
     return env
 
 
+def startup_timeout(a):
+    """Shared outer/worker startup budget; persistent time starts after READY."""
+    if getattr(a, 'arch', 'amd64') == 'arm64':
+        return max(840, a.wait + 480)
+    return a.wait + 3600  # Includes the optional amd64 module preparation boot.
+
+
+ARM64_SKIPS = (
+    'pad-ipmi-metadata: amd64 SMAP copy probes are not available on arm64',
+    'gnm-payload: arm64 compositor payload observation is not validated',
+    'amd64-register-observers: native registers are translator state on arm64',
+    'userspace-stacks: native ustack cannot unwind translated x86 frames',
+    'x86-core-lldb: translated process core reading is not validated on arm64',
+)
+
+
+def arm64_skips(gpu):
+    return ARM64_SKIPS + (('gpu-byte-captures: arm64 GPU byte observers are not validated',)
+                          if gpu else ('gpu-captures: GPU runtime disabled; opt in with --opgpu-draws/--opgpu-no-draw',))
+
+
+def validate_arch(a):
+    if getattr(a, 'arch', 'amd64') != 'arm64':
+        return
+    for name, reason in (
+            ('audio', 'arm64-audio: native HDA host device is not available'),
+            ('module', 'arm64-module-overlay: use the arm64 image build for boot preload'),
+            ('np_snapshot', 'x86-core-lldb: translated x86 heap/core reading is not validated'),
+            ('pad_native_trace', 'arm64-pid-probes: x86 native instruction probes cannot trace translation')):
+        if getattr(a, name, None):
+            raise ValueError(reason)
+    for name in ('opgpu_capture_draw_class', 'opgpu_capture_admission_tails',
+                 'opgpu_capture_after_submit', 'opgpu_capture_window', 'opgpu_capture_window_bytes'):
+        value = getattr(a, name, None)
+        if value is not None and value is not False:
+            raise ValueError(f'arm64-gpu-byte-captures: --{name.replace("_", "-")} is not validated')
+    if getattr(a, 'opgpu_window', False):
+        raise ValueError('arm64-gpu-window: window presentation is not validated; use --opgpu-frames')
+    vm_environment(os.environ, a)  # Refuse a non-HVF request before any side effects.
+
+
+def vm_command(a, iso, storage=(), extras=()):
+    arch = ['--arch', 'arm64'] if getattr(a, 'arch', 'amd64') == 'arm64' else []
+    return [str(Path(REPO, 'tools/qemu/run.sh')), *arch, *iso_args(iso), *storage, *extras]
+
+
+def guest_command(a):
+    if getattr(a, 'arch', 'amd64') == 'arm64':
+        # Keep the opener alive while stty configures the non-console port.
+        return (ISO_MOUNT + ' && (exec 3> /dev/ttyV0.1; '
+                'stty -f /dev/ttyV0.1 raw -echo -ixon -ixoff clocal && '
+                # 3>&- after the dup: Sony processes must see amd64 fd numbering.
+                'sh /mnt/guest.sh >&3 2>&1 3>&-); echo S24-GUEST-EXIT=$?\r')
+    return (ISO_MOUNT + ' && sh /mnt/guest.sh > /dev/cuau1 2>&1;'
+            ' echo S24-GUEST-EXIT=$?\r')
+
+
 def run(a):
+    validate_arch(a)
     # A persistent development session must exclude both checks and other S24
     # boots, including the optional sequential module-preparation boot.
     if getattr(a, 'dev_worker', False):
@@ -939,6 +1114,7 @@ def qemu_binary(env):
 
 
 def _run(a):
+    arm64 = getattr(a, 'arch', 'amd64') == 'arm64'
     try:
         titles = storage_config(a)
         baseline = load_baseline(a.baseline) if getattr(a, 'baseline', None) else None
@@ -1013,7 +1189,12 @@ def _run(a):
     syscore_trace.write_fragments(iso_dir, evf_names, evf_all_ops,
                                  snapshot=getattr(a, "exec_snapshot", False),
                                  admission_tails=getattr(a, "opgpu_capture_admission_tails", False),
-                                 native_controls=native_pad)
+                                 native_controls=native_pad, arch='arm64' if arm64 else 'amd64')
+    if arm64:
+        (iso_dir / 'arm64-trace.d').write_text(syscore_trace.arm64_base())
+        (d / 'skips.txt').write_text(''.join(f'SKIP {reason}\n' for reason in arm64_skips(no_draw)))
+        for reason in arm64_skips(no_draw):
+            print(f'SKIP {reason}', flush=True)
     # Root firmware programs were absent from older image staging. Carry
     # the original supervisor and AV service on the private read-only ISO too.
     fw = Path(a.firmware).expanduser()
@@ -1025,13 +1206,14 @@ def _run(a):
         f"LAUNCH={mode}\nPROG={shlex.quote(prog)}\nWAIT={a.wait}\nWORKAROUNDS='{' '.join(a.workaround)}'\n"
         f"PRE='{' '.join(getattr(a, 'pre', []))}'\nNP_SNAPSHOT={int(getattr(a, 'np_snapshot', False))}\n")
     with (iso_dir / "s24.conf").open("a") as config:
+        config.write(f"XLATE_START_FLAGS={getattr(a, 'xlate_start_flags', 0)}\n")
         config.write(f"PRE_FILES='{' '.join(pre_files)}'\n")
         config.write(f"EVF_NAMES={shlex.quote(','.join(evf_names))}\n"
                      f"EVF_ALL_OPS={int(evf_all_ops)}\n")
         if no_draw:
             config.write("OPGPU_NO_DRAW=1\n")
             config.write(f"OPGPU_MODE={'draws' if getattr(a, 'opgpu_draws', False) else 'no-draw'}\n")
-        config.write(f"GNM_PAYLOAD={int(getattr(a, 'gnm_payload', True))}\n")
+        config.write(f"GNM_PAYLOAD={int(not arm64 and getattr(a, 'gnm_payload', True))}\n")
         config.write(f"PAD_SCRIPT={int(bool(pad_steps))}\n")
         if pad_steps and pad_steps[0].get('mode') == 'login':
             config.write(f"PAD_LOGIN_BUDGET={pad_steps[0]['budget_ms'] // 1000}\n")
@@ -1048,7 +1230,7 @@ def _run(a):
     iso = d / "guest.iso"
     make_guest_iso(iso_dir, iso)
     storage = []
-    if mode == "mini":
+    if mode == "mini" or arm64:
         overlays = d / 'retail-overlays' if baseline or getattr(a, 'save_baseline', None) else None
         storage = retail_drives(getattr(a, "retail_dir", None) or Path(a.out, "image", "retail"),
                                 overlays=overlays, baseline=baseline)
@@ -1062,7 +1244,8 @@ def _run(a):
         env['RESULTS_CONTROL'] = str(Path(a.dev_directory, 'control.sock'))
     # CPUID leaf 1 as measured on retail 11.00 (tests/experiments/t2_cpuid.expected: eax 0x00710f31,
     # family 22, model 19, stepping 1); libSceVencCore's SoC check reads it (op-mol.30).
-    env.setdefault("CPU", RETAIL_CPU)
+    if not arm64:
+        env.setdefault("CPU", RETAIL_CPU)
     manager = NoDrawBackend(d, getattr(a, "opgpu_backend", None) or Path(
         REPO, "graphics/runtime/target/release/opgpu"), env.get("MEM", "4G"),
         frames=getattr(a, "opgpu_frames", None),
@@ -1071,12 +1254,13 @@ def _run(a):
         capture_draw_class=getattr(a, "opgpu_capture_draw_class", None),
         capture_after_submit=getattr(a, "opgpu_capture_after_submit", None),
         capture_window=getattr(a, "opgpu_capture_window", None),
-        capture_window_bytes=getattr(a, "opgpu_capture_window_bytes", None)) if no_draw else nullcontext()
+        capture_window_bytes=getattr(a, "opgpu_capture_window_bytes", None),
+        capture=not arm64) if no_draw else nullcontext()
     shutdown = False
     with manager as backend, open(d / "console.log", "wb") as log:
         extras, kwargs = [], {}
         if backend:
-            if sys.platform == "darwin":
+            if sys.platform == "darwin" and not arm64:
                 # Stock QEMU on Linux has vhost-user; macOS needs the local build.
                 env["QEMU_VHOST"] = "1"
             extras, kwargs = backend.args, dict(pass_fds=backend.pass_fds)
@@ -1087,15 +1271,29 @@ def _run(a):
                 qemu_args=audio_args, guest_sink="/dev/dsp"), indent=2) + "\n")
         if dev:
             extras = [*extras, *syscore_dev.qemu_args(Path(a.dev_directory), dev_apps)]
-        command = [os.path.join(REPO, "tools", "qemu", "run.sh"), *iso_args(iso), *storage, *extras]
+        command = vm_command(a, iso, storage, extras)
         if backend:
             metadata = d / "opgpu-launch.json"
             record = json.loads(metadata.read_text())
             env['QEMU'] = qemu_binary(env)
             record.update(launcher=command, QEMU_VHOST=env.get("QEMU_VHOST", "0"), qemu=env['QEMU'],
+                          arch='arm64' if arm64 else 'amd64',
                           cpu=env["CPU"], memory=env.get("MEM", "4G"), smp=env.get("SMP", "8"))
             metadata.write_text(json.dumps(record, indent=2) + "\n")
         c = Console(command, log, env=env, **kwargs)
+        # 14 minutes covers the default observation; a longer --wait (slow
+        # translated ShellUI) extends it with the same boot/export margin.
+        wall_deadline = time.monotonic() + startup_timeout(a) if arm64 else None
+
+        def budget(seconds):
+            return (min(seconds, max(0.01, wall_deadline - time.monotonic()))
+                    if wall_deadline is not None else seconds)
+
+        def send(command):
+            if arm64:
+                c.send(command, timeout=budget(60))
+            else:
+                c.send(command)
         try:
             if dev:
                 syscore_dev.update_state(Path(a.dev_directory), phase='booting',
@@ -1109,15 +1307,18 @@ def _run(a):
         cleanup_deadline = None
         shutdown_attempted = False
         try:
-            c.expect(r"login: ", 900)
-            c.send("root\r")
-            c.expect(r"root@[^ ]+:~ # ", 120)
-            c.send(ISO_MOUNT + " && sh /mnt/guest.sh > /dev/cuau1 2>&1;"
-                   " echo S24-GUEST-EXIT=$?\r")
-            deadline = time.monotonic() + a.wait + 900
+            c.expect(r"login: ", budget(300 if arm64 else 900))
+            send("root\r")
+            c.expect(r"root@[^ ]+:~ # ", budget(120))
+            send(guest_command(a))
+            deadline = (min(time.monotonic() + a.wait + 300, wall_deadline - 90)
+                        if arm64 else time.monotonic() + a.wait + 900)
             if dev:
                 ready = syscore_dev.wait_ready(c, ch, terminal, max(0, deadline - time.monotonic()))
                 if ready:
+                    # Dev sessions can live for hours. Startup limits must not
+                    # shorten result collection or shutdown after a later down.
+                    wall_deadline = None
                     syscore_dev.update_state(Path(a.dev_directory), phase='ready')
                 else:
                     cleanup_deadline = time.monotonic() + 30
@@ -1127,7 +1328,7 @@ def _run(a):
             if observer:
                 receive_observer(ch, d, deadline)
             exited = c.expect(r"S24-GUEST-EXIT=(\d+)", max(0, deadline - time.monotonic()))
-            ch.expect(r"=== end ===", 5 if dev else 60)
+            ch.expect(r"=== end ===", budget(5 if dev else 60))
             status = guest_status(int(exited.group(1)), ch.buf.decode("utf-8", "replace").replace("\r", ""),
                                   observer_required=bool(observer), launch_required=bool(requester) and not dev)
             if dev and not ready and status == 'ok':
@@ -1141,9 +1342,9 @@ def _run(a):
                     failure = 'dev VM forced stop; see shutdown.json and shutdown-diagnostics.txt'
                     status = failure if status == 'ok' else status + '; ' + failure
             else:
-                c.send("poweroff\r")
-                c.expect(r"Uptime|Powering off|halted", 300)
-                c.wait_exit(120)
+                send("poweroff\r")
+                c.expect(r"Uptime|Powering off|halted", budget(300))
+                c.wait_exit(budget(120))
                 shutdown = True
         except (TimeoutError, EOFError, RuntimeError, OSError) as e:
             status = f"{e!r} after {c.elapsed():.1f}s"
@@ -1184,6 +1385,8 @@ def _run(a):
         (d / 'lnc-kick-status.json').write_text(json.dumps(launch_requester_result(
             sections.get('lnc_kick', '')), indent=2) + '\n')
     trace = sections.get("trace", "")
+    memory_table = memory_xlate.write_summary(trace, d)
+    time_table = time_xlate.write_summary(trace, d)
     (d / "gpu-ipc-summary.json").write_text(json.dumps(gpu_ipc_trace.summarize(
         trace), indent=2) + "\n")
     pad_summary = pad_trace.summarize(trace)
@@ -1202,7 +1405,8 @@ def _run(a):
             failure = "pad script incomplete or failed; see pad-script.txt and pad-ipmi-summary.json"
             status = failure if status == "ok" else status + "; " + failure
     (d / "pad-ipmi-summary.json").write_text(json.dumps(pad_summary, indent=2) + "\n")
-    gpu_capture.write_artifacts(trace, d, REPO)
+    if not arm64:
+        gpu_capture.write_artifacts(trace, d, REPO)
     if getattr(a, 'save_baseline', None):
         try:
             save_baseline(a.save_baseline, d, source_image, a.firmware,
@@ -1212,22 +1416,29 @@ def _run(a):
             status = str(error)
     (d / "status.txt").write_text(status + "\n")
     print(f"run {a.label}: {status}; results in {d}")
+    print(memory_table)
+    print(time_table)
     return 0 if status == "ok" else 1
 
 
 def main():
     global PRIVATE_LOCK
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument('--arch', choices=('amd64', 'arm64'), default='amd64')
     ap.add_argument("--out", default=os.path.join(OBJ, "s24"))
     ap.add_argument("--private-lock", action="store_true",
                     help="file lock for private /tmp object directories; source remains read-only")
     sub = ap.add_subparsers(dest="cmd", required=True)
     i = sub.add_parser("image")
+    i.add_argument('--arch', choices=('amd64', 'arm64'), default=argparse.SUPPRESS)
     i.add_argument("--kernel", action="store_true", help="build.sh kernel first")
     i.add_argument("--firmware", default=os.environ.get(
         "OP_PS4_FW", os.path.expanduser("~/src/orbkit-dev/obj/ps4fw-11.00/11.00")))
     i.add_argument("--size", default="8g")
     r = sub.add_parser("run")
+    r.add_argument('--xlate-start-flags', type=lambda value: int(value, 0), default=0,
+                   help='arm64 debug.sce_xlate.start_flags (decimal or hex; recorded in setup.txt)')
+    r.add_argument('--arch', choices=('amd64', 'arm64'), default=argparse.SUPPRESS)
     r.add_argument("--label", required=True)
     r.add_argument("--image", type=Path, help="explicit existing private disk image (raw or qcow2)")
     r.add_argument("--retail-dir", type=Path, help="ADR-015 provider directory (default: <out>/image/retail)")
@@ -1251,6 +1462,12 @@ def main():
                    help="opt-in stock Intel HDA output, S16 stereo 48000 Hz; "
                         "wav writes <run>/audio.wav; requires private --out (default off)")
     r.add_argument("--pad-script", help="S24 test-only SECONDS:attach,SECONDS:press:ps,SECONDS:release:ps,...; 1..1024 steps; buttons: " + pad_script.supported_buttons())
+    r.add_argument('--pad-script-scale', default='1',
+                   help='positive multiplier for all absolute script offsets, including pulse widths (default 1)')
+    r.add_argument('--pad-script-max-seconds', type=int, default=pad_script.MAX_DURATION_SECONDS,
+                   help='maximum scaled script offset, seconds (1..86400, default 600); --wait must exceed the last offset')
+    r.add_argument('--pad-login', action='store_true',
+                   help='home-menu3 login gated by guest terminal state; --wait is the login budget; requires --pad-module; incompatible with --pad-script')
     r.add_argument("--pad-module", type=Path, help="test-only s24_pad_test.ko; dev up defaults to state-based login when --pad-script is omitted")
     r.add_argument("--pad-native-trace", action="store_true",
                    help="bounded pid-provider Pad/PSM/setup-page scalar probes; fingerprinted 11.00 ShellUI only")
@@ -1262,13 +1479,13 @@ def main():
     r.add_argument("--opgpu-draws", action="store_true", help="execute supported Vulkan draws; unsupported features are named refusals")
     r.add_argument("--opgpu-no-draw", action="store_true",
                    help="opt-in real vhost runtime, shared RAM, synthetic display; default S24 stays inert")
-    r.add_argument("--opgpu-module", type=Path, help="built opgpu.ko (required with --opgpu-no-draw)")
+    r.add_argument("--opgpu-module", type=Path, help="built opgpu.ko (arm64 default: <out>/opgpu.ko; required on amd64 with GPU mode)")
     r.add_argument("--opgpu-backend", type=Path, help="opgpu executable (default: graphics/runtime/target/release/opgpu)")
     r.add_argument("--opgpu-frames", type=Path, help="write numbered PPM scanouts and metadata outside the repository")
     r.add_argument("--opgpu-frame-interval-ms", type=int, help="minimum milliseconds between samples per output (default: 1000 with files, 16 for window only)")
     r.add_argument("--opgpu-window", action="store_true", help="present scanout in a Vulkan/MoltenVK window on macOS")
-    r.add_argument("--launch", choices=("mini", "direct"), default="mini",
-                   help="original mini-syscore boot (default, ADR-015), or direct SysCore launch for comparison")
+    r.add_argument("--launch", choices=("mini", "direct"),
+                   help="original mini-syscore boot (amd64 default), or direct SysCore (arm64 default)")
     r.add_argument("--prog", help="main program in --launch direct (default: SceSysCore)")
     r.add_argument("--firmware", default=os.environ.get(
         "OP_PS4_FW", os.path.expanduser("~/src/orbkit-dev/obj/ps4fw-11.00/11.00")))
@@ -1308,8 +1525,6 @@ def main():
     up = commands.add_parser('up', parents=[r], add_help=False,
                              help='boot once; run options, --wait bounds home/pad readiness')
     up.add_argument('--dev-worker', action='store_true', help=argparse.SUPPRESS)
-    up.add_argument('--pad-login', action='store_true',
-                    help='home-menu3 login gated by guest terminal state; requires --pad-module; incompatible with --pad-script')
     up.add_argument('--share-app', type=Path, action='append',
                     help='export a complete app tree read-only using virtio-9p; no copy or registration '
                          '(repeatable); declare every deploy source at up')
@@ -1329,8 +1544,13 @@ def main():
     reload_kernel = commands.add_parser('reload-kernel', help='clean down/up with a new orbis.ko and remembered options')
     reload_kernel.add_argument('module', type=Path)
     a = ap.parse_args()
+    if getattr(a, 'arch', 'amd64') == 'arm64' and a.out == os.path.join(OBJ, 's24'):
+        a.out = os.path.join(OBJ, 's24-arm64')
+    if hasattr(a, 'launch') and a.launch is None:
+        a.launch = 'direct' if a.arch == 'arm64' else 'mini'
     if a.cmd == "run" or (a.cmd == 'dev' and a.dev_cmd == 'up'):
         try:
+            validate_arch(a)
             launch_config(a)
             nodraw_config(a)
             pad_config(a)

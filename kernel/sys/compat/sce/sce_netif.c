@@ -31,6 +31,7 @@
 #include <sys/sockbuf.h>
 #include <sys/sockio.h>
 #include <sys/sx.h>
+#include <sys/taskqueue.h>
 #include <net/if.h>
 #include <net/if_var.h>
 #include <net/if_private.h>
@@ -187,6 +188,14 @@ net_ensure(struct thread *td)
 		ether_gen_addr(ifp, &mac);
 		ether_ifattach(ifp, mac.octet);
 		if_link_state_change(ifp, LINK_STATE_DOWN);
+		/* A console's eth0 exists from boot, so no callback ever sees its
+		 * creation. if_link_state_change() delivers the link event from
+		 * taskqueue_swi; finish it while eth0 is unpublished, where
+		 * net_event() ignores it. Otherwise a callback registered right
+		 * after this lazy creation could receive a spurious link change
+		 * (MEASURED op-c1b.42: gate 20261116-231328, events 0x4 during
+		 * netcheck's empty polls with eth0 still down). */
+		taskqueue_drain(taskqueue_swi, &ifp->if_linktask);
 		mtx_lock(&V_sce_net.lock);
 		V_sce_net.ether = ifp;
 		mtx_unlock(&V_sce_net.lock);

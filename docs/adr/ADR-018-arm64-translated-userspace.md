@@ -458,6 +458,18 @@ prototype, see decision 1)
      09 specifies). A shared file on the private USB volume panicked the Mac. Arm64 runs use
      16 GiB guests; the target is the native 8 GiB.
 
+- **2026-11-16: the S32 prototype is promoted to `main` (owner decision).** Owner: "Dziwne, gałąź
+  arm to powinna już być na main moim zdaniem", then the choice of promotion with hardening in
+  place. Every Celeste measurement since 2026-11-09 ran on the S32 integration branch
+  (`spike/s32-arm64` and its successors), while `main` kept only the amd64 path that runs at about
+  one flip per second on the Mac. The integration branch (XI in the kernel, `runtime/orbis-xlate`,
+  `tools/s32`, the translated test groups and the S32 research notes) is merged into `main` as
+  spike prototype code, an exception to the S02 rule in CLAUDE.md. M4 (`op-xe1.26.7`) no longer
+  rewrites the embedder: it hardens the prototype in place, area by area, with a findings log in
+  `docs/research/`, as for the prototypes merged before S02. Prototype code still counts towards no
+  Definition of Done until that review passes. x86jit stays an external checkout at the pin in
+  `runtime/orbis-xlate/X86JIT_COMMIT`.
+
 ## Re-evaluation
 
 - The stop rule of decision 10.

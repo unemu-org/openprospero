@@ -31,6 +31,8 @@
 #define	ORBIS_SYS_access	33
 #define	ORBIS_SYS_chflags	34
 #define	ORBIS_SYS_fchflags	35
+#define	ORBIS_SYS_sync	36
+#define	ORBIS_SYS_kill	37
 #define	ORBIS_SYS_getppid	39
 #define	ORBIS_SYS_dup	41
 #define	ORBIS_SYS_freebsd10_pipe	42
@@ -39,6 +41,7 @@
 #define	ORBIS_SYS_getlogin	49
 #define	ORBIS_SYS_sigaltstack	53
 #define	ORBIS_SYS_orbis_ioctl	54
+#define	ORBIS_SYS_orbis_reboot	55
 #define	ORBIS_SYS_symlink	57
 #define	ORBIS_SYS_readlink	58
 #define	ORBIS_SYS_execve	59
@@ -126,6 +129,7 @@
 #define	ORBIS_SYS_orbis_sched_get_priority_min	333
 #define	ORBIS_SYS_sched_rr_get_interval	334
 #define	ORBIS_SYS_sigprocmask	340
+#define	ORBIS_SYS_sigsuspend	341
 #define	ORBIS_SYS_sigpending	343
 #define	ORBIS_SYS_sigtimedwait	345
 #define	ORBIS_SYS_sigwaitinfo	346

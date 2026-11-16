@@ -225,6 +225,19 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 		*n_args = 2;
 		break;
 	}
+	/* sync */
+	case 36: {
+		*n_args = 0;
+		break;
+	}
+	/* kill */
+	case 37: {
+		struct kill_args *p = params;
+		iarg[a++] = p->pid; /* int */
+		iarg[a++] = p->signum; /* int */
+		*n_args = 2;
+		break;
+	}
 	/* getppid */
 	case 39: {
 		*n_args = 0;
@@ -270,6 +283,13 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 		uarg[a++] = p->com; /* u_long */
 		uarg[a++] = (intptr_t)p->data; /* char * */
 		*n_args = 3;
+		break;
+	}
+	/* orbis_reboot */
+	case 55: {
+		struct orbis_reboot_args *p = params;
+		iarg[a++] = p->opt; /* int */
+		*n_args = 1;
 		break;
 	}
 	/* symlink */
@@ -931,6 +951,13 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 		uarg[a++] = (intptr_t)p->set; /* const sigset_t * */
 		uarg[a++] = (intptr_t)p->oset; /* sigset_t * */
 		*n_args = 3;
+		break;
+	}
+	/* sigsuspend */
+	case 341: {
+		struct sigsuspend_args *p = params;
+		uarg[a++] = (intptr_t)p->sigmask; /* const sigset_t * */
+		*n_args = 1;
 		break;
 	}
 	/* sigpending */
@@ -2402,6 +2429,22 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 			break;
 		};
 		break;
+	/* sync */
+	case 36:
+		break;
+	/* kill */
+	case 37:
+		switch (ndx) {
+		case 0:
+			p = "int";
+			break;
+		case 1:
+			p = "int";
+			break;
+		default:
+			break;
+		};
+		break;
 	/* getppid */
 	case 39:
 		break;
@@ -2458,6 +2501,16 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 			break;
 		case 2:
 			p = "userland char *";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* orbis_reboot */
+	case 55:
+		switch (ndx) {
+		case 0:
+			p = "int";
 			break;
 		default:
 			break;
@@ -3544,6 +3597,16 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 			break;
 		case 2:
 			p = "userland sigset_t *";
+			break;
+		default:
+			break;
+		};
+		break;
+	/* sigsuspend */
+	case 341:
+		switch (ndx) {
+		case 0:
+			p = "userland const sigset_t *";
 			break;
 		default:
 			break;
@@ -5589,6 +5652,13 @@ systrace_return_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 		if (ndx == 0 || ndx == 1)
 			p = "int";
 		break;
+	/* sync */
+	case 36:
+	/* kill */
+	case 37:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
 	/* getppid */
 	case 39:
 	/* dup */
@@ -5612,6 +5682,11 @@ systrace_return_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 		break;
 	/* orbis_ioctl */
 	case 54:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* orbis_reboot */
+	case 55:
 		if (ndx == 0 || ndx == 1)
 			p = "int";
 		break;
@@ -5999,6 +6074,11 @@ systrace_return_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 		break;
 	/* sigprocmask */
 	case 340:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
+	/* sigsuspend */
+	case 341:
 		if (ndx == 0 || ndx == 1)
 			p = "int";
 		break;

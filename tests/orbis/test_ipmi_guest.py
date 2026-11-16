@@ -28,6 +28,27 @@ def normal_output(mode='normal'):
 
 
 class IPMIGuest(unittest.TestCase):
+    def test_staged_system_preserves_public_command_and_timeout(self):
+        expected = '''(
+set -eu
+test -d /root/title/system && test ! -e /root/title/ipmi-test-system
+mv -f /system /root/title/ipmi-test-system
+restore() {
+    [ ! -e /system ] || mv -f /system /root/title/system
+    mv -f /root/title/ipmi-test-system /system
+}
+trap restore EXIT
+mv -f /root/title/system /system
+jexec sony timeout -k 2 30 sh -c 'echo public; exit 7'
+)'''
+        self.assertEqual(guest.public_command('jexec sony', 'echo public; exit 7'), expected)
+        self.assertEqual(guest.public_command('jexec sony', 'echo public; exit 7', timeout=30), expected)
+        self.assertEqual(guest.public_command('jexec sony', 'echo public; exit 7', timeout=300),
+                         expected.replace('timeout -k 2 30 ', 'timeout -k 2 300 '))
+        script = guest.staged_system('echo arbitrary-body')
+        self.assertIn('\necho arbitrary-body\n)', script)
+        subprocess.run(['sh', '-n'], input=script, text=True, check=True)
+
     def test_normal_requires_each_s22_retail_observation_once(self):
         out=normal_output()
         self.assertTrue(guest.pair_ok(out,'normal',run.rc_of))

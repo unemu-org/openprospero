@@ -2,6 +2,12 @@
 # SPDX-License-Identifier: BSD-2-Clause
 
 function(source_commit CHECKOUT PATHSPEC OUT)
+  # Build snapshots (tools/s32/a1_hvf.py) carry no .git; they record the commit.
+  if(EXISTS "${CHECKOUT}/.op-source-commit" AND NOT EXISTS "${CHECKOUT}/.git")
+    file(STRINGS "${CHECKOUT}/.op-source-commit" COMMIT LIMIT_COUNT 1)
+    set(${OUT} "${COMMIT}" PARENT_SCOPE)
+    return()
+  endif()
   execute_process(COMMAND "${GIT_EXECUTABLE}" -C "${CHECKOUT}" rev-parse --short HEAD
     OUTPUT_VARIABLE COMMIT OUTPUT_STRIP_TRAILING_WHITESPACE RESULT_VARIABLE RC)
   if(NOT RC EQUAL 0)

@@ -28,12 +28,15 @@ import pad_script
 
 # Preserve VM/build selection, including unset values, without recording the
 # caller's whole environment (which may contain unrelated credentials).
-RELOAD_ENV = ('MAKEOBJDIRPREFIX', 'ACCEL', 'CPU', 'MEM', 'SMP', 'QEMU',
-              'QEMU_PREFIX', 'QEMU_VHOST', 'LLVM_BIN', 'FREEBSD_SRC', 'PATH')
+RELOAD_ENV = ('MAKEOBJDIRPREFIX', 'ACCEL', 'A1_ACCEL', 'CPU', 'MEM', 'SMP', 'QEMU',
+              'QEMU_PREFIX', 'QEMU_VHOST', 'EFI_CODE', 'EFI_VARS', 'X86JIT_DIR',
+              'LLVM_BIN', 'FREEBSD_SRC', 'PATH')
 SHUTDOWN_SECONDS = 30
 SHUTDOWN_DIAGNOSTIC_SECONDS = 15
 OBSERVER_MAX_SECONDS = 1800
 OBSERVER_MAX_BYTES = 16 * 1024 * 1024
+ARM64_RELOAD_REFUSAL = ('arm64-reload-kernel: module overlay preparation is amd64-only; '
+                        'rebuild the arm64 image, then dev down/up')
 
 
 class DevStopRequested(RuntimeError):
@@ -132,7 +135,7 @@ def qemu_args(directory, apps=None):
 
 
 class TerminalStream:
-    """Decode live nmdm lines from COM2 into the normal terminal artifact."""
+    """Decode live nmdm lines from the results port into the terminal artifact."""
     def __init__(self, path):
         self.file = path.open('wb')
         self.pos = 0
@@ -206,7 +209,7 @@ def wait_for_exit(console, channel, backend=None, *, terminal=None, timeout=None
         console.pump(0.1)
         channel.check_panic('development session')
         if backend and backend.process.poll() is not None:
-            raise RuntimeError('opgpu backend exited during development session')
+            raise RuntimeError(f'opgpu backend exited during development session (returncode {backend.process.returncode}; negative = signal)')
         if len(console.buf) > 2 * 1024 * 1024:
             console.buf = console.buf[-1024 * 1024:]
             console.pos = 0
@@ -354,7 +357,8 @@ def shutdown_vm(console, directory, run):
 
 
 def shell(directory, command, *, timeout=240, guest_timeout=180, max_output=1024 * 1024, on_line=None):
-    """Run one bounded prison0 command through stock sh on existing COM2.
+    """Run one bounded prison0 command through stock sh on the command port
+    (amd64: the COM2 results port; arm64: virtio serial port 2).
 
     A fresh marker rejects stale/partial replies. UART pacing matches Console;
     the helper is on the boot ISO so the command itself fits the small FIFO.
@@ -431,6 +435,7 @@ def shell(directory, command, *, timeout=240, guest_timeout=180, max_output=1024
 
 
 def validate_up(a, harness):
+    harness.validate_arch(a)
     if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', a.label):
         raise ValueError('dev --label must be a simple run directory name')
     if Path(a.out).resolve().is_relative_to(Path(harness.REPO).resolve()):
@@ -467,7 +472,7 @@ def up(a, harness):
             remembered += [option, str(value)]
     environment = {name: os.environ.get(name) for name in RELOAD_ENV}
     environment['MAKEOBJDIRPREFIX'] = str(harness.OBJ)
-    state = dict(version=2, phase='starting', owner='', qemu_owner='',
+    state = dict(version=2, arch=getattr(a, 'arch', 'amd64'), phase='starting', owner='', qemu_owner='',
                  run_dir=str(Path(a.out, 'runs', a.label).resolve()),
                  apps=shared_apps(a, harness), audio=bool(getattr(a, 'audio', None)),
                  restart=dict(argv=remembered, cwd=os.getcwd(), environment=environment))
@@ -486,7 +491,7 @@ def up(a, harness):
         except BaseException:
             update_state(directory, phase='failed')
             raise
-    deadline = time.monotonic() + a.wait + 3600  # Includes optional module preparation.
+    deadline = time.monotonic() + harness.startup_timeout(a)
     while time.monotonic() < deadline:
         state = json.loads((directory / 'state.json').read_text())
         if state['phase'] == 'ready':
@@ -775,12 +780,18 @@ def reload_kernel(a, harness):
     started = time.monotonic()
     status = 'failed'
     try:
+        if getattr(a, 'arch', 'amd64') == 'arm64':
+            raise ValueError(ARM64_RELOAD_REFUSAL)
         module = a.module.expanduser().resolve(strict=True)
         if not module.is_file():
             raise ValueError('reload-kernel requires an existing orbis.ko file')
         directory = Path(a.out, 'dev').resolve()
         with operation(directory):
             state = read_state(directory, harness)
+            # Later commands normally omit --arch. The session is authoritative;
+            # refuse before down can destroy a working arm64 session.
+            if state.get('arch') == 'arm64':
+                raise ValueError(ARM64_RELOAD_REFUSAL)
             restart = state.get('restart')
             if not restart:
                 raise ValueError('session has no remembered options; use dev down and a fresh dev up')

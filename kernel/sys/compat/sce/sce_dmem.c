@@ -1189,8 +1189,15 @@ sce_dmem_mmap_single(struct cdev *dev, vm_ooffset_t *offset, vm_size_t size,
 		 * Physical runs help GPU export even when a mapping's VA and
 		 * object offset are not congruent modulo the superpage size. */
 		vm_object_color(obj, 0);
+#if defined(SCE_HOST_ARM64)
+		/* Type 3 remains Sony GPU memory in allocation/query metadata.
+		 * Host RAM uses normal cacheable backing: arm64 WC is device-like
+		 * memory and cannot support the translator's ordinary RAM accesses. */
+		error = vm_object_set_memattr(obj, VM_MEMATTR_WRITE_BACK);
+#else
 		error = vm_object_set_memattr(obj, type == 3 ?
 		    VM_MEMATTR_WRITE_COMBINING : VM_MEMATTR_WRITE_BACK);
+#endif
 		VM_OBJECT_WUNLOCK(obj);
 		if (error != 0) {
 			vm_object_deallocate(obj);

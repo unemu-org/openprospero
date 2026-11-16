@@ -15,6 +15,7 @@
 #include <vm/vm_extern.h>
 #include <compat/sce/sce.h>
 #include <compat/sce/sce_dynlib.h>
+#include <compat/sce/sce_xi.h>
 
 static bool
 plt_writable(struct sce_obj *obj, vm_offset_t at, size_t size)
@@ -133,6 +134,8 @@ sce_dynlib_plt_setup(struct thread *td, struct sce_proc *sp, struct sce_obj *obj
       VM_PROT_ALL, 0);
   if (error != KERN_SUCCESS)
    return (ENOMEM);
+  /* Covers all fills, RX publication and failure removals below. */
+  sce_xi_dynlib_range(td, at, SCE_PAGE_SIZE, XI_DYNLIB_FRESH);
   error = copyout(stub, (void *)at, sizeof(stub));
   if (error == 0 && vm_map_protect(map, at, at + SCE_PAGE_SIZE,
       VM_PROT_READ | VM_PROT_EXECUTE, VM_PROT_READ | VM_PROT_EXECUTE,
@@ -154,6 +157,8 @@ sce_dynlib_plt_setup(struct thread *td, struct sce_proc *sp, struct sce_obj *obj
        VMFS_ALIGNED_SPACE(SCE_PAGE_SHIFT), VM_PROT_READ | VM_PROT_WRITE,
        VM_PROT_ALL, 0);
    if (error != KERN_SUCCESS) return (ENOMEM);
+   /* Record the whole reservation before any potentially partial fill. */
+   sce_xi_dynlib_range(td, at, size, XI_DYNLIB_FRESH);
    for (i = 0; i < count; i++) {
     if (!obj->plt_compact[i]) continue;
     /* push ordinal; push handle; movabs dispatcher,%rax; jmp *%rax */
@@ -185,9 +190,12 @@ sce_dynlib_plt_setup(struct thread *td, struct sce_proc *sp, struct sce_obj *obj
  words[1] = sp->aspace->resolver_stub;
  /* No context-bearing continuation is published until setup succeeds.
   * These reserved GOT words never point into a load's transient provider. */
- if (native && proc_writemem(td, td->td_proc, obj->pltgot + 8, words,
-     sizeof(words)) != sizeof(words))
-  return (EFAULT);
+ if (native) {
+  sce_xi_dynlib_range(td, obj->pltgot + 8, sizeof(words), 0);
+  if (proc_writemem(td, td->td_proc, obj->pltgot + 8, words,
+      sizeof(words)) != sizeof(words))
+   return (EFAULT);
+ }
  obj->plt_ready = true;
  return (0);
 }

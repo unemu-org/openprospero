@@ -59,6 +59,21 @@ sce_unsupported(struct thread *td, const char *what, const char *fmt, ...)
 	return (true);
 }
 
+/* A failed rdup (603) leaves the caller without a descriptor it relies on,
+ * often on a spawn path with no other diagnostics. Rate limited; the
+ * caller's original parent is there for comparison with the requested pid. */
+void
+sce_rdup_log_failure(struct thread *td, int pid, int fd, int error)
+{
+	static struct timeval last;
+	static int curpps;
+
+	if (ppsratecheck(&last, &curpps, 10))
+		log(LOG_WARNING, "sce: pid %d (%s): rdup pid %d fd %d: errno %d "
+		    "(caller original parent %d)\n", td->td_proc->p_pid,
+		    td->td_proc->p_comm, pid, fd, error, td->td_proc->p_oppid);
+}
+
 int
 sce_mdbg_service(struct thread *td, int op, const void *arg1,
     const void *arg2)

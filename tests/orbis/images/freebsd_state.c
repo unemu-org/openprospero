@@ -1,6 +1,7 @@
-/* op-gf6.21: credentials, scheduling, clocks and blocked signal consumption.
- * Signal delivery/return through Sony's ucontext remains outside this test. */
+/* op-gf6.21: credentials, scheduling, clocks and signal waits.
+ * Exact Sony ucontext state is covered separately by signal_frame.c. */
 #include "freebsd_test.h"
+struct action9 { void (*handler)(int, void *, void *); int flags; struct fb_sigset mask; };
 struct stack9 { void *base; u64 size; int flags; };
 struct itimer9 { struct fb_time interval, value; };
 struct usage9 { struct fb_time user, sys; i64 counters[14]; };
@@ -15,9 +16,22 @@ static unsigned char alt[32768] __attribute__((aligned(16384)));
 static i64 decimal(const char *p) { i64 n=0; for (;*p>='0' && *p<='9';p++) n=n*10+*p-'0'; return n; }
 /* The blocked signal is synchronously pending before each wait. The live
  * 433 adapter delegates self-directed nonzero signals unchanged to thr_kill;
- * neither a prison0 sender nor the missing 37/456 producers are involved. */
+ * neither a prison0 sender nor the missing 456 producer is involved. The 37
+ * kill check drains the signal it queues before the waits start. */
 static i64 tid;
 static int queue_signal(void) { return success(S(433,tid,30,0)); }
+static volatile unsigned suspend_seen, suspend_errors;
+static void suspend_handler(int sig, void *info, void *context)
+{
+    struct fb_sigset zero={{0}};
+    int f;
+    (void)info; (void)context;
+    suspend_seen++;
+    if (sig!=30) suspend_errors++;
+    /* Clear the handler mask: sigreturn must still restore the saved mask. */
+    sc6(340,3,(i64)&zero,0,0,0,0,&f);
+    if (f) suspend_errors++;
+}
 /* The native driver supplies a fully SIGSTOPped target. ULE clock touches
  * running threads; add/wakeup recompute only when a thread becomes runnable.
  * No retry: any error or mismatch fails this invocation on the first pair. */
@@ -171,8 +185,20 @@ int main(long *ap)
     struct fb_sigset mask={{1U<<29,0,0,0}}, old={{0}}, pending={{0}};
     ok=success(S(432,&tid,0,0)) && tid>0 && success(S(340,1,&mask,&old));
     if (!ok) return 1;
-    check(error(S(37,pid,30,0),78) && error(S(456,pid,30,0),78),
-          "37 and 456 signal producers stay unavailable pending Orbis signal return");
+    /* b28ae4c3 made 37 native kill(2) (contracts/orbis/syscalls.toml nr 37;
+     * docs/research/s32-m3t4-child.md: native pid, signal-zero, permission and
+     * jail checks, no XI injection); 456 sigqueue stays UNIMPL. A self-directed
+     * kill of the blocked SIGUSR1 is pending at once; sigwait drains it so the
+     * waits below start with an empty set. */
+    struct fb_sigset killed={{0}};
+    int ksig=0;
+    ok=success(S(37,pid,0,0)) && error(S(37,pid,999,0),22) && success(S(37,pid,30,0))
+       && success(S(343,&killed,0,0)) && (killed.bits[0]&(1U<<29))
+       && S(429,&mask,&ksig,0)==0 && !failed && ksig==30;
+    killed.bits[0]=~0U;
+    ok &= success(S(343,&killed,0,0)) && !(killed.bits[0]&(1U<<29));
+    check(ok && error(S(456,pid,30,0),78),
+          "37 kill checks signal zero and queues a blocked signal to the own process; 456 sigqueue stays unavailable");
     if (!queue_signal()) return 1;
     check(success(S(343,&pending,0,0)) && (pending.bits[0]&(1U<<29)) && error(S(343,1,0,0),14),
           "343 sigpending returns the old blocked signal bitmap");
@@ -197,6 +223,24 @@ int main(long *ap)
     check(S(346,&mask,&info,0)==30 && !failed && info.signo==30 && info.pid==pid
           && info.uid==(unsigned int)uid && info.code==0x10007 && info.value==0 && error(S(346,1,&info,0),14),
           "346 sigwaitinfo returns self thr_kill siginfo signo pid uid code and zero value");
+    /* Queue SIGUSR1 while blocked, so sigsuspend atomically unblocks a
+     * signal already pending: no sender timing or sleep is needed. Keep
+     * SIGUSR2 blocked to distinguish the temporary mask from the handler's
+     * empty mask as well as the pre-suspend mask. */
+    struct action9 action={suspend_handler,0x40,{{0}}}, oldaction;
+    struct fb_sigset blocked=old, temporary, after={{0}};
+    blocked.bits[0]|=(1U<<29) | (1U<<30);
+    temporary=blocked;
+    temporary.bits[0]&=~(1U<<29);
+    int installed=success(S(416,30,&action,&oldaction));
+    ok=installed && success(S(340,3,&blocked,0)) && queue_signal();
+    if (ok)
+        ok=success(S(343,&pending,0,0)) && (pending.bits[0]&(1U<<29));
+    if (ok)
+        ok=error(S(341,&temporary,0,0),4) && suspend_seen==1 && !suspend_errors; /* EINTR */
+    ok=success(S(340,1,0,&after)) && same(&after,&blocked,sizeof(blocked)) && ok;
+    if (installed) ok=success(S(416,30,&oldaction,0)) && ok;
+    check(ok, "341 sigsuspend returns EINTR after a handled signal and restores the mask");
     S(340,3,&old,0);
     check(error(S(442,&zero,0,0),60) && error(S(442,1,0,0),14),
           "442 thr_suspend zero timeout returns ETIMEDOUT without blocking");

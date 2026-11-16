@@ -26,8 +26,8 @@
 #
 # A check whose inputs are absent (the title check, op-gf6.31) reports SKIP: the run returns 5
 # at best, the verdict line says "N orbis check(s) SKIPPED" and the summary lists them.
-# OP_TITLE_REQUIRED=1 turns that SKIP into a failure when the title group is selected (a full
-# run selects it; orbis --only of another group does not).
+# OP_TITLE_REQUIRED=1 turns that SKIP into a failure when title or xlate is selected (a full
+# run selects both; orbis --only of another group does not).
 #
 # Environment: ORBDATA (orbdata checkout for tools/contracts, default ~/src/orbkit-dev/orbdata);
 # ORBSDK (orbsdk checkout for tools/contracts' orbsdk facts, default ~/src/orbis-ports/orbsdk);

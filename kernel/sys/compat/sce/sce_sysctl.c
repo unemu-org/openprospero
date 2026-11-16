@@ -130,6 +130,12 @@ static const struct sce_sysctl_oid {
 	const char *fmt;
 	const char *descr;
 } sce_sysctl_oids[] = {
+	{ { CTL_KERN, SCE_KERN_PROC_PTC }, 2,
+	    "kern.proc.ptc", CTLTYPE_U64 | CTLFLAG_RD | CTLFLAG_MPSAFE,
+	    "QU", "Process-birth TSC projection (8 bytes; adapter-private MIB)" },
+	{ { CTL_MACHDEP, SCE_MACHDEP_TSC_FREQ }, 2,
+	    "machdep.tsc_freq", CTLTYPE_U64 | CTLFLAG_RD | CTLFLAG_MPSAFE,
+	    "QU", "Process counter frequency (8 bytes; identity TSC domain)" },
 	{ { CTL_KERN, SCE_KERN_SCHED_CPUSETSIZE }, 2,
 	    "kern.sched.cpusetsize", CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_MPSAFE,
 	    "I", "Orbis affinity set size (MEASURED 8; 4 bytes)" },
@@ -602,13 +608,28 @@ sys_orbis_sysctl(struct thread *td, struct orbis_sysctl_args *uap)
 		    strcmp(lookup, "kern.proc.auxv") == 0 ||
 		    strcmp(lookup, "kern.proc.sigtramp") == 0)
 			return (ENOENT);
-		if (strcmp(lookup, "kern.proc.ptc") == 0 ||
-		    strcmp(lookup, "vm.ps4dev.trcmem_total") == 0 ||
+		if (strcmp(lookup, "vm.ps4dev.trcmem_total") == 0 ||
 		    strcmp(lookup, "vm.ps4dev.trcmem_avail") == 0) {
 			sce_unsupported(td, "sysctl", "%s: value not measured",
 			    lookup);
 			return (ENOENT);
 		}
+	}
+	/* Own the complete routing subtree, including malformed descendants and
+	 * writes. Native machdep.tsc_freq remains untouched for FreeBSD callers. */
+	if ((name[0] == CTL_KERN && name[1] == SCE_KERN_PROC_PTC) ||
+	    (name[0] == CTL_MACHDEP && name[1] == SCE_MACHDEP_TSC_FREQ)) {
+		uint64_t ptc, freq, value;
+
+		if (uap->new != NULL || uap->newlen != 0)
+			return (EPERM);
+		if (uap->namelen != 2)
+			return (EINVAL);
+		error = sce_clock_snapshot(td, &ptc, &freq);
+		if (error != 0)
+			return (error);
+		value = name[0] == CTL_KERN ? ptc : freq;
+		return (sce_sysctl_out(uap, &value, sizeof(value)));
 	}
 	/* Keep the original pagesize adapter's zero-newlen behavior. */
 	if (uap->namelen == 2 && name[0] == CTL_HW &&

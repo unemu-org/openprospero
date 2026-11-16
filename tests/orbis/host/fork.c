@@ -5,6 +5,7 @@ static struct sce_proc *ps(void) { return sce_proc_get(&parent); }
 static struct sce_proc *cs(void) { return sce_proc_get(&child); }
 static void seed(void) {
  struct sce_proc *sp=ps(); struct sce_aspace *sa=sp->aspace;
+ sp->xi.selected=true; /* native-oracle parent, without translation state */
  assert(sa->mem->unit==0 && sa->mem->flex_total==(768ULL<<20));
  sx_xlock(&sa->lock);sce_dmem_profile(sa,true);sx_xunlock(&sa->lock);
  assert(sa->mem->unit==1 && sa->dmem[1].capacity==0x120000000ULL);
@@ -48,6 +49,7 @@ static void seed(void) {
  assert(!sys_orbis_namedobj_create(&td,&named));
 }
 static void identity(void) {
+ assert(cs()->xi.selected && !cs()->xi.translated);
  assert(!strcmp(cs()->sandbox_word,ps()->sandbox_word));
  cs()->sandbox_word[0]='X'; assert(ps()->sandbox_word[0]=='y');
  assert(!strcmp(cs()->sandbox_path,ps()->sandbox_path));

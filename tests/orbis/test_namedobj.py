@@ -35,6 +35,7 @@ SHIM = r"""
 #include <sys/types.h>
 #include <sys/queue.h>
 #include "compat/sce/sce_sysctl.h"
+#include "compat/sce/sce_xi.h"
 #define _KERNEL
 #include "compat/sce/sce_namedobj.h"
 #ifndef __offsetof

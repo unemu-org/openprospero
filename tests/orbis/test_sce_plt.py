@@ -20,6 +20,7 @@ class PltLayouts(unittest.TestCase):
 #include <assert.h>
 #include <errno.h>
 #include <stdio.h>
+#include <compat/sce/sce_xi_dynlib.h>
 #ifndef __unused
 #define __unused __attribute__((unused))
 #endif
@@ -44,14 +45,20 @@ struct sce_proc {struct sce_aspace *aspace;};
 struct vmspace {void *vm_map;};
 struct proc {struct vmspace *p_vmspace;};
 struct thread {struct proc *td_proc;};
-static int allocations,removed,sealed,copies,fail_copy;
+static int allocations,removed,sealed,copies,fail_copy,fail_write;
+static struct xi_dynlib_record record={.sequence=1};
+static void sce_xi_dynlib_range(struct thread *t,uint64_t a,uint64_t n,uint32_t f){(void)t;xi_dynlib_add(&record,a,n,f);}
+static void covered(uintptr_t a,size_t n){
+ for(unsigned i=0;i<record.count;i++)if(record.ranges[i].start<=a && record.ranges[i].end>=a+n)return;
+ assert(0 && "mutation must be recorded first");
+}
 static unsigned char maps[4][16384] __attribute__((aligned(16384)));
 static int copyin(const void *p,void *d,size_t n){memcpy(d,p,n);return 0;}
-static int copyout(const void *p,void *d,size_t n){if(++copies==fail_copy)return EFAULT;memcpy(d,p,n);return 0;}
+static int copyout(const void *p,void *d,size_t n){covered((uintptr_t)d,n);if(++copies==fail_copy)return EFAULT;memcpy(d,p,n);return 0;}
 static int vm_map_find(vm_map_t m,void *o,int x,uintptr_t *a,size_t n,int y,int z,int p,int max,int f){(void)m;(void)o;(void)x;(void)y;(void)z;(void)p;(void)max;(void)f;assert(n<=16384 && allocations<4);*a=(uintptr_t)maps[allocations++];return 0;}
-static int vm_map_remove(vm_map_t m,uintptr_t s,uintptr_t e){(void)m;assert(e>s);removed++;return 0;}
-static int vm_map_protect(vm_map_t m,uintptr_t s,uintptr_t e,int p,int max,int f){(void)m;assert(e>s && p==5 && max==5 && f==3);sealed++;return 0;}
-static size_t proc_writemem(struct thread *t,struct proc *p,uintptr_t a,const void *b,size_t n){(void)t;(void)p;memcpy((void *)a,b,n);return n;}
+static int vm_map_remove(vm_map_t m,uintptr_t s,uintptr_t e){(void)m;assert(e>s);covered(s,e-s);removed++;return 0;}
+static int vm_map_protect(vm_map_t m,uintptr_t s,uintptr_t e,int p,int max,int f){(void)m;covered(s,e-s);assert(e>s && p==5 && max==5 && f==3);sealed++;return 0;}
+static size_t proc_writemem(struct thread *t,struct proc *p,uintptr_t a,const void *b,size_t n){(void)t;(void)p;covered(a,n);memcpy((void *)a,b,fail_write?n/2:n);return fail_write?n/2:n;}
 '''
         body = r'''
 static unsigned char image[1024] __attribute__((aligned(16)));
@@ -82,6 +89,11 @@ int main(void){
  assert(sce_dynlib_plt_setup(&td,&sp,&rela)==0 && rela.plt_ready);
  v=(void *)rela.plt_cont[0];memcpy(&index,v+1,4);memcpy(&handle,v+6,4);
  assert(index==0 && handle==9 && sealed==3); /* no native GOT required */
+ /* A failed reserved-GOT write can deliver a prefix before error. */
+ o.plt_ready=false;fail_write=1;
+ assert(sce_dynlib_plt_setup(&td,&sp,&o)==EFAULT && !o.plt_ready);
+ covered(o.pltgot+8,16);
+ assert(!(record.flags & XI_DYNLIB_FULL));
  puts("PLT layouts, RX context and rollback PASS");
 }
 '''
@@ -89,7 +101,7 @@ int main(void){
             p = Path(tmp)
             (p/'test.c').write_text(shim + source + body)
             subprocess.run([shutil.which('clang'), '-std=c11', '-Wall', '-Wextra', '-Werror',
-                            '-fsanitize=address,undefined', str(p/'test.c'), '-o', str(p/'test')], check=True)
+                            '-I', str(ROOT/'kernel/sys'), '-fsanitize=address,undefined', str(p/'test.c'), '-o', str(p/'test')], check=True)
             result = subprocess.run([str(p/'test')], capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn('PASS', result.stdout)

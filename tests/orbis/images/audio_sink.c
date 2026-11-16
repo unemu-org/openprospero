@@ -28,15 +28,22 @@ int main(void)
     int block=0;
     check(success(S(54,30,0x40045004,&block)) && block>0,"Audio OSS ioctl after original close succeeds");
     i64 child=S(2,0,0,0);
-    if (success(child) && child==0) {
+    int forked=success(child);
+    if (forked && child==0) {
         block=0;
         check(success(S(54,30,0x40045004,&block)) && block>0,"Audio fork inherits native descriptor");
         return failures;
     }
-    check(success(child),"Audio fork succeeds");
-    if (failures) return 1;
+    /* Reap the child before the parent writes: a check line takes three
+     * write(2) calls, and the child's line once landed inside the parent's
+     * (MEASURED, check 20261116-122443: "Audio fork succeedsok   Audio fork
+     * inherits native descriptor"). */
     int status=-1;
-    check(success(C(7,child,&status,0,0,0,0)) && status==0,"Audio child closes without releasing parent sink");
+    i64 reaped=forked ? C(7,child,&status,0,0,0,0) : -1;
+    int reaped_ok=forked && success(reaped) && reaped==child;
+    check(forked,"Audio fork succeeds");
+    if (failures) return 1;
+    check(reaped_ok && status==0,"Audio child closes without releasing parent sink");
     const char *argv[]={"/root/orbis/audio_sink_native",0};
     S(59,argv[0],argv,0);
     out("FAIL Audio native exec returned\n");

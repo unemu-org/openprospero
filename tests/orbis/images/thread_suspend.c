@@ -8,6 +8,14 @@ typedef unsigned long uint64_t;
 #define __offsetof __builtin_offsetof
 #include <compat/sce/sce_ipmi.h>
 
+/* Clang can lower aggregate zero initialization to memset even freestanding. */
+void *memset(void *dst, int value, u64 size)
+{
+    unsigned char *p=dst;
+    while (size--) *p++=(unsigned char)value;
+    return dst;
+}
+
 #define ESRCH 3
 #define EFAULT 14
 #define EDEADLK 11 /* MEASURED retail cases 11/12. */
@@ -39,6 +47,14 @@ __asm__(
     "pop %rdx\nmovdqu %xmm15,(%rdx)\n"
     "pop %r15\npop %r14\npop %r13\npop %r12\npop %rbx\npop %rbp\nret\n"
 );
+
+/* Detailed observation is limited to this separate authored companion pass.
+ * The subsequent core pass retains every original loop and assertion. */
+#define ORIGINAL_SAMPLE_N 4
+static int original_sample;
+static int original_limit(int full) { return original_sample ? ORIGINAL_SAMPLE_N : full; }
+static void original_case(const char *name);
+static void original_count(const char *name,int completed);
 
 static i64 call(i64 nr, i64 a, i64 b, i64 c)
 {
@@ -194,7 +210,9 @@ static void gc_sequence_tests(void)
     init_gc();
     int ok=start_worker(gc_worker);
     struct sce_thread_context c,again;
-    for (int i=0;i<300 && ok;i++) {
+    original_case("cv-gc");
+    int cv_completed=0;
+    for (int i=0;i<original_limit(300) && ok;i++) {
         ok=cv_waiting(); store(&gc_gate,1);
         i64 before=load(&gc_cycles);
         ok &= call(632,tid,0,0)==0 && get(&c) && get(&again) && same(&c,&again,sizeof c);
@@ -204,16 +222,22 @@ static void gc_sequence_tests(void)
         ok &= call(633,tid,0,0)==0; store(&gc_gate,0);
         for (int j=0;j<3000 && load(&gc_cycles)==before;j++) tick();
         ok &= load(&gc_cycles)>before && !load(&gc_errors);
+        if (ok) cv_completed++;
     }
+    original_count("cv-gc",cv_completed);
     check(ok,"Mono 632 634 633 sequence suspends an indefinite CV waiter for 300 GC cycles");
+    original_case("racing-gc");
     store(&gc_racing,1);
-    for (int i=0;i<500 && ok;i++) {
+    int racing_completed=0;
+    for (int i=0;i<original_limit(500) && ok;i++) {
         ok=call(632,tid,0,0)==0 && get(&c) && get(&again) && same(&c,&again,sizeof c);
         ok &= c.rsp>=(u64)stack && c.rsp<(u64)(stack+sizeof stack);
         ok &= call(633,tid,0,0)==0 && !load(&gc_errors);
         um(&gc_cond,9,0);
         if (i%7==0) tick();
+        if (ok) racing_completed++;
     }
+    original_count("racing-gc",racing_completed);
     check(ok,"500 GC cycles race target CV wait clock and sleep syscalls without EINTR or double unlock");
     store(&gc_stop,1); store(&gc_gate,0); um(&gc_cond,9,0);
     for (int i=0;i<3000 && !load(&done);i++) { um(&gc_cond,9,0); tick(); }
@@ -228,7 +252,7 @@ static void owner_worker(void *unused)
     store(&owner_ready,ok ? 1 : -1);
     call(431,(i64)&owner_done,0,0); for (;;) tick();
 }
-static void owner_exit_tests(void)
+static void owner_exit_tests(int with_fork)
 {
     int ok=spawn(); owner_existing=0;
     owner_tid=owner_done=owner_ready=0;
@@ -243,12 +267,16 @@ static void owner_exit_tests(void)
     struct sce_thread_context c;
     ok &= stopped() && get(&c) && call(633,tid,0,0)==0 && progresses();
     check(ok,"duplicate suspend from another caller cannot steal the existing stop on exit");
-    ok=call(632,tid,0,0)==0;
-    i64 pid=call(2,0,0,0);
-    if (pid==0) sys_exit(0);
-    ok &= pid>0 && wait_child(pid,0) && get(&c) && stopped();
-    ok &= call(633,tid,0,0)==0 && progresses();
-    check(ok,"native fork single threading proceeds while a target is parked");
+    if (with_fork) {
+        ok=call(632,tid,0,0)==0;
+        static struct sce_thread_context before; /* zeroed BSS: an auto {0} needs memset, which this freestanding image lacks */
+        ok &= get(&before);
+        i64 pid=call(2,0,0,0);
+        if (pid==0) sys_exit(0);
+        ok &= pid>0 && wait_child(pid,0) && get(&c) && stopped() && same(&before,&c,sizeof c);
+        ok &= call(633,tid,0,0)==0 && progresses();
+        check(ok,"native fork single threading proceeds while a target is parked");
+    }
     store(&mode,2);
     check(wait_for(&done,1) && gone(tid),"owner exit fixture reaps the target");
 }
@@ -435,9 +463,11 @@ static void syscall_wait_tests(void)
         "native usem: 30 exclusive GC cycles preserve an indefinite native semaphore wait",
         "retail private umtx: 30 GC cycles reject duplicate suspend without interrupting the wait"};
     struct sce_thread_context c,again;
+    static const char *cells[]={"wait0","wait1","wait2","wait3","wait4","wait5","wait6","wait7"};
     for (int kind=0;kind<8;kind++) {
-        int ok=1;
-        for (int i=0;i<30 && ok;i++) {
+        original_case(cells[kind]);
+        int ok=1,completed=0;
+        for (int i=0;i<original_limit(30) && ok;i++) {
             const char *phase="setup";
 #define WAIT_EQ(expr, expected) (ok &= wait_eq(kind,i,phase,#expr,(i64)(expr),(i64)(expected)))
             if (!WAIT_EQ(wait_setup(kind),1)) break;
@@ -476,8 +506,10 @@ static void syscall_wait_tests(void)
             WAIT_EQ(gone(tid),1);
             WAIT_EQ(wait_result,kind==4 ? 1 : 0); WAIT_EQ(load(&gc_errors),0);
             wait_cleanup();
+            if (ok) completed++;
 #undef WAIT_EQ
         }
+        original_count(cells[kind],completed);
         check(ok,names[kind]);
         /* Do not reuse the worker stack after an admission/reap failure. */
         if (!ok) sys_exit(fails);
@@ -528,7 +560,8 @@ static void evf_race_tests(void)
     ok &= wait_eq(8,0,"evf-start","race cycles > 0",load(&race_cycles)>0,1);
     struct sce_thread_context c,again;
     int i=0;
-    for (;i<1000 && ok;i++) {
+    int completed=0;
+    for (;i<original_limit(1000) && ok;i++) {
 #define RACE_EQ(expr, expected) (ok &= wait_eq(8,i,"evf-race",#expr,(i64)(expr),(i64)(expected)))
         if (!RACE_EQ(call(632,tid,0,0),0) || !RACE_EQ(get(&c),1)) break;
         if (RACE_EQ(get(&again),1)) RACE_EQ(wait_same(8,i,"evf-race",&c,&again),1);
@@ -541,7 +574,9 @@ static void evf_race_tests(void)
         if (RACE_EQ(get(&again),1)) RACE_EQ(wait_same(8,i,"evf-race",&c,&again),1);
         RACE_EQ(call(633,tid,0,0),0); RACE_EQ(call(633,tid,0,0),-EINVAL);
         RACE_EQ(load(&race_errors),0);
+        if (ok) completed++;
     }
+    original_count("evf-races",completed);
     store(&race_stop,1); RACE_EQ(call(544,wait_id,8,0),0);
     RACE_EQ(wait_for(&done,1),1); RACE_EQ(gone(tid),1);
     RACE_EQ(load(&race_errors),0); RACE_EQ(load(&race_cycles)>0,1);
@@ -733,16 +768,8 @@ static void pending_lifecycle_tests(void)
     }
 }
 
-int main(long *ap)
+static void spin_read_signal_tests(void)
 {
-    char **argv=(char **)(ap+1); envp=argv+*ap+1;
-    if (*ap>1 && argv[1][0]=='e') return 0;
-    if (*ap==5 && argv[1][0]=='p') return pending_child(argv);
-    if (*ap==2 && slen(argv[1])==15 && same(argv[1],"wait-entry-race",15)) {
-        wait_entry_delay=1;
-        syscall_wait_tests();
-        return fails;
-    }
     i64 self=0; call(432,(i64)&self,0,0);
     struct sce_thread_context ctx, again;
     int ok=call(632,self,0,0)==-EDEADLK;
@@ -771,16 +798,21 @@ int main(long *ap)
     check(call(633,tid,0,0)==0 && progresses() && call(633,tid,0,0)==-EINVAL,
         "633 user context suspension resumes original frame and progress");
 
+    original_case("spin");
     ok=1;
-    for (int i=0;i<300 && ok;i++) {
+    int spin_completed=0;
+    for (int i=0;i<original_limit(300) && ok;i++) {
         ok=call(632,tid,0,0)==0 && get(&ctx) && registers(&ctx);
         i64 h=load(&heartbeat);
         ok &= call(632,tid,0,0)==-EINVAL && h==load(&heartbeat);
         ok &= get(&again) && same(&ctx,&again,sizeof ctx);
         ok &= call(633,tid,0,0)==0 && progresses() && call(633,tid,0,0)==-EINVAL;
+        if (ok) spin_completed++;
     }
+    original_count("spin",spin_completed);
     check(ok,"stress 300 spin cycles reject duplicate suspend and second resume with EINVAL");
 
+    original_case("read");
     check(make_pipe(),"blocking syscall pipe created");
     store(&mode,1); ok=wait_for(&stage,1);
     for (int i=0;i<10;i++) tick();
@@ -794,29 +826,51 @@ int main(long *ap)
     ok &= call(633,tid,0,0)==0 && wait_for(&stage,2) && !load(&visible_error);
     check(ok,"blocked read exposes unchanged syscall entry frame and resumes transparently with one byte");
     ok=same(xmm_after,xmm_value,sizeof xmm_after);
-    int blocked_snapshots=0;
-    for (int i=0;i<100 && ok;i++) {
+    original_case("nanosleep");
+    int blocked_snapshots=0,nanosleep_completed=0;
+    for (int i=0;i<original_limit(100) && ok;i++) {
         tick(); ok=call(632,tid,0,0)==0 && get(&ctx);
         const unsigned char *at=(const unsigned char *)ctx.rip;
         if (ctx.rax==240 && at[-2]==0x0f && at[-1]==0x05) blocked_snapshots++;
         ok &= call(633,tid,0,0)==0 && progresses() && !load(&visible_error);
+        if (ok) nanosleep_completed++;
     }
-    ok &= blocked_snapshots>=50;
+    original_count("nanosleep",nanosleep_completed);
+    ok &= blocked_snapshots>=(original_sample ? ORIGINAL_SAMPLE_N/2 : 50);
     check(ok,"stress 100 nanosleep suspends never expose EINTR to the target");
     store(&mode,2); check(wait_for(&done,1) && gone(tid),"normal target exit releases suspend state");
     check(call(632,tid,0,0)==-ESRCH && call(634,tid,(i64)&ctx,0)==-ESRCH,
         "exited thread cannot return a stale context");
     call(6,pipefd[0],0,0); call(6,pipefd[1],0,0);
 
+    original_case("signal");
     struct action sa={signal_handler,0,{0,0,0,0}};
-    ok=call(416,30,(i64)&sa,0)==0 && spawn() && call(632,tid,0,0)==0;
-    ok &= call(433,tid,30,0)==0;
+    ok=call(416,30,(i64)&sa,0)==0;
+    if(!ok)out("M3T2-DIAG 1 signal install-failed\n");
+    if(ok) { ok=spawn(); if(!ok)out("M3T2-DIAG 1 signal spawn-failed\n"); }
+    if(ok) { ok=call(632,tid,0,0)==0; if(!ok)out("M3T2-DIAG 1 signal suspend-failed\n"); }
+    int sent=call(433,tid,30,0)==0;
+    if(!sent)out("M3T2-DIAG 1 signal send-failed\n");
+    ok &= sent;
     for (int i=0;i<20;i++) tick();
-    ok &= !load(&handled) && stopped();
-    ok &= call(633,tid,0,0)==0 && wait_for(&handled,30) && gone(tid);
+    int held=!load(&handled) && stopped();
+    if(!held)out("M3T2-DIAG 1 signal hold-failed\n");
+    ok &= held;
+    int resumed=call(633,tid,0,0)==0;
+    if(!resumed)out("M3T2-DIAG 1 signal resume-failed\n");
+    int delivered=resumed && wait_for(&handled,30);
+    if(resumed && !delivered)out("M3T2-DIAG 1 signal delivery-failed\n");
+    int retired=delivered && gone(tid);
+    if(delivered && !retired)out("M3T2-DIAG 1 signal retirement-failed\n");
+    ok &= retired;
     check(ok,"signal handler waits for resume then exits the target without sigreturn");
 
-    ok=1;
+}
+
+static void lifecycle_tests(char **argv)
+{
+    struct sce_thread_context ctx;
+    int ok=1;
     for (int i=0;i<12 && ok;i++) {
         i64 pid=call(2,0,0,0);
         if (pid==0) {
@@ -850,14 +904,77 @@ int main(long *ap)
         store(foreign,-1); ok &= wait_child(pid,0);
     }
     check(ok,"valid thread in another process returns ESRCH for all three calls");
-    syscall_wait_tests();
-    gc_sequence_tests();
-    owner_exit_tests();
-    sleeping_owner_exit_tests();
-    evf_race_tests();
     external_kill_tests();
     sleeping_lifecycle_tests();
     pending_lifecycle_tests();
-    check(!fails,"thread suspend complete");
+}
+
+static void original_case(const char *name)
+{
+    char line[96]; const char *prefix="M3T2-CASE 1 "; unsigned n=0;
+    while (*prefix) line[n++]=*prefix++;
+    while (*name && n<sizeof(line)-2) line[n++]=*name++;
+    line[n++]='\n'; line[n]=0; out(line);
+}
+static void original_count(const char *name,int completed)
+{
+    out(original_sample ? "M3T2-SAMPLE-COUNT 1 " : "M3T2-STRESS 1 ");
+    out(name); out(" "); wait_number(completed); out("\n");
+}
+
+static int selected(const char *name,const char *value)
+{ return slen(name)==slen(value) && same(name,value,slen(name)); }
+static void original_marker(const char *cell,const char *phase)
+{
+    out(original_sample ? "M3T2-SAMPLE 1 original " : "M3T2 1 original "); out(cell); out(" "); out(phase); out("\n");
+}
+/* Selection changes allocation only. The full default retains every assertion;
+ * core explicitly leaves guest fork/exec/debugger acceptance to M3t-3. */
+static int original_run(const char *selection,char **argv)
+{
+    int full=selected(selection,"full"),core=selected(selection,"core");
+    int spin=full || core || selected(selection,"spin-read-signal");
+    int waits=full || core || selected(selection,"waits") || selected(selection,"wait-entry-race");
+    int gc=full || core || selected(selection,"gc");
+    int owner=full || core || selected(selection,"owner") || selected(selection,"lifecycle");
+    int evf=full || core || selected(selection,"evf-races");
+    int lifecycle=full || selected(selection,"lifecycle");
+    if (!(spin || waits || gc || owner || evf || lifecycle)) {
+        original_marker("selection","fail"); return 1;
+    }
+    wait_entry_delay=selected(selection,"wait-entry-race");
+#define ORIGINAL(cell,body) do { \
+    int before=fails; original_case(cell); original_marker(cell,"begin"); body; \
+    original_marker(cell,fails==before ? "pass" : "fail"); \
+} while (0)
+    if (spin) ORIGINAL("spin-read-signal",spin_read_signal_tests());
+    if (lifecycle) ORIGINAL("lifecycle",lifecycle_tests(argv));
+    if (waits) ORIGINAL("waits",syscall_wait_tests());
+    if (gc) ORIGINAL("gc",gc_sequence_tests());
+    if (owner) {
+        ORIGINAL("owner",owner_exit_tests(lifecycle));
+        ORIGINAL("sleeping-owner",sleeping_owner_exit_tests());
+    }
+    if (evf) ORIGINAL("evf-races",evf_race_tests());
+#undef ORIGINAL
+    if (core && !original_sample) out("M3T2 full-suite BLOCKED M3t-3 guest fork exec debugger lifecycle\n");
+    check(!fails,full ? "thread suspend complete" : "thread suspend selected cases complete");
     return fails;
+}
+int main(long *ap)
+{
+    char **argv=(char **)(ap+1); envp=argv+*ap+1;
+    if (*ap==2 && selected(argv[1],"exec-done")) {
+        out("M3T3 1 fixture original-exec entry\n"); return 0;
+    }
+    if (*ap==5 && selected(argv[1],"pending")) return pending_child(argv);
+    if (*ap>2) { original_marker("selection","fail"); return 1; }
+    if (*ap==2 && selected(argv[1],"core")) {
+        original_sample=1;
+        out("M3T2-OBS 1 sample\n");
+        if (original_run("core",argv)) return fails;
+        original_sample=0;
+        out("M3T2-OBS 1 stress\n");
+    }
+    return original_run(*ap==2 ? argv[1] : "full",argv);
 }

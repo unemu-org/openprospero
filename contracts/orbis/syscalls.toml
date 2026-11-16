@@ -278,18 +278,16 @@ nr = 36
 name = "sync"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x810]"   # stub @0x810 (export Y2OqwJQ3lr8)
 class = "freebsd"
-status = "missing"
-withheld = "kern_sync walks the global mountlist, causing host-wide I/O outside the jail view"
+status = "implemented"
+test = "tests/orbis/test_process_control.py"
 
 [[syscall]]
 nr = 37
 name = "kill"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x830]"   # stub @0x830 (export W0xkN0+ZkCE)
 class = "freebsd"
-status = "missing"
-
-# Signal return exists (op-gf6.22); producer-specific policy and delivery tests
-# are still required before enabling this call.
+status = "implemented"
+test = "tests/orbis/test_process_control.py"
 
 [[syscall]]
 nr = 39
@@ -401,9 +399,12 @@ assumed = "EINVAL unless +0x08 u64 is 0, +0x10 i64 is 0 or 0x80 and +0x18 i64 is
 nr = 55
 name = "reboot"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x620]"   # stub @0x620 (no export)
-class = "freebsd"
-status = "missing"
-withheld = "system restart (op-5xv.8)"
+class = "adapter"
+overrides_freebsd = true
+override_reason = "Named EPERM refusal: a guest must never reboot the host"
+proto = "int orbis_reboot(int opt);"
+status = "implemented"
+test = "tests/orbis/test_process_control.py"
 
 [[syscall]]
 nr = 56
@@ -1004,7 +1005,7 @@ class = "adapter"   # Sony MIBs/name2oid and hw.pagesize; see m3-sysctl-sony.md,
 overrides_freebsd = true
 override_reason = "adapter over FreeBSD's __sysctl: Sony names and hw.pagesize (S05, S07)"
 proto = "int orbis_sysctl(_In_reads_(namelen) const int *name, u_int namelen, _Out_writes_bytes_opt_(*oldlenp) void *old, _Inout_opt_ size_t *oldlenp, _In_reads_bytes_opt_(newlen) const void *new, size_t newlen);"
-status = "partial"  # boot-mode reads are four-byte zero (MEASURED-CONSOLE 2026-10-24, op-mol.45; private MIB numbers ASSUMED), writes reject/log EOPNOTSUPP; appinfo zero default/system-only write policy ASSUMED (op-mol.16); ptc/trcmem unavailable; kern.rng_pseudo 64 B arc4random (READ, op-mol.4); kern.sched.cpusetsize 8 (MEASURED-CONSOLE t6_cpusetsize; READ libkernel affinity wrapper); native writes limited by the jail (op-gf6.24)
+status = "partial"  # boot-mode reads are four-byte zero (MEASURED-CONSOLE 2026-10-24, op-mol.45; private MIB numbers ASSUMED), writes reject/log EOPNOTSUPP; appinfo zero default/system-only write policy ASSUMED (op-mol.16); kern.proc.ptc is uint64 process-start TSC, constant per process (READ packet T, 2927c9f0; adapter-private MIB); trcmem unavailable; kern.rng_pseudo 64 B arc4random (READ, op-mol.4); kern.sched.cpusetsize 8 (MEASURED-CONSOLE t6_cpusetsize; READ libkernel affinity wrapper); native writes limited by the jail (op-gf6.24)
 test = "tests/orbis/images/sysctl_sony.c#Sony sysctl read contract"
 # S5: TITLE mlock_total=448 MiB and mlock_avail=total-live ledger, eight-byte
 # read-only values (MEASURED); adapter-private two-int OIDs (ASSUMED).
@@ -1410,7 +1411,8 @@ nr = 341
 name = "sigsuspend"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2a90]"   # stub @0x2a90 (no export)
 class = "freebsd"
-status = "missing"
+status = "partial"
+test = "tests/orbis/images/freebsd_state.c#341 sigsuspend returns EINTR after a handled signal and restores the mask"
 
 [[syscall]]
 nr = 343

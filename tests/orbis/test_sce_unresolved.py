@@ -63,6 +63,7 @@ struct sx { int unused; };
 struct knlist { int unused; };
 struct proc { int unused; };
 struct thread { struct proc *td_proc; };
+static __attribute__((unused)) void sce_xi_dynlib_range(struct thread *t, uint64_t a, uint64_t n, uint32_t f) { (void)t;(void)a;(void)n;(void)f; }
 static int writes, provider_logs;
 static char event[64];
 static char message[256];

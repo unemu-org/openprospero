@@ -207,7 +207,18 @@
 		    u_long flags
 		);
 	}
-36-38	AUE_NULL	UNIMPL	nosys
+; freebsd orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x810]
+36	AUE_SYNC	NOPROTO {
+		int sync(void);
+	}
+; freebsd orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x830]
+37	AUE_KILL	NOPROTO {
+		int kill(
+		    int pid,
+		    int signum
+		);
+	}
+38	AUE_NULL	UNIMPL	nosys
 ; freebsd orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x870]
 39	AUE_GETPPID	NOPROTO {
 		pid_t getppid(void);
@@ -256,7 +267,13 @@
 		    char *data
 		);
 	}
-55-56	AUE_NULL	UNIMPL	nosys
+; adapter orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x620]
+55	AUE_REBOOT	STD {
+		int orbis_reboot(
+		    int opt
+		);
+	}
+56	AUE_NULL	UNIMPL	nosys
 ; freebsd orbdata@f35563c2bf5f:measured/ps4/libkernel/core.json#functions.waIF+5fE5HQ
 57	AUE_SYMLINK	NOPROTO {
 		int symlink(
@@ -917,7 +934,13 @@
 		    _Out_opt_ sigset_t *oset
 		);
 	}
-341-342	AUE_NULL	UNIMPL	nosys
+; freebsd orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2a90]
+341	AUE_SIGSUSPEND	NOPROTO {
+		int sigsuspend(
+		    _In_ const sigset_t *sigmask
+		);
+	}
+342	AUE_NULL	UNIMPL	nosys
 ; freebsd orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x930]
 343	AUE_SIGPENDING	NOPROTO {
 		int sigpending(

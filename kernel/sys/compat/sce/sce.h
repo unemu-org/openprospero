@@ -42,16 +42,16 @@
 #define	SCE_SYSARCH_SET_FSBASE	129
 
 /*
- * Host amd64 (S32, ADR-018). An untranslated Sony thread's x86-64 user state is
- * the native trapframe, mcontext and FPU save area, and code under
- * SCE_HOST_AMD64 reads it there. On arm64 that state lives in XI (S32 M4) and
- * the aarch64 branches refuse until then. M4 also adds sce_xi_translated()
- * branches inside the amd64 code for translated processes on the amd64
- * oracle. `grep -rn SCE_HOST_AMD64 kernel/sys` is that work list. Test it
- * with defined() only: kernel builds use -Wundef.
+ * Host architecture (S32, ADR-018). Native amd64 x86 state comes from
+ * trapframes/mcontexts/FPU areas. A1's arm64 path always uses XI for guest
+ * state and the ARM frame only for host transport; native Sony exec is refused.
+ * `grep -rn SCE_HOST_AMD64 kernel/sys` remains the port/review work list.
+ * Test with defined() only: kernel builds use -Wundef.
  */
 #if defined(__amd64__)
 #define	SCE_HOST_AMD64		1
+#elif defined(__aarch64__)
+#define SCE_HOST_ARM64 1
 #endif
 
 /* mdbg_service (601) operation that prints text (ps4-abi-console-run ps4abi.c). */
@@ -64,20 +64,133 @@
 #ifdef _KERNEL
 struct sysentvec;
 struct thread;
+struct sce_proc;
 
 /* The sysentvec a Sony executable runs with; set by the personality. */
 extern struct sysentvec *sce_exec_sysvec;
 
+struct rtprio;
+struct thr_param;
+void	sce_thread_exit(struct thread *td); /* PROC_LOCK; idempotent */
+bool	sce_thread_xi_last(struct thread *td); /* PROC_LOCK */
+int	sce_xi_thr_adopt(struct thread *, struct rtprio *, struct thr_param *,
+	    void (*)(struct thread *, void *, uint64_t), void *);
+void	sce_xi_thr_cancel(struct thread *);
+int	sce_xi_thr_exit(struct thread *, void *);
 void	sce_thread_schedtail(struct thread *td);
 void	sce_thread_exec(struct thread *td);
 void	sce_thread_start(struct thread *td);
 void	sce_thread_fork(struct thread *td, struct thread *child);
+bool	sce_thread_has_record_locked(struct thread *td); /* PROC_LOCK */
+bool	sce_thread_has_record(struct thread *td);
+uint64_t sce_thread_xi_ctx(struct thread *td);
+int	sce_thread_xi_set_ctx(struct thread *td, uint64_t ctx);
+uint64_t sce_thread_xi_epoch_locked(struct thread *); /* live adopted owner */
+bool sce_thread_xi_active_call_locked(struct thread *);
+bool sce_thread_xi_checkpoint_locked(struct thread *, uint64_t *, uint64_t *);
+bool sce_thread_xi_onstack_locked(struct thread *, uint64_t rsp);
+
+/* XI v5 private kernel state. No native layout is part of the wire ABI. */
+#if defined(SCE_HOST_AMD64) || defined(SCE_HOST_ARM64)
+#include <sys/signalvar.h>
+#include <compat/sce/sce_xi.h>
+
+struct sce_xi_event {
+	ksiginfo_t ksi;                 /* owned copy; no queue links */
+	struct sigaction action;       /* native action at admission */
+	sigset_t returnmask, effective_mask;
+	uint64_t sequence;
+	uint64_t err, fault_addr;       /* guest trap metadata, never host state */
+	bool guest_trap;
+};
+
+/* PROC_LOCK protects publication/queue/token transitions. The current owner
+ * may use its storage across copyin/out with no locks; only its own teardown
+ * or the single-threaded process exit/exec paths may reclaim it. */
+struct sce_xi_sigstate {
+	struct sce_xi_sigstate *next;   /* sce_proc list, PROC_LOCK */
+	struct thread *owner;
+	struct xi_registration reg;
+	uint64_t start_out;            /* reserved with context/slot/stack */
+	struct sce_xi_event events[XI_ADMISSION_LIMIT];
+	void *host;                    /* preallocated native adapter storage */
+	uint64_t generation, sequence, host_sequence, notified_sequence;
+	uint64_t token, host_context;
+	/* PROC_LOCK; request identity is independent of guest/host sequences.
+	 * Coverage survives CTL5 so an outstanding stop cannot starve the
+	 * interrupted compiler/helper of normal host progress. */
+	uint64_t suspend_notified_generation;
+	uint64_t trap_err, trap_addr;   /* published guest trap at RAISE_TRAP */
+	uint32_t host_reason, head, count;
+	bool ready, raising, dispatcher, admission_pending;
+	bool guest_signals;            /* process mode, immutable while reserved */
+};
+
+struct sce_xi_sigstate *sce_thread_xi_signal_locked(struct thread *);
+int sce_thread_xi_signal_set_locked(struct thread *, struct sce_xi_sigstate *);
+int sce_xi_signal_reserve(struct thread *, uint64_t descriptor,
+    uint64_t start_out, struct sce_xi_sigstate **);
+/* Immutable registration ranges; callers retain both records' lifetimes. */
+bool sce_xi_signal_resources_overlap(const struct sce_xi_sigstate *,
+    const struct sce_xi_sigstate *);
+void sce_xi_signal_release_locked(struct sce_xi_sigstate *);
+void sce_xi_signal_revoke_locked(struct thread *);
+void sce_xi_signal_proc_exit(struct proc *);
+void sce_xi_signal_enter(struct thread *, bool dispatcher);
+void sce_xi_signal_return(struct thread *);
+/* Nonparking MOD3 adapter, implemented by notification integration (N).
+ * Called without locks; revalidate pending request/epoch before delivery. */
+void sce_xi_suspend_notify(struct thread *);
+int sce_xi_trapsignal(struct thread *, struct ksiginfo *);
+void sce_xi_guest_trapsignal(struct thread *, struct ksiginfo *, uint64_t,
+    uint64_t);
+void sce_xi_sigpost(struct thread *); /* PROC + sigacts locks held on return */
+int sce_xi_host_sigreturn(struct thread *, void *);
+/* S owns construction/417. Peek copies without consuming; commit after copyout. */
+int sce_xi_signal_peek(struct thread *, uint64_t, struct sce_xi_event *);
+int sce_xi_signal_commit(struct thread *, uint64_t);
+int sce_xi_signal_snapshot(struct thread *, struct xi_ctx *, uint32_t kind);
+int sce_xi_host_alloc(struct sce_xi_sigstate *);
+void sce_xi_host_free(struct sce_xi_sigstate *);
+int sce_xi_host_build(struct thread *, struct sce_xi_sigstate *, uint32_t,
+    const struct ksiginfo *); /* no locks held */
+int sce_xi_host_restore(struct thread *, struct sce_xi_sigstate *, uint64_t);
+bool sce_xi_host_code(struct thread *, uint64_t);
+void sce_xi_signal_fatal(struct thread *, const char *) __dead2;
+
+/* K/N integration. K installs N's immutable adapters before lifecycle admission
+ * is enabled. All callbacks run under PROC_LOCK, cannot sleep or copy userspace.
+ * admit checks admissions/raising/token state and freezes caught admission;
+ * ack follows validated member save; freeze checks N's serviced epochs.
+ * drained includes host frame construction, not just token == 0. release
+ * restores notification eligibility/signotify, never guest632 ownership.
+ * No installed table means BEGIN fails closed (ENOSYS). */
+struct sce_xi_lifecycle_ops {
+	int (*admit)(struct thread *, uint64_t);
+	int (*ack)(struct thread *, uint64_t);
+	bool (*drained)(struct proc *);
+	int (*freeze)(struct proc *, uint64_t);
+	int (*release)(struct proc *, uint64_t);
+};
+extern const struct sce_xi_lifecycle_ops *sce_xi_lifecycle_ops;
+bool sce_xi_lifecycle_gated_locked(struct proc *);
+bool sce_xi_lifecycle_bootstrap_locked(struct proc *);
+bool sce_xi_lifecycle_transport_frozen_locked(struct proc *);
+void sce_xi_lifecycle_progress_locked(struct proc *); /* N: token/build drain */
+void sce_xi_lifecycle_detach_locked(struct thread *);
+void sce_xi_lifecycle_proc_exit(struct proc *);
+void sce_xi_lifecycle_fork(struct thread *, struct proc *, struct sce_proc *);
+int sce_xi_fork_copy(struct thread *, int);
+int sce_xi_fork_shared(struct thread *, int);
+bool sce_xi_shared_fork(struct thread *, struct proc *, struct sce_proc *);
+#endif
 
 /* PFS create policy follows the personality's admitted load/unload path. */
 int	sce_pfs_create_load(void);
 void	sce_pfs_create_unload(void);
 
 /* One rate-limited line; true only when emitted (chapter 10). */
+void	sce_rdup_log_failure(struct thread *td, int pid, int fd, int error);
 bool	sce_unsupported(struct thread *td, const char *what, const char *fmt, ...)
 	    __printflike(3, 4);
 #endif

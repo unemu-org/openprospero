@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -62,6 +63,196 @@ class DevHost(unittest.TestCase):
                           run_dir=str(self.root / 'runs/dev1'), apps={'TMPS10071': str(self.app)})
         (self.directory / 'state.json').write_text(json.dumps(self.state))
         self.args = argparse.Namespace(out=str(self.root), app_dir=self.app)
+
+    def arm64_up_args(self, flags=()):
+        argv = ['syscore', '--out', str(self.root), 'dev', 'up', '--arch', 'arm64',
+                '--label', 'arm-dev', '--launch', 'mini', '--share-app', str(self.app),
+                '--lnc-kick', str(self.kick), *flags]
+        with patch.object(harness.sys, 'argv', argv), patch.dict(os.environ, A1_ACCEL='hvf'), \
+                patch.object(dev, 'main', return_value=0) as main:
+            self.assertEqual(harness.main(), 0)
+        return main.call_args.args[0]
+
+    def test_arm64_dev_reuses_run_gpu_pad_and_startup_settings(self):
+        module, backend = self.root / 'opgpu.ko', self.root / 'opgpu'
+        module.write_text('authored arm64 module')
+        backend.write_text('#!/bin/sh\n')
+        backend.chmod(0o755)
+        pad = self.root / 's24_pad_test.ko'
+        pad.write_text('authored arm64 pad module')
+        a = self.arm64_up_args(['--opgpu-draws', '--opgpu-backend', str(backend),
+            '--pad-module', str(pad), '--pad-login', '--wait', '1800',
+            '--xlate-start-flags', '0x160000'])
+        self.assertEqual(a.opgpu_module, module)
+        self.assertEqual(a.xlate_start_flags, 0x160000)
+        run = argparse.Namespace(**(vars(a) | dict(cmd='run', dev_cmd=None)))
+        self.assertEqual(harness.pad_config(a), harness.pad_config(run))
+        self.assertEqual(harness.pad_config(a)[0]['heartbeat_lost_ms'], 120000)
+        self.assertEqual(harness.vm_environment({}, a), harness.vm_environment({}, run))
+        self.assertEqual(harness.vm_environment({}, a)['MEM'], '32G')
+        self.assertEqual(harness.startup_timeout(a), 2280)
+        self.assertEqual(harness.startup_timeout(a), harness.startup_timeout(run))
+        a.wait = 60
+        self.assertEqual(harness.startup_timeout(a), 840)
+        with patch.dict(os.environ, A1_ACCEL='tcg'):
+            with self.assertRaisesRegex(ValueError, 'arm64-hvf-required'):
+                dev.validate_up(a, harness)
+
+    def test_arm64_dev_named_refusals_precede_app_inspection(self):
+        for flags, reason in (
+                (['--module', '/authored/orbis.ko'], 'arm64-module-overlay'),
+                (['--audio', 'wav'], 'arm64-audio'),
+                (['--np-snapshot'], 'x86-core-lldb'),
+                (['--pad-native-trace'], 'arm64-pid-probes'),
+                (['--opgpu-window'], 'arm64-gpu-window'),
+                (['--opgpu-capture-after-submit', '0'], 'arm64-gpu-byte-captures'),
+                (['--opgpu-capture-window-bytes', '0'], 'arm64-gpu-byte-captures'),
+                (['--opgpu-capture-window', '1:2'], 'arm64-gpu-byte-captures'),
+                (['--opgpu-capture-draw-class', 'textures'], 'arm64-gpu-byte-captures'),
+                (['--opgpu-capture-admission-tails'], 'arm64-gpu-byte-captures')):
+            with self.subTest(flags=flags), patch.object(dev, 'shared_apps') as apps, \
+                    patch('sys.stderr', new_callable=io.StringIO) as err:
+                with self.assertRaises(SystemExit):
+                    self.arm64_up_args(flags)
+                self.assertIn(reason, err.getvalue())
+                apps.assert_not_called()
+
+    def test_arm64_reload_refuses_explicit_arch_and_remembered_session_before_down(self):
+        self.args.module = self.kick
+        dev.update_state(self.directory, arch='arm64')
+        for arch in ('arm64', 'amd64'):
+            self.args.arch = arch
+            with self.subTest(arch=arch), patch.object(harness, 'owner_alive', return_value=True), \
+                    patch.object(dev, '_down') as down, patch.object(dev.subprocess, 'run') as boot:
+                with self.assertRaisesRegex(ValueError, 'arm64-reload-kernel'):
+                    dev.reload_kernel(self.args, harness)
+                down.assert_not_called()
+                boot.assert_not_called()
+        self.assertEqual(json.loads((self.directory / 'state.json').read_text())['phase'], 'ready')
+
+    def test_arm64_9p_and_bidirectional_results_reach_recording_qemu(self):
+        # Only this authored argv recorder executes, never a QEMU binary.
+        stub = self.root / 'qemu-stub'
+        stub.write_text(f'#!{harness.sys.executable}\nimport json,sys\nprint(json.dumps(sys.argv[1:]))\n')
+        stub.chmod(0o755)
+        for name in ('efi-code', 'efi-vars', 'image.qcow2'):
+            (self.root / name).write_text('authored fixture')
+        for memory in (None, '12G'):
+            a = argparse.Namespace(arch='arm64', opgpu_draws=True)
+            env = dict(os.environ, QEMU=str(stub), A1_ACCEL='hvf', ACCEL='tcg',
+                IMAGE=str(self.root / 'image.qcow2'), RESULTS=str(self.root / 'results.log'),
+                EFI_CODE=str(self.root / 'efi-code'), EFI_VARS=str(self.root / 'efi-vars'))
+            env.pop('MEM', None)
+            if memory:
+                env['MEM'] = memory
+            env = harness.vm_environment(env, a)
+            env['RESULTS_CONTROL'] = str(self.directory / 'control.sock')
+            command = harness.vm_command(a, self.root / 'guest.iso',
+                extras=dev.qemu_args(self.directory, self.state['apps']))
+            result = subprocess.run(command, env=env, check=True, capture_output=True, text=True, timeout=5)
+            argv = json.loads(result.stdout)
+            for option, value in (('-M', 'virt,highmem=on'), ('-accel', 'hvf'),
+                                  ('-cpu', 'host'), ('-m', memory or '32G'), ('-smp', env.get('SMP', '8'))):
+                self.assertEqual(argv[argv.index(option) + 1], value)
+            self.assertEqual(argv.count('-serial'), 1)
+            self.assertIn('mon:stdio', argv)
+            self.assertIn('virtio-serial-pci,id=resultbus', argv)
+            self.assertIn('virtserialport,bus=resultbus.0,nr=1,chardev=results,name=org.openprospero.results', argv)
+            # QEMU drops virtio serial output while no client is connected: the results
+            # stream stays a file on port 1 and the command shell gets its own port 2.
+            self.assertIn(f'file,id=results,path={self.root}/results.log', argv)
+            self.assertIn(f'socket,id=control,path={self.directory}/control.sock,server=on,wait=off,'
+                          f'logfile={self.directory}/control.log,logappend=on', argv)
+            self.assertIn('virtserialport,bus=resultbus.0,nr=2,chardev=control,name=org.openprospero.control', argv)
+            self.assertFalse(any(arg.startswith('socket,id=results') for arg in argv))
+            self.assertIn(f'local,id=devTMPS10071,path={self.app},security_model=none,readonly=on', argv)
+            self.assertIn('virtio-9p-pci,fsdev=devTMPS10071,mount_tag=devTMPS10071', argv)
+            self.assertNotIn('intel-hda', ' '.join(argv))
+
+    def test_arm64_command_shell_selects_control_port_and_closes_extra_descriptor(self):
+        guest = Path(harness.HERE, 'syscore_dev_guest.sh').read_text()
+        serve = guest.split('serve() {', 1)[1].split('\n}\n', 1)[0]
+        bin_dir = self.root / 'bin'
+        bin_dir.mkdir()
+        stub = bin_dir / 'sh'
+        stub.write_text(f'#!{harness.sys.executable}\nimport os\n'
+            'try: os.fstat(3)\nexcept OSError: print("fd3-closed", flush=True)\n'
+            'else: raise SystemExit("fd3 leaked")\n')
+        stub.chmod(0o755)
+        for arch, device in (('aarch64', '/dev/ttyV0.2'), ('amd64', '/dev/cuau1')):
+            port = self.root / 'authored-port'
+            port.write_text('')
+            block = serve.replace(device, shlex.quote(str(port)))
+            script = f'audio_snapshot() {{ :; }}; sysctl() {{ echo {arch}; }}; stty() {{ :; }};\n' + block
+            subprocess.run(['/bin/sh', '-eu', '-c', script], check=True, capture_output=True, timeout=5,
+                env=dict(os.environ, PATH=str(bin_dir) + os.pathsep + os.environ['PATH']))
+            self.assertEqual(port.read_text(), 'fd3-closed\n')
+
+    def test_arm64_dev_run_stages_shared_guest_and_survives_startup_deadline(self):
+        firmware = self.root / 'firmware'
+        firmware.mkdir()
+        for name in ('mini-syscore.elf', 'SceSysAvControl.elf'):
+            (firmware / name).write_text('authored firmware fixture')
+        image = self.root / 'image.qcow2'
+        image.touch()
+        a = self.arm64_up_args(['--image', str(image), '--firmware', str(firmware),
+                                '--wait', '900', '--xlate-start-flags', '0x160000'])
+        a.dev_worker, a.dev_directory = True, str(self.directory)
+        transcript = b'=== teardown ===\nteardown-left=0\nteardown-status=0\n=== trace ===\n=== end ===\n'
+        for ready in (True, False):
+            with self.subTest(ready=ready), patch.dict(os.environ, A1_ACCEL='hvf'), \
+                    patch.object(harness, 'Console') as create, patch.object(harness, 'Channel') as channel, \
+                    patch.object(harness, 'make_guest_iso'), patch.object(harness, 'retail_drives',
+                        return_value=['-drive', 'authored-retail']) as retail, \
+                    patch.object(dev, 'wait_for_exit') as wait, \
+                    patch.object(dev, 'wait_ready', return_value=ready) as readiness, \
+                    patch.object(harness.time, 'monotonic', return_value=0) as clock:
+                if ready:
+                    wait.side_effect = lambda *args, **kwargs: setattr(clock, 'return_value', 7200)
+                c = create.return_value
+                c.p.pid = 20
+                c.expect.return_value = re.search(rb'(0)', b'0')
+                channel.return_value.buf = transcript
+                channel.return_value.pos = 0
+                self.assertEqual(harness.run(a), 0 if ready else 1)
+                retail.assert_called_once()
+                command = create.call_args.args[0]
+                self.assertEqual(command[1:3], ['--arch', 'arm64'])
+                self.assertIn('authored-retail', command)
+                self.assertIn('virtio-9p-pci,fsdev=devTMPS10071,mount_tag=devTMPS10071', command)
+                env = create.call_args.kwargs['env']
+                self.assertEqual(env['RESULTS_CONTROL'], str(self.directory / 'control.sock'))
+                self.assertEqual((env['ACCEL'], env['CPU'], env['PERSIST']), ('hvf', 'host', '0'))
+                c.send.assert_any_call(harness.guest_command(a), timeout=60)
+                self.assertIn('sh /mnt/guest.sh >&3 2>&1 3>&-', harness.guest_command(a))
+                c.expect.assert_any_call(r'login: ', 300)
+                self.assertEqual(readiness.call_args.args[-1], 1200)
+                self.assertEqual(wait.call_args.kwargs['timeout'], None if ready else 30)
+                # End markers/shutdown get their full budget after hours of use.
+                channel.return_value.expect.assert_called_once_with('=== end ===', 5)
+                c.wait_exit.assert_called_once()
+        iso = self.root / 'runs/arm-dev/iso'
+        config = (iso / 's24.conf').read_text()
+        for setting in ('DEV=1', 'XLATE_START_FLAGS=1441792', 'GNM_PAYLOAD=0'):
+            self.assertIn(setting, config)
+        self.assertEqual((iso / 'guest.sh').read_text(), Path(harness.HERE, 'syscore_guest.sh').read_text())
+        self.assertEqual((iso / 'dev-guest.sh').read_text(), Path(harness.HERE, 'syscore_dev_guest.sh').read_text())
+        self.assertIn('xi-refused', (iso / 'arm64-trace.d').read_text())
+
+    def test_arm64_deploy_keeps_native_prison0_command_and_translated_jexec(self):
+        dev.update_state(self.directory, arch='arm64')
+        with patch.object(harness, 'owner_alive', return_value=True), \
+                patch.object(dev, 'shell', return_value='deployed\n') as shell:
+            self.assertEqual(dev.deploy(self.args, harness), 0)
+        self.assertRegex(shell.call_args.args[1],
+                         r'^sh /mnt/dev-guest.sh deploy TMPS10071 deploy-[a-z0-9-]+$')
+        guest = Path(harness.HERE, 'syscore_guest.sh').read_text()
+        dev_guest = Path(harness.HERE, 'syscore_dev_guest.sh').read_text()
+        self.assertLess(guest.index('debug.sce_xlate.exec_translate_all=1'),
+                        guest.index('sh /mnt/dev-guest.sh serve'))
+        self.assertLess(guest.index('kldload -n virtio_p9fs'), guest.index('jexec -d $W sony $PROG'))
+        self.assertIn('step "$1" jexec -d /lnc_kick sony /lnc_kick/eboot.bin', dev_guest)
+        self.assertIn('step mount mount -t p9fs -o ro "dev$title" "$target"', dev_guest)
 
     def test_cli_reuses_run_options_and_title_memory(self):
         argv = ['syscore', '--out', str(self.root), 'dev', 'up', '--label', 'dev1',

@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: BSD-2-Clause
- * S24 ONLY. Never linked into orbis.ko or installed in the target kernel.
+ * S24 ONLY. Never linked into orbis.ko or selected by production builds.
  * Pin the existing exact sony prison once; do not follow jail-name reuse.
  * Native prison0 root controls authored state via debug.s24_pad.control:
  * decimal jid:attached:hex-buttons. Read: same fields plus uptime milliseconds.

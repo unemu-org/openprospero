@@ -39,6 +39,7 @@
 
 #include <compat/sce/sce.h>
 #include <compat/sce/sce_dynlib.h>
+#include <compat/sce/sce_xi.h>
 #include <compat/orbis/orbis_proto.h>
 
 /* The sole eager-set policy; ROOT documents the existing exec runtime path; app SDK PRXs remain
@@ -611,8 +612,10 @@ sys_dynlib_load_prx(struct thread *td, struct dynlib_load_prx_args *uap)
 	}
 	handle = error == 0 ? obj->handle : -1;
 	sx_xunlock(&sp->aspace->lock);
-	if (error == 0)
+	if (error == 0) {
+		sce_xi_dynlib_range(td, (uintptr_t)uap->handle, sizeof(handle), 0);
 		error = copyout(&handle, uap->handle, sizeof(handle));
+	}
 out:
 	free(path, M_TEMP);
 	return (error);

@@ -12,7 +12,7 @@ FREEBSD_URL=https://git.freebsd.org/src.git
 FREEBSD_BRANCH=stable/15
 FREEBSD_COMMIT=03d26200a599dfab5dfe4a1b5f1d2356d6210ef7
 # macos-* patches only on macOS hosts.
-FREEBSD_PATCHES="systrace-abi-header macos-libsysdecode-mktables umtx-copyops in6-oaliasreq membarrier-empty-cpuset"
+FREEBSD_PATCHES="systrace-abi-header macos-libsysdecode-mktables umtx-copyops in6-oaliasreq sysentvec-signal-hooks membarrier-empty-cpuset"
 
 # QEMU for macOS with vhost-user (tools/qemu/build-qemu-macos.sh, ADR-011). The default patch
 # is vhost-user-kick-pipe; vhost-user-base-reconnect is optional (QEMU_EXTRA, op-5ry.34).

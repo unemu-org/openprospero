@@ -1,0 +1,39 @@
+{
+  "status": "O6 capture READ; S24 overlay leaves ASSUMED pending supervisor validation V",
+  "source": "Own KIT cpuid.c, CPU0, c1run cpu_profile export; supplied /private/tmp/m2t3/P/o6-cpuid.out",
+  "capture_run": "20261106-pilot5 tcg-preflight",
+  "capture_date": "2026-11-06",
+  "capture_sha256": "9c065b44e44867adbec72137aee4093950f9710b5bd4b1ae33432b5c426d0391",
+  "base_cpu": "EPYC-Rome-v1,-fxsr-opt,-misalignsse,-osvw,-topoext,-perfctr-core,-clzero,-ibpb,-amd-stibp,-nrip-save,-xsavec,-xsaves",
+  "cpu": "EPYC-Rome-v1,-fxsr-opt,-misalignsse,-osvw,-topoext,-perfctr-core,-clzero,-ibpb,-amd-stibp,-nrip-save,-xsavec,-xsaves,family=22,model=19,stepping=1",
+  "overlay": ",family=22,model=19,stepping=1",
+  "overlay_status": {
+    "0x1:EAX": "ASSUMED",
+    "0x80000001:EAX": "ASSUMED"
+  },
+  "overlay_rule": "Preserve all bits except mask 0x0fff0fff; family=22 => base 15 + extended 7; model=19 => base 3 + extended 1; stepping=1 => signature 0x00710f31. Both leaves read env->cpuid_version.",
+  "overlay_sources": [
+    "tests/orbis/syscore_explore.py:305-306",
+    "tools/qemu/amd64-cpu.txt:1",
+    "~/src/orbkit-dev/qemu-src/target/i386/cpu.c:7546-7550",
+    "~/src/orbkit-dev/qemu-src/target/i386/cpu.c:7584-7585",
+    "~/src/orbkit-dev/qemu-src/target/i386/cpu.c:7618-7619",
+    "~/src/orbkit-dev/qemu-src/target/i386/cpu.c:8650-8651",
+    "~/src/orbkit-dev/qemu-src/target/i386/cpu.c:9108-9109"
+  ],
+  "qemu_version": "11.1.2",
+  "accelerator": "TCG",
+  "machine": "pc-q35-11.1",
+  "topology": "1 socket, 8 cores, 1 thread; APIC slots 0..7; new context source_id modulo 8",
+  "xcr0": "0x7",
+  "missing_leaf": "zero",
+  "out_of_range": "highest-basic redirect (input ECX preserved)",
+  "indexed_policy": "All captured bounded subleaves retained. Topology tail expanded to 255; above 255 uses fixed first-invalid reply (N3). No new topology leaves.",
+  "sha256": "5b4d8de19de1981676fb39660425d72a000753bb1c6533763b0107675d386ed7",
+  "out_of_range_status": "READ from QEMU source; corrects legacy export policy, not a fresh capture",
+  "out_of_range_rule": "QEMU selects cpuid_level below 0x40000000, 0x40000001 below 0x80000000, cpuid_xlevel below 0xc0000000, and cpuid_xlevel2 otherwise. If EAX exceeds that limit, redirect to cpuid_level while retaining input ECX. O6 has no Centaur range. The legacy fallback row is only the subleaf-zero sample.",
+  "out_of_range_sources": [
+    "QEMU 11.1.2 target/i386/cpu.c:8624-8641",
+    "QEMU 11.1.2 target/i386/cpu.c:8860-8895"
+  ]
+}

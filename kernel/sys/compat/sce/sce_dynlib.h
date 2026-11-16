@@ -231,6 +231,7 @@ struct sce_obj {
 #include <compat/sce/sce_namedobj.h>
 #include <compat/sce/sce_dmem.h>
 #include <compat/sce/sce_authinfo.h>
+#include <compat/sce/sce_xi.h>
 
 /* Sony-only attributes of live ranges (477/588), for future query/MAP exports.
  * CPU protection and backing always come from the live VM map, not this list. */
@@ -339,7 +340,22 @@ struct sce_launch_record {
 	bool zero_seen;
 };
 
+struct xi_child_pending;
+struct xi_prepared;
+struct sce_xi_sigstate;
+struct sce_xi_lifecycle;
+
 struct sce_proc {
+	/* Fresh at exec; copying XI fork installs a gated child bootstrap. */
+	struct sce_xi_proc xi;
+	/* PROC_LOCK; independent of dmem identity, PID and registration epoch. */
+	uint64_t xi_image_epoch;
+	struct sce_xi_lifecycle *xi_lifecycle;
+	/* Stack-owned THR_PREPARE waiters; sp->lock, fresh on fork/exec. */
+	struct xi_prepared *xi_prepared;
+	struct xi_child_pending *xi_child_pending; /* PROC; stack-owned CREATE */
+	/* Registered and PREPARE-reserved host resources; PROC_LOCK. */
+	struct sce_xi_sigstate *xi_signals;
 	/* Optional runtime context, fresh on fork/exec; graphics/aspace locks. */
 	uint32_t gpu_context;
 	bool gpu_faulted; /* graphics sx; deferred fatal adapter failure */
@@ -355,6 +371,11 @@ struct sce_proc {
 	struct sce_aspace *aspace;	/* immutable; owns one reference */
 	struct knlist	events;		/* Sony kernel-raised events (sce_event.c) */
 	u_int		clock_logged[2]; /* refused clock ids logged: gettime, getres (sce_clock.c) */
+	/* Immutable birth projection, sp->lock; never inherited from a parent.
+	 * Recomputed from the same birth timestamp on exec, not registration. */
+	uint64_t clock_ptc, clock_freq, clock_error_ns;
+	int clock_error;
+	bool clock_initialized;
 	u_int		audio_logged; /* atomic missing sink and Sony ioctl diagnostics */
 	u_int		flex_logged;	/* atomic once-per-process admission diagnostic */
 	u_int		umtx_logged[2];	/* atomic one-shot ABI diagnostics */
@@ -388,6 +409,8 @@ struct sce_proc {
  * The fork handler alone may pass NULL, then set the pointer before publication. */
 struct sce_aspace *sce_aspace_alloc(void);
 struct sce_proc *sce_proc_alloc(struct sce_aspace *sa);
+void sce_clock_proc_init(struct proc *, struct sce_proc *);
+int sce_clock_snapshot(struct thread *, uint64_t *, uint64_t *);
 int	sce_aspace_xlock(struct sce_aspace *sa);
 /* EWOULDBLOCK, owning no lock, instead of waiting for a copying fork. */
 int	sce_aspace_xlock_nowait(struct sce_aspace *sa);

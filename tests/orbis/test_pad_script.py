@@ -460,6 +460,40 @@ procstat() { echo "procstat $*"; return "$STACK_RC"; }
                 pad_script.parse(text, 10)
         self.assertEqual(len(pad_script.parse(','.join(['0:attach'] * 1024), 1)), 1024)
 
+    def test_scale_preserves_default_and_stretches_launch_offsets_and_pulses(self):
+        script = '60:attach,130:press:ps,132:release:ps,170:press:ps,172:release:ps'
+        original = pad_script.parse(script, 600)
+        self.assertEqual(original, pad_script.parse(script, 600, scale='1'))
+        stretched = pad_script.parse(script, 600, scale='2.5')
+        self.assertEqual([s['scheduled_ms'] for s in stretched],
+                         [150000, 325000, 330000, 425000, 430000])
+        self.assertEqual([s['buttons'] for s in stretched], [s['buttons'] for s in original])
+        # Extended S28 plans and their scaled variants require explicit budgets.
+        long = '60:attach,820:press:cross,821:release:cross'
+        with self.assertRaisesRegex(ValueError, 'at most 600'):
+            pad_script.parse(long, 1800, scale=2)
+        self.assertEqual(pad_script.parse(long, 1800, scale=2, max_seconds=1700)[-1]['scheduled_ms'],
+                         1642000)
+        with self.assertRaisesRegex(ValueError, 'less than --wait'):
+            pad_script.parse(long, 1642, scale=2, max_seconds=1700)
+
+    def test_scale_and_duration_validation(self):
+        for scale in ('0', '-1', 'nan', 'inf', '-inf', 'bad'):
+            with self.subTest(scale=scale), self.assertRaisesRegex(ValueError, 'finite and positive'):
+                pad_script.parse('0:attach', 60, scale=scale)
+        for limit in (0, -1, 86401, 2.5):
+            with self.subTest(limit=limit), self.assertRaisesRegex(ValueError, '1..86400'):
+                pad_script.parse('0:attach', 60, max_seconds=limit)
+        for options in (dict(scale=2), dict(max_seconds=1200)):
+            with self.assertRaisesRegex(ValueError, 'requires --pad-script'):
+                pad_script.parse(None, 60, **options)
+        with self.assertRaisesRegex(ValueError, 'at most 600'):
+            pad_script.parse('0:attach,1:detach', 60, scale='1e999999')
+        steps = pad_script.parse('0:attach,0.001:detach', 1, scale='0.5')
+        self.assertEqual([s['scheduled_ms'] for s in steps], [0, 1])
+        with self.assertRaisesRegex(ValueError, 'ordered before scaling'):
+            pad_script.parse('0.002:attach,0.001:detach', 1, scale='0.01')
+
     def test_script_must_finish_neutral_within_600_seconds(self):
         for text in ('0:attach,1:press:cross',
                      '0:attach,0:press:cross,0:press:circle,1:release:cross'):
@@ -527,6 +561,17 @@ sleep() { :; }
             self.assertGreaterEqual(step['actual_ms'], step['scheduled_ms'])
             self.assertLess(step['actual_ms'] - step['scheduled_ms'], 50)
             self.assertIsNone(step['trace_ms'])
+
+    def test_generated_shell_uses_scaled_deadlines_from_the_same_launch_origin(self):
+        steps = pad_script.parse('0.1:attach,0.2:press:ps,0.3:release:ps', 2, scale=3)
+        result, writes = self.execute(steps)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(writes), 3)
+        summary = pad_script.summarize(steps, result.stdout + 'pad-script-worker-rc=0\n', '')
+        self.assertEqual(summary['session_origin_ms'], 1000)
+        self.assertEqual([s['scheduled_ms'] for s in summary['steps']], [300, 600, 900])
+        for step in summary['steps']:
+            self.assertEqual(step['actual_ms'], step['scheduled_ms'])
 
     def test_failure_stops_execution_and_preserves_unobserved_steps(self):
         steps = pad_script.parse('0:attach,0.1:press:ps,0.2:release:ps', 1)

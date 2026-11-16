@@ -133,6 +133,37 @@ class GuestEvidence(unittest.TestCase):
         self.assertEqual(runner.n, len(selected.commands))
         self.assertEqual(runner.passed, set())  # empty evidence cannot pass
 
+    def test_sigsuspend_selects_state_image_outside_exact_marker_matrix(self):
+        records = tomllib.loads((REPO / "contracts/orbis/syscalls.toml").read_text())["syscall"]
+        record = next(r for r in records if r['nr'] == 341)
+        anchor = "341 sigsuspend returns EINTR after a handled signal and restores the mask"
+        self.assertEqual(record['test'], "tests/orbis/images/freebsd_state.c#" + anchor)
+        full = run.make_plan({"self": {"refused": {}}})
+        self.assertEqual(run.select_groups(["341"], full, records), {"setup", "freebsd"})
+        out = self.output('freebsd_state')
+        self.assertIn('ok   ' + anchor + '\n', out)
+        self.assertFalse(run.freebsd_class_ok(out.replace('ok   ' + anchor + '\n', ''),
+                                            'freebsd_state'))
+
+    def test_zero_statuses_cannot_hide_any_missing_state_check(self):
+        out = self.output('freebsd_state')
+        checks = [line for line in out.splitlines(keepends=True) if line.startswith('ok   ')]
+        # Order is immaterial: the gate requires every source-derived name.
+        trailer = ''.join(line for line in out.splitlines(keepends=True)
+                          if not line.startswith('ok   '))
+        self.assertTrue(run.freebsd_class_ok(''.join(reversed(checks)) + trailer, 'freebsd_state'))
+        for line in checks:
+            with self.subTest(check=line.strip()):
+                # The full1 image lacked 341 after its source moved during the
+                # run. Zero statuses/cleanup cannot stand in for a rebuilt image.
+                old_image = out.replace(line, '')
+                self.assertEqual(run.rc_of(old_image), run.rc_of(out))
+                self.assertNotIn('FAIL', old_image)
+                self.assertFalse(run.freebsd_class_ok(old_image, 'freebsd_state'))
+                # Keeping the line count with a duplicate cannot hide it either.
+                duplicate = next(other for other in checks if other != line)
+                self.assertFalse(run.freebsd_class_ok(old_image + duplicate, 'freebsd_state'))
+
     def test_shell_keeps_native_helpers_outside_and_cleans_after_child_failure(self):
         # Execute each real command with a host jail stand-in. It verifies Sony
         # placement and the shared cwd, then simulates a failed image and cleanup.

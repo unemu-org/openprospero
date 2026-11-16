@@ -38,7 +38,7 @@ struct cpuset_copy_cb {
 #define CPU_WHICH_TID 1
 #define CPU_WHICH_PID 2
 #define CPU_WHICH_JAIL 5
-#define CPU_WHICH_TIDPID 10
+#define CPU_WHICH_TIDPID 9
 #define CPU_LEVEL_ROOT 1
 #define CPU_LEVEL_WHICH 3
 #define MIN(a,b) ((a)<(b)?(a):(b))
@@ -179,6 +179,15 @@ class Adapter(unittest.TestCase):
     def test_unknown_id_is_still_esrch_when_clipping_would_empty_the_mask(self):
         self.assertEqual(self.lib.unknown_empty_probe(), errno.ESRCH)
         self.assertEqual(self.lib.mutation_count(), 0)
+
+    def test_tidpid_selector_is_clipped_and_unknown_selector_is_delegated(self):
+        for which, expected in ((9, 3), (10, 0xff)):
+            with self.subTest(which=which):
+                self.assertEqual(self.lib.clip_probe(0xff, 0, 3, 0, 3, 0,
+                                                     0, 0, 3, which, 200100), 0)
+                self.assertTrue(self.lib.selector_ok(3, which, 200100))
+                self.assertEqual(self.lib.seen_word(0), expected)
+                self.assertEqual(self.lib.mutation_count(), 1)
 
     def test_native_excess_size_rules_are_kept(self):
         self.assertEqual(self.lib.excess_probe(0), 0)

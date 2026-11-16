@@ -1075,6 +1075,449 @@ Python uses `PYTHONDONTWRITEBYTECODE=1` and `PYTHONPATH=tests/orbis`.
 The unique temporary directory (including Cargo outputs and host-test logs)
 was removed after validation. The read-only pin checkout remains clean.
 
+
+## Pin audit: 56dc9c2 to bfc6930 (2026-11-10)
+
+Reviewed the complete upstream `git diff 56dc9c2..bfc6930` from the read-only
+pin checkout. Full pin: `bfc6930fc14aa49309044dd8decc82ad6476dcde`;
+CONFIG prefix: `0xbfc6930fc14aa493`. This supersedes the active pin above.
+
+X1 holds: `ExitRequest` and `request_exit()` are unchanged, retaining only
+`fetch_or(EXIT_REQUESTED, Ordering::Release)` on the retained lock-free word.
+There is no allocation, lock, refcount operation or libc call in that method.
+The native atomic guard, signal recovery lookup, child metadata construction,
+restricted child execution/transfer/classification and shutdown are unchanged.
+Code-map accounting adds relaxed counters only to registration/allocation,
+never lookup. Normal vCPU creation registers accounting storage; normal
+interpreter scratch/refill growth updates it. The interpreter's scratch-buffer
+refactor preserves zeroing and does not change the separate restricted child
+walker. None of these additions enters the handler or restricted child path.
+The build's per-pin X1 confirmation can therefore advance to the full hash.
+
+`Vm::memory_stats()` and its backend/cache/memory accessors allocate nothing.
+They read counters, prune expired weak vCPU registry entries in place and
+briefly lock that registry and the background queue; no compiler lock is taken.
+Fields are independent snapshots, not a transaction or a sum of RSS. The
+reserved-code value models page-rounded cranelift-jit 0.115.1 allocations;
+IR/vCPU estimates omit documented overhead, fault metadata is process-wide,
+and externally backed guest RAM commitment is unknown. Runtime backend wrappers
+must forward the new default trait method to avoid reporting zero backend use.
+
+For translator memory reports, kind 20 is already M3_POLICY; ranges through 57
+and CHILD_FAILURE=58 are occupied. The next free kind is XI_REPORT_MEM=59.
+Its stable field IDs and precision are documented in `sce_xi.h`. This is a
+normal translated-process report, with periodic syscall-path snapshots and a
+final snapshot before STATS; restricted shared-VM children remain unchanged.
+
+Review correction: every MEM field carries `c=(lifetime_token << 32) | sequence`,
+with a nonzero 32-bit lifetime token and a 32-bit sequence starting at 1. Token
+selection mixes native monotonic time, PID and an atomic process-wide nonce,
+without allocation or a lock. Translator startup initializes the state; a
+copying-fork child resets token, sequence and next-due time after libthr repair
+and before translated dispatch resumes. Sequence exhaustion stops reporting
+rather than wrapping. The parser groups by PID/token/sequence without CONFIG
+or timestamp boundaries. The last token observed per PID in trace order selects
+its latest lifetime, whose highest complete sequence is shown (null if none).
+Observed field maxima include partial samples, separately per lifetime and PID.
+
+
+## Pin audit: bfc6930 to bf4c8f6 (2026-11-10)
+
+Reviewed the upstream diff in the read-only pin checkout, focusing on X1 and
+restricted child reachability. Full pin: `bf4c8f61bb7918bc7ea9c7ed6651ba92579b5f76`;
+CONFIG prefix: `0xbf4c8f61bb7918bc`. This supersedes the active pin above.
+
+X1 holds. `ExitRequest::request_exit()` and its native 64-bit atomic guard are
+unchanged: only `fetch_or(EXIT_REQUESTED, Ordering::Release)` on a retained
+word, with no allocation, lock, reference-count operation or libc call.
+
+The febb22f code-map change requires a new reader-lifetime argument, rather
+than relying on the previous never-free policy. The host handler reaches
+`jit_abi::fault::classify_with_raw_fault` -> `lookup_recovery`; fatal-site
+classification also uses `contains`/`lookup_trap`/`lookup_recovery`. These readers
+increment an `AtomicUsize` counter, load the immutable AVL root, copy the dense-table
+transfer and `Copy` frame recipe, then decrement the counter via `ReadGuard`.
+All counter/root operations are SeqCst. Readers only borrow Arc payloads:
+no Arc clone/drop, OnceLock initialization, mutex, allocation, free or reclamation
+is reachable. Nested readers are independently counted. Writers retain both
+roots across publication and only release retired roots after observing zero
+readers following publication. In the sequentially consistent order, a reader
+that can see an old root has entered before that observation; a later reader
+sees the new root. Interrupting a writer, including during retirement, therefore
+requires no writer progress. Atomic RMWs are lock-free on the supported amd64
+and arm64 hosts, but can retry when lowered to LL/SC; this is no longer the old
+no-retry lookup. The existing arm64 no-outline-atomics build setting remains.
+The guard finishes inside lookup before the handler redirects the saved PC.
+Nonlocal jumps abandoning a lookup guard are unsupported upstream.
+
+`lookup_fault_info` now returns an owned descriptor whose clone may allocate;
+its callers are cold dispatch/replay paths after handler return, never signal
+classification. `memory_stats()` now takes the code-map writer lock and may
+reclaim obsolete roots/prune shared pools. Sampling remains on the ordinary
+syscall/exit path, outside signals and restricted children. Invalidation does
+not unregister executable ranges; explicit removal requires execution quiescence.
+
+Restricted child view construction, step, transfer/fixup and `child::classify`
+are unchanged in this range; they retain private snapshots/arena storage and
+do not consult the parent code map. The changed cache pending-source tracking
+is ordinary parent dispatch/invalidation work. The Cranelift 0.135.8 migration
+adapts compiler APIs, trap flags and the allocation model, without adding calls
+to signal or restricted child execution. The per-pin X1 confirmation may advance.
+
+XI_REPORT_MEM retains IDs 1..19 and appends 20..29 for cache lifetime activity:
+invalidation calls/victims, accepted background submissions, duplicate skips,
+completions, publications, total rejections, invalidated-source rejections,
+compile-failure rejections and superseded completions. These are independently
+sampled counters, so concurrent samples need not satisfy the rejection sum.
+Code-map bytes can now decrease after cold reclamation; reserved code follows
+the 0.135.8 SystemMemoryProvider model. No workload speed or memory claim is made.
+
+
+## Pin audit: bf4c8f6 to 73ed5d6 (2026-11-10)
+
+Read-only source audit of the six commits in `bf4c8f6..73ed5d6`, with X1,
+restricted child execution, provider publication and both fork forms traced
+through their consumers. Full pin: `73ed5d6ef4fc68f91cdad10b1e7c1c370363d030`;
+CONFIG prefix: `0x73ed5d6ef4fc68f9`. This supersedes the previous active pin.
+No retail kernel or Sony binary material was consulted.
+
+**X1 holds.** `ExitRequest::request_exit()` and its native 64-bit atomic guard
+are unchanged: the retained word gets `fetch_or(EXIT_REQUESTED, Release)`;
+no allocation, mutex, reference-count operation or libc call. The signal
+reader path in `x86jit-core/src/codemap.rs` changes: `code_map()` first loads
+an `AtomicPtr<ProcessCodeMap>` with Acquire, then uses the same SeqCst reader
+counter / immutable AVL root / copied recovery recipe protocol audited above.
+Published process-map containers are retained permanently. The empty initial
+map is statically initialized. Readers never call `ProcessIdentity::current`,
+`Once::call_once`, `getpid`, `pthread_atfork`, the writer mutex or reclamation.
+`lookup_recovery`, `contains` and `lookup_trap` remain usable when a handler
+interrupts a writer. The earlier lock-free atomic and normal guard-return
+conditions still apply. Cold `lookup_fault_info` may allocate, after recovery
+has returned from the handler. Code-map writes and memory/time snapshots are
+ordinary runtime work only.
+
+**FreeBSD provider, not the macOS arena.** `x86jit-cranelift/src/code_memory.rs`
+allocates dense regions of at least 128 MiB separately per provider. It opens
+`SHM_ANON` with `O_RDWR|O_CLOEXEC`, sizes the object with `ftruncate`, and maps
+separate `MAP_SHARED` RW and RX views of code (read-only data gets RW/R views;
+writable data gets one RW view). It closes the descriptor after mapping.
+FreeBSD does not reserve the macOS process-wide 1 TiB MAP_JIT window:
+`code_process_reservation_bytes` is zero. Region tails are bump allocated,
+retained and not recycled on invalidation or normal backend drop in phase 2.
+Overaligned mappings first own a PROT_NONE reservation and replace only that
+owned span with MAP_FIXED; partial failures unmap their unpublished views.
+
+There is no FreeBSD `pthread_jit_write_protect_np` or per-finalization
+mprotect switch: W^X is per view, with simultaneous non-executable RW and
+non-writable RX aliases. `with_write_access` simply invokes the writer closure.
+On aarch64, publication cleans the written RW alias with CTR_EL0-sized
+`dc cvau` lines and `dsb ish`, then the pinned
+`wasmtime-internal-jit-icache-coherence` 48.0.8 helper invalidates RX instruction
+lines with `ic ivau`, `dsb ish`, `isb`. Its FreeBSD `pipeline_flush_mt` is a
+no-op; visibility on other executing threads instead comes from the new
+`jit_abi::code_publication_barrier` Release generation plus fence, followed by
+Acquire observation and receiver `isb` in `synchronize_instruction_stream`
+at compiled entry/chain boundaries. This is instruction visibility, not a
+reclamation grace period. These operations occur during compilation/entry,
+never in the host signal classifier or restricted child. No new signal/fault
+path allocation, provider check, lock or cache maintenance is introduced.
+
+**Copying fork.** Every FreeBSD provider view is marked with
+`minherit(address, length, 2)` (`INHERIT_NONE`); failed marking rejects and
+unmaps the view. A copied vmspace therefore lacks those old code/data views.
+Upstream `ProcessIdentity` combines PID with a generation incremented by an
+atomic-only pthread-atfork child callback, rejecting inherited providers and
+replacing inherited code-map writer state on first new registration. The
+signal reader can temporarily see retained old metadata; it cannot execute
+unmapped code on our path. OpenProspero's
+`lifecycle/transaction.rs::copying_fork` closes/quiesces, consumes/shuts down
+the engine and joins workers **before** `libthr_fork_once`, then creates a fresh
+engine in both parent and repaired child before reopening dispatch. Old
+compiled pointers and code-map writer locks never supply a new continuation.
+The copying-child reporting lifetime is reset after libthr repair.
+
+**Shared-VM rfork.** The FreeBSD `vm_forkproc` RFMEM branch in the read-only
+`freebsd-src/sys/vm/vm_glue.c` directly retains `p1->p_vmspace`; it does not copy
+the VM map and therefore does not apply inheritance removal. The parent's
+RW/RX code views remain mapped in that one shared address space. Our
+`XI_CTL_CHILD_CREATE` (`sce_xi_shared.c`) enters the child directly through its
+prepared stack/TLS; it does not invoke libc fork or pthread-atfork callbacks.
+Consequently the shared generation word is not incremented by this child.
+`shared_child.rs::create_inner` retains the parent VM and constructs private
+ChildView metadata, CPU, arena, slot and stacks in the parent before CREATE.
+`child_entry` runs only `child::step` and raw XI controls; it never enters the
+parent backend, creates a provider, checks ProcessIdentity, registers a code
+map, enables time accounting, samples MEM/TIME, or drops parent engine owners.
+Host child recovery uses `child::classify` against its private metadata.
+The child cannot switch the shared CODE_MAP pointer to an empty child-owned
+map or change the parent's provider identity. Parent teardown/copying fork is
+excluded while shared-child records are live. The dense provider is compatible
+with this existing restricted protocol; `with_system_memory_provider()` is
+not required. Allowing general VM/JIT operations or libc fork callbacks inside
+an RFMEM child would invalidate this argument and needs a separate audit.
+
+The child source diff adds rejection of `IrOp::PortString` as Helper, keeps
+its port-string execution unreachable, and copies the new pending INS state
+when copying CPUs. Normal INS/OUTS now return port I/O; the translator already
+stops on that exit. Local fieldwise CpuSnapshot now explicitly preserves the
+new pointer-free `PortStringIn` record, with internal schema 2 / 43 saved
+fields (XI_VERSION and external context layouts are unchanged). Its exhaustive
+destructuring still fails compilation on another upstream state addition.
+String diagnostic operation values append INS=6 and OUTS=7; restricted INS/OUTS
+remain refusals. The old lift-report fixture uses CLI instead of now-supported
+INS. Per-pin X1 confirmation advances on this evidence.
+
+**Diagnostics.** MEM IDs 1..59 retain their values; 60..69 remain reserved.
+IDs 70..78 report the nine new backend provider fields, 79..83 report cache
+compile-failure/interpreter-only counters, and 84..87 report observer failure
+totals for descriptor limit, code space, other backend, and unclassified.
+Observer totals include foreground/background failures, even before cache
+publication/rejection; they are not the same population as cache failure
+sub-reasons. The callback only increments a fixed atomic counter, with no
+allocation, logging, engine access or `wait_idle`; only API observer installation
+allocates. Process lifetime reset clears these totals after worker quiescence.
+
+TIME kind 60 emits 32 scalar fields with the MEM cadence and identical
+`c=(lifetime_token<<32)|sequence`, before STATS on normal process exit. Dispatch
+and exit counts remain always on; start flag `XI_START_TIME_ACCOUNTING=0x400000`
+opts into detailed elapsed host timing, default off. Backend wrappers forward
+both timing hooks. Timings include descheduling, outside time excludes the
+outstanding interval, running totals may lag, helper/fetch samples overlap
+other categories, and standalone/restricted child steps are excluded. Python
+writes parallel `memory-xlate.json` and `time-xlate.json` with independent
+lifetime, partial-sample, conflict and trace-loss handling. Neither summary
+claims RSS, CPU time, or a workload performance improvement.
+
+## Pin audit: 73ed5d6 to 00400e9 (2026-11-11)
+
+Read-only audit of `73ed5d6..00400e9` in the supplied detached checkout.
+Full pin: `00400e94546d6daa41606f029f235c7f0a29a020`;
+CONFIG prefix: `0x00400e94546d6daa`. This supersedes the active pin above.
+No retail kernel or Sony binary material was consulted.
+
+**X1 holds.** `ExitRequest::request_exit()` and its native 64-bit atomic guard
+retain the same `fetch_or(EXIT_REQUESTED, Release)` on the retained word,
+without allocation, lock, reference-count operation or libc call. Upstream
+00400e9 changes the REP exit test to wait for guest progress, not this method.
+The signal code-map reader still performs the Acquire process-map pointer load
+and SeqCst reader-counter/immutable-root protocol described above. New
+shared-child admission checks occur on cold writer/owner APIs, not
+`lookup_recovery`, `contains` or `lookup_trap`. Provider probing, time sampling
+and the new SMC coverage bitmap remain outside the host signal classifier.
+`child::classify` still uses the child's private metadata. The restricted
+walker now explicitly refuses legacy IR; it does not enter legacy helpers.
+
+**Shared-VM entry changes.** `sce_xi_shared.c` still passes `xch_entry` directly
+to `cpu_set_upcall` on the prepared private stack/TLS. The only runtime entry
+supplied to CREATE is `shared_child.rs::child_entry`. Its first action is now
+`x86jit_core::mark_shared_address_space_child()`, before reading the packet,
+publishing context or stepping. The marker obtains the PID and uses relaxed
+AtomicU32 compare/exchange on a fixed 1024-slot table: no allocation, inherited
+mutex, atfork registration or production TLS access. It does call the native
+PID accessor, outside a signal handler. This does not change X1's separate
+no-libc guarantee for `request_exit()`. Full table returns immediately through
+raw CHILD_FAILURE (protocol, RIP 0, detail 4) and native exit 70, without engine
+use or inherited destructors. Marks never clear; PID reuse conservatively
+refuses JIT. The normal path remains restricted `child::step` plus raw XI.
+
+The marker does not change the parent's process identity or CODE_MAP pointer.
+New/inherited backends in a marked PID refuse allocation, compilation and
+registration before process-owned compiler/map locks; infallible construction
+is inert and compilation reports OtherBackendError. No backend is constructed
+by our child. Parent-prepared ChildView/arena/CPU/slot owners and parent-side
+cleanup remain unchanged. Copying fork still quiesces and rebuilds both engines
+around libthr fork; it does not use this shared-address-space marker.
+
+**Automatic code storage replaces e349390b.** At first module build, c4c87e6
+probes aliases, then anonymous W^X on FreeBSD/Linux, then system storage. Both
+MXCSR modules share the decision; a successful startup choice is retained and
+later failures never switch providers. Under XI, `shm_open(SHM_ANON)` is refused
+by XI_REFUSE_NATIVE_FD with EPERM. Anonymous W^X then probes RW commitment and
+permanent RX sealing before selection. It reserves dense 128 MiB regions,
+requires no descriptor and excludes its mappings from copying fork. Publication
+batches discard sealed page tails; this is not the alias provider's tail packing.
+Existing cache maintenance and receiver instruction synchronization remain.
+Thus all runtime backend constructions now use automatic selection, preserving
+the initial refusal as a diagnostic. Explicit no-fd selection is unnecessary
+and would suppress that evidence. A failure of the anonymous probe can still
+select system storage and must be investigated in the next VM run.
+
+This pin has no public selected-provider accessor. MEM field 88 is derived
+from the pinned automatic policy and region counters: 0 unselected/unknown,
+1 Unix aliases, 2 anonymous W^X, 3 system, 4 macOS MAP_JIT. On FreeBSD/Linux,
+fallback=0 plus regions means aliases, fallback=1 plus regions means anonymous,
+and fallback=2 means system; on macOS fallback=0 plus regions means MAP_JIT,
+and fallback=1 means system. Other/in-progress combinations report unknown.
+All production backends must retain automatic selection for this derivation;
+explicit provider selection would require updating it. These independently
+sampled counters can transiently lag startup selection.
+
+MEM 89 reports fallback count, 90/91 first failure operation/errno, and 92/93
+last failure operation/errno. Operations retain upstream CodeMemoryFailureOp
+numeric IDs (1 object create); errno is sign-extended i32, zero if unavailable.
+First/last pairs come from independent snapshots and need not be transactional.
+Existing IDs 1..87 are unchanged. C/Rust ABI probes cover the additions.
+TIME IDs 33..35 are fetch-hit calls/samples/sample_ns; 36 is exact misses;
+37/38 all-resolve approval/lift ns; 39..41 miss approval/lift/other ns. Detailed
+timing remains opt-in. Hit calls and misses count resolves, excluding private
+fast-cache hits/chains. Hit duration remains sampled 1-in-64; new approval,
+lift and miss durations are timed on every applicable enabled operation, never
+extrapolated. Approval counts only outermost FetchPages callbacks, including
+unwind/denial; policy locks/waits belong to other time. Miss other also includes
+bookkeeping, publication and retries, excluding foreground compile time.
+These are cumulative elapsed totals, including descheduling, not averages.
+MEM/TIME retain their shared lifetime/sequence and normal-process-only cadence.
+
+**Other API changes.** Decision-18 adds pointer-free `CpuState::legacy`, now
+saved/restored fieldwise (internal schema 3, 44 fields), with nondefault state
+covered by the lifecycle round-trip test. External XI layouts/version do not
+change. The hand-built Long64 IrBlock supplies `legacy_context: None`.
+Application/Long64 remains the execution profile; reset_execution_state and
+legacy entry APIs are unused. Pure stores no longer read guest memory and
+cross-page stores probe before commit upstream (d017eff); no adapter API change.
+SMC bitmap coverage retains the existing invalidation adapter contract.
+Upstream Cargo.lock is unchanged across these pins; the runtime lockfile also
+resolves unchanged and is validated with --locked. Runtime/tool scripts select
+Rust 1.98.1 explicitly. Host and cross validation details are in the task handoff.
+
+## Pin audit: 00400e9 to 979ba53 (2026-11-11)
+
+Read-only integration audit of `00400e9..979ba53` in the supplied detached
+checkout. Full pin: `979ba5381ed94098968f4a00befe0184ac644046`;
+CONFIG prefix: `0x979ba5381ed94098`. This supersedes the active pin above.
+No retail kernel or Sony binary material was consulted. This pin uses the
+existing default Rust toolchain; there is no toolchain file or cargo version
+selector. The stable sysroot may supply the installed FreeBSD standard library
+when the default sysroot lacks it.
+
+**X1 holds.** Rechecked upstream `vm.rs::ExitRequest::request_exit`, the
+`codemap.rs` signal readers, `jit_abi/fault.rs` classifier, child transfer
+classifier and the new child store/marker call paths. `request_exit` remains
+one retained-word `fetch_or(EXIT_REQUESTED, Release)`, guarded by native 64-bit
+atomic support. It allocates nothing, takes no lock, changes no reference count
+and calls no libc. Clone/drop stay outside the handler. Code-map readers still
+load the retained process map with Acquire, enter/leave through SeqCst reader
+counts and walk immutable roots; recovery copies a recipe without cloning an
+Arc. New PID/generation admission checks and atfork initialization are confined
+to cold writer/owner paths, absent from `lookup_recovery`, `lookup_trap`,
+`contains` and fault classification. The new copying-fork child callback only
+increments the fork-generation atomic. ChildView construction initializes
+atfork tracking in the ordinary parent before native CREATE.
+
+Child signals still call `child::classify`, which matches immutable linked
+transfer text and updates only the arena recovery record and saved registers.
+The transfer classifier is unchanged by this pin. It never journals or drains
+SMC from the handler. After a transfer returns from recovery, ordinary child
+stepping journals only the committed prefix, including a failed crossing store.
+The decision-19 child bridge uses preallocated atomic bitmap `fetch_or`, a
+SeqCst fence per committed store transfer, and relaxed live-tag loads. An
+applicable notification uses only a Release dirty flag, another SeqCst fence,
+nonblocking `OnceLock::get` and atomic updates on already published nodes. No
+mutex, allocation, weak-owner upgrade, Arc clone/drop, callback or libc call
+occurs in that child path. Arm64 builds retain `-outline-atomics` and
+`-mno-outline-atomics` so atomic instructions do not enter lazy dispatch helpers.
+Construction, journal registration/draining, source barriers, alias maintenance
+and ChildView destruction can lock/allocate and remain ordinary parent work.
+The child never calls the parent's ordinary `Memory::note_write` notifier.
+
+**Supervisor decision: preserve sparse child-view semantics.** The child view
+continues to come from `snapshot_with`'s separate, sparse metadata Vm, with the
+same native mapping/fetch snapshot and seeded CodeStore refusal tags. Its
+live-tag bitmap, journals and dispatch bridge belong to that metadata Vm.
+They do not notify the running parent. The running parent still learns child
+writes only after native detach through `reconcile` and
+`parent_vm.invalidate_written_pages(&packet.arena)`. Thus child stores into
+pages the running parent translates while the child is live can leave stale
+parent translations executable until detach, as before 979ba53. This pin makes
+no live parent coherence claim. Upstream support for a sparse view bound to
+the running parent's bridge is tracked in **op-xe1.26.33**; using the running
+parent's broad identity mappings for ChildView would lose sparsity and is not
+an acceptable substitute. The earlier handoff's proposed before-detach live
+parent visibility test belongs to that follow-up, not acceptance of this pin.
+
+Decision-19's otherwise unused metadata machinery is harmless here. Each
+metadata Vm owns one view. `ChildWrites::new` allocates, in the parent, one
+atomic bit per snapshotted RAM page (rounded to 64-bit words separately per
+region), excluding holes/traps; repeated stores only set those fixed bits.
+There is no growing per-store queue. No vCPU is ever created on the metadata
+Vm, so `dispatch_words` and the append-only ChildDispatch node list are empty
+for its entire lifetime. There is no registration churn or accumulating node
+history. Snapshot mappings/tags/aliases stay fixed while the child runs, so
+normal data stores do not reach notification's second fence or a node walk.
+The added per-store journal operations, bounded region search and single
+SeqCst fence are acceptable for this restricted interpreter path; this is a
+bounded overhead acceptance, not a guest performance claim. There is no public
+committed-store counter in this pin; `written_pages` counts distinct pages,
+not transfers. A separate authored host probe counts one successful store per
+step without adding instrumentation to the child (results in the task handoff).
+On detach Record first drops Packet (and its ChildView); `release_child_view`
+removes its weak journal registration and decrements alias live_children.
+The view then frees its journal Arc and owned snapshots. Only afterwards are
+the metadata Vm and mappings dropped. Metadata has no alias registrations or
+retired dispatch nodes to retain. No bridge owner cycle or view-drop leak is
+introduced, including on CREATE failure. Its locks/destructors never run in
+the child or a signal handler.
+
+**Marker retirement, op-xe1.26.32.** Upstream 979ba53 keys markers by PID plus
+copying-fork generation, with versioned atomic slots. Child entry still marks
+before accessing Packet or executing any engine work; no allocation, TLS,
+atfork registration or inherited mutex is used in production marking. The
+native PID accessor runs outside signal handling. Parent `reconcile` retires
+only when XI_CTL_CHILD_POLL succeeds with exactly 1, after removing the record
+and final arena invalidation, before dropping Packet/view/arena/metadata/stacks.
+Retired increments MEM 97; NotFound increments MEM 98 and cleanup proceeds.
+A child killed before marking can legitimately produce NotFound. No retirement
+occurs on CREATE failure, a child completion flag, POLL error, value 0 (including
+failed exec), or any unexpected value.
+
+Proof: `sce_xi_shared.c::xi_child_poll` checks the process under pfind_any's
+process lock and returns 1 only for an absent PID, zombie, or different actual
+p_vmspace. Such a child can no longer mark or use the old shared view. RECORDS
+serializes every reconciliation and removes the owner once. CREATE reconciles
+old records under the same registry and creation exclusion before creating a
+new shared child, so an old owner cannot retire a newly created child's marker.
+The test seam substitutes only native poll, retire operation and mapping owners
+in the actual reconciliation function. It verifies pending/error/unexpected
+polls retain ownership without touching the arena or retiring; detach performs
+real final dirty-page invalidation and cache eviction before one retirement
+call and owner drop;
+subsequent service does nothing. Both outcomes update separate local counters
+and safely release owners. Production retirement stays outside all signal and
+restricted-child entry paths even though upstream labels the API signal safe.
+
+**Source publication and reports.** 32c1c67 replaces the first-code-tag race
+with temporary source ownership, barrier and validation before publication.
+FreeBSD uses native membarrier syscall 584, PRIVATE_EXPEDITED and its registration
+command; XI native decoding permits this call. Process mode is fixed at memory
+construction. Unsupported/failed probing selects Degraded before execution;
+a later flush failure refuses publication rather than changing modes under
+running writers. The process barrier does not include a separate RFMEM child,
+which is why its store fences remain necessary. 1fa20da propagates committed
+prefixes of failed crossing writes into SMC notification. 086b6fa serializes
+watch/unwatch and scan-list changes under the existing registration mutex;
+child stepping does not call that registration path.
+
+XI_REPORT_MEM appends 94 SOURCE_BARRIER_MODE (explicit match: 0 Process,
+1 Degraded), 95 SOURCE_BARRIER_FAILURES, 96 SOURCE_BARRIER_LAST_ERRNO
+(None=0, otherwise sign-extended i32), 97 SHARED_CHILD_RETIREMENTS and
+98 SHARED_CHILD_RETIRE_NOT_FOUND. Existing MEM 1..93 and TIME 1..41 are unchanged.
+The source-barrier values describe the running Vm, not the metadata Vm;
+retirement counters are process lifetime totals reset with MEM on startup or
+copying-fork repair. Python decodes the signed errno and prints mode, failures,
+errno and both retirement totals. Expected under XI: Process=0, failures=0,
+errno=0. Host macOS uses Degraded and ENOTSUP; host success does not establish
+FreeBSD runtime mode. MEM/TIME share their existing cadence and identity.
+
+**Other commits/API changes.** a93b157's descriptor-table/control-register
+operations are selected only for legacy real execution; fef95c4's Real16 FPU
+selection/EM gate is inactive for Application Long64. CpuState nevertheless
+adds `fpu_model` and `fpu_emulation`, so the exhaustive fieldwise lifecycle
+snapshot now saves/restores both (internal schema 4, 46 fields), with a
+nondefault round-trip test. XI ABI layouts/version stay unchanged. 84db1b8
+updates Intel oracle provenance only; 03dc077 changes the upstream Unicorn
+comparison guard only. Neither adds an embedder runtime path. No upstream
+source edits or environment/test-hooks features are enabled by the runtime.
+The runtime lockfile remains unchanged and locked builds verify resolution.
 ## Resolution of the mini-syscore child failure (2026-11-10)
 
 The FS-base theory above was wrong. Boot probes 07-15 on `spike/s32-arm64`

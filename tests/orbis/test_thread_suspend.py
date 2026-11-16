@@ -14,6 +14,7 @@ import unittest
 
 import build
 import run
+from test_xi_skeleton import amd64_md
 
 REPO = Path(__file__).resolve().parents[2]
 SHIM = r'''
@@ -28,11 +29,22 @@ SHIM = r'''
 #include <string.h>
 #include <sys/types.h>
 #include <sys/queue.h>
+#include "compat/sce/sce_xi.h"
 #include "compat/sce/sce_thread_context.h"
+#define SCE_SIGNAL_XI_ADAPTER 1
+#include "compat/sce/sce_signal_context.h"
 #ifndef __unused
 #define __unused __attribute__((unused))
 #endif
 #define MALLOC_DEFINE(a,b,c)
+#define SDT_PROVIDER_DECLARE(a)
+#define SDT_PROBE_DEFINE3(...)
+#define SDT_PROBE_DEFINE4(...)
+#define SDT_PROBE_DEFINE5(...)
+#define SDT_PROBE3(p,m,f,n,a,b,c) ((void)(a),(void)(b),(void)(c))
+#define SDT_PROBE4(p,m,f,n,a,b,c,d) ((void)(a),(void)(b),(void)(c),(void)(d))
+#define SDT_PROBE5(p,m,f,n,a,b,c,d,e) ((void)(a),(void)(b),(void)(c),(void)(d),(void)(e))
+typedef long lwpid_t;
 #define SYSINIT(a,b,c,d,e)
 #define SYSUNINIT(a,b,c,d,e)
 #define SI_SUB_EXEC 0
@@ -53,7 +65,15 @@ SHIM = r'''
 #define ERESTART 1000
 #define MAX(a,b) ((a)>(b)?(a):(b))
 static int hz=100, allocations, kicks, scheduled, aborted, wait_mode, waits;
-static int native_stop, stop_checks, last_ast;
+static int native_stop, stop_checks, last_ast, native_captures, notifications;
+static bool translated;
+struct thread;
+uint64_t sce_xi_signal_lifecycle_service_locked(struct thread *);
+static uint32_t cpu_mxcsr_mask=0xffbf;
+static uint64_t atomic_load_acq_64(volatile uint64_t *p) {return *p;}
+static bool atomic_fcmpset_64(volatile uint64_t *p,uint64_t *old,uint64_t v) {
+ if(*p!=*old){*old=*p;return false;}*p=v;return true;
+}
 #define KASSERT(expr,msg) assert(expr)
 static int locked;
 static void *allocate(size_t n) { allocations++;return calloc(1,n); }
@@ -71,11 +91,14 @@ struct host_mc {
 #define mcontext_t struct host_mc
 struct proc { int p_mtx,p_flag,p_flag2;void *p_sysent; };
 struct thread {
- struct proc *td_proc;long td_tid;void *osd;int pending,sleeping,td_errno;
+ struct proc *td_proc;long td_tid;void *osd,*record;int pending,sleeping,td_errno;
  struct trapframe *td_frame;uint32_t td_sigmask[4];struct host_mc mc;
  long td_retval[2];
  struct {unsigned code;unsigned long args[6];} td_sa;
 };
+uint64_t sce_xi_signal_lifecycle_service_locked(struct thread *td) {
+ (void)td;return 0;
+}
 static int vector;
 static void *sce_exec_sysvec=&vector;
 static struct proc process={.p_sysent=&vector};
@@ -85,7 +108,7 @@ static struct thread target={.td_proc=&process,.td_tid=2,.td_frame=&frame};
 static struct thread other={.td_proc=&process,.td_tid=3,.td_frame=&frame};
 static struct thread *threads[]={&caller,&target,NULL};
 #define FOREACH_THREAD_IN_PROC(p,t) \
- for(int ti=0;ti<3 && ((t)=threads[ti])!=NULL;ti++)
+ for(int ti=((void)(p),0);ti<3 && ((t)=threads[ti])!=NULL;ti++)
 #define PROC_LOCK(p) do {assert(!locked);locked=1;} while(0)
 #define PROC_UNLOCK(p) do {assert(locked);locked=0;} while(0)
 #define PROC_LOCK_ASSERT(p,f) assert(locked)
@@ -96,7 +119,7 @@ static struct thread *threads[]={&caller,&target,NULL};
 #define TD_IS_RUNNING(td) (!(td)->sleeping)
 static void (*destructor)(void *);
 static unsigned osd_thread_register(void (*f)(void *)) {destructor=f;return 1;}
-static void *osd_thread_get(struct thread *td,unsigned slot) {(void)slot;assert(locked);return td->osd;}
+static void *osd_thread_get(struct thread *td,unsigned slot) {assert(locked);return slot==1?td->osd:td->record;}
 static void **osd_reserve(unsigned slot) {(void)slot;return calloc(1,sizeof(void *));}
 static void osd_free_reserved(void **p) {(free)(p);}
 static void osd_thread_set_reserved(struct thread *td,unsigned s,void **r,void *v) {
@@ -120,8 +143,32 @@ static void ast_sched_locked(struct thread *td,int n) {ast_sched(td,n);}
 static void ast_unsched_locked(struct thread *td,int n) {(void)n;td->pending=0;}
 static void forward_signal(struct thread *td) {assert(td==&target);kicks++;}
 static int get_mcontext(struct thread *td,struct host_mc *mc,int flags) {
- assert(!locked && flags==0);*mc=td->mc;return 0;
+ assert(!locked && flags==0 && !translated);native_captures++;*mc=td->mc;return 0;
 }
+static bool sce_xi_translated(struct proc *p) {(void)p;return translated;}
+static void sce_xi_suspend_notify(struct thread *td) {(void)td;assert(!locked);notifications++;}
+static struct xi_ctx publication;
+static int copy_fault;
+static void (*copy_hook)(void);
+static int copyin(const void *p,void *to,size_t n) {
+ assert(!locked && n==sizeof publication);
+ if(copy_fault || p!=&publication)return EFAULT;
+ memcpy(to,p,n);if(copy_hook)copy_hook();return 0;
+}
+void sce_thread_context_prepare(struct thread *);
+int sce_thread_context_xi_enter_locked(struct thread *,const struct xi_ctx *);
+void sce_thread_context_xi_leave_locked(struct thread *);
+uint64_t sce_thread_context_pending_locked(struct thread *);
+void sce_thread_context_exit(struct thread *);
+/* XI OWNER DOUBLES */
+static uint64_t sce_thread_xi_epoch_locked(struct thread *td) {(void)td;assert(locked);return 0;}
+static bool sce_thread_xi_checkpoint_locked(struct thread *td,uint64_t *a,uint64_t *e) {
+ (void)td;assert(locked);*a=*e=0;return false;
+}
+static bool sce_thread_xi_onstack_locked(struct thread *td,uint64_t rsp) {
+ (void)td;(void)rsp;assert(locked);return false;
+}
+/* XI OWNER END */
 static void wakeup(void *p) {(void)p;}
 static void thread_suspend_check(int n) {assert(!n && locked);stop_checks++;}
 static int thread_suspend_check_needed(void) {assert(locked);return native_stop;}
@@ -315,7 +362,7 @@ int main(int argc,char **argv) {
   assert(((struct sce_suspend *)target.osd)->in_syscall);
   target.sleeping=1;assert(!suspend(2) && !waits);
  } else assert(0);
- assert(kicks>=0 && scheduled>=0);
+ assert(kicks>=0 && scheduled>=0 && native_captures>=0 && !notifications);
  locked=1;sce_thread_context_exit(&caller);sce_thread_context_exit(&target);sce_thread_context_exit(&other);locked=0;
  sce_suspend_fini(NULL);assert(allocations==0 && !locked);return 0;
 }
@@ -332,7 +379,7 @@ class ThreadSuspend(unittest.TestCase):
         source = (REPO / "kernel/sys/compat/sce/sce_thread_suspend.c").read_text()
         source = re.sub(r"^#include[^\n]*\n", "", source, flags=re.M)
         cfile = Path(cls.tmp.name, "adapter.c")
-        cfile.write_text(SHIM + source + CASES)
+        cfile.write_text(SHIM + amd64_md() + source + CASES)
         subprocess.run([os.environ.get("CC") or shutil.which("clang"), "-std=gnu17",
                         "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
                         "-I", str(REPO / "kernel/sys"), str(cfile), "-o", cls.exe], check=True)
@@ -353,7 +400,10 @@ class ThreadSuspend(unittest.TestCase):
         plan = run.make_plan({"self": {"refused": {}}})
         records = run.contracts.load_toml(str(REPO / "contracts/orbis/syscalls.toml"), "syscall")
         for selector in ("632", "633", "634", "thread_suspend", "thread_suspend.c"):
-            self.assertEqual(run.select_groups([selector], plan, records), {"setup", "thread_suspend"})
+            # M3t-3 also invokes this fixture and claims its contract anchors;
+            # all aliases select every caller, as the normal harness requires.
+            expected = {"setup", "thread_suspend", "m3t3"}
+            self.assertEqual(run.select_groups([selector], plan, records), expected)
 
 # Compile the guest's actual admission/diagnostic helpers with a controlled
 # scheduler. stage=1 can precede syscall entry; real suspension errors and

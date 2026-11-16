@@ -123,7 +123,9 @@ Since S02, spike code is not merged into `main`. A spike merges only its researc
 (`docs/research/`), the architecture/ADR change and its console experiments (`tests/experiments/`).
 The prototype stays on `spike/<key>` as reference material; the implementation is a separate
 milestone task written as target code with review. Prototypes merged before S02 stay and are hardened
-(see the code-quality table in `docs/architecture/README.md`).
+(see the code-quality table in `docs/architecture/README.md`). One exception: the S32 arm64
+prototype (XI, `runtime/orbis-xlate`) was merged into `main` on 2026-11-16 by owner decision and is
+hardened in place under M4 (ADR-018 amendment 2026-11-16).
 
 ### Spike workflow
 

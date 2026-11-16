@@ -53,7 +53,9 @@ the Definition of Done of any milestone** until it has passed review.
 
 Since S02 (owner decision 2026-10-17), spike code is **not merged** into `main`: it stays on the branch
 `spike/<key>`, and only the research note, the architecture change and the console experiments go to
-`main`. The table below describes code merged earlier.
+`main`. The table below describes code merged earlier. The one exception is the S32 arm64 prototype,
+merged on 2026-11-16 by owner decision and hardened in place under M4 (ADR-018 amendment
+2026-11-16).
 
 | Directory | State | Hardening |
 |---|---|---|
@@ -61,11 +63,14 @@ Since S02 (owner decision 2026-10-17), spike code is **not merged** into `main`:
 | `graphics/gcn-spirv` | target (ports 8a–8e with review; 8f LDS open) | — |
 | `graphics/vulkan` | target (op-xe1.6; the only unsafe Vulkan code; two independent review rounds, `docs/research/t5-draws.md`) | — |
 | `graphics/runtime` (`opgpu` binary) | target (op-xe1.1–.3 no-draw executor, op-xe1.5 scanout presenter, op-xe1.6 first draws, op-xe1.25 title draw coverage, reviewed) | frame cost (op-xe1.28) in progress |
-| `kernel/sys/compat/{orbis,sce}`: sysvec, syscalls, `imgact_sce`, 601, `sce_vm`, `sce_event` | target (hardened `op-5xv.6`, log `docs/research/harden-personality.md`; arm64 build isolation `op-xe1.26.10.1`) | arm64 before M4: no sysentvec; 417 returns ENOSYS; `orbis_signal.c` is not built. Sony exec returns ENOEXEC, so the placeholders are unreachable. Work list: `grep -rn SCE_HOST_AMD64 kernel/sys`; log `docs/research/s32-arm64-audits.md`, section 8 |
-| `kernel/sys/compat/orbis/orbis_signal.c` | target (op-gf6.22; amd64-only through `MACHINE_CPUARCH`) | arm64 signal delivery and sigreturn wait for XI (M4) |
+| `kernel/sys/compat/{orbis,sce}`: sysvec, syscalls, `imgact_sce`, 601, `sce_vm`, `sce_event` | target (hardened `op-5xv.6`, log `docs/research/harden-personality.md`; arm64 build isolation `op-xe1.26.10.1`) | arm64: since the S32 merge (2026-11-16) Sony processes reach these paths through XI; the arm64 placeholders (`grep -rn SCE_HOST_AMD64 kernel/sys`, `docs/research/s32-arm64-audits.md` section 8) are part of the M4 hardening (S32 rows below) |
+| `kernel/sys/compat/orbis/orbis_signal.c` | target on amd64 (op-gf6.22); since the S32 merge also built on arm64, where guest signal delivery and 417 go through XI | arm64 part: M4 hardening (S32 rows below) |
 | `kernel/sys/compat/sce/sce_dynlib*` | target (hardened `op-s98.7`, two reviews, log `docs/research/harden-dynlib.md`) | second-round tests of `op-s98.8` before the M2 DoD; M2 functions in `op-s98.1`, `op-s98.2`, `op-s98.6`. arm64 lazy-bind admission refuses with EINVAL before M4; unreachable without a sysentvec |
 | `kernel/sys/compat/sce/sce_dbg.c` | target (hardened `op-5xv.6`) | — |
-| other `kernel/sys/compat/sce/*` and `kernel/sys/compat/orbis/dev/{gc,dce,uvd,vce,ajm}` (T2 services, IPMI, evf/sema, devices, thread suspend) | target (milestone tasks with review and gate; research notes per task) | arm64 before M4: `sce_suspend_context` panics; 165 FSBASE returns ENOSYS (IOPERM EPERM, default EINVAL as on amd64). Unreachable without a sysentvec; work list `grep -rn SCE_HOST_AMD64 kernel/sys` |
+| other `kernel/sys/compat/sce/*` and `kernel/sys/compat/orbis/dev/{gc,dce,uvd,vce,ajm}` (T2 services, IPMI, evf/sema, devices, thread suspend) | target (milestone tasks with review and gate; research notes per task) | arm64: since the S32 merge (2026-11-16) Sony processes reach these paths through XI; the arm64 placeholders (`grep -rn SCE_HOST_AMD64 kernel/sys`, `docs/research/s32-arm64-audits.md` section 8) are part of the M4 hardening (S32 rows below) |
+| `kernel/sys/compat/sce/sce_xi*` and the XI hooks in other `sce_*`/`orbis_*` files (S32: translated Sony userspace on arm64, ADR-018) | spike prototype (S32, merged 2026-11-16 by owner decision) | hardening in place under M4 `op-xe1.26.7`: line-by-line review per area with a findings log in `docs/research/` |
+| `runtime/orbis-xlate` (`xlate`, `xi-abi`, `c1run`, `c1gate`, `profiles`; embeds x86jit at `X86JIT_COMMIT`) | spike prototype (S32, merged 2026-11-16 by owner decision) | hardening in place under M4 `op-xe1.26.7` |
+| `tools/s32`, the translated and arm64 groups in `tests/orbis` | infrastructure (S32 prototype) | first-change review |
 | `kernel/sys/modules/{orbis,opgpu,systrace_orbis}` | target (build glue) | — |
 | `kernel/sys/dev/virtio/opgpu`, `graphics/transport/vhost` | target (hardened `op-bmr.25`, two reviews, log `docs/research/harden-opgpu.md`; opgpu builds on arm64 since `op-xe1.26.10.1`, C16 `get_cyclecount()`) | O01–O10 ordering/coherence work stays outside M7a-1; arm64 load/unload proves no transport or GPU behaviour |
 | `graphics/protocol/SPEC.md` | version 1 (`op-bmr.25`) | `HELLO` and the GPU exception in M5 |

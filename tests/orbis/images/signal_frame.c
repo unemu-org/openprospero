@@ -128,7 +128,10 @@ static int run_signal_frame(void)
     check(!install(30,&a,0),"Sony self signal uses alternate stack");
     sc6(432,(i64)&tid,0,0,0,0,0,&f);
     if(f || tid<=0)return 1;
-    i64 r=sc6(433,tid,30,0,0,0,0,&f);
+    /* CPUID leaves a CPU-specific APIC byte in RBX. A partial SETC in
+     * inlined sc6 need not clear its high bits. Author the saved image. */
+    extern i64 signal_self(i64);
+    i64 r=signal_self(tid); f=r!=0;
     check(!f && r==0 && seen==2 && !handler_errors,
           "433 self signal handler returns normally through 417");
     sc6(340,1,0,(i64)after,0,0,0,&f);
@@ -183,3 +186,10 @@ __asm__(
 "3: movl $1,handler_errors(%rip)\n"
 "2: pop %r15\n pop %r14\n pop %r13\n pop %r12\n pop %rbx\n pop %rbp\n ret\n"
 ".size signal_fault,.-signal_fault\n");
+
+__asm__(
+".text\n.globl signal_self\n.type signal_self,@function\n"
+"signal_self:\npush %rbx\nmov $0x6262,%ebx\nmov $433,%eax\n"
+"mov $30,%esi\nxor %edx,%edx\nxor %r10d,%r10d\n"
+"xor %r8d,%r8d\nxor %r9d,%r9d\nsyscall\npop %rbx\nret\n"
+".size signal_self,.-signal_self\n");

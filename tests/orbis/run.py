@@ -9,10 +9,43 @@ Stdlib only, like tools/qemu/smoke.py; this is what CI runs (op-bmr.2).
   tests/orbis/run.py --no-image       boot the existing image
   ACCEL=kvm tests/orbis/run.py        on Legion
 
+Persistent development (owner approved 2026-11-07), with a private output directory:
+  tests/orbis/run.py dev up --out /tmp/orbis-dev
+  tests/orbis/run.py dev run --out /tmp/orbis-dev --only events [--only IMAGE ...]
+  tests/orbis/run.py dev reload-kernel --out /tmp/orbis-dev /path/to/orbis.ko
+  tests/orbis/run.py dev down --out /tmp/orbis-dev
+
+dev up boots the current IMAGE in a private writable QCOW2 overlay, using run.sh's
+normal CPU/SMP/full-run memory profile, logs in, loads tracing/9p modules and keeps
+the serial shell alive. ACCEL=kvm QEMU_MACHINE=pc-q35-11.0 selects Legion/QEMU 11.0;
+the default machine remains pc-q35-11.1. Explicit MEM/CPU/SMP/QEMU overrides apply.
+No mkimage is run. dev run rebuilds the --only dependency closure. Xlate image
+aliases select exactly those images (xlate_lk_thr also needs xlate_lk_empty);
+--only xlate selects the complete group. Other coupled groups remain atomic.
+It exports a read-only archive via 9p/p9fs, installs writable guest fixtures with
+mkimage's root ownership/modes, and verifies hashes through host and jail views. It uses
+the same Run, guest_checks, per-leg observers and finish_run oracles as a normal run.
+M3t-3 binds fresh private artifacts with m3t3_observer.prepare; --m3t3-public-plan
+or --m3t3-manifest supplies the existing optional private public-rung evidence.
+
+State/boot logs live in <out>/dev; each run has the normal private evidence layout
+under <out>/runs/<timestamp>-<id> (console.log, results.log, checks.txt, coverage.json,
+profile.json, per-experiment runs/, and private xlate-checks.log). --out must be
+outside the checkout. Dev commands serialize. Each run has fresh frames, shell,
+DTrace and observer state; changed sysctls are restored and verified before reuse.
+A panic, lost VM, stuck leg or cleanup failure retires the VM; use dev down/up.
+Retirement records its cause in state.json/worker.log, with per-run restore.log.
+The terminal modules group also retires the VM because it unloads orbis. Reload
+installs and verifies orbis.ko, then boots it through the loader; no runtime reload.
+Shutdown allows 30 seconds cleanly, then bounded diagnostics and a recorded forced
+stop of the disposable VM, matching syscore_explore's policy. Base images stay intact.
+Dev evidence is explicitly PARTIAL/dev, NEVER a gate: passing dev runs return 5,
+failures return 1, successful lifecycle commands return 0. Full gate before merge.
+
 The group "title" (op-gf6.31, tests/orbis/title_guest.py) needs Sony inputs from the environment:
 OP_PS4_FW and OP_TITLE_APP or ORBIS_KIT_DIR. Without them its checks are reported as SKIP and
-the run returns 5 at best; OP_TITLE_REQUIRED=1 makes that an error when the title group is
-selected (a full run selects it).
+the run returns 5 at best; OP_TITLE_REQUIRED=1 makes that an error when the title or xlate
+group is selected (a full run selects both).
 
 Writes <out>/console.log, <out>/results.log, <out>/checks.txt and, per experiment,
 <out>/runs/<date>-<name>/run.klog in the console's klog format (tests/orbis/klog.py).
@@ -24,6 +57,14 @@ RESULTS). Commands and their frames are packed into IMAGE_EXTRA before mkimage; 
 short dispatcher call. --typed retains the original transport for timing comparisons. Each step's output is
 framed on that port, and kernel lines a step needs are its own msgbuf slice, read with dmesg inside
 the same frame. The console stays fully live for boot messages, syslog, panics and DDB.
+Normal full gates and --only m3t3 automatically bind private M3t-3 payloads before
+packing/building the image. ORBDATA (default ~/src/orbkit-dev/orbdata) supplies the
+public-stub plan when available; --m3t3-public-plan supplies one explicitly.
+--no-build --no-image reuses and validates <out>/m3t3-evidence.json when the
+recorded packed plan includes M3t-3; it cannot rebind commands behind an existing
+packed image. Explicit --m3t3-manifest wins.
+M3t-2/M3t-3 frames carry gzip/base64 envelopes in results.log, in both packed and typed modes.
+Run.sh validates/decompresses them before observers and private xlate-checks.log see the text.
 """
 import argparse
 import datetime
@@ -56,6 +97,12 @@ import process_suspend_guest
 import fork_guest
 import ipmi_guest  # noqa: E402
 import title_guest  # noqa: E402
+import xlate_trace
+import m3t2_observer
+import m3t3_observer
+import m3t3_orbdata
+import capture_transport
+import c1
 
 # The ENOSYS probes the syscalls image calls, read by the same code that keeps them free of
 # live records (tools/contracts/contracts.py check).
@@ -462,8 +509,12 @@ def kernel_slice(body, n, nonce):
     return out, logged
 
 
-def framed_command(cmd, n, nonce, kernel=False):
+def framed_command(cmd, n, nonce, kernel=False, *, capture=False):
     tag = f"F3-{nonce}"
+    if capture:
+        if kernel:
+            raise ValueError('compressed captures cannot contain a kernel slice')
+        cmd = capture_transport.command(cmd)
     if kernel:
         kb, ke = f"{tag}-KERNEL-{n}-BEGIN", f"{tag}-KERNEL-{n}-END"
         cmd = (f"printf '%s\\n' {kb} > /dev/console; {cmd};"
@@ -549,14 +600,20 @@ class Plan:
         self.anchors.setdefault((src, name), set()).add(self.group_name)
 
     def image(self, src, out, **kwargs):
-        for alias in (src, Path(src).name, Path(src).stem):
+        for alias in (src, Path(src).name, Path(src).stem, *kwargs.get('aliases', ())):
             self.images.setdefault(alias, set()).add(self.group_name)
+        # Assembly fixtures have host verdicts, not embedded contract anchors.
+        if Path(src).suffix == ".S":
+            return
         path = Path(REPO, src)
         for name in contracts.check_names(src, path.read_text()):
             self.anchor(src, name)
 
-    def check(self, name, ok, detail=""):
+    def check(self, name, ok, detail="", *, private_detail=None):
         self.anchor("tests/orbis/run.py", name)
+
+    def defer(self, name, reason):
+        pass
 
     def skip(self, name, reason):
         pass
@@ -581,14 +638,19 @@ class Plan:
     def digest(self):
         if self.master is not None:
             return self.master.digest
-        return hashlib.sha256(json.dumps(self.packed_commands).encode()).hexdigest()[:24]
+        commands = self.packed_commands
+        # A pre-compression image must fail at session startup, rather than
+        # transporting a huge raw capture before the host rejects its envelope.
+        version = capture_transport.MAGIC if any(c[3] in {'m3t2', 'm3t3'} for c in commands) else ''
+        return hashlib.sha256((json.dumps(commands) + version).encode()).hexdigest()[:24]
 
     def pack(self, extra):
         path = Path(extra, "root/orbis/f3-steps")
         path.parent.mkdir(parents=True, exist_ok=True)
         text = "# Generated by tests/orbis/run.py; sourced by the login shell.\nf3() {\ncase $1 in\n"
-        for n, (cmd, _, kernel, _) in enumerate(self.packed_commands):
-            text += f"{n})\n" + framed_command(cmd, n, "@NONCE@", kernel) + "\n;;\n"
+        for n, (cmd, _, kernel, group) in enumerate(self.packed_commands):
+            wire = framed_command(cmd, n, "@NONCE@", kernel, capture=group in {'m3t2', 'm3t3'})
+            text += f"{n})\n{wire}\n;;\n"
         text += ("*) echo invalid-f3-step >&2; return 1 ;;\nesac\n}\n"
                  f"printf '\\n%s\\n' F3-@NONCE@-PLAN-{self.digest}\n")
         path.write_text(text)
@@ -604,17 +666,54 @@ def make_plan(manifest, selected=None):
     return plan
 
 
-def select_groups(selectors, plan, records):
+def title_required_missing(manifest, selected, required):
+    """Firmware is required by title checks and the original-libkernel xlate legs."""
+    return (required == '1' and not manifest.get('title', {}).get('staged')
+            and (selected is None or bool(selected & {'title', 'xlate', 'm3t2'}))
+            and needs_title(selected))
+
+
+def needs_title(selected):
+    if selected is None or selected & {'title', 'm3t2', 'ipmi', 'signal_frame'}:
+        return True
+    if 'xlate' not in selected:
+        return False
+    images = getattr(selected, 'xlate_images', None)
+    return images is None or any(name in xlate_trace.SONY_IMAGES or name.endswith('_public')
+                                 for name in images)
+
+
+class Selection(set):
+    """Group closure plus an optional exact xlate image closure."""
+    xlate_images = None
+
+
+def xlate_aliases(extra_images=()):
+    aliases = {}
+    for name in (*xlate_trace.FIXTURES, 'xlate_bench', *xlate_trace.SONY_IMAGES,
+                 *xlate_trace.M3_IMAGES, *extra_images):
+        binary = xlate_trace.SONY_COMMANDS.get(name, (name,))[0]
+        suffix = '.S' if name in xlate_trace.FIXTURES or name == 'xlate_bench' else '.c'
+        for alias in (name, binary, binary + suffix, 'tests/orbis/images/' + binary + suffix):
+            aliases.setdefault(alias, set()).add(name)
+    return aliases
+
+
+def select_groups(selectors, plan, records, *, xlate_extra=()):
     """Exact group, image basename/path, or syscall nr/name. Unknown input is an error."""
     if not selectors:
         return None
-    chosen = {"setup"}
+    chosen = Selection({"setup"})
+    focused, whole_xlate = set(), False
+    aliases = xlate_aliases(xlate_extra)
     for selector in selectors:
         matches = set()
         if selector in plan.groups:
             matches.add(selector)
         else:
             matches.update(plan.images.get(selector, set()))
+            if selector in aliases:
+                matches.add('xlate')
         for (src, name), groups in plan.anchors.items():
             if selector in (src, Path(src).name, Path(src).stem, src + "#" + name):
                 matches.update(groups)
@@ -628,12 +727,22 @@ def select_groups(selectors, plan, records):
         if not matches:
             raise ValueError(f"unknown or unrunnable selection: {selector!r}; groups: "
                              + ", ".join(sorted(plan.groups)))
+        if 'xlate' in matches:
+            if selector in aliases and selector not in plan.groups:
+                focused.update(aliases[selector])
+            else:
+                whole_xlate = True
         chosen.update(matches)
     while True:
         expanded = chosen | set().union(*(DEPENDENCIES.get(g, set()) for g in chosen))
         if expanded == chosen:
+            if focused and not whole_xlate:
+                # This oracle's admission depends on the empty-libkernel control.
+                if 'xlate_lk_thr' in focused:
+                    focused.add('xlate_lk_empty')
+                chosen.xlate_images = frozenset(focused)
             return chosen
-        chosen = expanded
+        chosen.update(expanded)
 
 
 def contract_coverage(r, records, selected, plan):
@@ -680,9 +789,11 @@ class Run:
         self.results = []
         self.passed = set()  # (test file, check name) for anchors in contracts/orbis/syscalls.toml
         self.klog_lines = []  # (receipt stamp, bytes): mdbg lines from the kernel steps' slices
+        self.deferred = []
         self.skipped = []  # (check name, reason): checks whose inputs are absent (title_guest)
         self.out = None  # where checks may write artifacts
         self.vmlib_fixture_processes = set()  # (pid, comm), printed by the fixture title
+        self.capture_scope_lines = []  # decoded lines for finish_run's whole-run scope oracle
 
     def group(self, name):
         self.group_name = name
@@ -726,7 +837,8 @@ class Run:
         n = self.plan.ids[ordinal] if self.plan is not None and self.plan.ids is not None else ordinal
         tag = f"F3-{self.nonce}"
         self.n += 1
-        wire = framed_command(cmd, n, self.nonce, kernel)
+        capture = self.group_name in {'m3t2', 'm3t3'}
+        wire = framed_command(cmd, n, self.nonce, kernel, capture=capture)
         start = len(self.ch.buf)
         command = wire + "\r"
         if self.plan is not None:
@@ -749,13 +861,21 @@ class Run:
         self.profile.add("step", cmd, sent, step=ordinal, frame_id=n, group=self.group_name,
                          kernel=kernel, typed_s=typed, wire_chars=len(command),
                          legacy_chars=len(wire) + 1, command_chars=len(cmd),
-                         frame_chars=len(framed_command(cmd, n, self.nonce)) - len(cmd) + 1,
-                         dmesg_chars=len(wire) - len(framed_command(cmd, n, self.nonce)),
+                         frame_chars=len(framed_command(cmd, n, self.nonce, capture=capture)) - len(cmd) + 1,
+                         dmesg_chars=len(wire) - len(framed_command(cmd, n, self.nonce, capture=capture)),
+                         capture_compressed=capture,
                          guest_s=end_at - begin_at if begin_at and end_at else None,
                          dmesg_s=end_at - dmesg_at if dmesg_at and end_at else None)
         body = step_frame(self.ch.buf[start:], n, self.nonce, kernel)
         if body is None:
             raise RuntimeError(f"step {n}: end without its begin on the result channel")
+        if capture:
+            # Match step_frame's historical UTF-8/CR normalization only AFTER
+            # validating and decompressing the complete, byte-preserving envelope.
+            body = capture_transport.decode(body).decode('utf-8', 'replace').replace('\r', '')
+            if re.search(rf'^F3-{self.nonce}-', body, re.M):
+                raise RuntimeError(f'step {n}: a session marker inside its decompressed capture')
+            self.capture_scope_lines.extend(line for line in body.splitlines() if 'dynlib vmlib' in line)
         if not kernel:
             return body
         out, logged = kernel_slice(body, n, self.nonce)
@@ -764,7 +884,7 @@ class Run:
                                if re.match(r"^\[\d+ [^\]]+\] ", line))
         return out + "\n" + "".join(line + "\n" for line in logged)
 
-    def image(self, src, out, klog=None, tag=None):
+    def image(self, src, out, klog=None, tag=None, aliases=()):
         """Remember the checks a test image printed as passed: "ok   <name>" on its own line,
         or, for an image that logs through 601 (klog = its process name), the console's
         "[<pid> <klog>] <tag> ok   <name>". Only that process's lines count."""
@@ -773,17 +893,33 @@ class Run:
         line = re.compile(rf"^{head}ok   (.+?)\s*$", re.M)
         self.passed.update((src, m.group(1)) for m in line.finditer(out))
 
+    def defer(self, name, reason):
+        self.deferred.append((name, reason))
+        print(f"NOT EXERCISED  {name} ({reason})")
+
     def skip(self, name, reason):
         self.skipped.append((name, reason))
         print(f"SKIP  {name} ({reason})")
 
-    def check(self, name, ok, detail=""):
+    def check(self, name, ok, detail="", *, private_detail=None):
         self.profile.add("check", name, time.monotonic(), step=self.n - 1,
                          group=self.group_name, passed=bool(ok))
+        if self.group_name in {'xlate', 'm3t2', 'm3t3'} and self.out is not None:
+            path = Path(self.out, 'xlate-checks.log')
+            # The run directory also holds private raw traces. Never send full
+            # Sony diagnostics to the terminal or generic check log.
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, 'a') as log:
+                log.write(f"{'PASS' if ok else 'FAIL'}  {name}\n")
+                log.write((detail if private_detail is None else private_detail) + '\n\n')
+            detail += f'; private detail: {path}'
         self.results.append((name, bool(ok), detail))
         if ok:
             self.passed.add(("tests/orbis/run.py", name))
-        print(f"{'PASS' if ok else 'FAIL'}  {name}" + (f"  ({detail})" if detail and not ok else ""))
+        show_detail = detail and (not ok or self.group_name in {'xlate', 'm3t2', 'm3t3'})
+        public_detail = ' '.join(detail.splitlines()) if self.group_name in {'xlate', 'm3t2', 'm3t3'} else detail
+        print(f"{'PASS' if ok else 'FAIL'}  {name}" + (f"  ({public_detail})" if show_detail else ""))
 
 
 def require_sony_cpus(r):
@@ -852,7 +988,13 @@ def guest_checks(r, manifest):
         r.check("op-gf6.27: devfs hides host memory, I/O and every VM disk, keeps jail terminals, basic I/O, dmem and dipsw",
                 rc_of(o).get("devfs-rc") == 0 and rc_of(o).get("disks-hidden-rc") == 0, o)
 
-        o = r.sh(DTRACE, 300)
+        # C1 primary timing enables only its sparse probes. Keep the setup job
+        # slot for the existing plan cleanup, with no syscall/profile probes.
+        setup_trace = ("dtrace -q -o /tmp/dt.out -n 'BEGIN { printf(\"DTRACE-READY\\n\"); }' "
+                       "2>/tmp/dt.err & i=0; until grep -q DTRACE-READY /tmp/dt.out 2>/dev/null "
+                       "|| [ $i -ge 120 ]; do sleep 1; i=$((i+1)); done; echo dtrace-waited=$i"
+                       if manifest.get("c1_plan") is not None else DTRACE)
+        o = r.sh(setup_trace, 300)
         r.check("dtrace starts", rc_of(o).get("dtrace-waited", 120) < 120, o)
 
     if r.group("syscalls"):
@@ -890,6 +1032,185 @@ def guest_checks(r, manifest):
                     and result_of(o).get("self-refused")
                     == "32 ENOEXEC, own vmmap unchanged, no Sony data, in-use unchanged"
                     and "FAIL" not in o, o)
+
+    # Explicit plan only: C1 never joins the full M2t-1 correctness gate.
+    if manifest.get("c1_plan") is not None and r.group("c1"):
+        c1.execute(r, manifest["c1_plan"])
+
+    if r.group("xlate"):
+        images = getattr(r.selected, 'xlate_images', None)
+        wanted = lambda image: images is None or image in images
+        o = r.sh(xlate_trace.SMOKE)
+        r.check("S32 slice: orbis-xlate runs as a static FreeBSD program and its JIT executes",
+                rc_of(o).get("xl-smoke-rc") == 0
+                and "orbis-xlate smoke: jit ok" in o.splitlines(), o)
+        # Allow all bounded child stops and sysctl restoration before SIGKILL.
+        raw = [name for name in xlate_trace.FIXTURES if wanted(name)]
+        o = ''
+        if raw or wanted('xlate_bench'):
+            script = xlate_trace.raw_command(raw, selftest=wanted('xlate_min'), bench=wanted('xlate_bench'))
+            o = r.sh("timeout -k 20 2280 sh -c " + shlex.quote(script), 2400)
+        if raw:
+            r.check(f"S32 XI v{xlate_trace.XI_VERSION}: native calibration pairs are deterministic",
+                    *xlate_trace.verdict(o, check="calibration", fixtures=raw))
+        for fixture in raw:
+            r.image(f"tests/orbis/images/{fixture}.S", o)
+            name = f"S32 XI v{xlate_trace.XI_VERSION}: {fixture} differential"
+            r.check(name, *xlate_trace.verdict(o, check=fixture))
+        for check in ("selftest", "census", "bench"):
+            if ((check == 'selftest' and not wanted('xlate_min')) or
+                    (check == 'bench' and not wanted('xlate_bench')) or
+                    (check == 'census' and not (raw or wanted('xlate_bench')))):
+                continue
+            if check == "bench":
+                r.image("tests/orbis/images/xlate_bench.S", o)
+            name = f"S32 XI v{xlate_trace.XI_VERSION}: {check}"
+            ok, detail = xlate_trace.verdict(o, check=check, fixtures=raw)
+            r.check(name, ok, detail)
+
+        empty_green = False
+        for image in xlate_trace.SONY_IMAGES:
+            if not wanted(image):
+                continue
+            name = xlate_trace.sony_check_name(image)
+            if not manifest.get("title", {}).get("staged"):
+                r.skip(name, "Sony firmware/title inputs absent; set OP_PS4_FW and ORBIS_KIT_DIR")
+                continue
+            command = "timeout -k 20 1140 sh -c " + shlex.quote(xlate_trace.xlate_sony(image))
+            sony_out = r.sh(ipmi_guest.staged_system(command), 1260)
+            r.image(f"tests/orbis/images/{xlate_trace.SONY_COMMANDS[image][0]}.c", sony_out)
+            # Preserve all XI payloads and the bounded kernel excerpt even if
+            # framing/calibration fails before the oracle reaches the stop.
+            # Run.check writes these only to the mode-0600 private artifact.
+            private_details = ['raw Sony session:\n' + sony_out]
+            ok, detail = xlate_trace.sony_verdict(sony_out, image, empty_green=empty_green,
+                                                private_details=private_details)
+            r.check(name, ok, detail, private_detail='\n'.join(private_details))
+            if image == 'xlate_lk_empty':
+                empty_green = ok
+
+        m3_outputs, m3_rows = {}, []
+        staged = bool(manifest.get("title", {}).get("staged"))
+        for image in xlate_trace.M3_IMAGES:
+            if not wanted(image):
+                continue
+            name = f"S32 M3t-1: {image} exact-state matrix"
+            if image.endswith('_public') and not staged:
+                r.check(name, False, "M3 missing public fixture: stage OP_PS4_FW and ORBIS_KIT_DIR")
+                continue
+            budget = xlate_trace.m3_budget(image)
+            command = f"timeout -k 20 {budget} sh -c " + shlex.quote(xlate_trace.m3_command(image))
+            if image.endswith('_public'):
+                command = ipmi_guest.staged_system(command)
+            m3_out = r.sh(command, budget + 120)
+            m3_outputs[image] = m3_out
+            private_details = ['raw M3t-1 session:\n' + m3_out]
+            rows = []
+            ok, detail = xlate_trace.m3_verdict(m3_out, image, private_details=private_details,
+                                                cell_results=rows)
+            m3_rows.extend(rows)
+            ok = m3_simplify(r, f"S32 M3t-1: {image}", ok, rows)
+            r.check(name, ok, detail, private_detail='\n'.join(private_details))
+        if images is None:
+            ok, detail = xlate_trace.m3_matrix_verdict(m3_outputs, staged=staged)
+            # The per-image checks above already report every NOT EXERCISED cell.
+            if (not ok and staged and set(m3_outputs) == set(xlate_trace.M3_IMAGES)
+                    and m3_simplify(None, None, ok, m3_rows)):
+                ok, detail = True, ('M3 Simplify (owner, 2026-11-08): no FAIL cell in any raw/public '
+                                    'image; NOT EXERCISED cells reported per image\n' + detail)
+            r.check("S32 M3t-1: complete raw/public exact-state matrix", ok, detail)
+
+    if r.group("m3t3"):
+        evidence = manifest.get('m3t3_evidence')
+        images = ('xlate_fork_exact', 'xlate_fork_resources', 'xlate_fork_peers',
+                  'xlate_fork_signals', 'xlate_fork_exec', 'xlate_fork_public', 'thread_suspend')
+        captures = {}
+        for image in images:
+            args_list = dict.fromkeys(c.arguments for c in m3t3_observer.fixtures.CELLS
+                                      if c.image == image) or {(): None}
+            for args in args_list:
+                for tier in m3t3_observer.fixtures.ALL_TIERS:
+                    name = f'S32 M3t-3: {image}/{tier}/' + (args[0] if args else 'default')
+                    if not m3t3_observer.fixtures.leg_required(image, tier, args):
+                        r.defer(name, m3t3_observer.fixtures.DEFERRED)
+                        continue
+                    r.image(f'tests/orbis/images/{image}.c', '', aliases=(image,))
+                    if evidence is None:
+                        r.check(name, False, 'BLOCKED: bind private artifacts with --m3t3-manifest')
+                        continue
+                    expected = {k: v for k, v in evidence.items()
+                                if k not in ('public_delta', 'plumbing', 'binaries')}
+                    expected.update(image=image, tier=tier, arguments=list(args))
+                    cmd = m3t3_observer.command(image, tier, evidence, args)
+                    out = r.sh('timeout -k 15 2480 sh -c ' + shlex.quote(cmd), 2520)
+                    captures[image,tier,args] = out, expected
+                    private = ['raw M3t-3 capture:\n' + out]
+                    ok, detail = m3t3_observer.verdict(out, image, expected, private_details=private)
+                    if ok is None:
+                        r.defer(name, detail)
+                    else:
+                        r.check(name, ok, detail, private_detail='\n'.join(private))
+        for cell in m3t3_observer.fixtures.CELLS:
+            for tier in m3t3_observer.fixtures.ALL_TIERS:
+                name = f'S32 M3t-3: {cell.name}/{tier}'
+                required = m3t3_observer.fixtures.requirements(cell, tier)
+                if not required:
+                    r.defer(name, m3t3_observer.fixtures.DEFERRED)
+                    continue
+                capture = captures.get((cell.image,tier,cell.arguments))
+                if capture is None:
+                    ok, detail = None, 'NOT EXERCISED: bound core capture required'
+                else:
+                    out, expected = capture
+                    ok, detail = m3t3_observer.verdict(out, cell.image, expected, cell_name=cell.name)
+                if ok is None:
+                    r.defer(name, detail)
+                else:
+                    r.check(name, ok, detail)
+                if cell.name != m3t3_observer.fixtures.DEDICATED_CELL or tier != 'block':
+                    r.defer(name + ' phases/host-atfork/632', m3t3_observer.fixtures.DEFERRED)
+        r.defer('S32 M3t-3: timed fault driver', m3t3_observer.fixtures.DEFERRED)
+        r.defer('S32 M3t-3: guest public callback dispatch', m3t3_observer.fixtures.DEFERRED)
+        for obligation in m3t3_observer.fixtures.ORIGINAL_OBLIGATIONS:
+            r.defer(f'S32 M3t-3: original {obligation}', m3t3_observer.fixtures.DEFERRED)
+
+    if r.group("m3t2"):
+        staged = bool(manifest.get("title", {}).get("staged"))
+        for image in m3t2_observer.fixtures.IMAGES:
+            r.image(f'tests/orbis/images/{image}.c', '', aliases=(image, image + '_public'))
+        for image in m3t2_observer.AUTOMATIC_IMAGES:
+            tiers = ('native', 'interpreter', 'block', 'region') + (('chain',)
+                    if image.removesuffix('_public') == 'xlate_suspend_exact' else ()) + (('helper',)
+                    if image.removesuffix('_public') == 'xlate_suspend_rep' else ()) + (('compile-deferral',)
+                    if image.removesuffix('_public') == 'xlate_suspend_compile' else ())
+            for tier in tiers:
+                name = f"S32 M3t-2: {image} {tier} observer/verdict"
+                if tier not in m3t2_observer.CORE_TIERS:
+                    r.defer(name, m3t2_observer.SIMPLIFY_GAP)
+                    continue
+                if (image.removesuffix('_public') == 'xlate_suspend_exact'
+                        and tier == 'block'):
+                    r.defer(name, 'NOT EXERCISED: DTrace drops on compiled exact tiers '
+                            '(op-xe1.26.6.3.1)')
+                    continue
+                if image.endswith('_public') and not staged:
+                    r.defer(name, 'NOT EXERCISED: public wrapper requires staged firmware')
+                    continue
+                budget = m3t2_observer.budget(image)
+                command = f'timeout -k 20 {budget} sh -c ' + shlex.quote(m3t2_observer.command(image, tier))
+                if image.endswith('_public'):
+                    command = ipmi_guest.staged_system(command)
+                out = r.sh(command, budget + 120)
+                private = ['raw M3t-2 capture:\n' + out]
+                core = m3t2_observer.verdict(out, image, private_details=private)
+                if core.core_success is None:
+                    r.defer(name, core.detail)
+                else:
+                    r.check(name, core.core_success, core.detail, private_detail='\n'.join(private))
+        for scenario in ('internal-target', *m3t2_observer.fixtures.DRIVER_SCENARIOS):
+            r.defer(f'S32 M3t-2: controlled {scenario}',
+                    'NOT EXERCISED: requires independent actual-boundary rendezvous/driver capture')
+        r.defer('S32 M3t-2: full original suite', m3t2_observer.DEPENDENCY)
 
     if r.group("experiments"):
         o = r.sh(f"{J} ./exp-loader-hello601; echo rc=$?", kernel=True)
@@ -2293,21 +2614,210 @@ timeout -k 2 10 "$s" lifetime; echo service-lifetime-rc=$?
 
 
 
+XLATE_GROUPS = frozenset({'xlate', 'm3t2', 'm3t3'})
+
+
+def m3_simplify(r, prefix, ok, rows):
+    """M3t-1 under the owner's 'Simplify' decision (2026-11-08), as f6134782 applied it
+    to M3t-2/M3t-3: a verdict with no FAIL cell closes on its PASS cells, and every
+    NOT EXERCISED cell is reported as a NOT EXERCISED row (an accepted gap, never a
+    pass). Any FAIL cell, or no PASS cell at all, keeps the check red. r=None only
+    evaluates the rule."""
+    if ok or any(row['status'] == 'FAIL' for row in rows) or not any(
+            row['status'] == 'PASS' for row in rows):
+        return ok
+    for row in rows:
+        if row['status'] == 'NOT EXERCISED' and r is not None:
+            r.defer(f"{prefix} {row['fixture']}/{row['cell']} {row['tier']}",
+                    '; '.join(row['reasons']))
+    return True
+
+
+def xlate_reference_cpu():
+    """The QEMU CPU and SMP strings of the CPU the translator's embedded reference describes."""
+    text = Path(REPO, "runtime/orbis-xlate/profiles/reference.meta").read_text()
+    meta = dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
+    sockets, cores, threads = map(int, re.fullmatch(
+        r"(\d+) sockets?, (\d+) cores?, (\d+) threads?", meta["topology"]).groups())
+    return meta["cpu"], f"{sockets * cores * threads},sockets={sockets},cores={cores},threads={threads}"
+
+
 def vm_environment(environ, title, results):
     env = dict(environ, RESULTS=results)
     # ASSUMED host policy, owner 2026-11-02: title capacity needs 8 GiB RAM.
     env.setdefault("MEM", "8G" if title else "4G")
+    # READ runtime/orbis-xlate/xlate/src/lib.rs: the translator checks the host CPUID
+    # against its embedded reference (O6 plus S24's family/model/stepping) and exits 70 at
+    # INIT MAP on any other CPU. MEASURED 2026-11-16 (check 20261116-122443): the plain O6
+    # CPU fails every translated leg that way. Every orbis VM uses the reference CPU and
+    # topology, so partial and dev runs match the gate; every main and S32 gate since
+    # 2026-11-06 ran with it (docs/research/s32-m2t3-results.md, "V result"; supervisor
+    # decision 2026-11-16). An explicit CPU or SMP still wins.
+    cpu, smp = xlate_reference_cpu()
+    env.setdefault("CPU", cpu)
+    env.setdefault("SMP", smp)
     return env
 
 
+def xlate_private_output(out, selected):
+    """Raw XI/Sony evidence may never be written under the source checkout."""
+    if selected is not None and not selected & XLATE_GROUPS:
+        return True
+    return not Path(out).resolve().is_relative_to(Path(REPO).resolve())
+
+
+def finish_run(r, manifest, records, all_plan, out, ps4abi):
+    """Shared post-run oracles, evidence and summary for fresh and persistent VMs."""
+    selected = r.selected
+    check_vmlib_scope(r, "\n".join([
+        *(Path(out, name).read_text(errors="replace")
+          for name in ("console.log", "results.log") if Path(out, name).exists()),
+        *r.capture_scope_lines]))
+
+    # The experiments' klogs, cut the way the console's are.
+    date = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
+    r.group_name = "experiments"
+    for name in ("hello601", "hello", "pages16k"):
+        producer = "pages" if name == "pages16k" else "experiments"
+        if selected is not None and producer not in selected:
+            continue
+        lines = klog.cut(r.klog_lines, name)
+        d = os.path.join(out, "runs", f"{date}-{name}")
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "run.klog"), "w") as f:
+            f.write("".join(l + "\n" for l in lines))
+        if name == "hello601":
+            commit = manifest["payloads"][name]["commit"]
+            want = open(os.path.join(REPO, "tests", "experiments", "hello601.expected")).read()
+            want = want.replace("{commit}", commit).splitlines()
+            got = klog.text_of(lines)
+            r.check("hello601 klog equals tests/experiments/hello601.expected", got == want,
+                    f"got {got}")
+        else:
+            ref = os.path.join(ps4abi, "hardware", "2026-09-25-hello-9", "run.klog")
+            if os.path.exists(ref):
+                cons = klog.text_of(open(ref).read().splitlines())
+                got = klog.text_of(lines)
+                only_console = [l for l in cons if l not in got]
+                only_vm = [l for l in got if l not in cons]
+                with open(os.path.join(d, "diff-vs-console.txt"), "w") as f:
+                    f.write("only on the console:\n" + "".join(f"  {l}\n" for l in only_console))
+                    f.write("only in the VM:\n" + "".join(f"  {l}\n" for l in only_vm))
+                # Informational: dlsym (591) is M2/M3, so the calls and the firmware stamp differ.
+                print(f"INFO  hello vs console record: {len(only_console)} line(s) only on the "
+                      f"console, {len(only_vm)} only in the VM ({d}/diff-vs-console.txt)")
+
+    # S04 differential: the kernel's binding, TLS offsets and init against the host oracle that
+    # reads the same images (tests/orbis/dynlib_oracle.py).
+    r.group_name = "dynlib"
+    try:
+        import dynlib_oracle
+        if selected is not None and "dynlib" not in selected:
+            raise StopIteration
+        want = dynlib_oracle.expected(os.path.join(out, "extra", "root", "orbis", "dynlib"))
+        got = [l[l.find("<118>"):].strip() for l in klog.text_of(
+            [x.decode("utf-8", "replace") for _, x in r.klog_lines]) if "<118>sce.dynlib" in l]
+        for w in want:
+            r.check(f"S04 oracle: {w[len('<118>sce.dynlib '):][:70]}", w in got, f"got {got}")
+    except StopIteration:
+        pass
+    except Exception as e:  # noqa: BLE001
+        r.check("S04 oracle", False, repr(e))
+
+    if r.plan is not None and r.n != len(r.plan.commands):
+        r.check("all packed steps executed", False, f"{r.n}/{len(r.plan.commands)}")
+    r.group_name = "contracts"
+    coverage = contract_coverage(r, records, selected, all_plan)
+    Path(out, "coverage.json").write_text(json.dumps(coverage, indent=2) + "\n")
+    r.profile.write(out)
+
+    with open(os.path.join(out, "checks.txt"), "w") as f:
+        for name, ok, detail in r.results:
+            f.write(f"{'PASS' if ok else 'FAIL'}  {name}\n")
+        for name, reason in r.deferred:
+            f.write(f"NOT EXERCISED  {name} ({reason})\n")
+        for name, reason in r.skipped:
+            f.write(f"SKIP  {name} ({reason})\n")
+    failed = [n for n, ok, _ in r.results if not ok]
+    # A SKIP does not fail the run, but it is never counted as a pass: a run with a SKIP returns
+    # 5 like a partial run; 0 means only a full pass (chapter 12).
+    print(f"{len(r.results) - len(failed)}/{len(r.results)} checks passed"
+          + (f", {len(r.skipped)} SKIPPED (not a full pass)" if r.skipped else "")
+          + (" (PARTIAL; not a merge gate)" if selected is not None else ""))
+    if r.deferred:
+        print(f"{len(r.deferred)} cells NOT EXERCISED (outside core acceptance)")
+    return 1 if failed else (5 if selected is not None or r.skipped else 0)
+
+
+
+def bind_m3t3(out, manifest_path=None, public_plan=None, *, reuse_image=False):
+    """Bind before packing; an existing image must reuse the exact prior binding."""
+    out = Path(out).resolve()
+    if out.is_relative_to(Path(REPO).resolve()):
+        raise ValueError('M3t-3 private artifacts require --out outside the repository')
+    external = manifest_path is not None
+    if manifest_path is None:
+        if reuse_image:
+            manifest_path = out / 'm3t3-evidence.json'
+        else:
+            if public_plan is None:
+                orbdata = Path(os.environ.get('ORBDATA', '~/src/orbkit-dev/orbdata')).expanduser()
+                library = out / 'extra/root/title/system/common/lib/libkernel.sprx'
+                if orbdata.is_dir() and library.is_file():
+                    public_plan = out / 'm3t3-public-plan.json'
+                    # ABI facts only, using the same pinned plan as the supervisor.
+                    data = m3t3_orbdata.public_plan(orbdata)
+                    with open(os.open(public_plan, os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+                                      0o600), 'w') as f:
+                        os.fchmod(f.fileno(), 0o600)
+                        json.dump(data, f, indent=2)
+                        f.write('\n')
+                # Missing inputs retain the public rung's existing deferred/
+                # unexercised status. Never invent a delta or a passing result.
+            manifest_path = m3t3_observer.prepare(out, public_plan)
+    evidence = json.loads(Path(manifest_path).read_text())
+    delta = None
+    if external and not reuse_image and evidence.get('public_plan') != '0'*64:
+        # The private delta travels with its binding, never with source code.
+        delta = (Path(manifest_path).resolve().parent / 'extra/root/orbis/m3t3-public.delta').read_bytes()
+    m3t3_observer.validate_binding(out, evidence, public_delta=delta)
+    if external and not reuse_image:
+        if delta is not None:
+            path = out / 'extra/root/orbis/m3t3-public.delta'
+            with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'wb') as f:
+                os.fchmod(f.fileno(), 0o600)
+                f.write(delta)
+        # Subsequent --no-image subset runs need the same master binding.
+        path = out / 'm3t3-evidence.json'
+        with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'w') as f:
+            os.fchmod(f.fileno(), 0o600)
+            json.dump(evidence, f, indent=2)
+            f.write('\n')
+    return evidence
+
+
 def main():
+    # Separate dispatch keeps the amd64 gate and its COM2 transport unchanged.
+    if '--arch' in sys.argv[1:] or any(a.startswith('--arch=') for a in sys.argv[1:]):
+        arch_parser = argparse.ArgumentParser(add_help=False)
+        arch_parser.add_argument('--arch', choices=('amd64', 'arm64'))
+        arch, remaining = arch_parser.parse_known_args(sys.argv[1:])
+        if arch.arch == 'arm64':
+            import arm64_groups
+            return arm64_groups.main(remaining)
+        sys.argv[1:] = remaining
+    if sys.argv[1:2] == ["dev"]:
+        import orbis_dev
+        return orbis_dev.main(sys.argv[2:])
     ap = argparse.ArgumentParser(description="Orbis VM checks. The full tools/check.sh all gate "
                                  "is mandatory before every merge.",
                                  epilog="Exit status: 0 full pass (or successful --prepare-only); "
                                  "1 failed checks, including partial runs; 5 partial pass (--only) "
                                  "or a pass with SKIPPED checks, not a merge gate. "
                                  "OP_TITLE_REQUIRED=1 makes a title SKIP an error when the "
-                                 "title group is selected.")
+                                 "title or xlate group is selected.")
+    ap.add_argument("--arch", choices=("amd64", "arm64"), default="amd64",
+                    help="arm64 uses the private translated-group HVF runner; requires --out")
     ap.add_argument("--out", default=os.path.join(
         os.environ.get("MAKEOBJDIRPREFIX", os.path.expanduser("~/src/orbkit-dev/obj")),
         "tests-orbis"))
@@ -2320,7 +2830,26 @@ def main():
                     help="development subset (repeatable); full gate required before every merge")
     ap.add_argument("--prepare-only", action="store_true", help="build payloads and image, no VM")
     ap.add_argument("--typed", action="store_true", help="legacy transport for timing comparison")
+    ap.add_argument("--c1-plan", help="explicit sparse C1 oracle plan; requires --only c1 --no-build")
+    ap.add_argument("--m3t3-manifest", default=os.environ.get('M3T3_MANIFEST') or None,
+                    help="private source/artifact identity from m3t3_observer.py; full gate or --only m3t3 --no-build")
+    ap.add_argument('--m3t3-public-plan', help='private libkernel stub plan; otherwise read ORBDATA when available')
     a = ap.parse_args()
+    if a.m3t3_manifest:
+        if a.only and (a.only != ['m3t3'] or not a.no_build):
+            ap.error('--m3t3-manifest requires a full gate or --only m3t3 --no-build')
+    c1_plan = None
+    if a.c1_plan:
+        if a.only != ["c1"] or not a.no_build:
+            ap.error("--c1-plan requires --only c1 --no-build; stage packet F separately")
+        try:
+            c1_plan = c1.load_plan(a.c1_plan)
+        except (ValueError, OSError, KeyError, TypeError) as error:
+            ap.error(f"invalid C1 plan before VM launch: {error}")
+        if a.no_image and not a.typed:
+            ap.error("C1 with --no-image requires --typed so the new commands reach the guest")
+    elif "c1" in a.only:
+        ap.error("--only c1 requires --c1-plan")
     os.makedirs(a.out, exist_ok=True)
 
     profile = Profile()
@@ -2334,6 +2863,8 @@ def main():
             Path(a.out, "title.json").write_text(json.dumps(title, indent=2) + "\n")
     with open(os.path.join(a.out, "payloads.json")) as f:
         manifest = json.load(f)
+    if c1_plan is not None:
+        manifest["c1_plan"] = c1_plan
     title_json = Path(a.out, "title.json")
     manifest["title"] = (json.loads(title_json.read_text()) if title_json.exists()
                          else {"staged": False, "reason": "no title.json: payloads built before op-gf6.31"})
@@ -2344,15 +2875,49 @@ def main():
         selected = select_groups(a.only, all_plan, records)
     except ValueError as e:
         ap.error(str(e))
-    # The requirement applies only when the title group runs (a full run selects it).
-    if (not manifest["title"]["staged"] and os.environ.get("OP_TITLE_REQUIRED") == "1"
-            and (selected is None or "title" in selected)):
-        ap.error("OP_TITLE_REQUIRED=1, but the title check would be skipped: "
+    # Both title and original-libkernel xlate checks consume the staged firmware.
+    if title_required_missing(manifest, selected, os.environ.get("OP_TITLE_REQUIRED")):
+        ap.error("OP_TITLE_REQUIRED=1, but firmware-dependent title/xlate checks would be skipped: "
                  + manifest["title"]["reason"])
+    reuse_image = a.no_image and not a.prepare_only and not a.typed
+    focused = getattr(selected, 'xlate_images', None) is not None
+    if focused and a.no_image and not a.typed:
+        ap.error('focused xlate images with --no-image require --typed; otherwise rebuild the image')
+    needs_m3t3 = selected is None or 'm3t3' in selected
+    packed_digest = None
+    if reuse_image:
+        try:
+            packed = Path(a.out, 'extra/root/orbis/f3-steps').read_text()
+            digests = re.findall(r'F3-@NONCE@-PLAN-([0-9a-f]{24})', packed)
+            if len(digests) != 1:
+                raise ValueError('missing or ambiguous packed plan digest')
+            packed_digest = digests[0]
+        except (OSError, ValueError) as error:
+            ap.error(f'cannot reuse recorded packed plan before VM launch: {error}')
+        # An unbound master has no M3t-3 commands. Its recorded digest, rather
+        # than this selection or a leftover evidence file, identifies that case.
+        if packed_digest == all_plan.digest:
+            if needs_m3t3:
+                ap.error('packed plan has no M3t-3 binding; prepare the image with M3t-3 selected')
+        else:
+            needs_m3t3 = True
+    if needs_m3t3:
+        try:
+            manifest['m3t3_evidence'] = bind_m3t3(
+                a.out, a.m3t3_manifest, a.m3t3_public_plan,
+                reuse_image=reuse_image)
+        except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as error:
+            ap.error(f'M3t-3 preparation failed before image/VM launch: {error}')
+        # Binding adds commands/private metadata. Both the packed full plan and
+        # the selected plan must be constructed from this same evidence.
+        all_plan = make_plan(manifest)
+    if packed_digest is not None and packed_digest != all_plan.digest:
+        ap.error('recorded packed plan differs from the current master plan; prepare the image again')
     plan = make_plan(manifest, selected)
-    plan.bind(all_plan)
+    if not focused:
+        plan.bind(all_plan)
     if not a.typed and not a.no_image:
-        all_plan.pack(os.path.join(a.out, "extra"))
+        (plan if focused else all_plan).pack(os.path.join(a.out, "extra"))
     with profile.phase("image build"):
         if not a.no_image:
             env = dict(os.environ, IMAGE_EXTRA=os.path.join(a.out, "extra"))
@@ -2366,10 +2931,16 @@ def main():
         print("PARTIAL Orbis run; full gate required before every merge. Groups: "
               + ", ".join(sorted(selected)))
 
-    log = open(os.path.join(a.out, "console.log"), "wb")
+    if not xlate_private_output(a.out, selected):
+        ap.error("xlate raw evidence requires --out outside the repository")
+    log = open(os.open(os.path.join(a.out, "console.log"),
+                       os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb")
+    os.fchmod(log.fileno(), 0o600)
     results = os.path.join(a.out, "results.log")
     if os.path.exists(results):
         os.remove(results)  # never read a previous run's frames before QEMU truncates the file
+    # Precreate QEMU's raw result channel with private permissions too.
+    os.close(os.open(results, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
     c = Console([os.path.join(REPO, "tools", "qemu", "run.sh")], log,
                 env=vm_environment(os.environ, manifest["title"]["staged"] and
                                    (selected is None or "title" in selected), results))
@@ -2400,79 +2971,7 @@ def main():
         ch.close()
         log.close()
 
-    check_vmlib_scope(r, "\n".join(Path(a.out, name).read_text(errors="replace")
-                                  for name in ("console.log", "results.log")
-                                  if Path(a.out, name).exists()))
-
-    # The experiments' klogs, cut the way the console's are.
-    date = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
-    r.group_name = "experiments"
-    for name in ("hello601", "hello", "pages16k"):
-        producer = "pages" if name == "pages16k" else "experiments"
-        if selected is not None and producer not in selected:
-            continue
-        lines = klog.cut(r.klog_lines, name)
-        d = os.path.join(a.out, "runs", f"{date}-{name}")
-        os.makedirs(d, exist_ok=True)
-        with open(os.path.join(d, "run.klog"), "w") as f:
-            f.write("".join(l + "\n" for l in lines))
-        if name == "hello601":
-            commit = manifest["payloads"][name]["commit"]
-            want = open(os.path.join(REPO, "tests", "experiments", "hello601.expected")).read()
-            want = want.replace("{commit}", commit).splitlines()
-            got = klog.text_of(lines)
-            r.check("hello601 klog equals tests/experiments/hello601.expected", got == want,
-                    f"got {got}")
-        else:
-            ref = os.path.join(a.ps4abi, "hardware", "2026-09-25-hello-9", "run.klog")
-            if os.path.exists(ref):
-                cons = klog.text_of(open(ref).read().splitlines())
-                got = klog.text_of(lines)
-                only_console = [l for l in cons if l not in got]
-                only_vm = [l for l in got if l not in cons]
-                with open(os.path.join(d, "diff-vs-console.txt"), "w") as f:
-                    f.write("only on the console:\n" + "".join(f"  {l}\n" for l in only_console))
-                    f.write("only in the VM:\n" + "".join(f"  {l}\n" for l in only_vm))
-                # Informational: dlsym (591) is M2/M3, so the calls and the firmware stamp differ.
-                print(f"INFO  hello vs console record: {len(only_console)} line(s) only on the "
-                      f"console, {len(only_vm)} only in the VM ({d}/diff-vs-console.txt)")
-
-    # S04 differential: the kernel's binding, TLS offsets and init against the host oracle that
-    # reads the same images (tests/orbis/dynlib_oracle.py).
-    r.group_name = "dynlib"
-    try:
-        import dynlib_oracle
-        if selected is not None and "dynlib" not in selected:
-            raise StopIteration
-        want = dynlib_oracle.expected(os.path.join(a.out, "extra", "root", "orbis", "dynlib"))
-        got = [l[l.find("<118>"):].strip() for l in klog.text_of(
-            [x.decode("utf-8", "replace") for _, x in r.klog_lines]) if "<118>sce.dynlib" in l]
-        for w in want:
-            r.check(f"S04 oracle: {w[len('<118>sce.dynlib '):][:70]}", w in got, f"got {got}")
-    except StopIteration:
-        pass
-    except Exception as e:  # noqa: BLE001
-        r.check("S04 oracle", False, repr(e))
-
-    if r.plan is not None and r.n != len(r.plan.commands):
-        r.check("all packed steps executed", False, f"{r.n}/{len(r.plan.commands)}")
-    r.group_name = "contracts"
-    coverage = contract_coverage(r, records, selected, all_plan)
-    Path(a.out, "coverage.json").write_text(json.dumps(coverage, indent=2) + "\n")
-    profile.write(a.out)
-
-    with open(os.path.join(a.out, "checks.txt"), "w") as f:
-        for name, ok, detail in r.results:
-            f.write(f"{'PASS' if ok else 'FAIL'}  {name}\n")
-        for name, reason in r.skipped:
-            f.write(f"SKIP  {name} ({reason})\n")
-    failed = [n for n, ok, _ in r.results if not ok]
-    # A SKIP does not fail the run, but it is never counted as a pass: a run with a SKIP returns
-    # 5 like a partial run; 0 means only a full pass (chapter 12).
-    print(f"{len(r.results) - len(failed)}/{len(r.results)} checks passed"
-          + (f", {len(r.skipped)} SKIPPED (not a full pass)" if r.skipped else "")
-          + (" (PARTIAL; not a merge gate)" if selected is not None else ""))
-    return 1 if failed else (5 if selected is not None or r.skipped else 0)
+    return finish_run(r, manifest, records, all_plan, a.out, a.ps4abi)
 
 
 if __name__ == "__main__":

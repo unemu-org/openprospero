@@ -45,6 +45,60 @@ class Selection(unittest.TestCase):
         groups = run.select_groups(["syscalls.c"], self.plan, self.records)
         self.assertTrue({"syscalls", "self", "pages", "jail", "hardening", "modules"} <= groups)
 
+    def test_xlate_image_aliases_select_exact_payloads_and_hard_dependencies(self):
+        manifest = dict(MANIFEST, title={'staged': True})
+        plan = run.make_plan(manifest)
+        for alias in ('xlate_regs', 'xlate_regs.S', 'tests/orbis/images/xlate_regs.S'):
+            selected = run.select_groups([alias], plan, [])
+            self.assertEqual(selected, {'setup', 'xlate'})
+            self.assertEqual(selected.xlate_images, {'xlate_regs'})
+            partial = run.make_plan(manifest, selected)
+            commands = [cmd for cmd, *_, group in partial.commands if group == 'xlate']
+            self.assertEqual(len(commands), 2)
+            script = commands[1]
+            self.assertIn('for xl_fixture in xlate_regs; do', script)
+            self.assertNotIn('xl_run xlate_min', script)
+            self.assertNotIn('xl_run xlate_bench', script)
+            anchors = {name for (src, name) in partial.anchors}
+            self.assertIn('S32 XI v5: xlate_regs differential', anchors)
+            self.assertNotIn('S32 XI v5: xlate_min differential', anchors)
+            self.assertNotIn('S32 M3t-1: complete raw/public exact-state matrix', anchors)
+            self.assertFalse(run.needs_title(selected))
+        selected = run.select_groups(['xlate_min', 'xlate_regs'], plan, [])
+        self.assertEqual(selected.xlate_images, {'xlate_min', 'xlate_regs'})
+        selected = run.select_groups(['xlate_lk_thr'], plan, [])
+        self.assertEqual(selected.xlate_images, {'xlate_lk_thr', 'xlate_lk_empty'})
+        self.assertTrue(run.needs_title(selected))
+        selected = run.select_groups(['xlate_lk_lazy.c'], plan, [])
+        self.assertEqual(selected.xlate_images,
+                         {'xlate_lk_lazy_observe', 'xlate_lk_lazy_forged', 'xlate_lk_lazy_real'})
+        for selectors in (['xlate'], ['xlate_min', 'xlate'], ['orbis-xlate']):
+            self.assertIsNone(run.select_groups(selectors, plan, []).xlate_images)
+
+    def test_focused_xlate_build_selection_excludes_unrelated_recipes(self):
+        import build
+        for image in ('xlate_min', 'xlate_regs', 'xlate_sig_async', 'xlate_lk_thr'):
+            selected = build.BuildSelection([image])
+            wanted = {image, 'orbis-xlate'}
+            if image == 'xlate_lk_thr':
+                wanted.add('xlate_lk_empty')
+            self.assertTrue(all(selected.wanted(name) for name in wanted))
+            for name in (*run.xlate_trace.FIXTURES, 'xlate_bench',
+                         *run.xlate_trace.SONY_BINARIES, *run.xlate_trace.M3_IMAGES):
+                if name not in wanted:
+                    self.assertFalse(selected.wanted(name), (image, name))
+
+    def test_focused_raw_bench_and_m3_scripts_all_parse(self):
+        manifest = dict(MANIFEST, title={'staged': True})
+        plan = run.make_plan(manifest)
+        with tempfile.TemporaryDirectory() as directory:
+            for selectors in (['xlate_min'], ['xlate_regs'], ['xlate_bench'],
+                              ['xlate_min', 'xlate_regs'], ['xlate_lk_thr'],
+                              ['xlate_sig_async'], ['xlate_sig_async_public']):
+                selected = run.select_groups(selectors, plan, [])
+                focused = run.make_plan(manifest, selected)
+                subprocess.run(['sh', '-n', str(focused.pack(directory))], check=True)
+
     def test_every_live_named_record_can_be_selected(self):
         for record in self.records:
             if record.get("status") not in ("partial", "implemented") or "#" not in record.get("test", ""):
