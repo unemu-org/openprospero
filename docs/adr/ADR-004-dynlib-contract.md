@@ -32,7 +32,7 @@ If experiments on the console contradict this reading.
 
 ## Sources
 
-- [OpenProspero — technical plan v3](https://claude.ai/artifact/9CZeuNhbfPFGKtPjbSVya6), section „Architectural decisions”.
+- OpenProspero — technical plan v3 (the maintainer's private planning document), section „Architectural decisions”.
 - [04 Loader and dynlib](../architecture/04-loader-dynlib.md).
 - Spike S04 (`op-5ry.8`): [s04-dynlib.md](../research/s04-dynlib.md).
 

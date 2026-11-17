@@ -39,7 +39,7 @@ When a spike of „large” scope overturns its hypothesis.
 
 ## Sources
 
-- [OpenProspero — technical plan v3](https://claude.ai/artifact/9CZeuNhbfPFGKtPjbSVya6), section „Architectural decisions”.
+- OpenProspero — technical plan v3 (the maintainer's private planning document), section „Architectural decisions”.
 - [Architecture README](../architecture/README.md) (overriding principle, inventory of moving parts),
   [15 Risks and spikes](../architecture/15-risks.md), [09 Graphics](../architecture/09-graphics.md).
 - Spike S03 (`op-5ry.7`): [s03-equeue.md](../research/s03-equeue.md).

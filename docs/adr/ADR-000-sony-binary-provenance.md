@@ -20,7 +20,7 @@ When a firmware other than the frozen ones is needed.
 
 ## Sources
 
-- [OpenProspero — technical plan v3](https://claude.ai/artifact/9CZeuNhbfPFGKtPjbSVya6), section „Architectural decisions”.
+- OpenProspero — technical plan v3 (the maintainer's private planning document), section „Architectural decisions”.
 - Chapters that refer to this ADR: [README](../architecture/README.md) (reference firmware), [04 Loader and dynlib](../architecture/04-loader-dynlib.md).
 
 ## Amendment 2026-10-19 (owner decision, op-s98.1)

@@ -16,6 +16,6 @@ The status `implemented` lives in OpenProspero: the contracts file in the reposi
 
 ## Sources
 
-- [OpenProspero — technical plan v3](https://claude.ai/artifact/9CZeuNhbfPFGKtPjbSVya6), section „Architectural decisions”.
+- OpenProspero — technical plan v3 (the maintainer's private planning document), section „Architectural decisions”.
 - [11 Contracts and data sources](../architecture/11-contracts.md), [Architecture README](../architecture/README.md).
 - ps4-abi decision-17 (in OrbAtlas).

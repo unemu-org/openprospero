@@ -91,7 +91,7 @@ With every new hook and with every rebase onto a subsequent 15.x release.
 
 ## Sources
 
-- [OpenProspero — technical plan v3](https://claude.ai/artifact/9CZeuNhbfPFGKtPjbSVya6), section „Architectural decisions”.
+- OpenProspero — technical plan v3 (the maintainer's private planning document), section „Architectural decisions”.
 - FreeBSD patches: [`tools/build/patches/`](../../tools/build/patches/); QEMU patches: [`tools/qemu/patches/`](../../tools/qemu/patches/).
 - Chapters that refer to this ADR: [02 Kernel base](../architecture/02-kernel.md),
   [06 Processes, threads, signals, events](../architecture/06-processes-threads.md),

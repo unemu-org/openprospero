@@ -26,7 +26,7 @@ On Linux we use stock QEMU. On macOS Homebrew has no vhost-user, so the GPU tran
 
 ## Sources
 
-- [OpenProspero — technical plan v3](https://claude.ai/artifact/9CZeuNhbfPFGKtPjbSVya6), section „Architectural decisions”.
+- OpenProspero — technical plan v3 (the maintainer's private planning document), section „Architectural decisions”.
 - [01 System and layers](../architecture/01-system.md), [13 Environments, build and repository](../architecture/13-environments-build.md) (bare metal in M8).
 - Spike S09 (`op-5ry.13`): [s09-vhost-user-macos.md](../research/s09-vhost-user-macos.md).
 - [ADR-011](ADR-011-hooks-and-patches.md) (patch register).

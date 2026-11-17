@@ -8,5 +8,5 @@ The repository contains no Sony libraries or firmware. Every contract has a docu
 
 ## Sources
 
-- [OpenProspero — technical plan v3](https://claude.ai/artifact/9CZeuNhbfPFGKtPjbSVya6), section „Architectural decisions”; details in the plan's section on the origin of code.
+- OpenProspero — technical plan v3 (the maintainer's private planning document), section „Architectural decisions”; details in the plan's section on the origin of code.
 - [11 Contracts and data sources](../architecture/11-contracts.md).

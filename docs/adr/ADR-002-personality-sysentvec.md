@@ -12,5 +12,5 @@ The native FreeBSD ABI stays untouched, so the shell and diagnostic tools always
 
 ## Sources
 
-- [OpenProspero — technical plan v3](https://claude.ai/artifact/9CZeuNhbfPFGKtPjbSVya6), section „Architectural decisions”.
+- OpenProspero — technical plan v3 (the maintainer's private planning document), section „Architectural decisions”.
 - [01 System and layers](../architecture/01-system.md).

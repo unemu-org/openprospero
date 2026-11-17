@@ -12,6 +12,6 @@ The dependency audit applies to all components.
 
 ## Sources
 
-- [OpenProspero — technical plan v3](https://claude.ai/artifact/9CZeuNhbfPFGKtPjbSVya6), section „Architectural decisions”.
+- OpenProspero — technical plan v3 (the maintainer's private planning document), section „Architectural decisions”.
 - [09 Graphics](../architecture/09-graphics.md).
 - [ADR-008](ADR-008-unemups4-oracles-sigprobe.md).

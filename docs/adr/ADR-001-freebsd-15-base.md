@@ -24,5 +24,5 @@ When ABI tests show behaviour that cannot be reproduced in the personality witho
 
 ## Sources
 
-- [OpenProspero — technical plan v3](https://claude.ai/artifact/9CZeuNhbfPFGKtPjbSVya6), section „Architectural decisions”.
+- OpenProspero — technical plan v3 (the maintainer's private planning document), section „Architectural decisions”.
 - [02 Kernel base](../architecture/02-kernel.md).

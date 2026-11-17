@@ -14,4 +14,4 @@ Rejected variant B: Prospero from the start. For PS5 7.00 there is no syscall ta
 
 ## Sources
 
-- [OpenProspero — technical plan v3](https://claude.ai/artifact/9CZeuNhbfPFGKtPjbSVya6), section „Architectural decisions”.
+- OpenProspero — technical plan v3 (the maintainer's private planning document), section „Architectural decisions”.

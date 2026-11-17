@@ -1,6 +1,6 @@
 # Architecture decisions (ADR)
 
-The ADRs were originally settled in the document [“OpenProspero — technical plan v3”](https://claude.ai/artifact/9CZeuNhbfPFGKtPjbSVya6); from now on these files are the record of decisions, and a change requires a new ADR or a section with an amendment and a date.
+The ADRs were originally settled in “OpenProspero — technical plan v3”, the maintainer's private planning document; from now on these files are the record of decisions, and a change requires a new ADR or a section with an amendment and a date.
 
 | ADR | Title | Status | Decision | File |
 |---|---|---|---|---|

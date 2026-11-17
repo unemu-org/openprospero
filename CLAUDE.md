@@ -67,9 +67,9 @@ This protocol applies when ending a Beads implementation workflow. It is subordi
 OpenProspero is a FreeBSD stable/15 kernel fork with Orbis (PS4 11.00) and Prospero (PS5 7.00)
 syscall personalities that run original, unmodified Sony userspace. Read
 `docs/architecture/README.md` first. Architecture decisions are ADR-000 to ADR-015 in `docs/adr/`;
-a change needs a new ADR or a dated amendment there. The milestones and roadmap are in the Claude Docs
-document "OpenProspero — technical plan v3":
-https://claude.ai/artifact/9CZeuNhbfPFGKtPjbSVya6
+a change needs a new ADR or a dated amendment there. The milestones and roadmap are in the
+maintainer's private planning document "OpenProspero — technical plan v3"; the work itself is
+tracked by the target epics in beads (below).
 
 Guiding rule (ADR-010): as few moving parts as possible. Use a mechanism FreeBSD already has before
 writing a new one. Any new process, protocol, format or build needs a justification in a chapter or
