@@ -1390,6 +1390,12 @@ existing default Rust toolchain; there is no toolchain file or cargo version
 selector. The stable sysroot may supply the installed FreeBSD standard library
 when the default sysroot lacks it.
 
+**Re-pin to the public commit (2026-11-23).** x86jit was published on GitHub with a rewritten
+history, so 979ba53 is not fetchable there. The pin is now
+`49de8067b1bac56fd2aa581a5a8bb762a58049de`, whose tree
+(`bd5fd0a43f9d1e1771af53ae391b5f3ec464f622`) is identical to 979ba53's. This audit therefore
+applies to it unchanged. Only the CONFIG prefix changes, to `0x49de8067b1bac56f`.
+
 **X1 holds.** Rechecked upstream `vm.rs::ExitRequest::request_exit`, the
 `codemap.rs` signal readers, `jit_abi/fault.rs` classifier, child transfer
 classifier and the new child store/marker call paths. `request_exit` remains

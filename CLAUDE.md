@@ -167,9 +167,11 @@ unemups4 checkout from a merged build; `graphics/third_party/` links are for spi
   --squash`, one commit per task with a message that describes the whole change). The upstream is
   the owner's private Forgejo (remote `origin`, owner decision 2026-10-26); the supervisor pushes
   `main` there after merges and the beads data with `bd dolt push` (`refs/dolt/data` on the same
-  remote). No other remote: a public mirror is the owner's step, and `.git/embargo-check` blocks
-  material under a security embargo everywhere except the allowed `origin`. Never push or merge
-  from a task branch yourself.
+  remote). The public mirror is GitHub (remote `github`, `unemu-org/openprospero`, published
+  2026-11-23): after pushing `main` to `origin`, the supervisor pushes `main` there too, and only
+  `main`: no task branches and no `refs/dolt/data`. `.git/embargo-check` blocks material under a
+  security embargo everywhere except the allowed `origin`. Never push or merge from a task branch
+  yourself.
 - Merge threshold and review debt (owner decision 2026-11-12). Review findings have one of two
   severities:
   - **P1**: wrong results, a hang, a crash, data loss, a leak of memory or device authority, or a

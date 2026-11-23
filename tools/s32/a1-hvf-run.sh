@@ -20,7 +20,7 @@ ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)
 OUT=$(python3 -c 'from pathlib import Path; import sys; print(Path(sys.argv[1]).resolve())' "$1")
 shift
 # A fresh output prevents a stale image/result from being reported as this run.
-case "$OUT/" in "$ROOT/"*|"$HOME/src/orbkit-dev/.worktrees/"*|"$HOME/src/orbkit-dev/openprospero/"*|"$HOME/src/orbkit-dev/freebsd-src/"*|"$HOME/src/orbkit-dev/obj/"*|"/Volumes/Dane/orbkit-dev/obj/"*|"${X86JIT_DIR:-$HOME/src/unemu-org/x86jit-pins/979ba53}/"*)
+case "$OUT/" in "$ROOT/"*|"$HOME/src/orbkit-dev/.worktrees/"*|"$HOME/src/orbkit-dev/openprospero/"*|"$HOME/src/orbkit-dev/freebsd-src/"*|"$HOME/src/orbkit-dev/obj/"*|"/Volumes/Dane/orbkit-dev/obj/"*|"${X86JIT_DIR:-$HOME/src/unemu-org/x86jit-pins/49de806}/"*)
     echo 'a1: output must be a fresh private directory outside source/shared objects' >&2; exit 2 ;;
 esac
 mkdir -p "$OUT"
@@ -41,7 +41,7 @@ else
     unset RETAIL_FIRMWARE
 fi
 FREEBSD_SOURCE=${FREEBSD_SRC:-$HOME/src/orbkit-dev/freebsd-src}
-export X86JIT_DIR=${X86JIT_DIR:-$HOME/src/unemu-org/x86jit-pins/979ba53}
+export X86JIT_DIR=${X86JIT_DIR:-$HOME/src/unemu-org/x86jit-pins/49de806}
 export JOBS=${JOBS:-4}
 export CARGO_TARGET_DIR=$OUT/cargo-target
 # The serial queue job owns the shared FreeBSD source and object tree (the arm64 world

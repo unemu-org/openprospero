@@ -127,7 +127,7 @@ def private_output(path):
     out = Path(path).expanduser().resolve()
     base = Path.home() / 'src/orbkit-dev'
     blocked = [ROOT, base / '.worktrees', base / 'freebsd-src', base / 'obj', base / 'openprospero',
-               Path('/Volumes/Dane/orbkit-dev/obj'), Path(os.environ.get('X86JIT_DIR', str(Path.home() / 'src/unemu-org/x86jit-pins/979ba53'))).resolve()]
+               Path('/Volumes/Dane/orbkit-dev/obj'), Path(os.environ.get('X86JIT_DIR', str(Path.home() / 'src/unemu-org/x86jit-pins/49de806'))).resolve()]
     if any(out == p or out.is_relative_to(p) for p in blocked):
         raise ValueError('output must be outside source, worktrees and shared objects')
     if out.exists() and any(out.iterdir()):

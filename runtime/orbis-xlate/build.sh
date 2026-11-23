@@ -9,7 +9,7 @@ MAKEOBJDIRPREFIX=${MAKEOBJDIRPREFIX:-$HOME/src/orbkit-dev/obj}
 SYSROOT=
 TARGET_ARCH=amd64
 CHILD_ATOMICS=
-X86JIT=${X86JIT_DIR:-$HOME/src/unemu-org/x86jit-pins/979ba53}
+X86JIT=${X86JIT_DIR:-$HOME/src/unemu-org/x86jit-pins/49de806}
 OUT=
 LINK_ONLY=0
 usage() {
@@ -84,7 +84,8 @@ fi
 cd "$HERE"
 # Seed once, before the first cargo invocation, preserving upstream versions.
 [ -f Cargo.lock ] || cp -f "$X86JIT/Cargo.lock" Cargo.lock
-# X1: reviewed 00400e9..979ba53; see docs/research/s32-m3t4-child.md.
+# X1: reviewed 00400e9..979ba53; 49de806 is the public commit with the same tree
+# (2026-11-23). See docs/research/s32-m3t4-child.md.
 # ExitRequest::request_exit is unchanged: just fetch_or(EXIT_REQUESTED, Release)
 # on its retained lock-free atomic word. No allocation, lock, refcount or libc
 # call; cloning/dropping remain outside the handler. Code-map readers use
@@ -94,7 +95,7 @@ cd "$HERE"
 # Keep the per-pin confirmation literal: signals.rs rejects a different pin.
 env RUSTC_WRAPPER= CARGO_BUILD_JOBS=4 \
     RUST_LIBC_UNSTABLE_FREEBSD_VERSION=15 XLATE_X86JIT_COMMIT="$PIN" \
-    XLATE_SIGNAL_SAFE_EXIT_CONFIRMED=979ba5381ed94098968f4a00befe0184ac644046 \
+    XLATE_SIGNAL_SAFE_EXIT_CONFIRMED=49de8067b1bac56fd2aa581a5a8bb762a58049de \
     cargo build --offline --release --locked --target "$TARGET" -p orbis-xlate
 BUILD_TARGET=${CARGO_TARGET_DIR:-$HERE/target}
 ARCHIVE=$BUILD_TARGET/$TARGET/release/liborbis_xlate.a

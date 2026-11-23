@@ -45,7 +45,8 @@ Public exact checks saved/restored vectors in full. Its userspace sigaction
 dispatcher may clobber live volatile vectors before calling the authored shim;
 the zero live XMM/YMM entry check therefore belongs only to raw416 entry.
 
-The current x86jit pin is **979ba5381ed94098968f4a00befe0184ac644046**.
+The current x86jit pin is **49de8067b1bac56fd2aa581a5a8bb762a58049de**, the public commit whose tree is identical to
+the audited 979ba53.
 It retains Packet U7's contracts, including owned syscall-exit evidence; see
 [the pin audit](../../../docs/research/s32-m3t4-child.md#pin-audit-00400e9-to-979ba53-2026-11-11).
 Packet U6 adds owned Interrupted section evidence (xj-ir6.19); explicit vCPU IDs
@@ -236,7 +237,7 @@ V0, on the host (after source review and the portable commands above):
 
 ```sh
 export M3W_OUT=/Volumes/Dane/orbkit-dev/private/s32/m3t1-W/validation
-export X86JIT_DIR="$HOME/src/unemu-org/x86jit-pins/979ba53"
+export X86JIT_DIR="$HOME/src/unemu-org/x86jit-pins/49de806"
 mkdir -p "$M3W_OUT"
 chmod 700 "$M3W_OUT"
 git rev-parse HEAD > "$M3W_OUT/revision.txt"
@@ -259,7 +260,7 @@ Cargo dependencies already staged at `/root/x86jit`:
 ```sh
 sysctl debug.sce_xlate.guest_signals=0 debug.sce_xlate.match=
 /root/orbis/m3t1-profile ordinary
-test "$(git -C /root/x86jit rev-parse HEAD)" = 979ba5381ed94098968f4a00befe0184ac644046
+test "$(git -C /root/x86jit rev-parse HEAD)" = 49de8067b1bac56fd2aa581a5a8bb762a58049de
 test -z "$(git -C /root/x86jit status --porcelain)"
 dtrace -C -e -Z -D M3_OBSERVER -D M3_RUNTIME -D M3_TARGET=$$ \
   -s /root/orbis/m3t1-observer.d

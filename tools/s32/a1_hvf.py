@@ -171,7 +171,7 @@ def check_fixture(name, status, trace_status, data, trace):
     if len(configs) != 1 or len(stats) != 1 or configs[0][1] != stats[0][1]:
         raise ValueError('missing/duplicate CONFIG/STATS for one translated process')
     pid = configs[0][1]
-    if int(configs[0][4]) != 0x979ba5381ed94098 or int(configs[0][3]) != 1 << 47:
+    if int(configs[0][4]) != 0x49de8067b1bac56f or int(configs[0][3]) != 1 << 47:
         raise ValueError('CONFIG pin/span mismatch')
     if name == 'xlate_min':
         if data != b'xlate_min: write ok\n' or int(stats[0][4]) != 3:

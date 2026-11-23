@@ -4,7 +4,7 @@
 set -eu
 HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 ROOT=$(CDPATH= cd -- "$HERE/../.." && pwd)
-X86JIT=${X86JIT_DIR:-$HOME/src/unemu-org/x86jit-pins/979ba53}
+X86JIT=${X86JIT_DIR:-$HOME/src/unemu-org/x86jit-pins/49de806}
 FREEBSD_SRC=${FREEBSD_SRC:-$HOME/src/orbkit-dev/freebsd-src}
 MAKEOBJDIRPREFIX=${MAKEOBJDIRPREFIX:-$HOME/src/orbkit-dev/obj}
 SYSROOT=${SYSROOT:-$MAKEOBJDIRPREFIX$FREEBSD_SRC/arm64.aarch64/tmp}

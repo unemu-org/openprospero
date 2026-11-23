@@ -21,19 +21,19 @@ SPEC.loader.exec_module(a1)
 
 class A1Results(unittest.TestCase):
     def test_min_requires_single_pin_config_and_complete_stats(self):
-        trace = f'A1-XI 4 5 {1 << 47} {0x979ba5381ed94098} 3\nA1-XI 4 7 99 3 0\n'
+        trace = f'A1-XI 4 5 {1 << 47} {0x49de8067b1bac56f} 3\nA1-XI 4 7 99 3 0\n'
         self.assertIn('CONFIG/STATS', a1.check_fixture('xlate_min', 0, 0,
                                                       b'xlate_min: write ok\n', trace))
         for bad in (trace.replace(' 7 ', ' 8 '), trace + trace.splitlines()[0] + '\n',
                     trace.replace(' 3 0', ' 2 0'), trace.replace(' 7 ', ' 7 ', 1) + 'A1-TRACE-ERROR\n',
-                    trace.replace(str(0x979ba5381ed94098), '1')):
+                    trace.replace(str(0x49de8067b1bac56f), '1')):
             with self.subTest(trace=bad), self.assertRaises(ValueError):
                 a1.check_fixture('xlate_min', 0, 0, b'xlate_min: write ok\n', bad)
         with self.assertRaises(ValueError):
             a1.check_fixture('xlate_min', 124, 0, b'xlate_min: write ok\n', trace)
 
     def test_shared_child_requires_self_check_and_no_named_failure(self):
-        trace = f'A1-XI 4 5 {1 << 47} {0x979ba5381ed94098} 3\nA1-XI 4 7 99 8 0\n'
+        trace = f'A1-XI 4 5 {1 << 47} {0x49de8067b1bac56f} 3\nA1-XI 4 7 99 8 0\n'
         a1.check_fixture('xlate_rfork_mem', 0, 0, b'xlate_rfork_mem: shared child ok\n', trace)
         for data, extra in ((b'', ''), (b'xlate_rfork_mem: shared child ok\n', 'A1-XI 5 58 4 10 0\n')):
             with self.assertRaises(ValueError):
@@ -62,7 +62,7 @@ class A1Results(unittest.TestCase):
                 a1.decode_fixture_capture(capture.replace(before, after))
 
     def test_raw_threads_require_complete_authored_output(self):
-        trace = f'A1-XI 4 5 {1 << 47} {0x979ba5381ed94098} 3\nA1-XI 4 7 99 8 0\n'
+        trace = f'A1-XI 4 5 {1 << 47} {0x49de8067b1bac56f} 3\nA1-XI 4 7 99 8 0\n'
         records = bytearray(1344)
         for i in range(8):
             values = [0] * 20
