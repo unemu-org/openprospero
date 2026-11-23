@@ -11,8 +11,9 @@ use std::{
 };
 use winit::{
     application::ApplicationHandler,
-    event::WindowEvent,
+    event::{ElementState, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
+    keyboard::{KeyCode, PhysicalKey},
     window::{Window, WindowId},
 };
 
@@ -39,6 +40,7 @@ fn load() -> Result<Entry> {
 }
 
 pub fn run(
+    keyboard: Option<opgpu_runtime::input::Keyboard>,
     backend: impl FnOnce(Option<SyncSender<Frame>>) -> std::result::Result<(), String> + Send + 'static,
 ) -> Result<u64> {
     let (tx, frames) = mpsc::sync_channel(1);
@@ -62,6 +64,7 @@ pub fn run(
     let mut app = App {
         frames,
         done,
+        keyboard,
         window: None,
         gpu: None,
         result: Ok(()),
@@ -71,6 +74,9 @@ pub fn run(
     let result = event_loop.run_app(&mut app);
     // If a native UI error ends the event loop, keep the backend alive until
     // its guest connection closes, independently of the failed presentation.
+    if let Some(keyboard) = &mut app.keyboard {
+        keyboard.disconnect();
+    }
     let _ = backend_thread.join();
     result?;
     std::mem::replace(&mut app.result, Ok(()))
@@ -78,6 +84,7 @@ pub fn run(
         .map_err(Into::into)
 }
 struct App {
+    keyboard: Option<opgpu_runtime::input::Keyboard>,
     frames: Receiver<Frame>,
     done: Receiver<std::result::Result<(), String>>,
     window: Option<Window>,
@@ -93,6 +100,42 @@ impl Drop for App {
         self.window = None;
     }
 }
+fn keyboard_event(keyboard: &mut opgpu_runtime::input::Keyboard, event: &WindowEvent) {
+    use opgpu_runtime::input::Key;
+    match event {
+        WindowEvent::Focused(false) => keyboard.release(),
+        WindowEvent::CloseRequested => keyboard.disconnect(),
+        WindowEvent::KeyboardInput {
+            event,
+            is_synthetic: false,
+            ..
+        } if !event.repeat => {
+            let key = match event.physical_key {
+                PhysicalKey::Code(code) => match code {
+                    KeyCode::ArrowUp => Some(Key::Up),
+                    KeyCode::ArrowRight => Some(Key::Right),
+                    KeyCode::ArrowDown => Some(Key::Down),
+                    KeyCode::ArrowLeft => Some(Key::Left),
+                    KeyCode::Enter => Some(Key::Enter),
+                    KeyCode::KeyX => Some(Key::X),
+                    KeyCode::Backspace => Some(Key::Backspace),
+                    KeyCode::KeyC => Some(Key::C),
+                    KeyCode::Escape => Some(Key::Escape),
+                    KeyCode::KeyP => Some(Key::P),
+                    KeyCode::F8 => Some(Key::Attach),
+                    KeyCode::F9 => Some(Key::Detach),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(key) = key {
+                keyboard.key(key, event.state == ElementState::Pressed);
+            }
+        }
+        _ => {}
+    }
+}
+
 impl ApplicationHandler for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.initialized {
@@ -117,6 +160,9 @@ impl ApplicationHandler for App {
         }
     }
     fn window_event(&mut self, _: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+        if let Some(keyboard) = &mut self.keyboard {
+            keyboard_event(keyboard, &event);
+        }
         if matches!(event, WindowEvent::CloseRequested) {
             self.gpu = None;
             self.window = None;
@@ -606,5 +652,33 @@ impl Drop for Vulkan {
             self.surface_api.destroy_surface(self.surface, None);
             self.instance.destroy_instance(None);
         }
+    }
+}
+
+#[cfg(test)]
+mod input_tests {
+    use super::*;
+    use opgpu_runtime::input::{Key, Keyboard};
+    use opgpu_vhost::pad::{Source, State};
+
+    #[test]
+    fn window_focus_and_close_events_release_input_without_a_gpu() {
+        let source = Source::default();
+        let mut keyboard = Keyboard::new(source.clone());
+        keyboard.key(Key::X, true);
+        keyboard.key(Key::P, true);
+        keyboard_event(&mut keyboard, &WindowEvent::Focused(false));
+        assert_eq!(
+            source.snapshot(),
+            State {
+                attached: true,
+                buttons: 0
+            }
+        );
+        keyboard_event(&mut keyboard, &WindowEvent::Focused(true));
+        assert_eq!(source.snapshot().buttons, 0);
+        keyboard.key(Key::X, true);
+        keyboard_event(&mut keyboard, &WindowEvent::CloseRequested);
+        assert_eq!(source.snapshot(), State::default());
     }
 }

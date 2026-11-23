@@ -37,6 +37,16 @@ When a spike of „large” scope overturns its hypothesis.
   described in `/etc/jail.conf` (`tools/build/jail.conf`) and created by `rc.d/jail`; `opsupervisor`
   takes it over in op-gf6.20. Details: `docs/research/m3-sony-jail.md`.
 
+- 2026-11-23 (owner decision D3, `op-hdt.7`, `docs/research/t8-host-input.md`): host input
+  reaches the guest over the existing opgpu device and connection, not over a new one. Input
+  revision 1 of the opgpu protocol is feature-negotiated on queue 1; queue 0 keeps graphics.
+  Independent queue workers and a sleeping guest producer deliver input while a draw blocks.
+  The producer binds the exact jail named `sony` and calls `sce_hid_pad_set`; the original
+  services keep handles, users and routing. A bounded acknowledged FIFO keeps admitted button
+  edges, and a missing reply releases input to neutral. No daemon, socket or device is added.
+  virtio-input was rejected: it adds another VM device and input contract and still needs a
+  bridge to the Sony HID producer and an exact-jail binding.
+
 ## Sources
 
 - OpenProspero — technical plan v3 (the maintainer's private planning document), section „Architectural decisions”.

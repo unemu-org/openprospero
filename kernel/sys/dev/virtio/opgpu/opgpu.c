@@ -35,6 +35,11 @@
 #include <sys/systm.h>
 #include <sys/bus.h>
 #include <sys/kernel.h>
+#include <sys/jail.h>
+#include <sys/kthread.h>
+#include <sys/proc.h>
+#include <compat/sce/sce_hid.h>
+#include "../../../../../graphics/protocol/input.h"
 #include <sys/lock.h>
 #include <sys/malloc.h>
 #include <sys/module.h>
@@ -58,6 +63,7 @@
 #include <dev/virtio/virtio.h>
 #include <dev/virtio/virtqueue.h>
 #include <dev/virtio/opgpu/opgpu.h>
+#include "virtio_if.h"
 
 /* Latency counter (see the header comment): the TSC on amd64, the generic
  * timer's virtual count on arm64. get_cyclecount() is rdtsc() on amd64. */
@@ -101,6 +107,7 @@ struct opgpu_msg {
 	uint64_t	arg;
 } __packed;
 CTASSERT(sizeof(struct opgpu_msg) == 32);
+CTASSERT(OPGPU_PAD_BUTTONS == SCE_HID_PAD_BUTTONS);
 
 /* One in-flight slot: the cookie the ring hands back. */
 struct opgpu_req {
@@ -132,6 +139,22 @@ struct opgpu_live_slot {
 };
 
 struct opgpu_softc {
+	/* Input has its own queue, serialization and sleeping producer thread. */
+	/* Lock order: run -> pad_run -> mtx, omitting locks not needed.
+	 * Queue-0 callers retain run while dropping mtx during waits. The
+	 * producer never takes run; HID calls run outside mtx. pad_run
+	 * serializes the producer with reset. */
+	struct virtqueue *pad_vq;
+	struct sx pad_run;
+	struct prison *pad_prison;
+	struct thread *pad_thread;
+	struct sglist *pad_sg;
+	void *pad_buffer;
+	bool pad_ready, pad_stop, pad_busy, pad_failed, pad_late, pad_bound, pad_neutral, pad_active;
+	uint64_t pad_epoch, pad_sample, pad_deadline;
+	uint32_t pad_seq;
+	uint64_t pad_updates, pad_timeouts, pad_stale, pad_errors;
+
 	eventhandler_tag transport_tag;
 	uint64_t epoch;
 	struct opgpu_live_slot command[OPGPU_MAP_BATCH], rx[OPGPU_NRX];
@@ -182,6 +205,251 @@ static MALLOC_DEFINE(M_OPGPU, "opgpu", "opgpu transport");
 static struct virtio_feature_desc opgpu_feature_desc[] = {
 	{ 0, NULL }
 };
+
+/* Input production handler. No active GPU context or host-selected jail. The
+ * caller owns pad_run, holds this exact prison and a dependency on orbis. */
+static int
+opgpu_pad_deliver(struct opgpu_softc *sc, const void *buffer, uint32_t size)
+{
+	struct opgpu_pad_frame f;
+	int error;
+
+	if (size != sizeof(f))
+		return (EPROTO);
+	memcpy(&f, buffer, sizeof(f));
+	if (f.magic != OPGPU_MAGIC || f.version != 1 || f.type != OPGPU_PAD_STATE ||
+	    f.length != 24 ||
+	    f.revision != OPGPU_PAD_REVISION || f.slot != 0 || f.attached > 1 ||
+	    (f.buttons & ~OPGPU_PAD_BUTTONS) != 0 || (!f.attached && f.buttons != 0) ||
+	    f.epoch == 0 || f.sample == 0)
+		return (EPROTO);
+	/* A returned old descriptor is safe to retire, but must never update HID
+	 * or acknowledge a sample in the current session. Sequences wrap. */
+	if (f.epoch != sc->pad_epoch || (int32_t)(f.seq - sc->pad_seq) < 0)
+		return (ESTALE);
+	if (f.seq != sc->pad_seq || f.sample < sc->pad_sample)
+		return (EPROTO);
+	if (sc->pad_prison == NULL)
+		return (EAGAIN);
+	if (f.sample == sc->pad_sample && !sc->pad_neutral)
+		return (0);
+	/* The authored boot/login producer shares this exact pad slot. Acknowledge
+	 * detached host samples without touching HID until the first host attach.
+	 * Once active, this producer owns releases too, until the epoch ends. */
+	if (!sc->pad_active && !f.attached) {
+		sc->pad_sample = f.sample;
+		return (0);
+	}
+	error = sce_hid_pad_set(sc->pad_prison, f.attached != 0, f.buttons);
+	if (error == 0) {
+		sc->pad_active = true;
+		sc->pad_sample = f.sample;
+		sc->pad_neutral = false;
+		sc->pad_updates++;
+	} else {
+		sc->pad_errors++;
+		if (sc->pad_errors <= 8)
+			device_printf(sc->dev, "pad HID delivery error %d; retrying sample\n", error);
+	}
+	/* Do not acknowledge a failed application. The next poll asks for this
+	 * same sample, even when the producer itself returned EPROTO/EINVAL. */
+	return (error == 0 ? 0 : EAGAIN);
+}
+
+static void
+opgpu_pad_release(struct opgpu_softc *sc)
+{
+	if (sc->pad_prison != NULL) {
+		if (sc->pad_active)
+			(void)sce_hid_pad_set(sc->pad_prison, false, 0);
+		prison_free(sc->pad_prison);
+		sc->pad_prison = NULL;
+	}
+	sc->pad_active = false;
+}
+
+static void
+opgpu_pad_step(struct opgpu_softc *sc)
+{
+	struct opgpu_pad_frame response, request;
+	struct prison *pr;
+	bool stopped, alive;
+	uint64_t epoch;
+	uint32_t size;
+	void *cookie;
+	int error;
+
+	mtx_lock(&sc->mtx);
+	/* A refused detach must leave the input binding usable. Only an
+	 * actual producer stop (after sysctl removal succeeds) tears it down. */
+	stopped = sc->dead || sc->pad_stop;
+	epoch = sc->epoch;
+	mtx_unlock(&sc->mtx);
+	if (stopped) {
+		opgpu_pad_release(sc);
+		return;
+	}
+	if (sc->pad_epoch != epoch) {
+		opgpu_pad_release(sc);
+		sc->pad_epoch = epoch;
+		sc->pad_sample = sc->pad_seq = 0;
+		sc->pad_deadline = get_cyclecount() + OPGPU_CYCLE_FREQ;
+		sc->pad_failed = sc->pad_late = sc->pad_bound = sc->pad_neutral = false;
+		/* Keep any old descriptor/buffer owned by the host until dequeue.
+		 * Its epoch will be rejected before the new session starts polling. */
+	}
+	if (sc->pad_failed)
+		return;
+	if (sc->pad_prison == NULL) {
+		if (sc->pad_bound)
+			return; /* never bind a replacement jail in this epoch */
+		/* Same administrator-selected exact name as imgact_sce and the
+		 * original-service launcher. Never broaden to a parent jail. */
+		sx_slock(&allprison_lock);
+		pr = prison_find_name(&prison0, "sony");
+		if (pr != NULL) {
+			if (prison_isalive(pr)) {
+				prison_hold_locked(pr);
+				prison_unlock(pr);
+			} else {
+				prison_unlock(pr);
+				pr = NULL;
+			}
+		}
+		sx_sunlock(&allprison_lock);
+		if (pr == NULL)
+			return;
+		sc->pad_prison = pr;
+		sc->pad_bound = true;
+	}
+	prison_lock(sc->pad_prison);
+	alive = prison_isalive(sc->pad_prison);
+	prison_unlock(sc->pad_prison);
+	if (!alive) {
+		opgpu_pad_release(sc);
+		return;
+	}
+	mtx_lock(&sc->mtx);
+	cookie = virtqueue_dequeue(sc->pad_vq, &size);
+	if (cookie != NULL) {
+		error = cookie != sc || !sc->pad_busy ? EPROTO : 0;
+		sc->pad_busy = false;
+		memcpy(&response, (char *)sc->pad_buffer + 128, sizeof(response));
+		mtx_unlock(&sc->mtx);
+		if (error == 0)
+			error = opgpu_pad_deliver(sc, &response, size);
+		mtx_lock(&sc->mtx);
+		if (error == 0) {
+			/* Only validated current-session progress renews the lease.
+			 * Stale frames and enqueue retries cannot keep input held. */
+			sc->pad_deadline = get_cyclecount() + OPGPU_CYCLE_FREQ;
+			sc->pad_late = false;
+		} else if (error == EPROTO)
+			sc->pad_failed = true;
+		else if (error == ESTALE)
+			sc->pad_stale++;
+	}
+	if (!sc->pad_busy && !sc->pad_failed) {
+		request = (struct opgpu_pad_frame){ .magic = OPGPU_MAGIC,
+		    .version = 1, .type = OPGPU_PAD_POLL, .length = 24,
+		    .seq = ++sc->pad_seq, .epoch = sc->pad_epoch,
+		    .sample = sc->pad_sample, .revision = OPGPU_PAD_REVISION };
+		memcpy(sc->pad_buffer, &request, sizeof(request));
+		memset((char *)sc->pad_buffer + 128, 0, sizeof(request));
+		error = virtqueue_enqueue(sc->pad_vq, sc, sc->pad_sg, 1, 1);
+		if (error == 0) {
+			sc->pad_busy = true;
+			virtqueue_notify(sc->pad_vq);
+		} else {
+			sc->pad_errors++;
+			if (sc->pad_errors <= 8)
+				device_printf(sc->dev, "pad enqueue error %d; retrying\n", error);
+		}
+	}
+	if (!sc->pad_failed && (sc->pad_busy || sc->pad_sample != 0) && !sc->pad_late &&
+	    get_cyclecount() > sc->pad_deadline) {
+		sc->pad_late = true;
+		sc->pad_timeouts++;
+		if (sc->pad_timeouts <= 8)
+			device_printf(sc->dev,
+			    "pad response deadline; releasing input, retaining outstanding request\n");
+	}
+	if (sc->pad_active && sc->pad_late && !sc->pad_neutral) {
+		/* A missed reply deadline releases held input. Keep the
+		 * exact prison, ACK and host-owned buffer for late recovery. Even
+		 * an unchanged sample must then be applied again to restore HID. */
+		mtx_unlock(&sc->mtx);
+		error = sce_hid_pad_set(sc->pad_prison, false, 0);
+		if (error == 0)
+			sc->pad_neutral = true;
+		else if (++sc->pad_errors <= 8)
+			device_printf(sc->dev, "pad neutral release error %d; retrying\n", error);
+		mtx_lock(&sc->mtx);
+	}
+	virtqueue_enable_intr(sc->pad_vq);
+	mtx_unlock(&sc->mtx);
+	if (sc->pad_failed) {
+		device_printf(sc->dev, "pad protocol violation; disconnected until next epoch\n");
+		opgpu_pad_release(sc);
+	}
+}
+
+static void
+opgpu_pad_worker(void *arg)
+{
+	struct opgpu_softc *sc = arg;
+
+	mtx_lock(&sc->mtx);
+	while (!sc->pad_stop) {
+		/* A completion interrupt must not immediately start another poll.
+		 * Attach completion and teardown can wake this timer channel early. */
+		(void)msleep(&sc->pad_stop, &sc->mtx, 0, "opgpad", MAX(1, hz / 125));
+		/* READ pci/virtio_pci_modern.c:1148: DRIVER_OK follows attach, before
+		 * virtio_attach_completed. A runnable thread cannot poll earlier. */
+		if (!sc->pad_ready)
+			continue;
+		mtx_unlock(&sc->mtx);
+		sx_xlock(&sc->pad_run);
+		opgpu_pad_step(sc);
+		sx_xunlock(&sc->pad_run);
+		mtx_lock(&sc->mtx);
+	}
+	mtx_unlock(&sc->mtx);
+	opgpu_pad_release(sc);
+	kthread_exit();
+}
+
+static void
+opgpu_pad_stop(struct opgpu_softc *sc)
+{
+
+	mtx_lock(&sc->mtx);
+	if (sc->pad_thread != NULL) {
+		sc->pad_stop = true;
+		wakeup(&sc->pad_stop);
+		/* READ kern_kthread.c:kthread_exit(): the thread-address wakeup
+		 * occurs after leaving module code (FreeBSD 17c0d2d43a28).
+		 * The mutex interlocks the stop request with the worker's sleep. */
+		msleep(sc->pad_thread, &sc->mtx, 0, "opgstop", 0);
+		sc->pad_thread = NULL;
+	}
+	mtx_unlock(&sc->mtx);
+}
+
+static int
+opgpu_attach_completed(device_t dev)
+{
+	struct opgpu_softc *sc = device_get_softc(dev);
+
+	mtx_lock(&sc->mtx);
+	if (sc->pad_vq != NULL) {
+		sc->pad_deadline = get_cyclecount() + OPGPU_CYCLE_FREQ;
+		sc->pad_ready = true;
+		wakeup(&sc->pad_stop);
+	}
+	mtx_unlock(&sc->mtx);
+	return (0);
+}
 
 static int
 opgpu_probe(device_t dev)
@@ -605,7 +873,11 @@ opgpu_call(struct opgpu_softc *sc, uint16_t type, uint64_t payload, uint64_t arg
 		if (sc->detaching)
 			return (ECANCELED);
 		if (sc->wait_poll) {
+			/* run still owns queue 0 and this request. Let the input
+			 * producer, interrupts and teardown acquire mtx between polls. */
+			mtx_unlock(&sc->mtx);
 			cpu_spinwait();
+			mtx_lock(&sc->mtx);
 			continue;
 		}
 		/*
@@ -703,6 +975,15 @@ opgpu_reinit(struct opgpu_softc *sc)
 {
 	int error, last, i;
 
+	sx_xlock(&sc->pad_run);
+	mtx_lock(&sc->mtx);
+	if (sc->detaching) {
+		mtx_unlock(&sc->mtx);
+		sx_xunlock(&sc->pad_run);
+		return (ENXIO);
+	}
+	mtx_unlock(&sc->mtx);
+	opgpu_pad_release(sc);
 	mtx_lock(&sc->mtx);
 	virtio_stop(sc->dev);
 	last = 0;
@@ -712,8 +993,17 @@ opgpu_reinit(struct opgpu_softc *sc)
 		sc->reqs[i].busy = 0;
 	for (i = 0; i < OPGPU_NRX; i++) sc->rx[i].busy = false;
 	for (i = 0; i < OPGPU_MAP_BATCH; i++) sc->command[i].busy = false;
+	if (sc->pad_vq != NULL) {
+		last = 0;
+		while (virtqueue_drain(sc->pad_vq, &last) != NULL)
+			;
+	}
+	sc->pad_busy = sc->pad_failed = sc->pad_late = sc->pad_bound = sc->pad_neutral = false;
+	sc->pad_sample = sc->pad_seq = 0;
 	sc->event_seen = false;
 	sc->epoch = MAX(sc->epoch + 1, (uint64_t)sbinuptime());
+	sc->pad_epoch = sc->epoch;
+	sc->pad_deadline = get_cyclecount() + OPGPU_CYCLE_FREQ;
 	error = virtio_reinit(sc->dev, sc->features);
 	if (error == 0) {
 		virtio_reinit_complete(sc->dev);
@@ -724,6 +1014,7 @@ opgpu_reinit(struct opgpu_softc *sc)
 	} else
 		opgpu_set_dead(sc, "reinit failed");
 	mtx_unlock(&sc->mtx);
+	sx_xunlock(&sc->pad_run);
 	return (error);
 }
 
@@ -919,6 +1210,8 @@ opgpu_free(struct opgpu_softc *sc)
 {
 	int i;
 	struct opgpu_live_slot *slot;
+	if (sc->pad_sg != NULL) sglist_free(sc->pad_sg);
+	if (sc->pad_buffer != NULL) contigfree(sc->pad_buffer, PAGE_SIZE, M_OPGPU);
 	for (i = 0; i < OPGPU_NRX + OPGPU_MAP_BATCH; i++) {
 		slot = i >= OPGPU_NRX ? &sc->command[i - OPGPU_NRX] : &sc->rx[i];
 		if (slot->sg != NULL) sglist_free(slot->sg);
@@ -940,18 +1233,20 @@ opgpu_attach(device_t dev)
 	struct opgpu_softc *sc = device_get_softc(dev);
 	struct sysctl_ctx_list *ctx;
 	struct sysctl_oid *tree;
-	struct vq_alloc_info vqi;
+	struct vq_alloc_info vqi[2];
 	uint64_t want;
 	int error, i;
 
+	sysctl_ctx_init(&sc->sysctl);
 	sc->dev = dev;
 	sc->timeout_ms = OPGPU_CONTROL_TIMEOUT_DEFAULT_MS;
 	sc->submit_timeout_ms = OPGPU_SUBMIT_TIMEOUT_DEFAULT_MS;
 	mtx_init(&sc->mtx, device_get_nameunit(dev), NULL, MTX_DEF);
 	sx_init(&sc->run, "opgpu run");
+	sx_init(&sc->pad_run, "opgpu pad");
 	virtio_set_feature_desc(dev, opgpu_feature_desc);
 
-	want = opgpu_event_idx ? VIRTIO_RING_F_EVENT_IDX : 0;
+	want = (opgpu_event_idx ? VIRTIO_RING_F_EVENT_IDX : 0) | OPGPU_PAD_FEATURE;
 	sc->features = virtio_negotiate_features(dev, want);
 	error = virtio_finalize_features(dev);
 	if (error != 0) {
@@ -973,9 +1268,12 @@ opgpu_attach(device_t dev)
 		}
 	}
 
-	VQ_ALLOC_INFO_INIT(&vqi, 0, opgpu_vq_intr, sc, &sc->vq, "%s ping",
+	VQ_ALLOC_INFO_INIT(&vqi[0], 0, opgpu_vq_intr, sc, &sc->vq, "%s ping",
 	    device_get_nameunit(dev));
-	error = virtio_alloc_virtqueues(dev, 1, &vqi);
+	if (sc->features & OPGPU_PAD_FEATURE)
+		VQ_ALLOC_INFO_INIT(&vqi[1], 0, opgpu_vq_intr, sc, &sc->pad_vq, "%s input",
+		    device_get_nameunit(dev));
+	error = virtio_alloc_virtqueues(dev, (sc->features & OPGPU_PAD_FEATURE) ? 2 : 1, vqi);
 	if (error != 0) {
 		device_printf(dev, "cannot allocate the virtqueue: %d\n", error);
 		goto fail;
@@ -991,13 +1289,38 @@ opgpu_attach(device_t dev)
 	}
 	opgpu_map_shm(sc);
 
+	/* Finish fallible input setup before publishing control sysctls. */
+	sc->epoch = sbinuptime();
+	if (sc->pad_vq != NULL) {
+		sc->pad_epoch = sc->epoch;
+		sc->pad_deadline = get_cyclecount() + OPGPU_CYCLE_FREQ;
+		sc->pad_buffer = contigmalloc(PAGE_SIZE, M_OPGPU, M_WAITOK | M_ZERO,
+		    0, ~(vm_paddr_t)0, PAGE_SIZE, 0);
+		if (sc->pad_buffer == NULL) {
+			error = ENOMEM;
+			goto fail;
+		}
+		sc->pad_sg = sglist_alloc(2, M_WAITOK);
+		if (sglist_append(sc->pad_sg, sc->pad_buffer, OPGPU_PAD_SIZE) != 0 ||
+		    sglist_append(sc->pad_sg, (char *)sc->pad_buffer + 128, OPGPU_PAD_SIZE) != 0) {
+			error = ENOMEM;
+			goto fail;
+		}
+		error = kthread_add(opgpu_pad_worker, sc, NULL, &sc->pad_thread,
+		    0, 0, "opgpu-pad");
+		if (error != 0)
+			goto fail;
+		device_printf(dev, "input revision 1 negotiated on queue 1 (exact jail sony)\n");
+	}
+
+
 	/*
 	 * Our own context under the device's node, freed first in detach: sysctl_ctx_free() waits
 	 * for handlers still running and keeps new ones out before the locks they take are
 	 * destroyed (the device's own context is only freed after detach returns).
 	 */
 	ctx = &sc->sysctl;
-	sysctl_ctx_init(ctx);
+
 	tree = device_get_sysctl_tree(dev);
 	SYSCTL_ADD_PROC(ctx, SYSCTL_CHILDREN(tree), OID_AUTO, "ping",
 	    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_MPSAFE, sc, 0, opgpu_sysctl_ping, "I",
@@ -1047,13 +1370,28 @@ opgpu_attach(device_t dev)
 	strlcpy(sc->bench_result, "no run yet", sizeof(sc->bench_result));
 	device_printf(dev, "virtio id %d, queue size %d, event_idx %d\n", opgpu_virtio_id,
 	    virtqueue_size(sc->vq), sc->event_idx);
-	sc->epoch = sbinuptime();
+	SYSCTL_ADD_U64(ctx, SYSCTL_CHILDREN(tree), OID_AUTO, "pad_updates", CTLFLAG_RD,
+	    &sc->pad_updates, 0, "accepted pad state applications");
+	SYSCTL_ADD_U64(ctx, SYSCTL_CHILDREN(tree), OID_AUTO, "pad_timeouts", CTLFLAG_RD,
+	    &sc->pad_timeouts, 0, "input response deadline misses (requests retained)");
+	SYSCTL_ADD_U64(ctx, SYSCTL_CHILDREN(tree), OID_AUTO, "pad_stale", CTLFLAG_RD,
+	    &sc->pad_stale, 0, "discarded old input responses");
+	SYSCTL_ADD_U64(ctx, SYSCTL_CHILDREN(tree), OID_AUTO, "pad_errors", CTLFLAG_RD,
+	    &sc->pad_errors, 0, "retried input delivery or enqueue errors");
 	sc->transport_tag = EVENTHANDLER_REGISTER(opgpu_transport, opgpu_transport_call, sc,
 	    EVENTHANDLER_PRI_ANY);
 	return (0);
 
 fail:
+	/* Input allocations/thread creation can fail after interrupt setup.
+	 * Quiesce the device before releasing any descriptor storage. */
+	mtx_lock(&sc->mtx);
+	virtio_stop(dev);
+	mtx_unlock(&sc->mtx);
+	opgpu_unmap_shm(sc);
+	sysctl_ctx_free(&sc->sysctl);
 	opgpu_free(sc);
+	sx_destroy(&sc->pad_run);
 	sx_destroy(&sc->run);
 	mtx_destroy(&sc->mtx);
 	return (error);
@@ -1086,25 +1424,65 @@ opgpu_detach(device_t dev)
 		    sc, EVENTHANDLER_PRI_ANY);
 		return (error);
 	}
+	opgpu_pad_stop(sc);
 	sx_xlock(&sc->run);
 	mtx_lock(&sc->mtx);
 	virtio_stop(dev);
 	last = 0;
 	while (virtqueue_drain(sc->vq, &last) != NULL)
 		;
+	if (sc->pad_vq != NULL) {
+		last = 0;
+		while (virtqueue_drain(sc->pad_vq, &last) != NULL)
+			;
+	}
 	mtx_unlock(&sc->mtx);
 	sx_xunlock(&sc->run);
 	opgpu_unmap_shm(sc);
 	opgpu_free(sc);
+	sx_destroy(&sc->pad_run);
 	sx_destroy(&sc->run);
 	mtx_destroy(&sc->mtx);
 	return (0);
 }
 
+static int
+opgpu_shutdown(device_t dev)
+{
+	struct opgpu_softc *sc = device_get_softc(dev);
+
+	mtx_lock(&sc->mtx);
+	sc->detaching = 1;
+	wakeup(sc);
+	mtx_unlock(&sc->mtx);
+	sx_xlock(&sc->run);
+	/* Drain any reset which passed its detaching check before shutdown.
+	 * The producer's final release must not race that reset's prison release. */
+	opgpu_pad_stop(sc); /* joins after neutralization, before device power-down */
+	mtx_lock(&sc->mtx);
+	virtio_stop(dev);
+	mtx_unlock(&sc->mtx);
+	sx_xunlock(&sc->run);
+	return (0);
+}
+
+static int
+opgpu_suspend(device_t dev)
+{
+
+	/* No ring/device restore contract yet. Refuse before changing any state;
+	 * a failed system suspend must leave both queues and input usable. */
+	(void)dev;
+	return (EBUSY);
+}
+
 static device_method_t opgpu_methods[] = {
 	DEVMETHOD(device_probe,		opgpu_probe),
 	DEVMETHOD(device_attach,	opgpu_attach),
+	DEVMETHOD(virtio_attach_completed, opgpu_attach_completed),
 	DEVMETHOD(device_detach,	opgpu_detach),
+	DEVMETHOD(device_shutdown,	opgpu_shutdown),
+	DEVMETHOD(device_suspend,	opgpu_suspend),
 	DEVMETHOD_END
 };
 
@@ -1117,3 +1495,4 @@ static driver_t opgpu_driver = {
 VIRTIO_DRIVER_MODULE(opgpu, opgpu_driver, NULL, NULL);
 MODULE_VERSION(opgpu, 1);
 MODULE_DEPEND(opgpu, virtio, 1, 1, 1);
+MODULE_DEPEND(opgpu, orbis, 1, 1, 1);

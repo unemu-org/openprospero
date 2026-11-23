@@ -846,8 +846,9 @@ def memory_bytes(memory):
 
 class NoDrawBackend:
     """Per-run vhost connection and shared RAM; never touches the base image."""
-    def __init__(self, directory, executable, memory, frames=None, frame_interval_ms=None, window=False, draws=False, capture_draw_class=None, capture_after_submit=None, capture_window=None, capture_window_bytes=None, capture=True):
+    def __init__(self, directory, executable, memory, frames=None, frame_interval_ms=None, window=False, draws=False, capture_draw_class=None, capture_after_submit=None, capture_window=None, capture_window_bytes=None, capture=True, pad_input=None):
         self.capture = capture
+        self.pad_input = pad_input
         self.directory, self.executable, self.memory = Path(directory), Path(executable), memory
         self.frames, self.frame_interval_ms, self.window = frames, frame_interval_ms, window
         self.draws = draws
@@ -899,6 +900,8 @@ class NoDrawBackend:
                 command.extend(["--frame-interval-ms", str(self.frame_interval_ms)])
             if self.window:
                 command.append("--window")
+            if self.pad_input:
+                command.extend(["--pad-input", self.pad_input])
             self.process = subprocess.Popen(command, stdout=self.log, stderr=subprocess.STDOUT,
                                             pass_fds=(self.pair[0].fileno(),))
             self.pair[0].close()
@@ -909,7 +912,7 @@ class NoDrawBackend:
             self.args = ["-object", backend,
                          "-machine", "memory-backend=opgpu_ram", "-chardev",
                          f"socket,id=opgpu_vhost,fd={self.pair[1].fileno()}", "-device",
-                         "vhost-user-test-device-pci,chardev=opgpu_vhost,virtio-id=6,num_vqs=1,config_size=8"]
+                         f"vhost-user-test-device-pci,chardev=opgpu_vhost,virtio-id=6,num_vqs={2 if self.pad_input else 1},config_size=8"]
             (self.directory / "opgpu-launch.json").write_text(json.dumps(dict(
                 backend=command, qemu_args=self.args, clock="27000000 Hz, offset=1",
                 display="60000/1001 Hz, asynchronous scanout" if self.frames or self.window else "60000/1001 Hz, sink disabled", module_sha256=hashlib.sha256(
@@ -941,12 +944,18 @@ class NoDrawBackend:
 
 
 def nodraw_config(a):
+    pad_input = getattr(a, "opgpu_pad_input", None)
+    if pad_input is not None:
+        if pad_input != "keyboard":
+            raise ValueError("--opgpu-pad-input requires keyboard")
+        if not getattr(a, "opgpu_window", False):
+            raise ValueError("--opgpu-pad-input requires --opgpu-window")
     draws = getattr(a, "opgpu_draws", False)
     if draws and getattr(a, "opgpu_no_draw", False):
         raise ValueError("choose --opgpu-draws or --opgpu-no-draw")
     enabled = draws or getattr(a, "opgpu_no_draw", False)
     if not enabled:
-        if any(getattr(a, name, None) for name in ("opgpu_module", "opgpu_backend", "opgpu_frames", "opgpu_window", "opgpu_capture_draw_class", "opgpu_capture_admission_tails", "opgpu_capture_window")) or getattr(a, "opgpu_capture_window_bytes", None) is not None or getattr(a, "opgpu_frame_interval_ms", None) is not None or getattr(a, "opgpu_capture_after_submit", None) is not None:
+        if any(getattr(a, name, None) for name in ("opgpu_module", "opgpu_backend", "opgpu_frames", "opgpu_window", "opgpu_pad_input", "opgpu_capture_draw_class", "opgpu_capture_admission_tails", "opgpu_capture_window")) or getattr(a, "opgpu_capture_window_bytes", None) is not None or getattr(a, "opgpu_frame_interval_ms", None) is not None or getattr(a, "opgpu_capture_after_submit", None) is not None:
             raise ValueError("--opgpu-module/--opgpu-backend/--opgpu-frames/--opgpu-window require --opgpu-no-draw or --opgpu-draws")
         return False
     if getattr(a, "opgpu_capture_after_submit", None) is not None and a.opgpu_capture_after_submit < 0:
@@ -1066,8 +1075,6 @@ def validate_arch(a):
         value = getattr(a, name, None)
         if value is not None and value is not False:
             raise ValueError(f'arm64-gpu-byte-captures: --{name.replace("_", "-")} is not validated')
-    if getattr(a, 'opgpu_window', False):
-        raise ValueError('arm64-gpu-window: window presentation is not validated; use --opgpu-frames')
     vm_environment(os.environ, a)  # Refuse a non-HVF request before any side effects.
 
 
@@ -1255,7 +1262,7 @@ def _run(a):
         capture_after_submit=getattr(a, "opgpu_capture_after_submit", None),
         capture_window=getattr(a, "opgpu_capture_window", None),
         capture_window_bytes=getattr(a, "opgpu_capture_window_bytes", None),
-        capture=not arm64) if no_draw else nullcontext()
+        capture=not arm64, pad_input=getattr(a, "opgpu_pad_input", None)) if no_draw else nullcontext()
     shutdown = False
     with manager as backend, open(d / "console.log", "wb") as log:
         extras, kwargs = [], {}
@@ -1483,6 +1490,7 @@ def main():
     r.add_argument("--opgpu-backend", type=Path, help="opgpu executable (default: graphics/runtime/target/release/opgpu)")
     r.add_argument("--opgpu-frames", type=Path, help="write numbered PPM scanouts and metadata outside the repository")
     r.add_argument("--opgpu-frame-interval-ms", type=int, help="minimum milliseconds between samples per output (default: 1000 with files, 16 for window only)")
+    r.add_argument("--opgpu-pad-input", choices=("keyboard",), help="host keyboard pad input; requires --opgpu-window")
     r.add_argument("--opgpu-window", action="store_true", help="present scanout in a Vulkan/MoltenVK window on macOS")
     r.add_argument("--launch", choices=("mini", "direct"),
                    help="original mini-syscore boot (amd64 default), or direct SysCore (arm64 default)")

@@ -130,6 +130,16 @@ Vulkan: MoltenVK on Mac · Linux without a display in CI · RADV + drm-kmod amdg
   environment = a VM restart. We do not add an intermediate process in front of the GPU runtime (ADR-010);
   we come back to this if Linux/KVM behaves the same way and a runtime restart becomes necessary. On bare
   metal the transport is local and the problem disappears.
+- **Host input on queue 1 (2026-11-23, owner decision D3, ADR-010 amendment, `op-hdt.7`).**
+  The opgpu protocol carries optional input revision 1 (`graphics/protocol/input.h`, `SPEC.md`):
+  feature bit 0 negotiates paired PAD_POLL/PAD_STATE messages on queue 1, and queue 0 keeps
+  graphics. Queue 1 has its own worker and endpoint lock, so input is served while a draw holds the
+  executor. The runtime's window is the first host source (`--window --pad-input keyboard`:
+  arrows D-pad, Enter/X cross, Backspace/C circle, Escape/P PS, F8 attach, F9 detach; focus loss
+  releases buttons). The guest producer leaves an authored pad (dev `--pad-login`) untouched until
+  the first host sample that attaches. MEASURED 2026-11-23: the owner played Celeste on arm64 under
+  HVF with the window keyboard. A physical controller (DualSense through IOHID/GameController) is
+  slice 2.
 
 ## Shaders: interpreter and recompiler
 

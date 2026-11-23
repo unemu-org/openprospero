@@ -50,7 +50,6 @@ class Arm64(unittest.TestCase):
                     (['--opgpu-capture-after-submit', '0'], 'arm64-gpu-byte-captures'),
                     (['--opgpu-capture-window-bytes', '0'], 'arm64-gpu-byte-captures'),
                     (['--opgpu-capture-admission-tails'], 'arm64-gpu-byte-captures'),
-                    (['--opgpu-window'], 'arm64-gpu-window'),
                     (['--opgpu-capture-draw-class', 'textures'], 'arm64-gpu-byte-captures'),
                     (['--opgpu-capture-window', '1:2'], 'arm64-gpu-byte-captures'),
                     (['--pad-native-trace'], 'arm64-pid-probes'),
@@ -124,6 +123,23 @@ class Arm64(unittest.TestCase):
                                          (allocation.start, allocation.start + 0x4000, kind))
                 finally:
                     lib.dreset()
+
+    def test_arm64_keyboard_window_cli_accepts_run_and_refuses_missing_window(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'opgpu.ko').write_text('authored arm64 module')
+            backend = root / 'opgpu'
+            backend.write_text('#!/bin/sh\n')
+            backend.chmod(0o755)
+            flags = ['--opgpu-draws', '--opgpu-backend', str(backend),
+                     '--opgpu-pad-input', 'keyboard']
+            args = self.parse(root, flags=[*flags, '--opgpu-window'])
+            self.assertEqual(args.opgpu_pad_input, 'keyboard')
+            self.assertTrue(args.opgpu_window)
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                with self.assertRaises(SystemExit):
+                    self.parse(root, flags=flags)
+            self.assertIn('--opgpu-pad-input requires --opgpu-window', err.getvalue())
 
     def test_gpu_opt_in_accepts_supported_subset_and_defaults_to_staged_module(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -258,7 +274,8 @@ class Arm64(unittest.TestCase):
                     ('draws', '32G', 'guest'), ('draws', '32G', 'observation')):
                 with self.subTest(mode=mode, failure=failure):
                     args = self.parse(root, flags=['--opgpu-' + mode, '--opgpu-backend', str(executable),
-                        '--opgpu-frames', str(root / 'frames'), '--opgpu-frame-interval-ms', '500'])
+                        '--opgpu-frames', str(root / 'frames'), '--opgpu-frame-interval-ms', '500',
+                        '--opgpu-window', '--opgpu-pad-input', 'keyboard'])
                     c = Mock(); c.expect.return_value = re.search(rb'(0)', b'0'); c.elapsed.return_value = 1
                     if failure == 'guest':
                         c.expect.side_effect = EOFError('authored startup failure')
@@ -299,6 +316,9 @@ class Arm64(unittest.TestCase):
                     process.wait.assert_called_once()
                     self.assertNotIn('--capture', popen.call_args.args[0])
                     self.assertIn('--frames', popen.call_args.args[0])
+                    backend_command = popen.call_args.args[0]
+                    self.assertIn('--window', backend_command)
+                    self.assertEqual(backend_command[backend_command.index('--pad-input') + 1], 'keyboard')
                     self.assertEqual(len(popen.call_args.kwargs['pass_fds']), 1)
                     self.assertIn('SKIP gpu-byte-captures:', (run / 'skips.txt').read_text())
                     self.assertNotIn('SKIP gpu-captures:', (run / 'skips.txt').read_text())

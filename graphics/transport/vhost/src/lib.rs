@@ -20,6 +20,7 @@
 
 mod blk;
 pub mod mem;
+pub mod pad;
 mod ping;
 pub mod proto;
 pub mod virtq;
@@ -60,6 +61,7 @@ const BACKEND_SHMEM_MAP: u32 = 9;
 const F_VERSION_1: u64 = 1 << 32;
 const F_EVENT_IDX: u64 = 1 << 29;
 const F_PROTOCOL_FEATURES: u64 = 1 << 30;
+const PF_MQ: u64 = 1;
 const PF_BACKEND_REQ: u64 = 1 << 5;
 const PF_CONFIG: u64 = 1 << 9;
 const PF_SHMEM: u64 = 1 << 22;
@@ -80,7 +82,9 @@ struct Vring {
     num: u16,
     addr: VringAddr,
     base: u16,
-    enabled: bool,
+    /// Serializes ring enable changes with execution and completion. A disable
+    /// waits for any in-flight operation; subsequent chains have no backend effects.
+    enabled: Arc<Mutex<bool>>,
     /// Shared with the worker: QEMU swaps the call fd while the ring runs (masking, MSI-X setup).
     call: Arc<AtomicI32>,
     /// Call fds QEMU replaced. The worker closes them at the top of its next loop, after any write
@@ -97,7 +101,7 @@ impl Default for Vring {
             num: 0,
             addr: VringAddr::default(),
             base: 0,
-            enabled: false,
+            enabled: Arc::new(Mutex::new(false)),
             call: Arc::new(AtomicI32::new(-1)),
             retired: Arc::new(Mutex::new(Vec::new())),
             kick: None,
@@ -120,7 +124,35 @@ struct Stats {
 enum Device {
     Blk(Arc<blk::Blk>),
     Opgpu(Option<Arc<ping::Shm>>),
-    Runtime(Arc<Mutex<dyn Backend>>),
+    Runtime(Arc<RuntimeDevice>),
+}
+
+struct RuntimeDevice {
+    backend: Mutex<Box<dyn Backend>>,
+    pad: Option<Mutex<pad::Endpoint>>,
+}
+impl RuntimeDevice {
+    fn new(backend: impl Backend + 'static) -> Self {
+        let pad = backend.pad_source().map(pad::Endpoint::new).map(Mutex::new);
+        Self {
+            backend: Mutex::new(Box::new(backend)),
+            pad,
+        }
+    }
+    fn process_queue(&self, i: usize, features: u64, ram: &GuestRam, q: &mut Queue) -> u64 {
+        if i == 0 {
+            self.lock().unwrap().process(ram, q)
+        } else if i == 1 && features & pad::FEATURE != 0 {
+            self.pad
+                .as_ref()
+                .map_or(0, |pad| pad.lock().unwrap().process(ram, q))
+        } else {
+            0
+        }
+    }
+    fn lock(&self) -> std::sync::LockResult<std::sync::MutexGuard<'_, Box<dyn Backend>>> {
+        self.backend.lock()
+    }
 }
 
 /// The common one-virtqueue framing is owned by the transport. An executing
@@ -128,6 +160,10 @@ enum Device {
 /// GuestRam clone; they must drain reads/writes at memory_changed/reset/stopped.
 /// Reset also cancels jobs when the connection disconnects.
 pub trait Backend: Send {
+    /// Optional input queue, served without taking the graphics executor lock.
+    fn pad_source(&self) -> Option<pad::Source> {
+        None
+    }
     fn process(&mut self, ram: &GuestRam, queue: &mut Queue) -> u64;
     /// Optional nonblocking completion notification, valid for the backend lifetime.
     fn completion_wakeup(&self) -> Option<(RawFd, Arc<AtomicBool>)> {
@@ -167,7 +203,7 @@ pub fn run_backend(
     let (socket, _) = listener.accept()?;
     serve(
         socket,
-        Device::Runtime(Arc::new(Mutex::new(backend))),
+        Device::Runtime(Arc::new(RuntimeDevice::new(backend))),
         &opts,
     )
 }
@@ -198,7 +234,7 @@ pub fn run_backend_fd(
     };
     serve(
         socket,
-        Device::Runtime(Arc::new(Mutex::new(backend))),
+        Device::Runtime(Arc::new(RuntimeDevice::new(backend))),
         &opts,
     )
 }
@@ -367,9 +403,14 @@ fn close_all(fds: &Mutex<Vec<RawFd>>) {
 }
 
 fn start_worker(i: usize, v: &mut Vring, kick: RawFd, cx: Ctx) -> Result<(), String> {
-    let mut q = Queue::new(&cx.ram.read().unwrap(), v.num, v.addr, v.base)?;
+    // Each queue owns the current mapping until it stops. SET_MEM_TABLE joins
+    // every worker before replacing it. No memory-table lock is held across a
+    // draw, or needed by the input worker once it starts.
+    let ram = cx.ram.read().unwrap().clone();
+    let mut q = Queue::new(&ram, v.num, v.addr, v.base)?;
     let call = v.call.clone();
     let retired = v.retired.clone();
+    let enabled = v.enabled.clone();
     let stop = Arc::new(AtomicBool::new(false));
     v.stop = stop.clone();
     v.worker = Some(std::thread::spawn(move || {
@@ -395,7 +436,7 @@ fn start_worker(i: usize, v: &mut Vring, kick: RawFd, cx: Ctx) -> Result<(), Str
             }
         }
         let wakeup = match &cx.dev {
-            Device::Runtime(backend) => backend.lock().unwrap().completion_wakeup(),
+            Device::Runtime(backend) if i == 0 => backend.lock().unwrap().completion_wakeup(),
             _ => None,
         };
         let mut idle = 0u32;
@@ -460,11 +501,27 @@ fn start_worker(i: usize, v: &mut Vring, kick: RawFd, cx: Ctx) -> Result<(), Str
                 }
             }
             initial_poll = false;
+            // READ vhost-user ring-state contract: a started, disabled ring
+            // returns chains without device side effects. In particular input
+            // polls must neither deliver a sample nor advance its FIFO ACK.
+            let enabled = enabled.lock().unwrap();
             let old = q.used_idx;
-            let ram = cx.ram.read().unwrap();
             let mut n = 0u64;
-            if let Device::Runtime(backend) = &cx.dev {
-                n = backend.lock().unwrap().process(&ram, &mut q);
+            if !*enabled {
+                while let Some(next) = q.pop() {
+                    match next {
+                        Ok((head, _)) => {
+                            q.push(head, 0);
+                            n += 1;
+                        }
+                        Err(e) => {
+                            eprintln!("opgpu-vhost: bad chain: {e}");
+                            break;
+                        }
+                    }
+                }
+            } else if let Device::Runtime(backend) = &cx.dev {
+                n = backend.process_queue(i, cx.acked.load(Ordering::Acquire), &ram, &mut q);
             } else {
                 while let Some(next) = q.pop() {
                     match next {
@@ -480,7 +537,6 @@ fn start_worker(i: usize, v: &mut Vring, kick: RawFd, cx: Ctx) -> Result<(), Str
                     }
                 }
             }
-            drop(ram);
             if n > 0 {
                 cx.stats.requests.fetch_add(n, Ordering::Relaxed);
                 if q.needs_interrupt(event_idx, old) {
@@ -737,8 +793,16 @@ fn handle_request(
                             | blk::F_SEG_MAX
                             | blk::F_SIZE_MAX
                     }
-                    Device::Opgpu(_) | Device::Runtime(_) => {
-                        F_VERSION_1 | F_PROTOCOL_FEATURES | F_EVENT_IDX
+                    Device::Opgpu(_) => F_VERSION_1 | F_PROTOCOL_FEATURES | F_EVENT_IDX,
+                    Device::Runtime(ref backend) => {
+                        F_VERSION_1
+                            | F_PROTOCOL_FEATURES
+                            | F_EVENT_IDX
+                            | if backend.pad.is_some() {
+                                pad::FEATURE
+                            } else {
+                                0
+                            }
                     }
                 };
                 reply(sock, req, &f.to_le_bytes())?
@@ -746,6 +810,12 @@ fn handle_request(
             SET_FEATURES => {
                 let f = u64_at(p, 0).ok_or_else(short)?;
                 cx.acked.store(f, Ordering::Release);
+                if f & F_PROTOCOL_FEATURES == 0 {
+                    // Legacy frontends never send SET_VRING_ENABLE.
+                    for v in vrings.lock().unwrap().iter() {
+                        *v.enabled.lock().unwrap() = true;
+                    }
+                }
                 println!(
                     "opgpu-vhost: features acked {f:#x} (event_idx {})",
                     f & F_EVENT_IDX != 0
@@ -755,6 +825,7 @@ fn handle_request(
             GET_PROTOCOL_FEATURES => {
                 let pf = match dev {
                     Device::Opgpu(Some(_)) => PF_CONFIG | PF_BACKEND_REQ | PF_SHMEM,
+                    Device::Runtime(b) if b.pad.is_some() => PF_CONFIG | PF_MQ,
                     _ => PF_CONFIG,
                 };
                 reply(sock, req, &pf.to_le_bytes())?
@@ -782,7 +853,14 @@ fn handle_request(
                     close_fds(fds.get(..1).unwrap_or(&[]));
                 }
             }
-            GET_QUEUE_NUM => reply(sock, req, &1u64.to_le_bytes())?,
+            GET_QUEUE_NUM => {
+                let n = if matches!(dev, Device::Runtime(b) if b.pad.is_some()) {
+                    2u64
+                } else {
+                    1
+                };
+                reply(sock, req, &n.to_le_bytes())?
+            }
             SET_MEM_TABLE => {
                 let n = (u32_at(p, 0).ok_or_else(short)? as usize).min(fds.len());
                 close_fds(&fds[n..]);
@@ -847,9 +925,9 @@ fn handle_request(
                         stop_worker(r);
                     }
                     if let Device::Runtime(backend) = dev {
-                        if v == 0 {
+                        if i == 0 && v == 0 {
                             backend.lock().unwrap().reset();
-                        } else {
+                        } else if i == 0 {
                             backend.lock().unwrap().stopped();
                         }
                     }
@@ -859,7 +937,7 @@ fn handle_request(
                     // refused there.
                     SET_VRING_NUM => r.num = u16::try_from(v).map_err(|_| bad("queue size"))?,
                     SET_VRING_BASE => r.base = v as u16,
-                    _ => r.enabled = v != 0,
+                    _ => *r.enabled.lock().unwrap() = v != 0,
                 }
             }
             SET_VRING_ADDR => {
@@ -939,7 +1017,9 @@ fn handle_request(
                 let mut v = vrings.lock().unwrap();
                 let last = stop_worker(&mut v[i]).unwrap_or(v[i].base);
                 if let Device::Runtime(backend) = dev {
-                    backend.lock().unwrap().stopped();
+                    if i == 0 {
+                        backend.lock().unwrap().stopped();
+                    }
                 }
                 let mut b = Vec::new();
                 b.extend_from_slice(&(i as u32).to_le_bytes());
@@ -1093,6 +1173,292 @@ mod tests {
     use super::*;
 
     #[test]
+    fn real_input_worker_completes_while_draw_worker_is_blocked() {
+        use std::{
+            os::fd::{AsRawFd, IntoRawFd},
+            sync::{atomic::fence, mpsc},
+            time::Duration,
+        };
+        struct BlockedDraw {
+            source: pad::Source,
+            entered: mpsc::Sender<()>,
+            release: mpsc::Receiver<()>,
+        }
+        impl Backend for BlockedDraw {
+            fn pad_source(&self) -> Option<pad::Source> {
+                Some(self.source.clone())
+            }
+            fn process(&mut self, _: &GuestRam, q: &mut Queue) -> u64 {
+                let Some(Ok((head, _))) = q.pop() else {
+                    return 0;
+                };
+                self.entered.send(()).unwrap();
+                self.release.recv_timeout(Duration::from_secs(10)).unwrap();
+                q.push(head, 0);
+                1
+            }
+            fn reset(&mut self) {}
+            fn stopped(&mut self) {}
+        }
+        // Exercise the real start_worker/kick/call path with and without
+        // EVENT_IDX. A gate models an arbitrarily long submit, without a GPU.
+        for features in [pad::FEATURE, pad::FEATURE | F_EVENT_IDX] {
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            let source = pad::Source::default();
+            let dev = Device::Runtime(Arc::new(RuntimeDevice::new(BlockedDraw {
+                source: source.clone(),
+                entered: entered_tx,
+                release: release_rx,
+            })));
+            let path =
+                std::env::temp_dir().join(format!("pad-workers-{}-{features}", std::process::id()));
+            let f = std::fs::OpenOptions::new()
+                .create_new(true)
+                .read(true)
+                .write(true)
+                .open(&path)
+                .unwrap();
+            std::fs::remove_file(path).unwrap();
+            f.set_len(0x10000).unwrap();
+            let mut ram = GuestRam::default();
+            ram.add(f.into_raw_fd(), 0, 0x10000, 0x100000, 0).unwrap();
+            let post_desc = |at: u64, gpa: u64, len: u32, flags: u16, next: u16| {
+                ram.write(
+                    at,
+                    &[
+                        gpa.to_le_bytes().as_slice(),
+                        len.to_le_bytes().as_slice(),
+                        flags.to_le_bytes().as_slice(),
+                        next.to_le_bytes().as_slice(),
+                    ]
+                    .concat(),
+                )
+                .unwrap();
+            };
+            post_desc(0x1000, 0xa000, 16, 0, 0);
+            ram.write(0x2002, &1u16.to_le_bytes()).unwrap();
+            post_desc(0x4000, 0x8000, pad::SIZE as u32, 1, 1);
+            post_desc(0x4010, 0x9000, pad::SIZE as u32, 2, 0);
+            let cx = Ctx {
+                dev,
+                ram: Arc::new(RwLock::new(ram.clone())),
+                stats: Arc::new(Stats {
+                    requests: AtomicU64::new(0),
+                    kicks: AtomicU64::new(0),
+                    idle_kicks: AtomicU64::new(0),
+                    calls: AtomicU64::new(0),
+                }),
+                acked: Arc::new(AtomicU64::new(features)),
+                poll: false,
+                dedup: Arc::new(Mutex::new(proto::Dedup::default())),
+            };
+            let (draw_kick, _draw_notify) = UnixStream::pair().unwrap();
+            let (pad_kick, pad_notify) = UnixStream::pair().unwrap();
+            let (pad_call, mut interrupts) = UnixStream::pair().unwrap();
+            interrupts
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut draw = Vring {
+                num: 8,
+                enabled: Arc::new(Mutex::new(true)),
+                addr: VringAddr {
+                    desc: 0x101000,
+                    avail: 0x102000,
+                    used: 0x103000,
+                },
+                ..Default::default()
+            };
+            let mut input = Vring {
+                num: 8,
+                enabled: Arc::new(Mutex::new(true)),
+                addr: VringAddr {
+                    desc: 0x104000,
+                    avail: 0x105000,
+                    used: 0x106000,
+                },
+                ..Default::default()
+            };
+            input.call.store(pad_call.as_raw_fd(), Ordering::Release);
+            start_worker(0, &mut draw, draw_kick.as_raw_fd(), cx.clone()).unwrap();
+            let (disabled_tx, disabled_rx) = mpsc::channel();
+            let mut disabler = None;
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                entered_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+                // Start input after graphics holds the executor lock: even its
+                // startup must not acquire the graphics completion-wakeup lock.
+                start_worker(1, &mut input, pad_kick.as_raw_fd(), cx.clone()).unwrap();
+                // A disable must serialize with the operation already executing;
+                // queue 1 must keep progressing while queue 0's disable waits.
+                let enabled = draw.enabled.clone();
+                let (started_tx, started_rx) = mpsc::channel();
+                disabler = Some(std::thread::spawn(move || {
+                    started_tx.send(()).unwrap();
+                    *enabled.lock().unwrap() = false;
+                    disabled_tx.send(()).unwrap();
+                }));
+                started_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+                assert!(disabled_rx.recv_timeout(Duration::from_millis(50)).is_err());
+                // Workers retain their mappings, so neither queue depends on
+                // this shared table lock while the draw remains in process().
+                let _table_lock = cx.ram.try_write().expect("draw retained the table lock");
+                source.publish(pad::State {
+                    attached: true,
+                    buttons: pad::BUTTONS,
+                });
+                source.publish(pad::State {
+                    attached: true,
+                    buttons: 0,
+                });
+                let mut ack = 0;
+                for index in 0..3u16 {
+                    ram.write(
+                        0x8000,
+                        &pad::Frame {
+                            epoch: 7,
+                            sample: ack,
+                            state: pad::State::default(),
+                        }
+                        .encode(pad::POLL, u32::from(index) + 1),
+                    )
+                    .unwrap();
+                    ram.write(0x5014, &index.to_le_bytes()).unwrap(); // used_event
+                    ram.write(0x5004 + u64::from(index) * 2, &0u16.to_le_bytes())
+                        .unwrap();
+                    fence(Ordering::Release);
+                    ram.write(0x5002, &(index + 1).to_le_bytes()).unwrap();
+                    let one = 1u64.to_ne_bytes();
+                    assert_eq!(
+                        unsafe { libc::write(pad_notify.as_raw_fd(), one.as_ptr().cast(), 8) },
+                        8
+                    );
+                    let mut call = [0; 8];
+                    std::io::Read::read_exact(&mut interrupts, &mut call).unwrap();
+                    let mut bytes = [0; pad::SIZE];
+                    ram.read(0x9000, &mut bytes).unwrap();
+                    let (seq, reply) = pad::Frame::decode(&bytes, pad::STATE).unwrap();
+                    assert_eq!(seq, u32::from(index) + 1);
+                    assert_eq!(
+                        reply.state.buttons,
+                        if index == 1 { pad::BUTTONS } else { 0 }
+                    );
+                    ack = reply.sample;
+                    let mut used = [0; 2];
+                    ram.read(0x6002, &mut used).unwrap();
+                    assert_eq!(u16::from_le_bytes(used), index + 1);
+                    ram.read(0x3002, &mut used).unwrap();
+                    assert_eq!(u16::from_le_bytes(used), 0, "draw completed before input");
+                }
+            }));
+            release_tx.send(()).unwrap();
+            stop_worker(&mut draw);
+            assert_eq!(stop_worker(&mut input), Some(3));
+            if let Some(disabler) = disabler {
+                disabler.join().unwrap();
+                disabled_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            }
+            if let Err(error) = result {
+                std::panic::resume_unwind(error);
+            }
+        }
+    }
+
+    #[test]
+    fn input_queue_progresses_while_executor_is_locked_and_requires_negotiation() {
+        use std::os::fd::IntoRawFd;
+        struct Slow(pad::Source);
+        impl Backend for Slow {
+            fn pad_source(&self) -> Option<pad::Source> {
+                Some(self.0.clone())
+            }
+            fn process(&mut self, _: &GuestRam, _: &mut Queue) -> u64 {
+                panic!("graphics path must stay idle")
+            }
+            fn reset(&mut self) {}
+            fn stopped(&mut self) {}
+        }
+        let source = pad::Source::default();
+        let device = Arc::new(RuntimeDevice::new(Slow(source.clone())));
+        let locked = device.lock().unwrap();
+        let worker = device.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let join = std::thread::spawn(move || {
+            let path = std::env::temp_dir().join(format!("pad-independent-{}", std::process::id()));
+            let f = std::fs::OpenOptions::new()
+                .create_new(true)
+                .read(true)
+                .write(true)
+                .open(&path)
+                .unwrap();
+            std::fs::remove_file(path).unwrap();
+            f.set_len(0x10000).unwrap();
+            let mut ram = GuestRam::default();
+            ram.add(f.into_raw_fd(), 0, 0x10000, 0x100000, 0).unwrap();
+            let mut q = Queue::new(
+                &ram,
+                8,
+                virtq::VringAddr {
+                    desc: 0x101000,
+                    avail: 0x102000,
+                    used: 0x103000,
+                },
+                0,
+            )
+            .unwrap();
+            let mut ack = 0;
+            source.publish(pad::State {
+                attached: true,
+                buttons: pad::BUTTONS,
+            });
+            source.publish(pad::State::default());
+            for index in 0..3u16 {
+                let req = pad::Frame {
+                    epoch: 5,
+                    sample: ack,
+                    state: pad::State::default(),
+                }
+                .encode(pad::POLL, u32::from(index) + 1);
+                ram.write(0x8000, &req).unwrap();
+                for (offset, gpa, len, flags, next) in
+                    [(0, 0x8000u64, 40u32, 1u16, 1u16), (16, 0x9000, 40, 2, 0)]
+                {
+                    let b = [
+                        gpa.to_le_bytes().as_slice(),
+                        len.to_le_bytes().as_slice(),
+                        flags.to_le_bytes().as_slice(),
+                        next.to_le_bytes().as_slice(),
+                    ]
+                    .concat();
+                    ram.write(0x1000 + offset, &b).unwrap();
+                }
+                ram.write(0x2004 + u64::from(index) * 2, &0u16.to_le_bytes())
+                    .unwrap();
+                ram.write(0x2002, &(index + 1).to_le_bytes()).unwrap();
+                assert_eq!(
+                    worker.process_queue(1, 0, &ram, &mut q),
+                    0,
+                    "old/unnegotiated guest receives no input"
+                );
+                assert_eq!(worker.process_queue(1, pad::FEATURE, &ram, &mut q), 1);
+                let mut response = [0; pad::SIZE];
+                ram.read(0x9000, &mut response).unwrap();
+                let (_, reply) = pad::Frame::decode(&response, pad::STATE).unwrap();
+                ack = reply.sample;
+                assert_eq!(
+                    reply.state.buttons,
+                    if index == 1 { pad::BUTTONS } else { 0 }
+                );
+                assert_eq!(reply.state.attached, index == 1);
+            }
+            tx.send(()).unwrap();
+        });
+        let result = rx.recv_timeout(std::time::Duration::from_secs(3));
+        drop(locked);
+        join.join().unwrap();
+        result.expect("input delivery blocked behind the executor lock");
+    }
+
+    #[test]
     fn short_payloads_and_bad_rings_are_none() {
         let p = [1u8, 0, 0, 0, 2, 0, 0];
         assert_eq!(u32_at(&p, 0), Some(1));
@@ -1155,6 +1521,387 @@ mod tests {
         }
     }
     #[test]
+    fn both_queues_discard_disabled_requests_without_execution_or_input_ack() {
+        use std::{os::fd::IntoRawFd, sync::atomic::fence, time::Duration};
+        struct Peer(pad::Source, Arc<AtomicU64>);
+        impl Backend for Peer {
+            fn pad_source(&self) -> Option<pad::Source> {
+                Some(self.0.clone())
+            }
+            fn process(&mut self, ram: &GuestRam, q: &mut Queue) -> u64 {
+                let Some(Ok((head, _))) = q.pop() else {
+                    return 0;
+                };
+                self.1.fetch_add(1, Ordering::Relaxed);
+                ram.write(0xa000, &[0x42]).unwrap();
+                q.push(head, 1);
+                1
+            }
+            fn reset(&mut self) {}
+            fn stopped(&mut self) {}
+        }
+        // Exercise actual request dispatch and workers in kick/poll modes,
+        // including peers which cannot send explicit ring-enable messages.
+        for poll in [false, true] {
+            for legacy in [false, true] {
+                let path = std::env::temp_dir()
+                    .join(format!("pad-enable-{}-{poll}-{legacy}", std::process::id()));
+                let f = std::fs::OpenOptions::new()
+                    .create_new(true)
+                    .read(true)
+                    .write(true)
+                    .open(&path)
+                    .unwrap();
+                std::fs::remove_file(path).unwrap();
+                f.set_len(0x10000).unwrap();
+                let mut memory = GuestRam::default();
+                memory
+                    .add(f.into_raw_fd(), 0, 0x10000, 0x100000, 0)
+                    .unwrap();
+                let source = pad::Source::default();
+                source.publish(pad::State {
+                    attached: true,
+                    buttons: pad::BUTTONS,
+                });
+                let executions = Arc::new(AtomicU64::new(0));
+                let dev = Device::Runtime(Arc::new(RuntimeDevice::new(Peer(
+                    source.clone(),
+                    executions.clone(),
+                ))));
+                let ram = Arc::new(RwLock::new(memory.clone()));
+                let cx = Ctx {
+                    dev: dev.clone(),
+                    ram: ram.clone(),
+                    stats: Arc::new(Stats {
+                        requests: AtomicU64::new(0),
+                        kicks: AtomicU64::new(0),
+                        idle_kicks: AtomicU64::new(0),
+                        calls: AtomicU64::new(0),
+                    }),
+                    acked: Arc::new(AtomicU64::new(0)),
+                    poll,
+                    dedup: Arc::new(Mutex::new(proto::Dedup::default())),
+                };
+                let vrings = Mutex::new((0..NRINGS).map(|_| Vring::default()).collect::<Vec<_>>());
+                let opts = Opts {
+                    socket: String::new(),
+                    disk: None,
+                    bench: false,
+                    scan: None,
+                    opgpu: true,
+                    poll,
+                    connect: false,
+                    shmem_mb: 0,
+                    shm_fd: -1,
+                };
+                let (server, _client) = UnixStream::pair().unwrap();
+                let request = |kind, payload: &[u8]| {
+                    handle_request(
+                        kind,
+                        payload,
+                        &[],
+                        &server,
+                        &dev,
+                        &cx,
+                        &vrings,
+                        &ram,
+                        &opts,
+                        &mut None,
+                        &mut false,
+                        &mut false,
+                    )
+                    .unwrap();
+                };
+                let features = pad::FEATURE | if legacy { 0 } else { F_PROTOCOL_FEATURES };
+                request(SET_FEATURES, &features.to_le_bytes());
+                let enable = |index: u32, value: u32| {
+                    request(
+                        SET_VRING_ENABLE,
+                        &[index.to_le_bytes(), value.to_le_bytes()].concat(),
+                    );
+                };
+                let (draw_kick, mut draw_notify) = UnixStream::pair().unwrap();
+                let (input_kick, mut input_notify) = UnixStream::pair().unwrap();
+                let (draw_call, mut draw_irq) = UnixStream::pair().unwrap();
+                let (input_call, mut input_irq) = UnixStream::pair().unwrap();
+                for irq in [&draw_irq, &input_irq] {
+                    irq.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                }
+                {
+                    let mut rings = vrings.lock().unwrap();
+                    for (i, kick, call) in
+                        [(0, &draw_kick, &draw_call), (1, &input_kick, &input_call)]
+                    {
+                        let base = 0x1000 + i as u64 * 0x3000;
+                        rings[i].num = 8;
+                        rings[i].addr = VringAddr {
+                            desc: 0x100000 + base,
+                            avail: 0x101000 + base,
+                            used: 0x102000 + base,
+                        };
+                        rings[i].call.store(call.as_raw_fd(), Ordering::Release);
+                        let desc = |at, addr: u64, len: u32, flags: u16, next: u16| {
+                            memory
+                                .write(
+                                    at,
+                                    &[
+                                        addr.to_le_bytes().as_slice(),
+                                        len.to_le_bytes().as_slice(),
+                                        flags.to_le_bytes().as_slice(),
+                                        next.to_le_bytes().as_slice(),
+                                    ]
+                                    .concat(),
+                                )
+                                .unwrap();
+                        };
+                        desc(base, 0x8000, pad::SIZE as u32, 1, 1);
+                        desc(
+                            base + 16,
+                            if i == 0 { 0xa000 } else { 0x9000 },
+                            pad::SIZE as u32,
+                            2,
+                            0,
+                        );
+                        start_worker(i, &mut rings[i], kick.as_raw_fd(), cx.clone()).unwrap();
+                    }
+                }
+                let mut indices = [0u16; 2];
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let mut submit = |i: usize, seq, ack| {
+                        let base = 0x1000 + i as u64 * 0x3000;
+                        memory
+                            .write(
+                                0x8000,
+                                &pad::Frame {
+                                    epoch: 7,
+                                    sample: ack,
+                                    state: pad::State::default(),
+                                }
+                                .encode(pad::POLL, seq),
+                            )
+                            .unwrap();
+                        memory
+                            .write(
+                                base + 0x1004 + u64::from(indices[i] % 8) * 2,
+                                &0u16.to_le_bytes(),
+                            )
+                            .unwrap();
+                        fence(Ordering::Release);
+                        indices[i] += 1;
+                        memory
+                            .write(base + 0x1002, &indices[i].to_le_bytes())
+                            .unwrap();
+                        let (notify, irq) = if i == 0 {
+                            (&mut draw_notify, &mut draw_irq)
+                        } else {
+                            (&mut input_notify, &mut input_irq)
+                        };
+                        notify.write_all(&1u64.to_ne_bytes()).unwrap();
+                        irq.read_exact(&mut [0; 8]).unwrap();
+                        let mut len = [0; 4];
+                        memory
+                            .read(
+                                base + 0x2008 + u64::from((indices[i] - 1) % 8) * 8,
+                                &mut len,
+                            )
+                            .unwrap();
+                        u32::from_le_bytes(len)
+                    };
+                    if !legacy {
+                        assert_eq!(submit(0, 1, 0), 0);
+                        assert_eq!(submit(1, 1, 0), 0);
+                        assert_eq!(executions.load(Ordering::Acquire), 0);
+                        enable(0, 1);
+                        enable(1, 1);
+                    }
+                    assert_eq!(submit(0, 2, 0), 1);
+                    assert_eq!(submit(1, 2, 0), pad::SIZE as u32);
+                    let mut bytes = [0; pad::SIZE];
+                    memory.read(0x9000, &mut bytes).unwrap();
+                    let (_, neutral) = pad::Frame::decode(&bytes, pad::STATE).unwrap();
+                    assert_eq!(neutral.state, pad::State::default());
+                    enable(0, 0);
+                    enable(1, 0);
+                    memory.write(0xa000, &[0x99]).unwrap();
+                    memory.write(0x9000, &[0x99; pad::SIZE]).unwrap();
+                    assert_eq!(submit(0, 3, 0), 0);
+                    assert_eq!(submit(1, 3, neutral.sample), 0);
+                    assert_eq!(executions.load(Ordering::Acquire), 1);
+                    memory.read(0x9000, &mut bytes).unwrap();
+                    assert_eq!(bytes, [0x99; pad::SIZE], "disabled ring delivered input");
+                    let mut marker = [0];
+                    memory.read(0xa000, &mut marker).unwrap();
+                    assert_eq!(marker, [0x99], "disabled ring executed graphics");
+                    enable(0, 1);
+                    enable(1, 1);
+                    assert_eq!(submit(0, 4, 0), 1);
+                    assert_eq!(executions.load(Ordering::Acquire), 2);
+                    assert_eq!(submit(1, 4, 0), pad::SIZE as u32);
+                    memory.read(0x9000, &mut bytes).unwrap();
+                    let (_, replay) = pad::Frame::decode(&bytes, pad::STATE).unwrap();
+                    assert_eq!(replay, neutral, "disabled poll acknowledged the FIFO head");
+                    assert_eq!(submit(1, 5, neutral.sample), pad::SIZE as u32);
+                    memory.read(0x9000, &mut bytes).unwrap();
+                    assert_eq!(
+                        pad::Frame::decode(&bytes, pad::STATE)
+                            .unwrap()
+                            .1
+                            .state
+                            .buttons,
+                        pad::BUTTONS
+                    );
+                }));
+                for ring in vrings.lock().unwrap().iter_mut() {
+                    stop_worker(ring);
+                }
+                if let Err(error) = result {
+                    std::panic::resume_unwind(error);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn old_peers_keep_queue_zero_and_input_advertisement_is_optional() {
+        use std::os::fd::IntoRawFd;
+        struct Peer(Option<pad::Source>);
+        impl Backend for Peer {
+            fn pad_source(&self) -> Option<pad::Source> {
+                self.0.clone()
+            }
+            fn process(&mut self, _: &GuestRam, _: &mut Queue) -> u64 {
+                17
+            }
+            fn reset(&mut self) {}
+            fn stopped(&mut self) {}
+        }
+        let path = std::env::temp_dir().join(format!("pad-old-peer-{}", std::process::id()));
+        let file = std::fs::OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        std::fs::remove_file(path).unwrap();
+        file.set_len(0x10000).unwrap();
+        let mut memory = GuestRam::default();
+        memory
+            .add(file.into_raw_fd(), 0, 0x10000, 0x100000, 0)
+            .unwrap();
+        for enabled in [false, true] {
+            let backend = Arc::new(RuntimeDevice::new(Peer(enabled.then(pad::Source::default))));
+            let dev = Device::Runtime(backend.clone());
+            let ram = Arc::new(RwLock::new(memory.clone()));
+            let cx = Ctx {
+                dev: dev.clone(),
+                ram: ram.clone(),
+                stats: Arc::new(Stats {
+                    requests: AtomicU64::new(0),
+                    kicks: AtomicU64::new(0),
+                    idle_kicks: AtomicU64::new(0),
+                    calls: AtomicU64::new(0),
+                }),
+                acked: Arc::new(AtomicU64::new(0)),
+                poll: false,
+                dedup: Arc::new(Mutex::new(proto::Dedup::default())),
+            };
+            let vrings = Mutex::new((0..NRINGS).map(|_| Vring::default()).collect());
+            let opts = Opts {
+                socket: String::new(),
+                disk: None,
+                bench: false,
+                scan: None,
+                opgpu: true,
+                poll: false,
+                connect: false,
+                shmem_mb: 0,
+                shm_fd: -1,
+            };
+            let (server, client) = UnixStream::pair().unwrap();
+            client
+                .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+                .unwrap();
+            let mut backend_fd = None;
+            let mut mapped = false;
+            let mut benched = false;
+            for (request, expected) in [
+                (
+                    GET_FEATURES,
+                    F_VERSION_1
+                        | F_PROTOCOL_FEATURES
+                        | F_EVENT_IDX
+                        | if enabled { pad::FEATURE } else { 0 },
+                ),
+                (
+                    GET_PROTOCOL_FEATURES,
+                    PF_CONFIG | if enabled { PF_MQ } else { 0 },
+                ),
+                (GET_QUEUE_NUM, if enabled { 2 } else { 1 }),
+            ] {
+                handle_request(
+                    request,
+                    &[],
+                    &[],
+                    &server,
+                    &dev,
+                    &cx,
+                    &vrings,
+                    &ram,
+                    &opts,
+                    &mut backend_fd,
+                    &mut mapped,
+                    &mut benched,
+                )
+                .unwrap();
+                let (kind, _, payload, fds) = recv(&client).unwrap().unwrap();
+                assert_eq!(kind, request);
+                assert!(fds.is_empty());
+                assert_eq!(u64_at(&payload, 0), Some(expected));
+            }
+            // An old guest selects the existing transport bits, without input.
+            handle_request(
+                SET_FEATURES,
+                &(F_VERSION_1 | F_EVENT_IDX).to_le_bytes(),
+                &[],
+                &server,
+                &dev,
+                &cx,
+                &vrings,
+                &ram,
+                &opts,
+                &mut backend_fd,
+                &mut mapped,
+                &mut benched,
+            )
+            .unwrap();
+            let mut queue = Queue::new(
+                &memory,
+                8,
+                VringAddr {
+                    desc: 0x101000,
+                    avail: 0x102000,
+                    used: 0x103000,
+                },
+                0,
+            )
+            .unwrap();
+            assert_eq!(
+                backend.process_queue(0, cx.acked.load(Ordering::Acquire), &memory, &mut queue),
+                17
+            );
+            assert_eq!(
+                backend.process_queue(1, cx.acked.load(Ordering::Acquire), &memory, &mut queue),
+                0
+            );
+            if !enabled {
+                assert_eq!(
+                    backend.process_queue(1, pad::FEATURE, &memory, &mut queue),
+                    0
+                );
+            }
+        }
+    }
+    #[test]
     fn backend_completion_wakes_an_empty_ring_in_both_worker_modes() {
         use std::{fs::OpenOptions, os::fd::IntoRawFd, sync::mpsc, time::Duration};
         struct AsyncBackend {
@@ -1200,7 +1947,7 @@ mod tests {
             let (ready, started) = mpsc::channel();
             let (done, completed) = mpsc::channel();
             let cx = Ctx {
-                dev: Device::Runtime(Arc::new(Mutex::new(AsyncBackend {
+                dev: Device::Runtime(Arc::new(RuntimeDevice::new(AsyncBackend {
                     wake,
                     pending: pending.clone(),
                     ready,
@@ -1219,6 +1966,7 @@ mod tests {
             };
             let mut ring = Vring {
                 num: 8,
+                enabled: Arc::new(Mutex::new(true)),
                 addr: VringAddr {
                     desc: 0x101000,
                     avail: 0x102000,

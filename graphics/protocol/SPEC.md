@@ -209,6 +209,84 @@ guest modules and used to generate the host Rust constants):
 | 5 | `BAD_PACKET` | PM4 the runtime cannot execute |
 | 6 | `NO_CONTEXT` | `ctx` unknown |
 
+## Optional host input revision 1
+
+This is a feature-negotiated extension of this protocol; it does not implement
+`HELLO` or change the graphics header version. Canonical C constants and the
+packed wire frame are in [input.h](input.h), also used to generate Rust constants.
+
+For the opgpu virtio device, device-specific feature **bit 0** (`OPGPU_PAD_FEATURE`)
+means **input revision 1 on queue 1**. Queue 0 retains its existing graphics and
+transport-check contract. A backend offers this bit only when a host source is
+explicitly enabled. Both sides must negotiate it before using queue 1. An old
+backend does not offer it; an old guest does not select it. Neither sees input
+messages. A launcher enabling input must expose two queues on the same device
+(`num_vqs=2`); the vhost backend advertises multi-queue protocol support and two
+queues. This adds no socket, VM device or process. A future local transport must
+negotiate an equivalent capability before using these messages.
+
+Queue 1 uses one readable 40-byte request and one writable descriptor of at
+least 40 bytes, like the paired PING transport check. Both messages use header
+version 1, body length 24, and the same body layout:
+
+| Offset in frame | Type | Field |
+|---|---|---|
+| 16 | u64 | guest-selected nonzero transport/session epoch |
+| 24 | u64 | sample sequence: acknowledgement in POLL, state sequence in STATE |
+| 32 | u32 | admitted button mask/state |
+| 36 | u8 | attached: 0 or 1 |
+| 37 | u8 | pad slot: 0 |
+| 38 | u16 | input revision: 1 |
+
+`PAD_POLL` (0x60), guest to host, carries the current epoch and the last accepted
+sample (0 before the first); button and attachment fields must be zero.
+`PAD_STATE` (0x61), host to guest, echoes the request's header sequence and epoch
+and carries one complete snapshot. State sample sequences are nonzero u64s;
+only changed states advance them. Detached state must have zero buttons. Only
+`OPGPU_PAD_BUTTONS` is admitted; no raw HID report, timestamp, jail/PID/user ID,
+physical identity, guest pointer or graphics context crosses this boundary.
+The guest maps these already-public button bits directly to its HID producer;
+it generates HID timestamps and connection generations itself.
+
+Input requests have their own wrapping u32 header sequence, independent of
+queue 0. A repeated byte-identical last request receives the identical reply;
+a changed request with a stale/duplicate header sequence is refused with a
+zero-length used descriptor. Acknowledgement removes the FIFO head only if it
+matches that head's sample sequence. Until acknowledged, that sample remains
+available; an unchanged current snapshot can be returned repeatedly. The guest
+validates the entire frame, request sequence and epoch before applying a newer
+sample. A repeated sample does not append another HID transition. Invalid
+frames disconnect input with a diagnostic until a new epoch. A one-second
+response deadline releases host-owned HID to detached neutral but retains the outstanding
+descriptor, epoch and acknowledgement. Its buffer and sequence must not be
+reused until dequeue (or device reset). A late valid reply can restore input,
+including reapplying an unchanged sample after the neutral release. HID
+application errors leave the sample unacknowledged for retry.
+
+Before the first successfully applied attached host sample in an epoch, the
+exact-jail producer acknowledges detached snapshots without changing HID. It
+also leaves HID untouched on timeout or teardown during that interval. This
+allows the authored boot/login producer to use the same jail-local pad slot.
+The first host attach takes ownership for the epoch; subsequent host detaches,
+timeouts and teardown release that state normally. Complete scripted login
+before using the keyboard; concurrent scripted and keyboard control is outside
+this source policy. There is no wire change or additional arbitration API.
+
+The host stores 128 transitions separately from all graphics work. Overflow is
+an explicit input failure: log it, replace pending input with detached neutral
+state and disable that source until backend restart. Never silently coalesce a
+pending PS edge. This bound is host policy, independent of the personality's
+64-record HID history and its explicit consumer-overrun behavior.
+
+On a new epoch after the first, discard transitions from the old session and
+supply the current full snapshot. The guest releases its host-owned pad state and held exact prison
+before reset/detach, clears its input cursor, and chooses a new epoch. A dead
+transport disconnects within the one-second input deadline. Input progresses on
+its own existing-vhost queue worker and guest sleeping kernel thread, including
+when no GPU request exists or queue 0 is blocked compiling/executing work.
+The implementation's exact-jail binding and source policy are documented in
+[T8 host input review](../../docs/research/t8-host-input.md).
+
 ## PM4 submitted extents
 
 The runtime reads exactly `dwords * 4` bytes for each submitted IB and starts

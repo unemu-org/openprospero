@@ -73,6 +73,25 @@ class DevHost(unittest.TestCase):
             self.assertEqual(harness.main(), 0)
         return main.call_args.args[0]
 
+    def test_arm64_dev_keyboard_window_and_pad_login_options(self):
+        module, backend = self.root / 'opgpu.ko', self.root / 'opgpu'
+        module.write_text('authored arm64 module')
+        backend.write_text('#!/bin/sh\n')
+        backend.chmod(0o755)
+        pad = self.root / 's24_pad_test.ko'
+        pad.write_text('authored arm64 pad module')
+        flags = ['--opgpu-draws', '--opgpu-backend', str(backend),
+                 '--opgpu-pad-input', 'keyboard', '--pad-module', str(pad), '--pad-login']
+        args = self.arm64_up_args([*flags, '--opgpu-window'])
+        self.assertTrue(args.opgpu_window)
+        self.assertEqual(args.opgpu_pad_input, 'keyboard')
+        self.assertTrue(args.pad_login)
+        self.assertTrue(harness.nodraw_config(args))
+        with patch('sys.stderr', new_callable=io.StringIO) as err:
+            with self.assertRaises(SystemExit):
+                self.arm64_up_args(flags)
+        self.assertIn('--opgpu-pad-input requires --opgpu-window', err.getvalue())
+
     def test_arm64_dev_reuses_run_gpu_pad_and_startup_settings(self):
         module, backend = self.root / 'opgpu.ko', self.root / 'opgpu'
         module.write_text('authored arm64 module')
@@ -104,7 +123,6 @@ class DevHost(unittest.TestCase):
                 (['--audio', 'wav'], 'arm64-audio'),
                 (['--np-snapshot'], 'x86-core-lldb'),
                 (['--pad-native-trace'], 'arm64-pid-probes'),
-                (['--opgpu-window'], 'arm64-gpu-window'),
                 (['--opgpu-capture-after-submit', '0'], 'arm64-gpu-byte-captures'),
                 (['--opgpu-capture-window-bytes', '0'], 'arm64-gpu-byte-captures'),
                 (['--opgpu-capture-window', '1:2'], 'arm64-gpu-byte-captures'),
@@ -2454,7 +2472,8 @@ echo "kernel stack pid=$2"
         home = self.root / 'terminal.txt'
         home.write_text(harness.HOME_MARKER)
         loop = loop.replace('/var/log/orbis-sony-console.log', str(home))
-        # Use an already-completed pad child; no real timers, jail or processes.
+        # The marker alone is not readiness: the script prints it before its EXIT
+        # trap writes the final neutral sample, and pad-script.rc appears after.
         (self.r / 'pad-script.txt').write_text('pad-script-complete\n')
         prefix = '''set -u
 dev_ready=0; t=0; DEV=1; WAIT=1; PAD_SCRIPT=1; NP_SNAPSHOT=0; P=999
@@ -2462,12 +2481,19 @@ DEV_TITLES=TMPS10071
 sh() { :; }; kldload() { :; }; snap() { :; }; kill() { return 0; }
 sleep() { [ "$t" -lt 2 ] || touch "$R/dev.stop"; }
 '''
+        result = subprocess.run(['sh', '-c', prefix + loop],
+            capture_output=True, text=True, timeout=5, env=dict(os.environ, R=str(self.r)))
+        self.assertNotIn('S24-DEV-READY', result.stdout)
+        (self.r / 'dev.stop').unlink(missing_ok=True)
+        # Use an already-completed pad child; no real timers, jail or processes.
+        (self.r / 'pad-script.rc').write_text('0\n')
         result = subprocess.run(['sh', '-c', prefix + loop + '\necho elapsed=$t'],
             capture_output=True, text=True, timeout=5, env=dict(os.environ, R=str(self.r)))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.count('S24-DEV-READY'), 1)
         self.assertIn('elapsed=3', result.stdout)
         (self.r / 'dev.stop').unlink()
+        (self.r / 'pad-script.rc').unlink()
         (self.r / 'pad-script.txt').write_text('pad-step failed\n')
         result = subprocess.run(['sh', '-c', prefix + loop], capture_output=True, text=True,
             timeout=5, env=dict(os.environ, R=str(self.r)))

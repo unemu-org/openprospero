@@ -40,6 +40,7 @@ pub mod executor;
 mod fault_dump;
 mod feedback;
 pub mod fixture;
+pub mod input;
 pub mod memory;
 mod mirror;
 mod mirror_budget;

@@ -241,6 +241,7 @@ pub struct Session<C = HostClock> {
     // Drop/join the display writer before runtime authority and the presenter.
     display: crate::display_scheduler::Scheduler,
     pub runtime: Runtime,
+    pub pad: Option<opgpu_vhost::pad::Source>,
     pub capture: Option<crate::capture::Capture>,
     pub verbose: bool,
     pub presenter: Option<crate::scanout::Presenter>,
@@ -277,6 +278,7 @@ impl<C: Clock> Session<C> {
         runtime.limits.max_labels = MAX_EVENTS as u64 - 1;
         Self {
             runtime,
+            pad: None,
             capture: None,
             verbose: false,
             presenter: None,
@@ -1298,6 +1300,9 @@ impl<C: Clock> Session<C> {
     }
 }
 impl<C: Clock + Send> Backend for Session<C> {
+    fn pad_source(&self) -> Option<opgpu_vhost::pad::Source> {
+        self.pad.clone()
+    }
     fn process(&mut self, ram: &GuestRam, q: &mut Queue) -> u64 {
         self.display.resume(ram);
         self.display_completions.extend(self.display.completions());

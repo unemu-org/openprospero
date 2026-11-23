@@ -277,7 +277,8 @@ default rather than a factory default. Setters (`0x8010a019` SET_MENU_SETTING, `
 **Amendment 2026-10-29 (op-hdt.4, `docs/research/s27-hid-state.md`, S27 task 2):** `/dev/hid` holds
 one logical controller per exact jail, button state only, initially absent. A kernel-only producer
 API publishes attach, neutral and detach and keeps a bounded transition history read by independent
-clients; there is no host input feed yet (op-hdt.7). HID opens are bound to their process image and
+clients. The host input feed is opgpu queue 1 (feature-negotiated input revision 1, chapter 09,
+2026-11-23), whose guest producer binds the exact `sony` jail and calls `sce_hid_pad_set`. HID opens are bound to their process image and
 originating jail and are invalidated on close, exec and exit through FreeBSD's cdevpriv
 (`devfs_foreach_cdevpriv`), not a private list. The reached idle query `0x8010480f` (Pad selector 3)
 answers from that state, ENODEV while no pad is attached; the Pad privilege control `0x80084809` and

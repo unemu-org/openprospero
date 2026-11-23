@@ -955,7 +955,10 @@ if [ "$PAD_SCRIPT" = 1 ]; then
         (
             sh /mnt/pad-script.sh & pad_child=$!
             trap 'kill "$pad_child" 2>/dev/null || :; wait "$pad_child" 2>/dev/null || :; exit 1' HUP INT TERM
-            wait "$pad_child"; echo "$?" > "$R/pad-script.rc"
+            # Publish the status atomically: readers poll pad-script.rc and must
+            # never see a created but still empty file.
+            wait "$pad_child"; echo "$?" > "$R/pad-script.rc.tmp"
+            mv -f "$R/pad-script.rc.tmp" "$R/pad-script.rc"
         ) > "$R/pad-script.txt" 2>&1 & PAD_PID=$!
     else
         sh /mnt/pad-script.sh > "$R/pad-script.txt" 2>&1 & PAD_PID=$!
@@ -1033,7 +1036,12 @@ while [ "$DEV" = 1 ] || [ $t -lt $WAIT ]; do
         fi
         if [ "$dev_ready" = 0 ] &&
             grep -Fq 'LoadSync : TopMenu : LayerScene' /var/log/orbis-sony-console.log &&
-            { [ "$PAD_SCRIPT" = 0 ] || grep -q '^pad-script-complete$' "$R/pad-script.txt"; }; then
+            { [ "$PAD_SCRIPT" = 0 ] ||
+              { grep -q '^pad-script-complete$' "$R/pad-script.txt" &&
+                # The script prints its marker before its EXIT trap writes the
+                # final neutral sample; the rc file appears only after the trap,
+                # so host keyboard input cannot race that last write.
+                [ -f "$R/pad-script.rc" ] && [ "$(cat "$R/pad-script.rc")" = 0 ]; }; }; then
             echo S24-DEV-READY
             dev_ready=1
         fi

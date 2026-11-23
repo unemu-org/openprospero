@@ -124,16 +124,21 @@ def main():
     parser.add_argument('--socketpair', action='store_true', help='pass inherited connected sockets instead of binding a listener')
     parser.add_argument('--execute-only', action='store_true', help='reuse this test directory\'s already installed scratch overlay')
     parser.add_argument('--lifetime-tests', action='store_true', help='test-only extended WAIT budget, real threads and S24 observers')
+    parser.add_argument('--pad-tests', action='store_true', help='headless input queue and exact-jail HID observer; test-only authored host state')
     a = parser.parse_args()
+    if a.pad_tests and a.lifetime_tests:
+        parser.error('choose --pad-tests or --lifetime-tests')
     a.out = a.out.resolve()
     a.out.mkdir(parents=True, exist_ok=True)
     if not a.skip_build:
         build_modules(a.out / 'modules')
-        env = dict(os.environ, RUSTC_WRAPPER='')
+        env = dict(os.environ, RUSTC_WRAPPER='', CARGO_BUILD_JOBS='4')
         subprocess.run(['cargo', 'build', '--offline', '--examples', '--bins', '--manifest-path',
                         str(REPO / 'graphics/runtime/Cargo.toml')], env=env, check=True)
     if a.lifetime_tests:
         a.backend = REPO / 'graphics/runtime/target/debug/examples/lifetime_probe'
+    if a.pad_tests:
+        a.backend = REPO / 'graphics/runtime/target/debug/examples/pad_probe'
     guest = a.out / 'guest'
     guest.mkdir(exist_ok=True)
     llvm = Path(build.llvm_bin())
@@ -145,6 +150,8 @@ def main():
                           [str(Path(build.IMAGES) / n) for n in sources], str(guest))
     build.build_native(str(llvm / 'clang'), str(llvm / 'ld.lld'), 'gc_boot_native',
                        [str(Path(build.IMAGES) / n) for n in ['native_crt.S', 'gc_boot_native.c']], str(guest))
+    if a.pad_tests:
+        build.build_hid_state_module(str(llvm / 'clang'), str(llvm / 'ld.lld'), str(guest), name='opgpu_pad_test')
     stage = a.out / 'payload'
     (stage / 'boot/kernel').mkdir(parents=True, exist_ok=True)
     (stage / 'root/orbis').mkdir(parents=True, exist_ok=True)
@@ -152,6 +159,8 @@ def main():
         shutil.copyfile(a.out / f'modules/{name}/{name}.ko', stage / f'boot/kernel/{name}.ko')
     for name in ('gc_exec', 'gc_boot', 'gc_boot_native', 'events', 'dce_exec'):
         shutil.copyfile(guest / name, stage / 'root/orbis' / name)
+    if a.pad_tests:
+        shutil.copyfile(guest / 'opgpu_pad_test.ko', stage / 'root/orbis/opgpu_pad_test.ko')
     # -c scopes $target to this budget process, independently of the optional
     # lifetime observer. Aggregate in-kernel so even a regression cannot flood
     # the trace buffer with hundreds of thousands of individual MAP lines.
@@ -252,12 +261,20 @@ sce:::gpu-wire {
         ram_file = a.out / 'guest-ram'
         extras = ['-object', f'memory-backend-file,id=mem0,size={memory},mem-path={ram_file},share=on', '-machine', 'memory-backend=mem0',
                   '-chardev', f'socket,id=vhu0,fd={pair[1].fileno()}' if pair else f'socket,id=vhu0,path={sock}', '-device',
-                  'vhost-user-test-device-pci,chardev=vhu0,virtio-id=6,num_vqs=1,config_size=8']
+                  f'vhost-user-test-device-pci,chardev=vhu0,virtio-id=6,num_vqs={2 if a.pad_tests else 1},config_size=8']
         c, log = boot('execute', extras, pass_fds=(pair[1].fileno(),) if pair else ())
         try:
             shell(c, 'jexec sony /root/orbis/gc_boot')
             shell(c, 'jexec sony /root/orbis/events')
             shell(c, 'kldload /boot/kernel/opgpu.ko && sysctl dev.opgpu.0.ping=8 && sysctl -n dev.opgpu.0.result')
+            if a.pad_tests:
+                # Observe before any GC/DCE submit: the graphics queue is idle.
+                shell(c, 'jail -c name=opgpu-pad-sibling path=/ persist && '
+                      'kldload /root/orbis/opgpu_pad_test.ko && '
+                      'kldunload opgpu_pad_test && jail -r opgpu-pad-sibling')
+                observed = shell(c, 'dmesg | grep "opgpu pad VM PASS"')
+                if 'opgpu pad VM PASS' not in observed:
+                    raise RuntimeError('missing production input observer result')
             if a.lifetime_tests:
                 shell(c, 'sysctl dev.opgpu.0.timeout_ms=30000 && kldload -n sdt dtraceall && '
                       'dtrace -e -Z -s /root/orbis/full-trace-0.d $(sysctl -n hw.ncpu) $(jls -j sony jid) && '

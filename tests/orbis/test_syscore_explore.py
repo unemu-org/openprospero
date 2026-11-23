@@ -83,6 +83,40 @@ class MiniSyscoreLaunch(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "require"):
             s24.nodraw_config(self.args(opgpu_capture_after_submit=640))
 
+    def test_keyboard_pad_validation_and_backend_queue_configuration(self):
+        for draws in (False, True):
+            with self.subTest(draws=draws), tempfile.TemporaryDirectory() as tmp:
+                directory = Path(tmp)
+                module = directory / "iso/opgpu.ko"
+                module.parent.mkdir()
+                module.write_text("authored module fixture")
+                executable = directory / "opgpu"
+                executable.write_text("#!/bin/sh\n")
+                executable.chmod(0o700)
+                args = self.args(opgpu_draws=draws, opgpu_no_draw=not draws,
+                                 opgpu_module=module, opgpu_backend=executable,
+                                 opgpu_pad_input="keyboard", opgpu_window=True)
+                self.assertTrue(s24.nodraw_config(args))
+                args.opgpu_window = False
+                with self.assertRaisesRegex(ValueError, "requires --opgpu-window"):
+                    s24.nodraw_config(args)
+                args.opgpu_window = True
+                args.opgpu_pad_input = "unsupported"
+                with self.assertRaisesRegex(ValueError, "requires keyboard"):
+                    s24.nodraw_config(args)
+                for pad in (None, "keyboard"):
+                    with patch.object(s24.subprocess, "Popen") as popen:
+                        popen.return_value.poll.return_value = None
+                        with s24.NoDrawBackend(directory, executable, "4G", draws=draws,
+                                               window=True, pad_input=pad) as backend:
+                            command = popen.call_args.args[0]
+                            self.assertIn("--window", command)
+                            self.assertIn(f"num_vqs={2 if pad else 1}", backend.args[-1])
+                            if pad:
+                                self.assertEqual(command[command.index("--pad-input") + 1], pad)
+                            else:
+                                self.assertNotIn("--pad-input", command)
+
     def test_original_supervisor_is_opt_in_and_owns_both_services(self):
         self.assertEqual(s24.launch_config(self.args(launch="mini")), (
             "mini", "/mini-syscore.elf", ("/mini-syscore.elf", "/SceSysAvControl.elf")))

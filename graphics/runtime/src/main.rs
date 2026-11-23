@@ -33,9 +33,13 @@ impl Sink for Output {
 }
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut args: Vec<_> = std::env::args().skip(1).collect();
+    if args.iter().any(|arg| arg == "--help" || arg == "-h") {
+        println!("opgpu vhost (--draws|--no-draw) (--fd FD|--socket PATH) [--window] [--pad-input keyboard]\n{}",opgpu_runtime::input::HELP);
+        return Ok(());
+    }
     #[cfg(target_os = "macos")]
     if args == ["window-test"] {
-        return window::run(|tx| {
+        return window::run(None, |tx| {
             let tx = tx.unwrap();
             let r = opgpu_runtime::display::Registration {
                 videoout: 0,
@@ -144,6 +148,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 c
             }
         });
+        let pad_input = option("--pad-input")?;
         let frames = option("--frames")?.map(std::path::PathBuf::from);
         let interval = option("--frame-interval-ms")?
             .map(|s| s.parse::<u64>())
@@ -154,6 +159,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         } else {
             false
         };
+        if pad_input.as_deref().is_some_and(|p| p != "keyboard") {
+            return Err("--pad-input requires keyboard".into());
+        }
+        if pad_input.as_deref() == Some("keyboard") && !window {
+            return Err("keyboard pad input requires --window".into());
+        }
+        #[cfg(not(target_os = "macos"))]
+        if pad_input.is_some() {
+            return Err("host pad input requires macOS".into());
+        }
         if interval == Some(0) || (interval.is_some() && frames.is_none() && !window) {
             return Err(
                 "--frame-interval-ms must be positive and requires --frames or --window".into(),
@@ -166,10 +181,19 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             || !(args.len() == 4 || (args.len() == 5 && args[4] == "--poll"))
         {
             return Err(
-                "usage: opgpu vhost (--no-draw | --draws) (--socket PATH | --fd FD) [--poll] [--verbose] [--capture DIR] [--capture-draw-class rectangles|textures] [--capture-after-submit N] [--capture-window START:COUNT[@CTX][,START:COUNT@CTX]] [--capture-window-bytes N] [--frames DIR] [--frame-interval-ms N] [--window]"
+                "usage: opgpu vhost (--no-draw | --draws) (--socket PATH | --fd FD) [--poll] [--verbose] [--capture DIR] [--capture-draw-class rectangles|textures] [--capture-after-submit N] [--capture-window START:COUNT[@CTX][,START:COUNT@CTX]] [--capture-window-bytes N] [--frames DIR] [--frame-interval-ms N] [--window] [--pad-input keyboard]"
                     .into(),
             );
         }
+        let pad = pad_input
+            .as_ref()
+            .map(|_| opgpu_vhost::pad::Source::default());
+        #[cfg(target_os = "macos")]
+        let keyboard = if pad_input.as_deref() == Some("keyboard") {
+            Some(opgpu_runtime::input::Keyboard::new(pad.clone().unwrap()))
+        } else {
+            None
+        };
         println!(
             "opgpu protocol=1 mode={} transport=vhost; {POLICY}; event bound={} nan=gcn",
             args[1].trim_start_matches("--"),
@@ -180,6 +204,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         if args[1] == "--draws" {
             backend.runtime.lane.draws = Some(Default::default());
         }
+        backend.pad = pad;
         backend.capture = capture;
         backend.verbose = verbose;
         let interval = std::time::Duration::from_millis(interval.unwrap_or(if frames.is_some() {
@@ -212,7 +237,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         };
         if window {
             #[cfg(target_os = "macos")]
-            window::run(launch)?;
+            window::run(keyboard, launch)?;
             #[cfg(not(target_os = "macos"))]
             return Err("--window requires macOS (Vulkan/MoltenVK)".into());
         } else {

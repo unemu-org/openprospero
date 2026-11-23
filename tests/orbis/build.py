@@ -1556,23 +1556,28 @@ def build_hostile(dest):
     save(d, "dynlib/bad/strtab.prx")
 
 
-def build_hid_state_module(cc, lld, out, name="hid_state_test"):
+def build_hid_state_module(cc, lld, out, name="hid_state_test", arch="amd64"):
     """Test-only KLD for the kernel-only pad API; no production input feed.
 
     Uses real FreeBSD headers without running build.sh or modifying that tree.
-    Keep the ABI flags consistent with bsd.kmod.mk on amd64.
+    Keep the ABI flags consistent with bsd.kmod.mk on each host architecture.
     """
     freebsd = Path(os.environ.get("FREEBSD_SRC", "~/src/orbkit-dev/freebsd-src")).expanduser()
-    if name not in ("hid_state_test", "mbus_state_test", "s24_pad_test"):
+    if name not in ("hid_state_test", "mbus_state_test", "s24_pad_test", "opgpu_pad_test"):
         raise ValueError("unknown pad test module")
+    if arch not in ("amd64", "arm64"):
+        raise ValueError("unsupported pad module architecture")
+    target = "aarch64" if arch == "arm64" else "x86_64"
+    machine_flags = (["-mgeneral-regs-only"] if arch == "arm64" else
+                     ["-mno-red-zone", "-mno-mmx", "-mno-sse", "-msoft-float", "-mcmodel=kernel"])
     obj = Path(out, name + ".o")
     module = Path(out, name + ".ko")
     with tempfile.TemporaryDirectory(prefix="hid-kmod-") as tmp:
-        Path(tmp, "machine").symlink_to(freebsd / "sys/amd64/include")
-        Path(tmp, "x86").symlink_to(freebsd / "sys/x86/include")
-        run([cc, "-target", "x86_64-unknown-freebsd15", "-ffreestanding", "-nostdinc",
-             "-O2", "-fno-common", "-fno-pic", "-fno-stack-protector", "-mno-red-zone",
-             "-mno-mmx", "-mno-sse", "-msoft-float", "-mcmodel=kernel",
+        Path(tmp, "machine").symlink_to(freebsd / "sys" / arch / "include")
+        if arch == "amd64":
+            Path(tmp, "x86").symlink_to(freebsd / "sys/x86/include")
+        run([cc, "-target", target + "-unknown-freebsd15", "-ffreestanding", "-nostdinc",
+             "-O2", "-fno-common", "-fno-pic", "-fno-stack-protector", *machine_flags,
              "-Wall", "-Wextra", "-Werror", "-std=gnu17", "-D_KERNEL", "-DKLD_MODULE",
              "-I", tmp, "-I", str(freebsd / "sys"), "-I", str(freebsd / "include"),
              "-I", os.path.join(REPO, "kernel/sys"), "-c",

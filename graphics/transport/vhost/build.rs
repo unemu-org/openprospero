@@ -20,4 +20,19 @@ fn main() {
     assert_eq!(count, 6, "complete v1 ERROR catalogue");
     let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     std::fs::write(out.join("errors.rs"), bindings).unwrap();
+    let header = "../../protocol/input.h";
+    println!("cargo:rerun-if-changed={header}");
+    let source = std::fs::read_to_string(header).expect("protocol input header");
+    let mut bindings = String::new();
+    let mut count = 0;
+    for line in source.lines() {
+        let w: Vec<_> = line.split_whitespace().collect();
+        if w.len() == 3 && w[0] == "#define" && w[1].starts_with("OPGPU_PAD_") {
+            count += 1;
+            let value: u32 = w[2].parse().expect("literal input wire constant");
+            bindings.push_str(&format!("pub const {}: u32 = {value};\n", &w[1][10..]));
+        }
+    }
+    assert_eq!(count, 6, "complete input revision-1 constants");
+    std::fs::write(out.join("input.rs"), bindings).unwrap();
 }
