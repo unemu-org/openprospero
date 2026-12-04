@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause
-"""Summarize OPGPU_PROFILE_SYNC completion records, without private inputs."""
+"""Summarize backend submit/flip cadence records, without private inputs.
+
+Records are emitted with or without OPGPU_PROFILE_SYNC. Durations measure host
+execution/enqueue time; synchronous GPU profiling is optional.
+"""
 import argparse
 import math
 from pathlib import Path

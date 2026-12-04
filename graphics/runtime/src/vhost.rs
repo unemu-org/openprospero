@@ -335,7 +335,9 @@ impl<C: Clock> Session<C> {
         let _scope = request.clone().map(Scope::enter);
         let mut completion = Some((0, false)); // Rejections perform no execution.
         let frames = self.command_frames(ram, bytes, &mut completion, admission, async_head);
-        if self.profile_sync && !self.profiled.contains(bytes) {
+        // Cadence timestamps drive dev readiness and FPS in both modes. This
+        // logs once per submit/flip and never introduces a GPU profiling wait.
+        if !self.profiled.contains(bytes) {
             if let Some((elapsed_us, ok)) = completion {
                 let ty = bytes
                     .get(6..8)
@@ -705,9 +707,7 @@ impl<C: Clock> Session<C> {
                 "result=error"
             },
         );
-        if self.profile_sync {
-            *completion = Some((execute_start.elapsed().as_micros(), result.is_ok()));
-        }
+        *completion = Some((execute_start.elapsed().as_micros(), result.is_ok()));
         if self.verbose && h.ty == 0x31 {
             let labels = self.runtime.flip_label_stats();
             println!(
@@ -1708,7 +1708,7 @@ mod tests {
     }
 
     #[test]
-    fn immediate_flip_only_reads_clock_when_lifecycle_is_enabled() {
+    fn immediate_flip_reads_clock_for_cadence_and_optional_lifecycle() {
         struct ReadClock(usize);
         impl Clock for ReadClock {
             fn elapsed_ns(&mut self) -> u128 {
@@ -1735,7 +1735,7 @@ mod tests {
                 let before = s.clock.0;
                 let events = s.command(&ram, &dump::message(0x31, seq, &body));
                 assert_eq!(Header::parse(&events[0]).unwrap().ty, 0x52);
-                assert_eq!(s.clock.0 - before, usize::from(enabled || mode != 3));
+                assert_eq!(s.clock.0 - before, 1 + usize::from(enabled || mode != 3));
             }
         }
     }
@@ -1869,10 +1869,6 @@ mod tests {
                         || line.starts_with("opgpu: phase=flip ")
                 })
                 .collect();
-            if !enabled {
-                assert!(lines.is_empty(), "{stdout}");
-                continue;
-            }
             assert_eq!(lines.len(), 7, "{stdout}");
             assert!(lines[0].contains(" t_us=1000 "));
             assert!(lines[1].contains(" t_us=16683 "));
@@ -1989,7 +1985,7 @@ mod tests {
                         ),
                         before
                     );
-                    assert_eq!(session.profiled.len(), usize::from(session.profile_sync));
+                    assert_eq!(session.profiled.len(), 1);
                     session.reset();
                     assert!(session.profiled.is_empty());
                 }
@@ -2014,7 +2010,7 @@ mod tests {
                 .lines()
                 .filter(|line| line.starts_with("opgpu: phase="))
                 .collect();
-            assert_eq!(lines.len(), if enabled { 16 } else { 0 }, "{stdout}");
+            assert_eq!(lines.len(), 16, "{stdout}");
             for (i, line) in lines.iter().enumerate() {
                 assert!(
                     line.starts_with(if i < 8 {

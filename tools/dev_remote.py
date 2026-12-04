@@ -58,6 +58,8 @@ def parser():
     up = sub.add_parser('up', parents=[common])
     up.add_argument('--celeste', action='store_true')
     up.add_argument('--window', action='store_true')
+    up.add_argument('--profile-sync', action='store_true',
+                    help='enable synchronous GPU profiling (affects frame rate)')
     up.add_argument('--label', type=gate.run_id_arg, default='bc250')
     up.add_argument('--out', type=Path, help='fresh private Mac transport directory')
     images = up.add_mutually_exclusive_group()
@@ -366,7 +368,7 @@ mkdir "$lock/command"
         scripts['image-probe'] = existing() + board_command('image-probe', extra +
             (' --replace' if a.rebuild_image else '')) + '\n'
         scripts['image-save'] = existing() + board_command('image-save', extra) + '\n'
-        cfg = json.dumps(dict(label=a.label, celeste=a.celeste, window=a.window, image_key=key if a.image_dir else None, rebuild_image=a.rebuild_image))
+        cfg = json.dumps(dict(label=a.label, celeste=a.celeste, window=a.window, profile_sync=a.profile_sync, image_key=key if a.image_dir else None, rebuild_image=a.rebuild_image))
         scripts['ready'] = existing() + f"printf '%s\\n' {shlex.quote(cfg)} > \"$r/options.json\"\ntouch \"$r/inputs.ready\"\n"
     else:
         scripts['claim'] = existing() + '''mkdir "$lock/command" || { echo 'dev: another command is active (inspect vm.lock/command)' >&2; exit 3; }
@@ -533,7 +535,8 @@ def client(a):
                 state = wait_status(cmds[name], 23400, getattr(a, 'celeste', False))
                 if a.command == 'up' and state.get('image_reused') is not None:
                     print(f'image: {"reused" if state["image_reused"] else "built"} on board {state["image_key"]}')
-                print(f'dev ready: {state["run"]} ctx3_batches={state["ctx3_batches"]}')
+                print(f'dev ready: {state["run"]} ctx3_batches={state["ctx3_batches"]} '
+                      f'profile_sync={state.get("profile_sync", "unknown")}')
             else:
                 execute(cmds[name])
             reserved |= name == 'reserve'
@@ -606,6 +609,14 @@ def environment(run):
     # syscore_explore supplies the common retail CPU profile and selected image.
     for key in ('CPU', 'SMP', 'QEMU_VHOST', 'IMAGE'):
         env.pop(key, None)
+    # Presence enables profiling, even when the value is '0'. Ignore stale
+    # board defaults and restore the mode saved for this session.
+    options = json.loads((run/'options.json').read_text()) if (run/'options.json').exists() else {}
+    if options.get('profile_sync', False):
+        env['OPGPU_PROFILE_SYNC'] = '1'
+    else:
+        env.pop('OPGPU_PROFILE_SYNC', None)
+        os.environ.pop('OPGPU_PROFILE_SYNC', None)
     return env
 
 
@@ -653,7 +664,7 @@ def current(repo, out):
 
 
 def log_progress(path, offset=0, batches=0, latest=None):
-    """Consume only complete lines; profile timestamps share the backend clock."""
+    """Consume complete lines; cadence uses the backend clock in either sync mode."""
     try:
         with path.open('rb') as stream:
             stream.seek(offset)
@@ -801,7 +812,8 @@ def board(a):
             wait_draws(repo, out)
         state = current(repo, out)
         publish(run, job, state='ready', run=state['run_dir'], ctx3_batches=0,
-                image_key=options.get('image_key'), image_reused=options.get('image_reused'))
+                image_key=options.get('image_key'), image_reused=options.get('image_reused'),
+                profile_sync=options.get('profile_sync', False))
         return 0
     except BaseException as error:
         publish(run, job, state='failed', error=str(error))

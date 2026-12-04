@@ -15,6 +15,14 @@ python3 -B tools/gate_remote.py dev backend
 python3 -B tools/gate_remote.py dev down
 ```
 
+`dev up` defaults to GPU sync profiling off, including when an existing board
+environment exports `OPGPU_PROFILE_SYNC`. Use `dev up --profile-sync` to enable
+it for diagnostic runs; it affects frame rate. Backend restarts and kernel
+reloads preserve the session mode. The `profile_sync` boolean is recorded in
+remote dev status and `options.json`, retained under
+`~/op-private/runs/dev-*/` after `dev down`. Compare FPS only between runs with
+the same mode; older archives without this field have an unknown mode.
+
 Gate and `dev up`/`dev backend` require a clean worktree, including untracked
 files. `--allow-dirty` explicitly sends **committed HEAD only**, excluding local
 changes. It does not test uncommitted changes. Source is a complete Git bundle,

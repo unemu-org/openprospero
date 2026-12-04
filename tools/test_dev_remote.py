@@ -509,7 +509,12 @@ if mode in ('successor', 'replacement'):
                 self.assertEqual(calls, '' if mode in ('replacement', 'failed') else 'down\n')
 
     def test_board_launch_and_reload_use_recorded_options(self):
-        with tempfile.TemporaryDirectory() as tmp, patch.object(Path, 'home', return_value=Path(tmp)), \
+        for enabled in (False, True):
+            self.check_board_launch_and_reload(enabled)
+
+    def check_board_launch_and_reload(self, enabled):
+        with self.subTest(profile_sync=enabled), \
+             tempfile.TemporaryDirectory() as tmp, patch.object(Path, 'home', return_value=Path(tmp)), \
              patch.dict(os.environ), patch.object(gate, 'check_board'), patch.object(dev, 'environment', return_value={'ACCEL':'kvm','CARGO':'/usr/bin/cargo','OP_PS4_FW':'/synthetic/fw','CARGO_TARGET_DIR':'/synthetic/target'}), patch.object(dev, 'prepare_image'), patch.object(dev, 'image_key', return_value='a'*64):
             run = Path(tmp).resolve()/'op-gate/dev-test'
             run.mkdir(parents=True)
@@ -518,12 +523,18 @@ if mode in ('successor', 'replacement'):
             (lock/'owner').write_text('dev-test')
             (lock/'kind').write_text('dev test')
             (run/'inputs.ready').touch()
-            (run/'options.json').write_text(json.dumps({'label': 'test', 'window': True, 'celeste': True}))
+            (run/'options.json').write_text(json.dumps(dict(label='test', window=True,
+                celeste=True, profile_sync=enabled)))
+            backend = run/'session/runs/test'
+            backend.mkdir(parents=True)
+            (backend/'opgpu-backend.log').write_text(
+                'opgpu: phase=draw_batch ctx=3\n'
+                'opgpu: phase=submit ctx=3 submit=1 flip_token=0 t_us=1000 execute_us=25 result=ok\n')
             for action, job in (('up', 'session'), ('backend', 'update'), ('reload-kernel', 'reload')):
                 a = SimpleNamespace(run=run, board=action, job=job)
                 with patch.object(dev.subprocess, 'run') as command, \
-                     patch.object(dev, 'current', return_value={'run_dir': str(run/'session/runs/test')}), \
-                     patch.object(dev, 'wait_draws'):
+                     patch.object(dev, 'current', return_value={'run_dir': str(backend)}), \
+                     patch.object(dev.time, 'sleep', side_effect=AssertionError('ready log was ignored')):
                     self.assertEqual(dev.board(a), 0)
                 calls = [[str(x) for x in c.args[0]] for c in command.call_args_list]
                 if action == 'reload-kernel':
@@ -638,6 +649,94 @@ if mode in ('successor', 'replacement'):
 
 
 
+class ProfileSync(unittest.TestCase):
+    def test_cadence_log_supports_readiness_and_fps_in_both_modes(self):
+        repo = Path(__file__).resolve().parents[1]
+        real_run = subprocess.run
+        for enabled in (False, True):
+            with self.subTest(profile_sync=enabled), tempfile.TemporaryDirectory() as tmp, \
+                 patch.object(Path, 'home', return_value=Path(tmp)), \
+                 patch.object(gate, 'board_repo', return_value=repo), \
+                 patch.object(gate, 'board_environment', return_value={}), patch.dict(os.environ):
+                run = Path(tmp).resolve()/'op-gate/dev-test'
+                run.mkdir(parents=True)
+                lock = run.parent/'vm.lock'
+                lock.mkdir()
+                (lock/'owner').write_text(run.name)
+                (lock/'kind').write_text('dev test')
+                (run/'options.json').write_text(json.dumps({'profile_sync': enabled}))
+                log = run/'opgpu-backend.log'
+                # Both runtime modes emit this format. No GPU wait timings or
+                # per-draw timestamps are needed for readiness or measurement.
+                log.write_text('opgpu: phase=draw_batch ctx=3\n' * 3000 +
+                    'opgpu: phase=submit ctx=3 submit=1 flip_token=0 '
+                    't_us=1000 execute_us=25 result=ok\n')
+                self.assertEqual(dev.log_progress(log)[1:], (3000, 1000))
+
+                def append_window(_):
+                    self.assertEqual(sleep.call_count, 1, 'measurement log was ignored')
+                    with log.open('a') as stream:
+                        for frame in range(1, 61):
+                            timestamp = 1000 + frame * 1_000_000 // 60
+                            stream.write(f'opgpu: phase=submit ctx=3 submit={frame} flip_token=0 '
+                                         f't_us={timestamp} execute_us=25 result=ok\n')
+                            stream.write(f'opgpu: phase=flip ctx=3 port=0 index=0 mode=1 '
+                                         f'submit={frame} t_us={timestamp} flip_us=10 result=ok\n')
+                        stream.write('opgpu: phase=flip ctx=30 port=0 index=0 mode=1 '
+                                     'submit=0 t_us=9000000 flip_us=10 result=ok\n')
+
+                reports = []
+
+                def cadence_cli(command, **kwargs):
+                    report = real_run([sys.executable, *command[1:]],
+                                      capture_output=True, text=True, **kwargs)
+                    reports.append(report.stdout)
+                    return report
+
+                with patch.object(dev, 'current', return_value={'run_dir': str(run)}), \
+                     patch.object(dev.time, 'sleep', side_effect=append_window) as sleep, \
+                     patch.object(dev.subprocess, 'run', side_effect=cadence_cli):
+                    self.assertEqual(dev.wait_draws(repo, run/'session'), (log, 1000, 1000))
+                    self.assertEqual(dev.board(SimpleNamespace(run=run, board='fps', seconds=1)), 0)
+                sleep.assert_called_once()
+                self.assertEqual(len(reports), 1)
+                self.assertIn('ctx=3 from_us=1000 to_us=1001000 flips=60 flips_per_second=60.000',
+                              reports[0])
+                self.assertIn('median_execute_us=25', reports[0])
+                self.assertIn('errors=0', reports[0])
+                self.assertEqual('OPGPU_PROFILE_SYNC' in os.environ, enabled)
+
+    def test_cli_mode_is_saved_in_remote_options(self):
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled):
+                a = dev.parser().parse_args(['up'] + (['--profile-sync'] if enabled else []))
+                self.assertEqual(a.profile_sync, enabled)
+                script = shlex.split(dev.commands(a, Path('/tmp/transport'), 'dev-test', 'session')['ready'][-1])[2]
+                self.assertIn('"profile_sync": ' + str(enabled).lower(), script)
+
+    def test_saved_mode_overrides_stale_environment_and_survives_archive(self):
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled), tempfile.TemporaryDirectory() as tmp, \
+                 patch.object(Path, 'home', return_value=Path(tmp)), \
+                 patch.dict(os.environ, {'OPGPU_PROFILE_SYNC': '1'}):
+                run = Path(tmp)/'op-gate/dev-test'
+                run.mkdir(parents=True)
+                (run/'options.json').write_text(json.dumps({'profile_sync': enabled}))
+                with patch.object(gate, 'board_environment', return_value={'OPGPU_PROFILE_SYNC':'1'}):
+                    env = dev.environment(run)
+                self.assertEqual('OPGPU_PROFILE_SYNC' in env, enabled)
+                if enabled:
+                    self.assertEqual(env['OPGPU_PROFILE_SYNC'], '1')
+                else:
+                    self.assertNotIn('OPGPU_PROFILE_SYNC', os.environ)
+                lock = run.parent/'vm.lock'
+                lock.mkdir()
+                (lock/'owner').write_text(run.name)
+                dev.cleanup(run, Path('/repo'), run/'session')
+                saved = json.loads((Path(tmp)/'op-private/runs/dev-test/options.json').read_text())
+                self.assertEqual(saved['profile_sync'], enabled)
+
+
 class BoardBuilds(unittest.TestCase):
     def test_normal_client_only_transfers_source_and_polls(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -690,7 +789,7 @@ class BoardBuilds(unittest.TestCase):
                 (lock/'kind').write_text('dev native')
                 (run/'inputs.ready').touch()
                 (run/'options.json').write_text(json.dumps(dict(label='test', window=False,
-                    celeste=False, rebuild_image=force, image_key=None)))
+                    celeste=False, rebuild_image=force, image_key=None, profile_sync=force)))
                 env = {'ACCEL':'kvm', 'CARGO':'/board/cargo', 'OP_PS4_FW':'/board/obj/ps4fw-11.00/11.00',
                        'MAKEOBJDIRPREFIX':'/board/obj','CARGO_TARGET_DIR':'/board/target'}
                 with patch.object(dev, 'environment', return_value=env), \
@@ -714,6 +813,7 @@ class BoardBuilds(unittest.TestCase):
                 status = json.loads((run/'session.status').read_text())
                 self.assertEqual(status['image_reused'], warm and not force)
                 self.assertEqual(status['image_key'], 'a'*64)
+                self.assertEqual(status['profile_sync'], force)
 
     def test_dirty_source_is_refused_before_reserving_board(self):
         with patch.object(gate, 'source_commit', side_effect=ValueError('dirty source tree')), \

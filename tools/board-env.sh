@@ -31,4 +31,4 @@ export CARGO_TARGET_DIR=$HOME/op-private/dev-target
 export OPGPU_PIPELINE_CACHE_DIR=$HOME/op-private/pipeline-cache
 export XDG_RUNTIME_DIR=/run/user/$(id -u)
 export WAYLAND_DISPLAY=wayland-1
-export OPGPU_PROFILE_SYNC=1
+# GPU sync profiling is opt-in per session: dev up --profile-sync.
