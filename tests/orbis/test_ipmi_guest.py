@@ -302,6 +302,48 @@ jexec sony timeout -k 2 30 sh -c 'echo public; exit 7'
                     self.assertIn('FAIL-ipmi-connect-returned-before-accept',result.stdout)
                     self.assertFalse((path/'accepted').exists())
 
+    def test_reject_requires_checked_client_removal(self):
+        names = ['ipmi handshake has separate result',
+                 'ipmi 201 record and untouched tails',
+                 'ipmi rejected client destroyed',
+                 'ipmi 202 B0 record stops dispatcher', 'ipmi destroy server']
+        out = ''.join('ok   '+n+'\n' for n in names)+'client-rc=0\nserver-rc=0\n'
+        self.assertTrue(guest.pair_ok(out, 'reject', run.rc_of))
+        for name in names:
+            self.assertFalse(guest.pair_ok(out.replace('ok   '+name+'\n', ''),
+                                          'reject', run.rc_of))
+
+    def test_reject_releases_server_only_after_successful_client_exit(self):
+        with tempfile.TemporaryDirectory(prefix='ipmi-reject-') as tmp:
+            path = Path(tmp)
+            programs = {
+                'ipmi_server': f'#!{sys.executable}\nimport sys\nfrom pathlib import Path\n'
+                    'print("IPMI-READY", flush=True)\n'
+                    'sys.stdin.read(1)\n'
+                    'assert Path("removed").exists()\n'
+                    'Path("released").touch()\n',
+                'ipmi_client': f'#!{sys.executable}\nimport os, time\nfrom pathlib import Path\n'
+                    'time.sleep(.15)\n'
+                    'if os.environ["CLIENT_RC"] == "0": Path("removed").touch()\n'
+                    'raise SystemExit(int(os.environ["CLIENT_RC"]))\n',
+            }
+            for name, source in programs.items():
+                program = path/name
+                program.write_text(source)
+                program.chmod(0o755)
+            for rc in (0, 1):
+                with self.subTest(client_rc=rc):
+                    for name in ('removed', 'released'):
+                        (path/name).unlink(missing_ok=True)
+                    result = subprocess.run(['sh', '-c', guest.pair_command('reject')],
+                        cwd=path, env={**os.environ, 'CLIENT_RC': str(rc)},
+                        capture_output=True, text=True, timeout=5)
+                    self.assertEqual(result.returncode, rc, result.stdout)
+                    self.assertEqual((path/'released').exists(), rc == 0)
+                    self.assertIn(f'client-rc={rc}', result.stdout)
+                    if rc == 0:
+                        self.assertIn('server-rc=0', result.stdout)
+
     def test_runner_launches_both_images_and_never_accepts_empty_output(self):
         r=Mock();r.sh.return_value=''
         guest.check_ipmi(r,run.rc_of)

@@ -30,6 +30,8 @@ def pair_ok(out, mode, rc_of):
     if mode == 'reject':
         return (got.count('ipmi handshake has separate result') == 1
                 and got.count('ipmi 201 record and untouched tails') == 1
+                and got.count('ipmi rejected client destroyed') == 1
+                and 'ipmi 202 B0 record stops dispatcher' in got
                 and 'ipmi destroy server' in got)
     common = {'ipmi handshake has separate result', 'ipmi destroy session',
               'ipmi 202 B0 record stops dispatcher', 'ipmi destroy server'}
@@ -107,7 +109,7 @@ def pair_command(mode):
     # FIFO RDWR opens never wait for a counterpart. Child processes inherit
     # only their intended read side; parent holds the write descriptors.
     cmd = PRELUDE + '\n'
-    if mode in ('clientdeath', 'signal-invoke', 'serverdeath') or mode.startswith(('step2-', 'flag-')):
+    if mode in ('reject', 'clientdeath', 'signal-invoke', 'serverdeath') or mode.startswith(('step2-', 'flag-')):
         cmd += 'mkfifo "$p.go"; exec 3<>"$p.go"\n'
         server_in = '<&3 3<&-'
     else:
@@ -121,7 +123,12 @@ def pair_command(mode):
     cmd += ('waitline IPMI-PUBLISH-GATED "$p.s"\n' if mode == 'step2-null'
             else 'waitline IPMI-READY "$p.s"\n')
     cmd += f'./ipmi_client {mode} {client_in} >"$p.c" 2>&1 & c=$!\n'
-    if mode.startswith('flag-'):
+    if mode == 'reject':
+        # Successful exit includes the checked op 3 removal. Never release the
+        # server on a failed client; cleanup kills/reaps it instead.
+        cmd += ('wait "$c"; rc=$?; echo client-rc=$rc; c=\n'
+                '[ "$rc" -eq 0 ] || exit 1\nprintf G >&3\n')
+    elif mode.startswith('flag-'):
         cmd += 'waitline IPMI-FLAG-QUEUED "$p.s"\nwaitline IPMI-FLAG-WAITING "$p.c"\nwaitblocked "$c"\n'
         if mode == 'flag-serverdeath':
             cmd += 'kill -KILL "$s"; wait "$s"; echo killed-server-rc=$?; s=\necho server-rc=0\n'

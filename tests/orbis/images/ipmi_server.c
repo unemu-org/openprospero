@@ -143,6 +143,9 @@ int main(u64 *stack)
             check(simple(1,server)==EBUSY,"ipmi A0 does not complete disconnect");out("IPMI-A0\n");
         }
     }
+    /* The harness releases us only after the rejected client removed its
+     * connection and exited successfully. Live connections still mean EBUSY. */
+    if(is(mode,"reject") && !input_byte())return 79;
     if(step2(mode))check(callback_count==13,"ipmi server-local callbacks connect sync disconnect");
     if(session>=0)check(simple(5,session)==(is(mode,"clientdeath") || is(mode,"flag-clientdeath")?0:ENOENT),"ipmi destroy session");
     /* Persisted wake before 201, then a second receive proves loop continuation. */

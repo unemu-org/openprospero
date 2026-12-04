@@ -86,7 +86,11 @@ int main(u64 *stack)
     }
     check(!error && !r && hs==(is(mode,"reject") ? -7 : 0),"ipmi handshake has separate result");
     if(error || fails)return 81;
-    if(is(mode,"reject")) { simple(3,kid); return fails; }
+    if(is(mode,"reject")) {
+        r=SENTINEL;error=call(3,kid,0,0,&r);
+        check(!error && !r,"ipmi rejected client destroyed");
+        return fails;
+    }
     if(flag_lifecycle(mode)) {
         struct { u64 pre,bits,post; } b={0x11223344,~0UL,0x55667788};
         struct { unsigned pre,value,post; } t={0x11223344,5000000,0x55667788};
