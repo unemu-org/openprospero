@@ -12,6 +12,8 @@
 #define OPGPU_MAGIC 0x5047504fU
 #define OPGPU_VERSION 1
 #define OPGPU_MSG_PING 3
+#define OPGPU_MSG_SUM_SHM 5
+#define OPGPU_MSG_SUM_RAM 7
 #define OPGPU_NREQ 8
 #define __packed __attribute__((packed))
 #define CTASSERT(e) _Static_assert(e, #e)
@@ -31,7 +33,7 @@ struct opgpu_softc {
  struct queue *pad_vq,*vq; int dev;
  pthread_mutex_t pad_run,mtx,run;
  struct opgpu_req *reqs;
- int wait_poll,timeout_ms;
+ int wait_poll,timeout_ms,submit_timeout_ms;
  uint32_t seq;
  struct opgpu_msg bad;
  struct thread *pad_thread;
@@ -68,11 +70,16 @@ static int virtqueue_enable_intr(struct queue *q){(void)q;return 0;}
 #define device_printf(...) ((void)0)
 static void *expected_timer_channel;
 static struct opgpu_softc *stopping;
+static uint64_t benchmark_finish;
 static bool thread_exited;
 static unsigned joins, stops;
 static void opgpu_pad_worker(void *);
 static int msleep(void *p,pthread_mutex_t *lock,int flags,const char *why,int timeout){
  (void)flags;(void)why;
+ if(benchmark_finish){
+  assert(lock==&((struct opgpu_softc *)p)->mtx&&!strcmp(why,"opgping"));
+  clock_ticks+=10000;return 0;
+ }
  if(stopping) {
   assert(p==stopping->pad_thread&&lock==&stopping->mtx&&timeout==0);
   assert(stopping->pad_stop&&!thread_exited);
@@ -109,11 +116,38 @@ static void cpu_spinwait(void){
  assert(pthread_mutex_unlock(&poll_gate)==0);
 }
 static struct opgpu_req *opgpu_reap(struct opgpu_softc *sc,struct opgpu_req *want){
+ if(benchmark_finish&&want&&clock_ticks>=benchmark_finish){
+  want->rsp=want->req;want->rsp.type++;want->busy=0;return want;
+ }
  (void)sc;(void)want;return NULL; /* hold queue 0 pending until teardown */
 }
 static void opgpu_set_dead(struct opgpu_softc *sc,const char *why){(void)why;sc->dead=true;}
 static uint64_t tsc_ns(uint64_t ticks){return ticks*1000;}
 /* CALL */
+static void benchmark_budgets(void){
+ const uint16_t types[]={OPGPU_MSG_SUM_SHM,OPGPU_MSG_SUM_RAM,OPGPU_MSG_PING};
+ for(unsigned i=0;i<sizeof(types)/sizeof(types[0]);i++)
+  for(unsigned stalled=0;stalled<2;stalled++){
+   struct queue q={0};struct opgpu_req reqs[OPGPU_NREQ]={0};
+   struct opgpu_softc s={.vq=&q,.reqs=reqs,.timeout_ms=1000,.submit_timeout_ms=60000,
+    .mtx=PTHREAD_MUTEX_INITIALIZER};
+   clock_ticks=0;benchmark_finish=stalled?UINT64_MAX:1733653;
+   uint64_t ns=0;mtx_lock(&s.mtx);
+   int error=opgpu_call(&s,types[i],0,64ULL<<20,&ns,NULL);
+   if(i==2){
+    assert(error==ETIMEDOUT&&clock_ticks>1000000&&clock_ticks<1100000);
+   }else if(stalled){
+    assert(error==ETIMEDOUT&&clock_ticks>60000000&&clock_ticks<60100000);
+   }else{
+    assert(!error&&ns>=1733653000&&!reqs[0].busy);
+   }
+   if(error)assert(reqs[0].busy);
+   assert(q.enqueues==1);mtx_unlock(&s.mtx);
+   assert(!pthread_mutex_destroy(&s.mtx));
+  }
+ benchmark_finish=0;clock_ticks=0;
+ puts("bulk benchmark execution budget and bounded timeout PASS");
+}
 static void *control_worker(void *arg){
  struct opgpu_softc *sc=arg;uint64_t ns;
  sx_xlock(&sc->run);mtx_lock(&sc->mtx);
@@ -175,6 +209,7 @@ static void boot_login_handoff(void){
  puts("boot login to keyboard handoff PASS");
 }
 int main(void){
+ benchmark_budgets();
  boot_login_handoff();
  unsigned char buffer[256]={0};struct queue q={0};
  struct opgpu_softc s={.pad_buffer=buffer,.pad_vq=&q,.epoch=41,.pad_epoch=41,

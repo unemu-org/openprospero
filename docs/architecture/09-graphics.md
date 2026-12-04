@@ -299,7 +299,7 @@ Strategy: S10 (`op-5ry.14`).
   quarantines resources and ends the runtime with `_exit(70)`. The CLEAR_STATE image is the Linux
   amdgpu GFX7 table (MIT; ASSUMED for PS4) with the mesa-ps4 measured `PA_CL_NANINF_CNTL = 0x8b47008d`;
   console verification is op-xe1.7. The guest transport gives SUBMIT a 60 s completion budget (control
-  requests keep 1 s). Rasterisation precision and UNORM rounding follow the host Vulkan driver
+  requests keep 1 s; budgets and their renewal are amended 2026-12-04 below). Rasterisation precision and UNORM rounding follow the host Vulkan driver
   (accepted deviation, chapter 15). S24: the compositor's clear executes on the GPU and the scanout is
   GPU-written; UI rectangles still need fetch calls, strips, interpolation and blend, and images (8e).
 - **Amendment 2026-10-26 (port 8e, op-bmr.37, `docs/research/port-8e-images.md`): images are a
@@ -734,6 +734,24 @@ Strategy: S10 (`op-5ry.14`).
     implementation task qualifies it with a byte-oracle check mode.
   - Measured on the Mac (spike prototype): title submit 34.3 -> ~30 ms, texture re-uploads 5x
     fewer, ~0.15 ms per harvest, no missed write in ~36k harvests.
+
+- **Amendment 2026-12-04 (guest completion budgets, op-49p.7):** a cold 18 s pipeline compile of one
+  context's SUBMIT on the BC-250 timed out another context's 1 s control and killed the transport.
+  - Budgets: SUBMIT, FLIP, CTX_DESTROY, MAP, UNMAP, PROTECT and VIDEOOUT_REGISTER/UNREGISTER/POLICY use
+    `submit_timeout_ms` (60 s): they execute or drain GPU work on the single host publisher, or wait
+    for the scanout reader's guest-RAM read of up to 128 MiB. CONTEXT_CREATE and unsupported commands
+    keep `timeout_ms` (1 s). The paired SUM_SHM/SUM_RAM benchmarks use the 60 s budget; PING keeps 1 s.
+  - Watchdog classes, increasing: controls, FLIPs, execution/drain/scanout invalidation. A published
+    request renews its budget while a higher-class request, or an older one of its own class, is
+    outstanding in any context (this covers a younger SUBMIT blocking delivery of an older FLIP_DONE),
+    and whenever the host shows progress: a valid event matched to a live request (LABEL included) or
+    an owned command-descriptor completion, even when another caller reaped it. Interrupts,
+    notifications, RX replenishment, stale events and queue-1 input do not count.
+  - The dependencies cannot form a cycle: with no progress, the oldest request of the highest active
+    class exhausts its own budget and declares the transport dead, so a stuck host is still detected.
+    Wire format, LABEL delivery, SUBMIT retirement and execution ordering are unchanged.
+  - Accepted limit: in byte-capture debugging mode the publisher flushes GPU work before every command,
+    so a control can still exceed its 1 s budget there.
 
 ## Elements
 

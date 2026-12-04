@@ -65,7 +65,7 @@ static int sce_event_post_table(struct sce_proc *p,int filter,uint64_t ident,int
 }
 ''' + (REPO / 'graphics/protocol/errors.h').read_text() + wire + transfer + records + r'''
 struct opgpu_softc {
- struct opgpu_outstanding outstanding[OPGPU_NLIVE];uint64_t epoch,stale;
+ struct opgpu_outstanding outstanding[OPGPU_NLIVE];uint64_t epoch,stale,completion_gen;
  bool event_seen,dead,detaching,resetting;uint32_t event_seq;
 };
 ''' + target + result + callback + rx + r'''
@@ -164,11 +164,11 @@ int main(void){
  assert(capacity_refusals==2);capacity_refusals=0;flips=0;
  struct opgpu_transfer x={.ctx=17,.submit_id=91,.epoch=5,.receive=gc_event,.arg=&target};
  struct opgpu_softc sc={.outstanding={{.transfer=&x,.first_seq=50,.published=true}},.epoch=5};unsigned char b[44];
- frame(b,0x50,1,17,0);opgpu_receive(&sc,b,43);assert(posts==0);
- opgpu_receive(&sc,b,44);assert(posts==1&&posted==&a);
+ frame(b,0x50,1,17,0);opgpu_receive(&sc,b,43);assert(posts==0&&sc.completion_gen==0);
+ opgpu_receive(&sc,b,44);assert(posts==1&&posted==&a&&sc.completion_gen==1);
  assert(posted_ident==0x41 && posted_data==((123000456ULL<<16)|0x41));
- opgpu_receive(&sc,b,44);assert(posts==1&&sc.stale==1); /* duplicate */
- frame(b,0x50,2,99,0);opgpu_receive(&sc,b,44);assert(posts==1); /* other context */
+ opgpu_receive(&sc,b,44);assert(posts==1&&sc.stale==1&&sc.completion_gen==1); /* duplicate */
+ frame(b,0x50,2,99,0);opgpu_receive(&sc,b,44);assert(posts==1&&sc.completion_gen==1); /* other context */
  frame(b,0x50,3,17,0);uint32_t silent=0;memcpy(b+40,&silent,4);
  opgpu_receive(&sc,b,44);assert(posts==1); /* no interrupt requested */
  frame(b,0x50,4,17,0);owner.p_emuldata=&replacement;a.gpu_retired=1;

@@ -16,7 +16,7 @@ struct opgpu_softc {
  void *vq;unsigned nrx;uint32_t seq;
  struct opgpu_live_slot command[OPGPU_MAP_BATCH];
  struct opgpu_outstanding outstanding[OPGPU_NLIVE];bool event_seen;uint32_t event_seq;
- uint64_t live_commands,live_batches,live_max_batch,next_order,next_published;
+ uint64_t live_commands,live_batches,live_max_batch,next_order,next_published,completion_gen;
 };
 static unsigned char buffers[OPGPU_MAP_BATCH][OPGPU_FRAME_MAX];
 static struct sglist lists[OPGPU_MAP_BATCH];
@@ -72,7 +72,7 @@ static void *opgpu_reap(struct opgpu_softc *s,void *want){
  if(inject_error)s->outstanding[15].transfer->error=EFAULT;
  for(unsigned i=0;i<OPGPU_MAP_BATCH;i++)if(s->command[i].busy){
   s->command[i].busy=false;
-  if(s->command[i].owner){s->command[i].owner->pending--;s->command[i].owner=NULL;}
+  if(s->command[i].owner){s->command[i].owner->pending--;s->completion_gen++;s->command[i].owner=NULL;}
   retired++;break;
  }
  return NULL;
@@ -149,9 +149,14 @@ int main(void){
  /* Real hangs remain bounded and leave the published command busy. */
  reset(&s);finish_at=61000000;opgpu_transport_call(&s,&draw);
  assert(draw.error==ETIMEDOUT&&s.dead&&labels==0&&s.command[0].busy);
- /* MAP/control traffic keeps its original short deadline. */
+ /* Resident MAPs can drain GPU work and use the execution budget too. */
  reset(&s);s.timeout_ms=OPGPU_CONTROL_TIMEOUT_DEFAULT_MS;finish_at=1733653;
  x.count=16;opgpu_transport_call(&s,&x);
- assert(x.error==ETIMEDOUT&&s.dead&&retired==0);
+ assert(x.error==0&&!s.dead&&retired==16);
+ /* A control with no GPU drain keeps its short deadline. */
+ reset(&s);s.timeout_ms=OPGPU_CONTROL_TIMEOUT_DEFAULT_MS;finish_at=1733653;
+ ((struct opgpu_header *)submit)->type=0x10;
+ struct opgpu_transfer control={.frame=submit,.size=28,.ctx=8,.epoch=7};
+ opgpu_transport_call(&s,&control);assert(control.error==ETIMEDOUT&&s.dead&&retired==0);
  puts("MAP batch PASS");return 0;
 }

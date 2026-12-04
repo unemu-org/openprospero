@@ -60,6 +60,9 @@ class MapBatch(unittest.TestCase):
             result = subprocess.run([str(exe)], capture_output=True, text=True, timeout=10)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn('concurrent independent completion timeout reset detach PASS', result.stdout)
+            self.assertIn('cold submit control progress stalled host PASS', result.stdout)
+            self.assertIn('older flip younger execution bounded publisher PASS', result.stdout)
+            self.assertIn('slow scanout invalidation both orders bounded publisher PASS', result.stdout)
             self.assertIn('GC unpublished rollback FIFO capacity uncertain publication PASS', result.stdout)
 
     def test_real_kernel_headers(self):

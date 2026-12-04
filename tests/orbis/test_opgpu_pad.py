@@ -108,6 +108,7 @@ class OpgpuPad(unittest.TestCase):
             result = subprocess.run([str(exe)], capture_output=True, text=True, timeout=10)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn('production handlers PASS', result.stdout)
+            self.assertIn('bulk benchmark execution budget and bounded timeout PASS', result.stdout)
             self.assertIn('boot login to keyboard handoff PASS', result.stdout)
             self.assertIn('polling control/input concurrency PASS', result.stdout)
 

@@ -12,8 +12,8 @@
  * SUM_RAM (the back end sums a range of the shared-memory BAR or of guest RAM).
  *
  *   sysctl dev.opgpu.0.wait=0|1          0: sleep until the interrupt, 1: spin on the used ring
- *   sysctl dev.opgpu.0.timeout_ms=1000   control/benchmark/flip timeout
- *   sysctl dev.opgpu.0.submit_timeout_ms=60000   bounded GPU execution/completion wait
+ *   sysctl dev.opgpu.0.timeout_ms=1000   control timeout
+ *   sysctl dev.opgpu.0.submit_timeout_ms=60000   execution/scanout/bulk-read timeout
  *   sysctl dev.opgpu.0.ping=10000        runs 10000 pings, returns when done
  *   sysctl dev.opgpu.0.result            "n=… err=… timeouts=… min=… median=… p99=… max=… mean=… ns"
  *   sysctl dev.opgpu.0.reset=1           re-initialise the device (virtio reset, fresh rings)
@@ -122,6 +122,11 @@ struct opgpu_req {
 #define	OPGPU_NREQ	8
 #define OPGPU_NRX 64
 #define OPGPU_NLIVE 16
+enum opgpu_watchdog_class {
+	OPGPU_WATCHDOG_CONTROL,
+	OPGPU_WATCHDOG_FLIP,
+	OPGPU_WATCHDOG_EXECUTION
+};
 /* Caller ownership ends only on synchronous return; descriptor storage is separate. */
 struct opgpu_outstanding {
 	struct opgpu_transfer *transfer;
@@ -129,6 +134,7 @@ struct opgpu_outstanding {
 	unsigned pending;
 	uint64_t order, published_order;
 	bool published, completed;
+	enum opgpu_watchdog_class watchdog_class;
 };
 struct opgpu_live_slot {
 	uint32_t cookie_kind;
@@ -159,6 +165,7 @@ struct opgpu_softc {
 	uint64_t epoch;
 	struct opgpu_live_slot command[OPGPU_MAP_BATCH], rx[OPGPU_NRX];
 	uint64_t live_commands, live_batches, live_max_batch, next_order, next_published;
+	uint64_t completion_gen;
 	unsigned nrx;
 	struct opgpu_outstanding outstanding[OPGPU_NLIVE];
 	bool event_seen, resetting;
@@ -569,6 +576,7 @@ opgpu_receive(struct opgpu_softc *sc, const void *buffer, uint32_t size)
 	}
 	if (r == NULL) { sc->stale++; return; }
 	x = r->transfer;
+	sc->completion_gen++;
 	atomic_thread_fence_acq();
 	if (h.type == 0x5f) {
 		memcpy(&code, (const char *)buffer + 28, 4);
@@ -598,6 +606,7 @@ opgpu_reap(struct opgpu_softc *sc, struct opgpu_req *want)
 			slot->busy = false;
 			if (slot->owner != NULL) {
 				slot->owner->pending--;
+				sc->completion_gen++;
 				slot->owner = NULL;
 			}
 			if (slot->cookie_kind == 1) {
@@ -669,7 +678,7 @@ opgpu_transport_call(void *arg, struct opgpu_transfer *x)
 	struct opgpu_live_slot *slot;
 	struct opgpu_outstanding *r = NULL;
 	unsigned slots[OPGPU_MAP_BATCH];
-	uint64_t deadline, budget;
+	uint64_t deadline, budget, progress;
 	unsigned i, count = MAX(1U, x->count), free_slots, queued = 0;
 	bool admission_busy;
 	int error;
@@ -715,6 +724,15 @@ opgpu_transport_call(void *arg, struct opgpu_transfer *x)
 	memset(r, 0, sizeof(*r));
 	r->transfer = x;
 	r->order = ++sc->next_order;
+	/* Resident-mode destroy/mapping changes and FLIP can synchronously drain
+	 * GPU work on the same host worker as SUBMIT (dump.rs, display.rs).
+	 * VideoOut changes can wait for the scanout RAM reader (vhost.rs). */
+	h = x->frame;
+	r->watchdog_class = h->type == 0x31 ? OPGPU_WATCHDOG_FLIP :
+	    h->type == 0x11 || h->type == 0x20 || h->type == 0x21 ||
+	    h->type == 0x22 || h->type == 0x30 || h->type == 0x40 ||
+	    h->type == 0x41 || h->type == 0x42 ? OPGPU_WATCHDOG_EXECUTION :
+	    OPGPU_WATCHDOG_CONTROL;
 	for (;;) {
 		if (sc->dead || sc->detaching || sc->resetting || sc->epoch != x->epoch) {
 			error = ENXIO;
@@ -775,12 +793,13 @@ opgpu_transport_call(void *arg, struct opgpu_transfer *x)
 	sc->live_max_batch = MAX(sc->live_max_batch, count);
 	virtqueue_notify(sc->vq);
 	/* SUBMIT retires only after GPU work, retile/writeback and all EOP events.
-	 * A cold host pipeline/device can exceed the short control deadline. Keep
-	 * the synchronous owner/callback alive for the execution budget; never ACK
-	 * early or synthesize labels to satisfy the control-traffic timeout. */
-	budget = OPGPU_CYCLE_FREQ / 1000 * (uint64_t)(x->submit_id != 0 ?
-	    sc->submit_timeout_ms : sc->timeout_ms);
+	 * GPU drains and scanout reader waits can also exceed the short control
+	 * deadline. Keep the synchronous owner/callback alive for the execution budget;
+	 * never ACK early or synthesize labels to satisfy the control-traffic timeout. */
+	budget = OPGPU_CYCLE_FREQ / 1000 * (uint64_t)
+	    (r->watchdog_class != OPGPU_WATCHDOG_CONTROL ? sc->submit_timeout_ms : sc->timeout_ms);
 	deadline = get_cyclecount() + budget;
+	progress = sc->completion_gen;
 	for (;;) {
 		(void)opgpu_reap(sc, NULL);
 		virtqueue_notify(sc->vq); /* replenish receive capacity */
@@ -795,13 +814,22 @@ opgpu_transport_call(void *arg, struct opgpu_transfer *x)
 			error = x->error;
 			break;
 		}
-		/* The host is still serial: a control behind a valid cold SUBMIT
-		 * must not spend its short execution budget waiting in that FIFO.
-		 * The oldest published request's own watchdog bounds the chain.
-		 * Success above stays independent of older contexts' retirement. */
+		/* Other callers can reap and retire predecessors while we sleep.
+		 * Count only matched events and owned command completions as progress. */
+		if (progress != sc->completion_gen) {
+			progress = sc->completion_gen;
+			deadline = get_cyclecount() + budget;
+		}
+		/* The single publisher can be blocked by younger GPU work too.
+		 * Controls defer to FLIPs and execution; FLIPs defer to execution.
+		 * Within each class only older requests defer the watchdog. The oldest
+		 * request in the highest outstanding class always has a bounded wait,
+		 * even if an older FLIP awaits delivery during a younger SUBMIT. */
 		for (i = 0; i < OPGPU_NLIVE; i++)
 			if (sc->outstanding[i].transfer != NULL && sc->outstanding[i].published &&
-			    sc->outstanding[i].published_order < r->published_order) {
+			    (sc->outstanding[i].watchdog_class > r->watchdog_class ||
+			    (sc->outstanding[i].watchdog_class == r->watchdog_class &&
+			    sc->outstanding[i].published_order < r->published_order))) {
 				deadline = get_cyclecount() + budget;
 				break;
 			}
@@ -858,7 +886,10 @@ opgpu_call(struct opgpu_softc *sc, uint16_t type, uint64_t payload, uint64_t arg
 	memset(&r->rsp, 0, sizeof(r->rsp));
 
 	t0 = get_cyclecount();
-	deadline = t0 + OPGPU_CYCLE_FREQ / 1000 * (uint64_t)sc->timeout_ms;
+	/* Bulk transport checks read up to an entire shared region or 64 MiB RAM. */
+	deadline = t0 + OPGPU_CYCLE_FREQ / 1000 * (uint64_t)
+	    (type == OPGPU_MSG_SUM_SHM || type == OPGPU_MSG_SUM_RAM ?
+	    sc->submit_timeout_ms : sc->timeout_ms);
 	error = virtqueue_enqueue(sc->vq, r, r->sg, 1, 1);
 	if (error != 0)
 		return (error);
@@ -1338,10 +1369,10 @@ opgpu_attach(device_t dev)
 	    "0: sleep until the interrupt, 1: spin on the used ring");
 	SYSCTL_ADD_PROC(ctx, SYSCTL_CHILDREN(tree), OID_AUTO, "timeout_ms",
 	    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_MPSAFE, sc, 0, opgpu_sysctl_timeout, "I",
-	    "control/benchmark/flip timeout, 1-60000 ms");
+	    "control timeout, 1-60000 ms");
 	SYSCTL_ADD_PROC(ctx, SYSCTL_CHILDREN(tree), OID_AUTO, "submit_timeout_ms",
 	    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_MPSAFE, sc, 1, opgpu_sysctl_timeout, "I",
-	    "GPU SUBMIT execution/completion timeout, 1-60000 ms (host compilation included)");
+	    "execution/scanout/bulk-read timeout, 1-60000 ms (host compilation included)");
 	SYSCTL_ADD_INT(ctx, SYSCTL_CHILDREN(tree), OID_AUTO, "dead", CTLFLAG_RD, &sc->dead, 0,
 	    "transport dead (SPEC v1): requests fail ENXIO until reset");
 	SYSCTL_ADD_U64(ctx, SYSCTL_CHILDREN(tree), OID_AUTO, "bench_leaked", CTLFLAG_RD,
