@@ -701,9 +701,11 @@ impl Vulkan {
                     .image(self.images[index as usize])
                     .subresource_range(range)
             };
+            // Match FrameResources::submit's acquire semaphore wait stage so
+            // the layout transition waits for presentation engine reads to finish.
             self.device.cmd_pipeline_barrier(
                 resource.command,
-                vk::PipelineStageFlags::TOP_OF_PIPE,
+                vk::PipelineStageFlags::TRANSFER,
                 vk::PipelineStageFlags::TRANSFER,
                 vk::DependencyFlags::empty(),
                 &[],
