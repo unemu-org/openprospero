@@ -212,7 +212,7 @@ int main(void) {
 #define KASSERT(c,m) assert(c)
 #define SDT_PROBES_ENABLED() 0
 #define xi_m3_context(...) ((void)0)
-static const uint32_t cpu_mxcsr_mask=0xffbf;
+enum { cpu_mxcsr_mask=0x2ffff }; /* host AMD mask, not the XI policy */
 typedef uint64_t syscallarg_t;
 typedef struct {uint32_t bits[4];} sigset_t;
 typedef struct {void *ss_sp;uint64_t ss_size;int ss_flags;} stack_t;
@@ -269,6 +269,7 @@ int main(void) {
  struct sysentvec sv={.sv_maxuser=0x800000000000ULL,.sv_minsigstksz=2048};
  struct proc p={&sv};struct thread td={.td_proc=&p,.td_sa={417}};
  struct sce_signal_xi_policy policy=xi_guest_policy(&td);
+ assert(policy.mxcsr_mask==0xffff && policy.mxcsr_mask!=cpu_mxcsr_mask);
  image=(struct xi_ctx){.xc_size=1024,.xc_flags=1,.xc_rip=0x100020002ULL,
  .xc_rflags=0x202,.xc_state_kind=1,.xc_mc_flags=3,.xc_cs=0x43,.xc_ss=0x3b};
  image.xc_gpr[4]=0x12345000;image.xc_gpr[0]=417;
@@ -278,6 +279,9 @@ int main(void) {
  assert(sce_xi_snapshot(&td,&snapshot,1)==EINVAL);user=image;
  assert(sce_xi_snapshot(&td,&snapshot,2)==EINVAL);
  struct sce_signal_context uc;sce_signal_xi_out(&uc,&image);
+ /* Neither a saved host mask nor its extra control bit survives 417. */
+ uint32_t host_mxcsr=0x29fc0,host_mask=cpu_mxcsr_mask;
+ memcpy(uc.fpstate+24,&host_mxcsr,4);memcpy(uc.fpstate+28,&host_mask,4);
  uc.rip+=0x100;uc.r13=0x1122334455667788ULL;uc.sigmask[0]=0xffffffff;
  syscallarg_t args[1]={(uintptr_t)&uc};
  int copies=input_calls;
@@ -285,6 +289,8 @@ int main(void) {
  assert(mask_calls==1 && stage_calls==1 && user.xc_ret==XI_RET_CONTEXT);
  assert(user.xc_aux[1]==XI_SIGRETURN_COMMITTED);
  assert(image.xc_rip==uc.rip && image.xc_gpr[13]==uc.r13);
+ uint32_t mx;memcpy(&mx,image.xc_fx+24,4);assert(mx==0x9fc0);
+ memcpy(&mx,image.xc_fx+28,4);assert(mx==0xffff);
  assert(!(mask.bits[0] & ((1U<<8)|(1U<<16))));
  struct xi_ctx saved=image;sigset_t savedmask=mask;
  for(unsigned i=0;i<5;i++) {
@@ -386,7 +392,8 @@ struct sysentvec {uint64_t sv_maxuser;};
 struct proc {struct sysentvec *p_sysent;uint64_t sigcode;bool locked;};
 struct thread {struct proc *td_proc;struct {unsigned code;} td_sa;}; /* no host machine state */
 #include "compat/orbis/orbis_signal.h"
-static const uint32_t cpu_mxcsr_mask=0xffbf;
+/* Zen 2 exposes a host-only MXCSR bit; XI must keep the engine's mask. */
+static const uint32_t cpu_mxcsr_mask=0x2ffff;
 static _Alignas(16) unsigned char captured[2048];
 static uint64_t written;
 static bool fail_copy,has_tls;
@@ -450,7 +457,8 @@ int main(void) {
  .xc_rip=0x100003000,.xc_rflags=0x702,.xc_cs=0x43,.xc_ss=0x3b,
  .xc_state_kind=3,.xc_mc_flags=3,.xc_fsbase=0x12345000};
  struct sce_signal_xi_policy policy={.maxuser=sv.sv_maxuser,.user_flags=0x202,
- .userchange=PSL_USERCHANGE,.mxcsr_mask=cpu_mxcsr_mask,.cs=0x43,.ss=0x3b,.fs=0x13,.gs=0x1b};
+ .userchange=PSL_USERCHANGE,.mxcsr_mask=XI_X86_MXCSR_MASK,.cs=0x43,.ss=0x3b,.fs=0x13,.gs=0x1b};
+ assert(policy.mxcsr_mask==0xffff && policy.mxcsr_mask!=cpu_mxcsr_mask);
  c.xc_gpr[4]=0x20010000;c.xc_gpr[13]=0x12345678;
  c.xc_fault_addr=0x76543000; /* distinct from signal-specific si_addr */
  sce_signal_xi_fp_init(&c,0x1f80,&policy);c.xc_fx[400]=0xab;c.xc_ymmh[240]=0xcd;
@@ -480,11 +488,16 @@ int main(void) {
  assert(c.xc_gpr[6]==written+offsetof(struct orbis_sigframe,si));
  assert(c.xc_gpr[1]==0x34567000 && c.xc_gpr[7]==11);
  assert(!c.xc_fx[400] && !c.xc_ymmh[240] && !(c.xc_rflags&0x500));
- uint32_t mx;memcpy(&mx,c.xc_fx+24,4);assert(mx==(0x9fc0 & XI_X86_MXCSR_MASK));
+ /* Orbis installs its own handler FP state after native fpstate_drop. */
+ uint32_t mx;memcpy(&mx,c.xc_fx+24,4);assert(mx==0x9fc0);
+ memcpy(&mx,c.xc_fx+28,4);assert(mx==0xffff);
+ memcpy(&mx,sf->uc.fpstate+28,4);assert(mx==0xffff);
  assert(c.xc_fsbase==original.xc_fsbase && c.xc_event_seq==1);
  struct xi_ctx first=c;e.sequence=2;e.returnmask.bits[0]=0x55667788;
  assert(!orbis_xi_sendsig(&td,&c,&e,&ss));
  assert(sf->uc.rip==first.xc_rip && sf->uc.rsp==first.xc_gpr[4]);
+ memcpy(&mx,sf->uc.fpstate+24,4);assert(mx==0x9fc0);
+ memcpy(&mx,c.xc_fx+24,4);assert(mx==0x9fc0);
  assert(sf->uc.sigmask[0]==0x55667788 && c.xc_event_seq==2);
  /* Rejected int 0x41 publishes #GP at the INT instruction. The Sony
   * frame must preserve that RIP for either BUS or SEGV native policy. */

@@ -19,13 +19,15 @@
 #error "unsupported XI host"
 #endif
 /* Fixed guest x86 values, never ARM status/selector/FPU values. */
+/* Match x86jit's guest MXCSR mask on every host. Native AMD can expose
+ * bit 17 (0x2ffff); it must not enter XI snapshots or committed 417 images. */
+#define XI_X86_MXCSR_MASK 0xffffU
 #if defined(SCE_HOST_AMD64)
 #include <machine/psl.h>
 #include <machine/segments.h>
 #include <machine/fpu.h>
 #define XI_X86_USER PSL_USER
 #define XI_X86_USERCHANGE PSL_USERCHANGE
-#define XI_X86_MXCSR_MASK cpu_mxcsr_mask
 #define XI_X86_CS _ucodesel
 #define XI_X86_SS _udatasel
 #define XI_X86_FS _ufssel
@@ -33,7 +35,6 @@
 #else
 #define XI_X86_USER 0x202UL
 #define XI_X86_USERCHANGE 0x254dd5UL
-#define XI_X86_MXCSR_MASK 0xffffU
 #define XI_X86_CS 0x43
 #define XI_X86_SS 0x3b
 #define XI_X86_FS 0x13

@@ -354,7 +354,6 @@ static int xi_report(struct thread *td, void *args) { (void)td; (void)args; retu
 #define _udatasel 0x3b
 #define _ufssel 0x13
 #define _ugssel 0x1b
-static const uint32_t cpu_mxcsr_mask=0xffbf;
 '''
         signal = (SCE / 'sce_xi_signal.c').read_text()
         for name in ('sce_xi_signal_snapshot', 'xi_guest_policy', 'sce_xi_snapshot', 'sce_xi_publish'):

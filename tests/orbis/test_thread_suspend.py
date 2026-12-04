@@ -69,7 +69,6 @@ static int native_stop, stop_checks, last_ast, native_captures, notifications;
 static bool translated;
 struct thread;
 uint64_t sce_xi_signal_lifecycle_service_locked(struct thread *);
-static uint32_t cpu_mxcsr_mask=0xffbf;
 static uint64_t atomic_load_acq_64(volatile uint64_t *p) {return *p;}
 static bool atomic_fcmpset_64(volatile uint64_t *p,uint64_t *old,uint64_t v) {
  if(*p!=*old){*old=*p;return false;}*p=v;return true;

@@ -226,7 +226,6 @@ static void coredumper_unregister(struct coredumper *cd) {
 #define _udatasel 0x3b
 #define _ufssel 0x13
 #define _ugssel 0x1b
-static const uint32_t cpu_mxcsr_mask=0xffbf;
 static struct xi_ctx published;
 static struct sce_xi_sigstate trap_state={.ready=true};
 
