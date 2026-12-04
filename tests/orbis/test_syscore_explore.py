@@ -3,6 +3,7 @@ import argparse
 import base64
 import gzip
 import hashlib
+import io
 import os
 from pathlib import Path
 import re
@@ -17,6 +18,13 @@ subprocess_run = subprocess.run
 
 
 class MiniSyscoreLaunch(unittest.TestCase):
+    def setUp(self):
+        # Launch tests mock Popen. Keep check_output's independent subprocess
+        # out of that mock; the capability probe is covered in test_s24_nodraw.
+        self.enterContext(patch.object(s24.NoDrawBackend, 'supports_dma_buf_ram', return_value=False))
+        self.enterContext(patch.dict(os.environ))
+        os.environ.pop('OP_OPGPU_RAM', None)
+
     def test_guest_iso_builder_matches_each_supported_host(self):
         for platform, binary in (('darwin', 'hdiutil'), ('linux', 'xorriso')):
             with self.subTest(platform=platform), patch.object(s24.sys, 'platform', platform), \
@@ -84,8 +92,10 @@ class MiniSyscoreLaunch(unittest.TestCase):
             s24.nodraw_config(self.args(opgpu_capture_after_submit=640))
 
     def test_keyboard_pad_validation_and_backend_queue_configuration(self):
-        for draws in (False, True):
-            with self.subTest(draws=draws), tempfile.TemporaryDirectory() as tmp:
+        for platform, draws in ((platform, draws) for platform in ('darwin', 'linux')
+                                for draws in (False, True)):
+            with self.subTest(platform=platform, draws=draws), \
+                    patch.object(s24.sys, 'platform', platform), tempfile.TemporaryDirectory() as tmp:
                 directory = Path(tmp)
                 module = directory / "iso/opgpu.ko"
                 module.parent.mkdir()
@@ -96,6 +106,8 @@ class MiniSyscoreLaunch(unittest.TestCase):
                 args = self.args(opgpu_draws=draws, opgpu_no_draw=not draws,
                                  opgpu_module=module, opgpu_backend=executable,
                                  opgpu_pad_input="keyboard", opgpu_window=True)
+                self.assertTrue(s24.nodraw_config(args))
+                args.opgpu_frame_interval_ms = 0
                 self.assertTrue(s24.nodraw_config(args))
                 args.opgpu_window = False
                 with self.assertRaisesRegex(ValueError, "requires --opgpu-window"):
@@ -108,14 +120,24 @@ class MiniSyscoreLaunch(unittest.TestCase):
                     with patch.object(s24.subprocess, "Popen") as popen:
                         popen.return_value.poll.return_value = None
                         with s24.NoDrawBackend(directory, executable, "4G", draws=draws,
-                                               window=True, pad_input=pad) as backend:
+                                               window=True, pad_input=pad, frame_interval_ms=0) as backend:
                             command = popen.call_args.args[0]
                             self.assertIn("--window", command)
+                            self.assertEqual(command[command.index("--frame-interval-ms") + 1], "0")
                             self.assertIn(f"num_vqs={2 if pad else 1}", backend.args[-1])
                             if pad:
                                 self.assertEqual(command[command.index("--pad-input") + 1], pad)
                             else:
                                 self.assertNotIn("--pad-input", command)
+
+    def test_window_help_advertises_macos_and_linux(self):
+        output = io.StringIO()
+        with patch.object(s24.sys, 'argv', ['syscore_explore.py', 'run', '--help']), \
+                patch('sys.stdout', output), self.assertRaises(SystemExit) as result:
+            s24.main()
+        self.assertEqual(result.exception.code, 0)
+        help_text = ' '.join(output.getvalue().split())
+        self.assertIn('macOS (MoltenVK) or Linux (X11/Wayland)', help_text)
 
     def test_original_supervisor_is_opt_in_and_owns_both_services(self):
         self.assertEqual(s24.launch_config(self.args(launch="mini")), (

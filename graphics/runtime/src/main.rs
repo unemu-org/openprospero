@@ -5,13 +5,20 @@ use opgpu_runtime::{
     fixture, Event, Log, PageImages, Runtime, Sink,
 };
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod window;
 
 #[derive(Default)]
 struct Output {
     seq: u32,
 }
+
+fn frame_interval(milliseconds: Option<u64>, window: bool) -> std::time::Duration {
+    // Window observation must keep up with any display refresh rate. File-only
+    // capture retains its conservative default; zero disables rate limiting.
+    std::time::Duration::from_millis(milliseconds.unwrap_or(if window { 0 } else { 1000 }))
+}
+
 impl Sink for Output {
     fn event(&mut self, event: Event) {
         self.seq = self.seq.wrapping_add(1);
@@ -39,10 +46,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
-        println!("opgpu vhost (--draws|--no-draw) (--fd FD|--socket PATH) [--window] [--pad-input keyboard]\n{}",opgpu_runtime::input::HELP);
+        println!("opgpu vhost (--draws|--no-draw) (--fd FD|--socket PATH) [--window] [--pad-input keyboard] [--frame-interval-ms N]\nPer-output sampling: N=0 is uncapped (window default); file-only default=1000 ms.\n{}",opgpu_runtime::input::HELP);
         return Ok(());
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     if args == ["window-test"] {
         return window::run(None, |tx| {
             let tx = tx.unwrap();
@@ -170,14 +177,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         if pad_input.as_deref() == Some("keyboard") && !window {
             return Err("keyboard pad input requires --window".into());
         }
-        #[cfg(not(target_os = "macos"))]
-        if pad_input.is_some() {
-            return Err("host pad input requires macOS".into());
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            if pad_input.is_some() {
+                return Err("host pad input requires macOS or Linux".into());
+            }
+            if window {
+                return Err("--window requires macOS or Linux (Vulkan)".into());
+            }
         }
-        if interval == Some(0) || (interval.is_some() && frames.is_none() && !window) {
-            return Err(
-                "--frame-interval-ms must be positive and requires --frames or --window".into(),
-            );
+        if interval.is_some() && frames.is_none() && !window {
+            return Err("--frame-interval-ms requires --frames or --window (0 = uncapped)".into());
         }
         if !matches!(
             args.get(1).map(String::as_str),
@@ -193,7 +203,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         let pad = pad_input
             .as_ref()
             .map(|_| opgpu_vhost::pad::Source::default());
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         let keyboard = if pad_input.as_deref() == Some("keyboard") {
             Some(opgpu_runtime::input::Keyboard::new(pad.clone().unwrap()))
         } else {
@@ -212,11 +222,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         backend.pad = pad;
         backend.capture = capture;
         backend.verbose = verbose;
-        let interval = std::time::Duration::from_millis(interval.unwrap_or(if frames.is_some() {
-            1000
-        } else {
-            16
-        }));
+        let interval = frame_interval(interval, window);
         let launch = move |window_tx| -> Result<(), String> {
             if frames.is_some() || window {
                 backend.presenter = Some(
@@ -241,10 +247,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         };
         if window {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             window::run(keyboard, launch)?;
-            #[cfg(not(target_os = "macos"))]
-            return Err("--window requires macOS (Vulkan/MoltenVK)".into());
         } else {
             launch(None).map_err(std::io::Error::other)?;
         }
@@ -293,5 +297,25 @@ fn main() {
     if let Err(e) = run() {
         eprintln!("opgpu: {e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn window_sampling_defaults_to_uncapped_and_accepts_explicit_rates() {
+        assert_eq!(frame_interval(None, true), Duration::ZERO);
+        assert_eq!(frame_interval(None, false), Duration::from_secs(1));
+        for window in [false, true] {
+            assert_eq!(frame_interval(Some(0), window), Duration::ZERO);
+            assert_eq!(frame_interval(Some(2), window), Duration::from_millis(2));
+            assert_eq!(
+                frame_interval(Some(500), window),
+                Duration::from_millis(500)
+            );
+        }
     }
 }

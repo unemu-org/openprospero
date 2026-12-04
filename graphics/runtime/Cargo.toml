@@ -16,11 +16,11 @@ opgpu-surface = { path = "../surface" }
 opgpu-gcn = { path = "../gcn" }
 opgpu-gcn-spirv = { path = "../gcn-spirv" }
 
-[target.'cfg(target_os = "macos")'.dependencies]
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 ash = { version = "=0.38.0", default-features = false, features = ["loaded", "debug"] }
 ash-window = "=0.13.0"
 raw-window-handle = "=0.6.2"
-winit = "=0.30.13"
+winit = { version = "=0.30.13", features = ["x11", "wayland"] }
 
 [[bin]]
 name = "opgpu"

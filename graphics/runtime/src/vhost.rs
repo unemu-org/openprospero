@@ -2145,7 +2145,7 @@ mod tests {
             Presenter::new(
                 Some(directory.clone()),
                 std::time::Duration::ZERO,
-                Some(window_tx),
+                Some(window_tx.into()),
             )
             .unwrap(),
         );
@@ -2235,7 +2235,7 @@ mod tests {
         let ram = ram();
         let mut s = Session::new(Time);
         let (tx, rx) = std::sync::mpsc::sync_channel(4);
-        s.presenter = Some(Presenter::new(None, Duration::ZERO, Some(tx)).unwrap());
+        s.presenter = Some(Presenter::new(None, Duration::ZERO, Some(tx.into())).unwrap());
         let mut seq = 0;
         let mut registrations = Vec::new();
         for ctx in [7, 8, 9] {

@@ -454,7 +454,7 @@ fn focus_change_during_pending_flip_uses_current_selection_and_keeps_completion(
     let (ram, mut s, seq) = labelled();
     s.runtime.create(8).unwrap();
     let (tx, rx) = mpsc::sync_channel(2);
-    s.presenter = Some(Presenter::new(None, Duration::ZERO, Some(tx)).unwrap());
+    s.presenter = Some(Presenter::new(None, Duration::ZERO, Some(tx.into())).unwrap());
     // Initially the pending blank is hidden. A different context selects it
     // during pacing, so the scheduler must observe the updated selection.
     s.runtime.scanout_policy(1, 2, 1, 8, 0).unwrap();
@@ -663,7 +663,7 @@ fn deadline_released_between_policy_invalidation_and_job_update_cannot_present_o
     s.runtime.create(8).unwrap();
     s.runtime.scanout_policy(1, 2, 1, 1, 2).unwrap();
     let (tx, rx) = mpsc::sync_channel(2);
-    s.presenter = Some(Presenter::new(None, Duration::ZERO, Some(tx)).unwrap());
+    s.presenter = Some(Presenter::new(None, Duration::ZERO, Some(tx.into())).unwrap());
     let mut q = queue(&ram);
     command_on_ring(&ram, 0, &blank(1, seq, 1, 55, 0));
     post(&ram, 2, 0x50000, 36, true);

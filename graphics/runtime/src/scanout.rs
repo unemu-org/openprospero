@@ -43,6 +43,33 @@ pub struct Frame {
     pub rgba: Vec<u8>,
 }
 
+/// Bounded, nonblocking window delivery with an optional native event-loop wakeup.
+pub struct WindowSink {
+    sender: SyncSender<Frame>,
+    wake: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+impl From<SyncSender<Frame>> for WindowSink {
+    fn from(sender: SyncSender<Frame>) -> Self {
+        Self { sender, wake: None }
+    }
+}
+impl WindowSink {
+    pub fn with_wakeup(sender: SyncSender<Frame>, wake: Arc<dyn Fn() + Send + Sync>) -> Self {
+        Self {
+            sender,
+            wake: Some(wake),
+        }
+    }
+
+    pub fn try_send(&self, frame: Frame) -> Result<(), mpsc::TrySendError<Frame>> {
+        self.sender.try_send(frame)?;
+        if let Some(wake) = &self.wake {
+            wake();
+        }
+        Ok(())
+    }
+}
+
 /// Registration.tiling is the DCE ioctl's translated layout, not GB_TILE_MODE.
 /// READ: 0 is linear, 1 is the Liverpool display layout (128x64, 32 KiB
 /// for 32bpp). 2 uses a different 128x128/64 KiB layout, outside this table.
@@ -197,7 +224,7 @@ impl Presenter {
     pub fn new(
         directory: Option<PathBuf>,
         interval: Duration,
-        window: Option<SyncSender<Frame>>,
+        window: Option<WindowSink>,
     ) -> std::io::Result<Self> {
         let output = directory
             .map(|directory| {
@@ -342,7 +369,7 @@ impl Drop for Presenter {
 fn worker(
     rx: Receiver<Work>,
     mut output: Option<(PathBuf, File)>,
-    window: Option<SyncSender<Frame>>,
+    window: Option<WindowSink>,
     epoch: Arc<Epoch>,
     busy: Arc<AtomicBool>,
 ) {
@@ -471,6 +498,82 @@ fn worker(
 mod tests {
     use super::*;
     use crate::{Map, PageImages, GPU_READ};
+
+    #[test]
+    fn window_delivery_wakes_only_after_successful_enqueue() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let wakes = Arc::new(AtomicU64::new(0));
+        let count = wakes.clone();
+        let sink = WindowSink::with_wakeup(
+            tx,
+            Arc::new(move || {
+                count.fetch_add(1, Ordering::Relaxed);
+            }),
+        );
+        let frame = || Frame {
+            ctx: 7,
+            registration: registration(0, 64, RGBA8_SRGB),
+            rgba: vec![0; 4],
+        };
+        sink.try_send(frame()).unwrap();
+        assert_eq!(wakes.load(Ordering::Relaxed), 1);
+        assert!(matches!(
+            sink.try_send(frame()),
+            Err(mpsc::TrySendError::Full(_))
+        ));
+        assert_eq!(wakes.load(Ordering::Relaxed), 1);
+        rx.try_recv().unwrap();
+        sink.try_send(frame()).unwrap();
+        assert_eq!(wakes.load(Ordering::Relaxed), 2);
+        drop(rx);
+        assert!(matches!(
+            sink.try_send(frame()),
+            Err(mpsc::TrySendError::Disconnected(_))
+        ));
+        assert_eq!(wakes.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn sampling_is_per_context_and_output_and_zero_removes_the_rate_limit() {
+        for (interval, expected) in [(Duration::ZERO, 4), (Duration::from_secs(3600), 3)] {
+            let (tx, rx) = mpsc::sync_channel(1);
+            let mut inner = PresenterInner {
+                tx,
+                epoch: Arc::new(Epoch {
+                    generation: AtomicU64::new(0),
+                    reading: Mutex::new(()),
+                }),
+                busy: Arc::new(AtomicBool::new(false)),
+                last: BTreeMap::new(),
+                interval,
+                dropped: 0,
+            };
+            let mut accepted = 0;
+            for (ctx, videoout) in [(7, 1), (7, 1), (7, 2), (8, 1)] {
+                let r = Registration {
+                    videoout,
+                    ..registration(0, 64, RGBA8_SRGB)
+                };
+                inner.flip_snapshot(
+                    &GuestRam::default(),
+                    ctx,
+                    videoout,
+                    0,
+                    Some(r),
+                    Mappings::default(),
+                );
+                if let Ok(Work::Frame(_)) = rx.try_recv() {
+                    accepted += 1;
+                    // Simulate completion of the asynchronous sample, without
+                    // reading RAM or waiting for wall-clock intervals in tests.
+                    inner.busy.store(false, Ordering::Release);
+                }
+            }
+            assert_eq!(accepted, expected);
+            assert_eq!(inner.dropped, 4 - expected);
+            assert_eq!(inner.last.len(), 3);
+        }
+    }
     fn registration(tiling: u32, pitch: u32, format: u32) -> Registration {
         Registration {
             videoout: 1,
@@ -636,7 +739,7 @@ mod tests {
         p.invalidate();
         drop(p);
         let (window, received) = mpsc::sync_channel(1);
-        worker(rx, None, Some(window), epoch, busy);
+        worker(rx, None, Some(window.into()), epoch, busy);
         assert!(received.try_recv().is_err());
     }
     #[test]

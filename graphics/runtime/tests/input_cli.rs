@@ -29,3 +29,31 @@ fn keyboard_cli_documents_keys_and_rejects_invalid_sources() {
         assert!(String::from_utf8(output.stderr).unwrap().contains(error));
     }
 }
+
+#[test]
+fn window_and_keyboard_platform_support_is_checked_without_opening_a_window() {
+    for keyboard in [false, true] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_opgpu"));
+        command.args(["vhost", "--no-draw", "--fd", "-1", "--window"]);
+        if keyboard {
+            command.args(["--pad-input", "keyboard"]);
+        }
+        // A later validation error proves platform admission without requiring
+        // a running display server or initializing a native event loop in CI.
+        command.arg("--unsupported-option");
+        let output = command.output().unwrap();
+        assert!(!output.status.success());
+        let error = String::from_utf8(output.stderr).unwrap();
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        assert!(error.contains("usage: opgpu vhost"), "{error}");
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            let expected = if keyboard {
+                "host pad input requires macOS or Linux"
+            } else {
+                "--window requires macOS or Linux (Vulkan)"
+            };
+            assert!(error.contains(expected), "{error}");
+        }
+    }
+}

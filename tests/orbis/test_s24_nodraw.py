@@ -11,6 +11,39 @@ import syscore_explore as s24
 
 
 class NoDrawS24(unittest.TestCase):
+    def setUp(self):
+        # Most tests isolate backend launch with a mocked Popen. Probe tests
+        # below replace check_output explicitly with their own results/errors.
+        self.enterContext(patch.object(s24.subprocess, 'check_output', return_value=''))
+
+    def test_dma_buf_probe_requires_an_exact_capability_line(self):
+        backend = s24.NoDrawBackend('/unused', '/built/opgpu', '4G')
+        with patch.object(s24.sys, 'platform', 'linux'), patch.dict(os.environ):
+            os.environ.pop('OP_OPGPU_RAM', None)
+            for output, expected in [('ram_memfd_dma_buf=true\n', True),
+                                     ('other=true\nram_memfd_dma_buf=true\n', True),
+                                     ('ram_memfd_dma_buf=false\n', False),
+                                     ('prefix_ram_memfd_dma_buf=true\n', False), ('', False)]:
+                with self.subTest(output=output), patch.object(
+                        s24.subprocess, 'check_output', return_value=output) as probe:
+                    self.assertEqual(backend.supports_dma_buf_ram(), expected)
+                    probe.assert_called_once_with(['/built/opgpu', 'capabilities'],
+                                                  stderr=subprocess.DEVNULL, timeout=5, text=True)
+            for error in [OSError('missing'), subprocess.CalledProcessError(1, 'opgpu'),
+                          subprocess.TimeoutExpired('opgpu', 5)]:
+                with self.subTest(error=error), patch.object(
+                        s24.subprocess, 'check_output', side_effect=error):
+                    self.assertFalse(backend.supports_dma_buf_ram())
+        for platform, override in [('darwin', None), ('linux', 'file'), ('linux', 'memfd')]:
+            with self.subTest(platform=platform, override=override), \
+                    patch.object(s24.sys, 'platform', platform), patch.dict(os.environ), \
+                    patch.object(s24.subprocess, 'check_output') as probe:
+                os.environ.pop('OP_OPGPU_RAM', None)
+                if override:
+                    os.environ['OP_OPGPU_RAM'] = override
+                self.assertFalse(backend.supports_dma_buf_ram())
+                probe.assert_not_called()
+
     def test_default_and_missing_inputs(self):
         self.assertFalse(s24.nodraw_config(Namespace()))
         with self.assertRaisesRegex(ValueError, 'require --opgpu-no-draw'):
@@ -104,8 +137,8 @@ class NoDrawS24(unittest.TestCase):
                     self.assertNotIn('--frame-interval-ms', argv)
             with self.assertRaisesRegex(ValueError, 'require --opgpu-no-draw'):
                 s24.nodraw_config(Namespace(opgpu_frames=d / 'frames'))
-            with self.assertRaisesRegex(ValueError, 'must be positive'):
-                s24.nodraw_config(Namespace(opgpu_no_draw=True, opgpu_frame_interval_ms=0))
+            with self.assertRaisesRegex(ValueError, 'must be nonnegative'):
+                s24.nodraw_config(Namespace(opgpu_no_draw=True, opgpu_frame_interval_ms=-1))
 
     def test_backend_failure_reaps_process_and_closes_log(self):
         with tempfile.TemporaryDirectory() as tmp:

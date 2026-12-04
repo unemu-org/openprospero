@@ -1002,8 +1002,8 @@ def nodraw_config(a):
     if budget is not None and (budget <= 0 or capture_window is None):
         raise ValueError("--opgpu-capture-window-bytes requires a window and positive byte budget")
     interval = getattr(a, "opgpu_frame_interval_ms", None)
-    if interval is not None and interval <= 0:
-        raise ValueError("--opgpu-frame-interval-ms must be positive")
+    if interval is not None and interval < 0:
+        raise ValueError("--opgpu-frame-interval-ms must be nonnegative (0 = uncapped)")
     if interval is not None and not (getattr(a, "opgpu_frames", None) or getattr(a, "opgpu_window", False)):
         raise ValueError("--opgpu-frame-interval-ms requires --opgpu-frames or --opgpu-window")
     module = getattr(a, "opgpu_module", None)
@@ -1507,9 +1507,9 @@ def main():
     r.add_argument("--opgpu-module", type=Path, help="built opgpu.ko (arm64 default: <out>/opgpu.ko; required on amd64 with GPU mode)")
     r.add_argument("--opgpu-backend", type=Path, help="opgpu executable (default: graphics/runtime/target/release/opgpu)")
     r.add_argument("--opgpu-frames", type=Path, help="write numbered PPM scanouts and metadata outside the repository")
-    r.add_argument("--opgpu-frame-interval-ms", type=int, help="minimum milliseconds between samples per output (default: 1000 with files, 16 for window only)")
+    r.add_argument("--opgpu-frame-interval-ms", type=int, help="minimum milliseconds between samples per output; 0 = uncapped (default with a window), 1000 for files only")
     r.add_argument("--opgpu-pad-input", choices=("keyboard",), help="host keyboard pad input; requires --opgpu-window")
-    r.add_argument("--opgpu-window", action="store_true", help="present scanout in a Vulkan/MoltenVK window on macOS")
+    r.add_argument("--opgpu-window", action="store_true", help="present scanout in a Vulkan window on macOS (MoltenVK) or Linux (X11/Wayland)")
     r.add_argument("--launch", choices=("mini", "direct"),
                    help="original mini-syscore boot (amd64 default), or direct SysCore (arm64 default)")
     r.add_argument("--prog", help="main program in --launch direct (default: SceSysCore)")
