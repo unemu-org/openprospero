@@ -1,5 +1,33 @@
 # Orbis exploration runners
 
+## Path-based development gate (`op-c1b.38`, step 1)
+
+`tools/check.sh quick [--base REF]` compares `REF...HEAD` (default `main`) and
+adds staged, unstaged and nonignored untracked paths. It prints each path's
+first matching rule from `impact.toml`, the selected groups and dependency
+closure, canaries and commands before running. Python 3.11 or newer must be
+available as `python3`, as for `run.py`. Add `--dry-run` to inspect this plan
+without running any checks, builds or VMs.
+
+Docs-only paths (`docs/**` and Markdown outside `tests/`) run host checks only.
+Graphics paths select the graphics host suites and the existing `gc_boot`
+guest group. Explicit kernel/runtime rules select subsystem groups; every
+unmatched path falls back to `tools/check.sh all`. Kernel, GPU and translation
+host canaries always run; affected loader and trace families also receive small
+guest canaries. Translator differential checks (S32 XI `xlate_* differential`
+and M3t groups `xlate`, `m3t2`, `m3t3`) run only in the full gate, never in the
+quick selection (owner decision 2026-12-04). Changes to `runtime/orbis-xlate/**`
+or `kernel/sys/compat/sce/sce_xi*` print this policy once and still run their
+Orbis host tests; having no guest groups does not trigger a full fallback. Selected guest groups use the existing
+`check.sh orbis --only` pipeline, including its incremental build, image lock
+and `run.py` dependency closure. They therefore require a gate-capable host.
+No DTrace coverage map is used in this step.
+
+A successful selected/host-only run returns `5` (`4` with `OP_PIN_OVERRIDE=1`);
+a dry run returns `0` only to indicate successful planning. A full fallback
+retains the full gate's status. **`tools/check.sh all` remains the merge gate.**
+Host selection tests: `(cd tests/orbis && python3 -m unittest test_impact)`.
+
 ## Persistent title dev loop (`op-gjz.6`)
 
 `syscore_explore.py dev up` uses the same S24 image, retail providers,

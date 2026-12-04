@@ -18,6 +18,9 @@
 #           development gate with selected Orbis groups/images/syscall nr or name, plus
 #           dependencies; pins, keys, contracts, incremental build, ONE test image, selected VM run.
 #           No smoke boot. Reports PARTIAL; it never qualifies a merge.
+#   quick [--base REF] [--dry-run]
+#           path-based development selection plus host checks and canaries; default base main.
+#           Unknown paths fall back to all. --dry-run only prints the plan.
 #
 # Exit status: 0 only when every step and every check of all (the default, no selection) passed
 # on pinned sources, none SKIPPED; 1 when a step failed; 3 when the image is in use; 4 when every
@@ -25,6 +28,7 @@
 # pass); 5 when a partial run (kernel or orbis --only) passed on pinned sources, or a full run
 # passed with SKIPPED checks (not a merge gate); 129/130/143 on HUP/INT/TERM (the running step
 # gets the signal too).
+# quick --dry-run returns 0 for successful planning only; it runs no checks.
 # Precedence: signals, image in use (3), failure (1), UNPINNED (4), partial or skipped pass (5).
 # A successful UNPINNED partial run returns 4 and reports PARTIAL UNPINNED: source-pin
 # trust takes precedence over partial success as the more cautious non-zero status.
@@ -77,8 +81,9 @@ set -m
 
 case "${1:-all}" in
 -h|--help) sed -n '2,/^set -u/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; exit 0 ;;
+quick) shift; exec python3 "$(dirname "$0")/../tests/orbis/impact.py" "$@" ;;
 all|kernel|orbis) what=${1:-all}; [ "$#" -eq 0 ] || shift ;;
-*) echo "usage: $0 [all|kernel|orbis --only GROUP|IMAGE|RECORD|--help]" >&2; exit 2 ;;
+*) echo "usage: $0 [all|kernel|orbis --only GROUP|IMAGE|RECORD|quick [--base REF] [--dry-run]|--help]" >&2; exit 2 ;;
 esac
 
 REPO=$(cd "$(dirname "$0")/.." && pwd)

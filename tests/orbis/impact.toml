@@ -1,0 +1,152 @@
+# First match wins. fnmatchcase globs match the entire POSIX path; '*' crosses '/'.
+# Keep specific subsystem rules before broad ones. No catch-all: unknown means ALL.
+# No DTrace-derived coverage map in step 1.
+
+# Always-run host canaries cover the heavyweight kernel, GPU and XI areas even
+# when their guest suites are omitted. These tests never launch a VM.
+[[host_canary]]
+name = "kernel image admission"
+hosts = ["test_sce_image"]
+[[host_canary]]
+name = "GPU capture bounds"
+hosts = ["test_gpu_capture"]
+[[host_canary]]
+name = "XI execution evidence"
+hosts = ["test_execution_paths"]
+[[host_canary]]
+name = "selection rules"
+hosts = ["test_impact"]
+
+# Add inexpensive guest witnesses whenever these heavyweight families run.
+[[guest_canary]]
+name = "loader baseline"
+when = ["dynlib", "hardening", "dynlib_substitute"]
+selectors = ["experiments"]
+[[guest_canary]]
+name = "trace baseline"
+when = ["trace", "modules"]
+selectors = ["syscalls"]
+
+[[rule]]
+name = "documentation"
+paths = ["docs/**", "*.md"]
+exclude = ["tests/**"]
+
+[[rule]]
+name = "graphics and opgpu"
+paths = ["graphics/**", "kernel/sys/dev/virtio/opgpu/**", "kernel/sys/modules/opgpu/**",
+         "kernel/sys/compat/orbis/dev/gc/**", "kernel/sys/compat/orbis/dev/dce/**"]
+# The shared graphics dispatcher also serves codec_boot's DCE scanin ioctl.
+groups = ["gc_boot", "codec_boot"]
+hosts = ["graphics", "test_gc_boot", "test_gc_admission", "test_gc_exports", "test_gc_scanout",
+         "test_dce_exec", "test_opgpu_batch", "test_opgpu_events", "test_opgpu_pad"]
+
+[[rule]]
+name = "translated execution"
+paths = ["runtime/orbis-xlate/**", "kernel/sys/compat/sce/sce_xi*"]
+# Translator differential checks run only in the full gate (owner decision 2026-12-04).
+hosts = ["orbis"]
+
+[[rule]]
+name = "loader and dynlib"
+paths = ["kernel/sys/compat/sce/sce_dynlib*", "kernel/sys/compat/sce/sce_image*",
+         "kernel/sys/compat/sce/sce_format.h", "kernel/sys/compat/sce/imgact_sce.c",
+         "runtime/policies/dynlib-eager.def"]
+# Public IPMI clients, sandbox loading and substitution exercise dynlib too.
+# sce_dynlib.c also owns per-image state teardown, tested by these lifecycle
+# fixtures even when they never load a second module.
+groups = ["self", "static-exec", "dynlib", "hardening", "fork", "title",
+          "ipmi", "app_sandbox", "dynlib_substitute", "dmem", "dmem_share", "budget", "launch",
+          "evf", "sema", "namedobj", "thread_suspend", "process_suspend", "hid", "mbus",
+          "codec_boot", "gc_boot", "scanin"]
+hosts = ["orbis"]
+
+[[rule]]
+name = "vmlib substitution"
+paths = ["runtime/vmlib/**", "runtime/policies/dynlib-substitute.def"]
+groups = ["dynlib_substitute", "title"]
+hosts = ["orbis"]
+
+[[rule]]
+name = "memory and shared mappings"
+paths = ["kernel/sys/compat/sce/sce_vm*", "kernel/sys/compat/sce/sce_dmem*",
+         "kernel/sys/compat/sce/sce_mincore.c", "kernel/sys/compat/sce/sce_shm.c",
+         "kernel/sys/compat/sce/sce_blockpool.c"]
+# sce_vm owns mname as well as mmap/protection. sce_dmem owns the common
+# ioctl dispatcher, including local sockets and file allocation. shm's live
+# consumers include the startup ABI and audiod's rounded-page regression.
+groups = ["memory", "pages", "dmem", "dmem_share", "mempool", "gc_boot", "fork",
+          "mname", "service_syscalls", "budget", "sysctl", "umtx", "thread_suspend", "process_suspend",
+          "freebsd", "start_syscalls", "netcheck", "net_init", "vnet", "modules", "av_devices", "devctl",
+          "hmd", "sshot", "npdrm", "mbus", "hid", "ajm_boot", "codec_boot", "file_allocate", "audio",
+          "rng", "sbl_srv", "mkfs", "lvd", "devact", "icc", "scanin", "metadbg", "nmount"]
+hosts = ["orbis"]
+
+[[rule]]
+name = "events and named objects"
+paths = ["kernel/sys/compat/sce/sce_event*", "kernel/sys/compat/sce/sce_evf*",
+         "kernel/sys/compat/sce/sce_sema*", "kernel/sys/compat/sce/sce_namedobj*"]
+# Wait suspension, socket/device readiness and GPU/codec completions all
+# exercise the shared kevent adapter outside the dedicated event groups.
+groups = ["events", "evf", "sema", "namedobj", "parallel", "fork",
+          "thread_suspend", "process_suspend", "netcheck", "net_init", "av_devices", "mbus",
+          "codec_boot", "gc_boot"]
+hosts = ["orbis"]
+
+[[rule]]
+name = "IPMI"
+paths = ["kernel/sys/compat/sce/sce_ipmi*"]
+groups = ["ipmi", "thread_suspend"]
+hosts = ["orbis"]
+
+[[rule]]
+name = "network"
+paths = ["kernel/sys/compat/sce/sce_net*", "kernel/sys/compat/sce/sce_socket.c"]
+groups = ["netcheck", "net_init", "vnet", "modules", "codec_boot"]
+hosts = ["orbis"]
+
+[[rule]]
+name = "budget policy"
+paths = ["kernel/sys/compat/sce/sce_budget*", "runtime/policies/budgets.toml"]
+groups = ["budget", "launch", "fork"]
+hosts = ["orbis"]
+
+[[rule]]
+name = "authinfo policy"
+paths = ["kernel/sys/compat/sce/sce_authinfo*", "runtime/policies/authinfo.toml"]
+# Process-type and file-authinfo queries also underpin these live consumers;
+# start_stubs checks the flags returned through sce_start's 612 handler.
+# Exec policy determines direct/flexible memory profiles and HID authority.
+groups = ["authinfo", "self", "sandbox", "app_sandbox", "jail", "title",
+          "budget", "launch", "dmem_share", "process_suspend", "sysctl", "regmgr", "fs_sandbox_type",
+          "nmount", "start_stubs", "dynlib", "dynlib_substitute", "memory", "pages", "dmem", "mempool",
+          "service_syscalls", "gc_boot", "codec_boot", "scanin", "hid", "mbus"]
+hosts = ["orbis", "contracts"]
+
+[[rule]]
+name = "registry policy"
+paths = ["kernel/sys/compat/sce/sce_regmgr*", "runtime/policies/regmgr.toml"]
+groups = ["regmgr", "start_stubs"]
+hosts = ["orbis", "contracts"]
+
+[[rule]]
+name = "audio and codecs"
+paths = ["kernel/sys/compat/sce/sce_audio*", "kernel/sys/compat/orbis/dev/ajm/**",
+         "kernel/sys/compat/orbis/dev/uvd/**", "kernel/sys/compat/orbis/dev/vce/**"]
+groups = ["audio", "ajm_boot", "codec_boot"]
+hosts = ["orbis"]
+
+[[rule]]
+name = "input devices"
+paths = ["kernel/sys/compat/sce/sce_hid*", "kernel/sys/compat/sce/sce_mbus*"]
+groups = ["hid", "mbus"]
+hosts = ["orbis"]
+
+[[rule]]
+name = "random device"
+paths = ["kernel/sys/compat/sce/sce_rng*"]
+groups = ["rng"]
+hosts = ["orbis"]
+
+# Broad kernel/runtime glue, syscall tables, shared headers, tests and tooling
+# intentionally remain unmatched until a reviewed narrower rule is justified.

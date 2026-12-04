@@ -263,6 +263,27 @@ failures, not skipped checks or evidence of a full pass. Operational setup,
 cache and recovery details: [tools/README.md](../../tools/README.md);
 build-host policy: [chapter 13](13-environments-build.md).
 
+## Amendment 2026-12-04 (op-c1b.38): quick development gate
+
+`tools/check.sh quick [--base REF]` uses explicit first-match path rules in
+`tests/orbis/impact.toml`. Its input is `REF...HEAD` (default `main`) plus staged,
+unstaged and nonignored untracked paths, including both sides of renames.
+Unknown paths delegate to the full gate. Documentation rules select host checks
+only; graphics rules select graphics host checks plus `gc_boot` and
+`codec_boot`; kernel/runtime rules select subsystem groups through the existing
+runner's dependency closure. Host canaries for kernel image admission, GPU
+capture bounds, XI execution evidence and selection rules always run; affected
+loader/trace families add small guest canaries. This reuses existing host suites
+and the locked partial/full gate, with no inferred coverage database.
+
+Translator differential checks belong only to the full gate (owner decision
+2026-12-04). The quick translator rule runs host checks and selects no translator
+guest differential groups. Each plan prints matching rules, selections, canaries
+and commands. `--dry-run` returns 0 for planning only; a successful focused or
+host-only run returns 5 (4 when unpinned). A fallback full run retains full-gate
+statuses. Quick success does not replace the required full gate before merge.
+Rule and usage details: [tests/orbis/README.md](../../tests/orbis/README.md).
+
 ## Sources
 
 - ps4-abi-console-run `docs/console-experiments.md`; orbsdk `tools/orbis-elf.py`.
