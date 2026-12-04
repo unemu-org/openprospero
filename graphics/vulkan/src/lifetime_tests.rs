@@ -254,7 +254,11 @@ unsafe extern "system" fn bind_image(
     _: vk::DeviceMemory,
     _: u64,
 ) -> vk::Result {
-    vk::Result::SUCCESS
+    if take_failure("image_bind") {
+        vk::Result::ERROR_OUT_OF_DEVICE_MEMORY
+    } else {
+        vk::Result::SUCCESS
+    }
 }
 unsafe extern "system" fn create_view(
     _: vk::Device,
@@ -262,6 +266,9 @@ unsafe extern "system" fn create_view(
     _: *const vk::AllocationCallbacks<'_>,
     out: *mut vk::ImageView,
 ) -> vk::Result {
+    if take_failure("view") {
+        return vk::Result::ERROR_OUT_OF_DEVICE_MEMORY;
+    }
     unsafe {
         *out = vk::ImageView::from_raw(next());
     }
@@ -1862,4 +1869,199 @@ fn deferred_in_place_requires_an_interval_load_and_keeps_immediate_rollback() {
             ManuallyDrop::drop(&mut gpu);
         }
     }
+}
+
+fn depth_image(gpu: &Vk, width: u32, format: DepthFormat) -> Objects {
+    gpu.image_objects(
+        width,
+        2,
+        format.vk(),
+        format.aspect(),
+        vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
+    )
+    .unwrap()
+}
+
+#[test]
+fn depth_allocations_reuse_only_idle_compatible_images_across_submits() {
+    let mut gpu = gpu_with_native_images();
+    let first = depth_image(&gpu, 2, DepthFormat::D32);
+    let first_handle = first.image;
+    let held = depth_image(&gpu, 2, DepthFormat::D32);
+    assert_ne!(held.image, first_handle, "a live owner cannot be reused");
+    drop(first);
+    // Both dimensions, format, aspect and usage are part of compatibility.
+    let other_width = depth_image(&gpu, 3, DepthFormat::D32);
+    let other_format = depth_image(&gpu, 2, DepthFormat::D16);
+    let other_height = gpu
+        .image_objects(
+            2,
+            3,
+            DepthFormat::D32.vk(),
+            vk::ImageAspectFlags::DEPTH,
+            vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
+        )
+        .unwrap();
+    let other_aspect = gpu
+        .image_objects(
+            2,
+            2,
+            DepthFormat::D32.vk(),
+            vk::ImageAspectFlags::STENCIL,
+            vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
+        )
+        .unwrap();
+    let other_usage = gpu
+        .image_objects(
+            2,
+            2,
+            DepthFormat::D32.vk(),
+            vk::ImageAspectFlags::DEPTH,
+            vk::ImageUsageFlags::SAMPLED,
+        )
+        .unwrap();
+    for image in [
+        &other_width,
+        &other_format,
+        &other_height,
+        &other_aspect,
+        &other_usage,
+    ] {
+        assert_ne!(image.image, first_handle);
+    }
+    for _ in 0..10 {
+        let reused = depth_image(&gpu, 2, DepthFormat::D32);
+        assert_eq!(reused.image, first_handle);
+        // Every checkout still requires the caller's ordinary LOAD; no content
+        // or framebuffer/command owner can escape from the preceding interval.
+        assert_eq!(reused.framebuffer, vk::Framebuffer::null());
+        assert_eq!(reused.pool, vk::CommandPool::null());
+        drop(reused);
+        gpu.end_submit();
+    }
+    assert_eq!(
+        events()
+            .iter()
+            .filter(|e| matches!(e, Event::Object("image_allocation_attempt", _)))
+            .count(),
+        7
+    );
+    assert_eq!(gpu.depth_image_pool.lock().unwrap().stats.hits, 10);
+    drop((
+        held,
+        other_width,
+        other_format,
+        other_height,
+        other_aspect,
+        other_usage,
+    ));
+    unsafe { ManuallyDrop::drop(&mut gpu) };
+    assert_eq!(allocated_bytes(), 0);
+}
+
+#[test]
+fn depth_pool_waits_for_framebuffer_and_recovery_owners_then_drains_before_device() {
+    let mut gpu = gpu_with_native_images();
+    let image = depth_image(&gpu, 2, DepthFormat::D32);
+    let handle = image.image;
+    let view = image.view;
+    let memory = image.memory;
+    {
+        let mut batch = gpu.lane.batch.lock().unwrap();
+        gpu.depth_framebuffer(
+            &mut batch,
+            preparation::FramebufferKey {
+                color: vk::ImageView::from_raw(999),
+                depth: view,
+                format: DepthFormat::D32.vk(),
+                width: 2,
+                height: 2,
+            },
+        )
+        .unwrap();
+        batch.owners.push(image);
+        batch.framebuffers.clear();
+    }
+    let owners = std::mem::take(&mut gpu.lane.batch.lock().unwrap().owners);
+    // Initial execution and valid-prefix replay keep the same owners. A fence
+    // alone does not return the depth image while replay still references it.
+    let owners = finish_submission(owners, |_| gpu.submit_and_wait(&[], vk::Fence::null()));
+    assert_eq!(gpu.depth_image_pool.lock().unwrap().len(), 0);
+    let owners = finish_submission(owners, |_| gpu.submit_and_wait(&[], vk::Fence::null()));
+    assert_eq!(gpu.depth_image_pool.lock().unwrap().len(), 0);
+    assert!(!events().contains(&Event::Free(memory.as_raw())));
+    drop(owners);
+    assert_eq!(gpu.depth_image_pool.lock().unwrap().len(), 1);
+    let reused = depth_image(&gpu, 2, DepthFormat::D32);
+    assert_eq!(reused.image, handle);
+    drop(reused);
+    unsafe { ManuallyDrop::drop(&mut gpu) };
+    let events = events();
+    let position = |event| events.iter().position(|e| *e == event).unwrap();
+    assert!(
+        position(Event::Object("view", view.as_raw()))
+            < position(Event::Object("image", handle.as_raw()))
+    );
+    assert!(
+        position(Event::Object("image", handle.as_raw())) < position(Event::Free(memory.as_raw()))
+    );
+    assert!(position(Event::Free(memory.as_raw())) < position(Event::Object("device", 1)));
+    assert_eq!(allocated_bytes(), 0);
+}
+
+#[test]
+fn partial_depth_creation_never_enters_idle_pool() {
+    for stage in ["memory", "image_bind", "view"] {
+        let mut gpu = gpu_with_native_images();
+        fail_next(stage);
+        assert!(gpu
+            .image_objects(
+                2,
+                2,
+                DepthFormat::D32.vk(),
+                vk::ImageAspectFlags::DEPTH,
+                vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+            )
+            .is_err());
+        assert_eq!(gpu.depth_image_pool.lock().unwrap().len(), 0);
+        assert_eq!(allocated_bytes(), 0);
+        drop(depth_image(&gpu, 2, DepthFormat::D32));
+        assert_eq!(gpu.depth_image_pool.lock().unwrap().len(), 1);
+        unsafe { ManuallyDrop::drop(&mut gpu) };
+        assert_eq!(allocated_bytes(), 0);
+    }
+}
+
+#[test]
+fn depth_pool_bounds_allocation_bytes_count_and_idle_age() {
+    let mut gpu = gpu_with_native_images();
+    let now = std::sync::Arc::new(Mutex::new(std::time::Instant::now()));
+    let clock = now.clone();
+    *gpu.depth_image_pool.lock().unwrap() =
+        reuse::Pool::with_clock(64, 2, move || *clock.lock().unwrap());
+    let first = depth_image(&gpu, 2, DepthFormat::D32); // mock driver charges 32 B
+    let second = depth_image(&gpu, 2, DepthFormat::D32);
+    let third = depth_image(&gpu, 2, DepthFormat::D32);
+    let first_memory = first.memory;
+    drop((first, second, third));
+    assert_eq!(gpu.depth_image_pool.lock().unwrap().stats.bytes, 64);
+    assert!(events().contains(&Event::Free(first_memory.as_raw())));
+    // Oversized objects go straight to destruction instead of emptying the pool.
+    let oversize = depth_image(&gpu, 5, DepthFormat::D32);
+    let memory = oversize.memory;
+    drop(oversize);
+    assert!(events().contains(&Event::Free(memory.as_raw())));
+    assert_eq!(gpu.depth_image_pool.lock().unwrap().len(), 2);
+    *now.lock().unwrap() += std::time::Duration::from_secs(3);
+    gpu.end_submit();
+    assert_eq!(gpu.depth_image_pool.lock().unwrap().len(), 0);
+    assert_eq!(allocated_bytes(), 0);
+    // Count cap is independent of the actual Vulkan allocation-byte cap.
+    *gpu.depth_image_pool.lock().unwrap() = reuse::Pool::new(1024, 1);
+    let a = depth_image(&gpu, 2, DepthFormat::D32);
+    let b = depth_image(&gpu, 2, DepthFormat::D32);
+    drop((a, b));
+    assert_eq!(gpu.depth_image_pool.lock().unwrap().stats.trim_count, 1);
+    unsafe { ManuallyDrop::drop(&mut gpu) };
+    assert_eq!(allocated_bytes(), 0);
 }

@@ -20,6 +20,7 @@ mod udmabuf;
 pub use host_import::{
     HostImportFallbackStats, HostImportStats, ImportedRange, SharedImportStatus, SharedRegion,
 };
+mod depth_image_pool;
 mod pipeline;
 mod preparation;
 mod reuse;
@@ -74,6 +75,7 @@ pub struct Device {
     recording_heap_bytes: Mutex<u64>,
     submission: std::sync::Mutex<()>,
     buffer_pool: std::sync::Arc<Mutex<reuse::Pool<reuse::BufferKey, CachedBuffer>>>,
+    depth_image_pool: std::sync::Arc<Mutex<depth_image_pool::Pool>>,
     descriptor_pool: std::sync::Arc<Mutex<reuse::Pool<u32, vk::DescriptorPool>>>,
     pipelines: Mutex<PipelineStore>,
     depth_renderpasses:
@@ -196,12 +198,16 @@ impl Device {
         // Use the same teardown in host lifetime tests and whole-device Drop.
         let buffers: Vec<_> = self.buffer_pool.lock().unwrap().drain().collect();
         let pools: Vec<_> = self.descriptor_pool.lock().unwrap().drain().collect();
+        let images: Vec<_> = self.depth_image_pool.lock().unwrap().drain().collect();
         unsafe {
             for buffer in buffers {
                 buffer.destroy(&self.device);
             }
             for pool in pools {
                 self.device.destroy_descriptor_pool(pool, None);
+            }
+            for image in images {
+                image.destroy(&self.device);
             }
         }
     }
@@ -315,6 +321,15 @@ impl Vk {
                 after.reject_bytes, after.reject_count);
         }
         let descriptors = self.descriptor_pool.lock().unwrap().end_submit();
+        let images = {
+            let mut pool = self.depth_image_pool.lock().unwrap();
+            let images = pool.end_submit();
+            if self.lane.preparation_profile.enabled() {
+                eprintln!("opgpu: phase=depth_image_pool idle_bytes={} idle_count={} hits_total={} misses_total={} trims_total={}",
+                    pool.stats.bytes, pool.len(), pool.stats.hits, pool.stats.misses, pool.stats.trims);
+            }
+            images
+        };
         unsafe {
             for buffer in buffers {
                 buffer.trace_pool(&self.lane.preparation_profile, "age");
@@ -322,6 +337,9 @@ impl Vk {
             }
             for pool in descriptors {
                 self.device.destroy_descriptor_pool(pool, None);
+            }
+            for image in images {
+                image.destroy(&self.device);
             }
         }
     }
@@ -699,6 +717,7 @@ impl Vk {
                         reuse::MAX_IDLE_BUFFERS,
                     ))),
                     descriptor_pool: std::sync::Arc::new(Mutex::new(reuse::Pool::new(0, 128))),
+                    depth_image_pool: depth_image_pool::new(),
                     textures: Mutex::new(texture::Textures::default()),
                     compute: Default::default(),
                     sampled_formats,
@@ -2023,6 +2042,32 @@ impl Vk {
     ) -> Result<Objects, String> {
         let d = &self.device;
         let mut objects = Objects::new(self);
+        // Only depth attachment storage is pooled. Every caller establishes its
+        // contents with a LOAD or a full native-image copy before use. Reuse
+        // preserves no guest data and the existing UNDEFINED transition discards
+        // the previous layout, just as for a fresh allocation.
+        let key = depth_image_pool::Key {
+            width,
+            height,
+            format,
+            aspect,
+            usage,
+        };
+        let pooled = usage == vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT;
+        if pooled {
+            let image = self.depth_image_pool.lock().unwrap().take(key);
+            if let Some(image) = image {
+                objects.image = image.image;
+                objects.memory = image.memory;
+                objects.memory_bytes = image.bytes as usize;
+                objects.view = image.view;
+                objects.depth_allocation = Some(depth_image_pool::Allocation {
+                    key,
+                    pool: std::sync::Arc::downgrade(&self.depth_image_pool),
+                });
+                return Ok(objects);
+            }
+        }
         // SAFETY: checked device extents; Objects owns every partially created handle.
         unsafe {
             objects.image = d
@@ -2077,6 +2122,14 @@ impl Vk {
                     None,
                 )
                 .map_err(err("draw view"))?;
+        }
+        // Partial creation failures destroy their handles directly, never pool
+        // an unbound image or one without a view.
+        if pooled {
+            objects.depth_allocation = Some(depth_image_pool::Allocation {
+                key,
+                pool: std::sync::Arc::downgrade(&self.depth_image_pool),
+            });
         }
         Ok(objects)
     }
@@ -2681,6 +2734,7 @@ struct Objects {
     pool: vk::CommandPool,
     fence: vk::Fence,
     in_flight: bool,
+    depth_allocation: Option<depth_image_pool::Allocation>,
 }
 impl Objects {
     fn new(gpu: &Vk) -> Self {
@@ -2696,6 +2750,7 @@ impl Objects {
             pool: vk::CommandPool::null(),
             fence: vk::Fence::null(),
             in_flight: false,
+            depth_allocation: None,
         }
     }
 }
@@ -2711,6 +2766,18 @@ impl Drop for Objects {
             d.destroy_command_pool(self.pool, None);
             d.destroy_framebuffer(self.framebuffer, None);
             d.destroy_render_pass(self.renderpass, None);
+            if let Some(allocation) = self.depth_allocation.take() {
+                allocation.release(
+                    depth_image_pool::Image {
+                        image: self.image,
+                        memory: self.memory,
+                        bytes: self.memory_bytes as u64,
+                        view: self.view,
+                    },
+                    d,
+                );
+                return;
+            }
             d.destroy_image_view(self.view, None);
             d.destroy_image(self.image, None);
             d.free_memory(self.memory, None);
@@ -3134,6 +3201,7 @@ mod tests {
                         reuse::MAX_IDLE_BUFFERS,
                     ))),
                     descriptor_pool: std::sync::Arc::new(Mutex::new(reuse::Pool::new(0, 128))),
+                    depth_image_pool: depth_image_pool::new(),
                     textures: Default::default(),
                     compute: Default::default(),
                     sampled_formats: Default::default(),
