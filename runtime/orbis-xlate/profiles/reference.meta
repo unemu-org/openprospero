@@ -2,7 +2,7 @@ status=derived-assumed
 source=Own KIT cpuid.c, CPU0, c1run cpu_profile export; supplied /private/tmp/m2t3/P/o6-cpuid.out
 capture_run=20261106-pilot5 tcg-preflight
 capture_sha256=9c065b44e44867adbec72137aee4093950f9710b5bd4b1ae33432b5c426d0391
-cpu=EPYC-Rome-v1,-fxsr-opt,-misalignsse,-osvw,-topoext,-perfctr-core,-clzero,-ibpb,-amd-stibp,-nrip-save,-xsavec,-xsaves,family=22,model=19,stepping=1
+cpu=EPYC-Rome-v1,-fxsr-opt,-misalignsse,-osvw,-topoext,-perfctr-core,-clzero,-ibpb,-amd-stibp,-nrip-save,-xsavec,-xsaves,-rdseed,-monitor,-x2apic,-vme,-svm,kvm=off,tcg-cpuid=off,guest-phys-bits=0,level=0xe,family=22,model=19,stepping=1
 qemu_version=11.1.2
 machine=pc-q35-11.1
 topology=1 socket, 8 cores, 1 thread
@@ -12,4 +12,19 @@ out_of_range=highest-basic redirect (input ECX preserved)
 overlay=,family=22,model=19,stepping=1
 overlay_1_eax=ASSUMED
 overlay_80000001_eax=ASSUMED
-sha256=5b4d8de19de1981676fb39660425d72a000753bb1c6533763b0107675d386ed7
+overlay_7_0_ebx_rdseed=ASSUMED
+overlay_1_ecx_monitor_x2apic=ASSUMED
+overlay_1_edx_vme=ASSUMED
+overlay_80000001_ecx_svm=ASSUMED
+overlay_80000001_edx_vme=ASSUMED
+overlay_8000000a_svm=ASSUMED
+overlay_40000000_hypervisor=ASSUMED
+overlay_40000001_hypervisor=ASSUMED
+overlay_80000008_guest_phys_bits=ASSUMED
+overlay_0_eax_level=ASSUMED
+overlay_e_terminal=ASSUMED
+overlay_fallback_terminal=ASSUMED
+inactive_xsave_policy=reference-or-zero; host-passthrough
+inactive_xsave_board_rows=MEASURED D/3,D/4,D/5,D/6,D/7,D/9=(0,0,0,0); KVM_X86_XCOMP_GUEST_SUPP=0x7
+inactive_xsave_source=kvm-supported.json (collect-kvm.py)
+sha256=4fd5c0a41b2b9abb63bba1a2184ceb634664b57da6f6badeef0d4ef4fb8547ab

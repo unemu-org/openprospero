@@ -33,7 +33,8 @@ class CpuPolicy(unittest.TestCase):
 
     def test_amd64_cpu_and_machine_pins_for_both_accelerators(self):
         expected = ("EPYC-Rome-v1,-fxsr-opt,-misalignsse,-osvw,-topoext,-perfctr-core,"
-                    "-clzero,-ibpb,-amd-stibp,-nrip-save,-xsavec,-xsaves")
+                    "-clzero,-ibpb,-amd-stibp,-nrip-save,-xsavec,-xsaves,"
+                    "-rdseed,-monitor,-x2apic,-vme,-svm,kvm=off,tcg-cpuid=off,guest-phys-bits=0,level=0xe")
         for accel in ("tcg", "kvm"):
             for cpu in (None, "", "max,+sse4a", syscore_explore.RETAIL_CPU):
                 with self.subTest(accel=accel, cpu=cpu):

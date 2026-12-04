@@ -104,7 +104,19 @@ mod entry {
             backend,
         )?;
         let reference = cpu::ReferenceCpu::embedded().map_err(|_| 22u64)?;
-        vm.set_cpuid_table(Some(reference.table));
+        #[cfg(target_arch = "x86_64")]
+        let table = reference
+            .validate_host(
+                cpu::host_cpuid,
+                cpu::HostCpuSource::default().xcr0().ok_or(78u64)?,
+            )
+            .map_err(|error| {
+                eprintln!("orbis-xlate: {error}");
+                22u64
+            })?;
+        #[cfg(target_arch = "aarch64")]
+        let table = reference.table;
+        vm.set_cpuid_table(Some(table));
         vm.set_x87_pointer_model(x86jit_core::X87PointerModel::Amd);
         vm.set_cpu_source(Some(Arc::new(cpu::HostCpuSource::default())));
         let fetch = fetch::FetchPages::install(&mut vm, super::threads::fetch_verdict);
@@ -214,17 +226,19 @@ mod entry {
             init_failed(XI_INIT_MAP, 22)
         });
         #[cfg(target_arch = "x86_64")]
-        let xcr0 = {
+        let (xcr0, table) = {
             let xcr0 = source.xcr0().unwrap_or_else(|| init_failed(XI_INIT_MAP, 78));
-            reference.validate_host(cpu::host_cpuid, xcr0).unwrap_or_else(|error| {
-                eprintln!("orbis-xlate: {error}");
+            let table = reference.validate_host(cpu::host_cpuid, xcr0).unwrap_or_else(|error| {
+                for mismatch in error.lines() {
+                    eprintln!("orbis-xlate: {mismatch}");
+                }
                 init_failed(XI_INIT_MAP, 22)
             });
-            xcr0
+            (xcr0, table)
         };
         #[cfg(target_arch = "aarch64")]
-        let xcr0 = reference.xcr0; // modeled x86 state, never ARM feature registers
-        vm.set_cpuid_table(Some(reference.table));
+        let (xcr0, table) = (reference.xcr0, reference.table); // modeled x86 state
+        vm.set_cpuid_table(Some(table));
         vm.set_x87_pointer_model(x86jit_core::X87PointerModel::Amd);
         let fetch = fetch::FetchPages::install(&mut vm, super::threads::fetch_verdict);
         vm.set_cpu_source(Some(Arc::new(source)));

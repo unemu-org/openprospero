@@ -86,6 +86,20 @@ def metadata(data, *, cpu, machine, qemu_version, source):
         raise ValueError("invalid fallback")
     if constants[1][0] != signature(expected_cpu):
         raise ValueError("capture lacks the S24 leaf-1 overlay; do not relabel a plain-EPYC seed")
+    if (7, 0) not in indexed or indexed[(7, 0)][1] & (1 << 18):
+        raise ValueError("capture must include CPUID[7,0] with RDSEED absent (-rdseed)")
+    if constants[1][2] & ((1 << 3) | (1 << 21)) or constants[1][3] & (1 << 1):
+        raise ValueError("KVM alignment requires MONITOR, X2APIC and VME absent in CPUID[1,0]")
+    extended_features = constants.get(0x80000001)
+    if (extended_features is None or extended_features[2] & (1 << 2)
+            or extended_features[3] & (1 << 1)):
+        raise ValueError("KVM alignment requires CPUID[0x80000001,0] with SVM and VME absent")
+    if constants.get(0x8000000a) != (0, 0, 0, 0):
+        raise ValueError("KVM alignment requires the SVM dependent leaf CPUID[0x8000000a,0] all zero")
+    if any(constants.get(leaf) != (0, 0, 0, 0) for leaf in (0x40000000, 0x40000001)):
+        raise ValueError("KVM alignment requires both disabled accelerator leaves all zero")
+    if 0x80000008 not in constants or constants[0x80000008][0] & 0x00ff0000:
+        raise ValueError("KVM alignment requires explicit guest-phys-bits=0 in the address-width leaf")
     if (constants[1][1] >> 16) & 255 != 8:
         raise ValueError("capture is not eight logical processors")
     if indexed.get((0xb, 1), ())[:3] != (3, 8, 0x201):
@@ -93,6 +107,8 @@ def metadata(data, *, cpu, machine, qemu_version, source):
     if 0xb not in topology or topology[0xb][:4] != (2, 0, 0, 2):
         raise ValueError("capture lacks the bounded topology terminator")
     basic, extended = constants[0][0], constants[0x80000000][0]
+    if basic != 0xe or constants.get(0xe) != (0, 0, 0, 0):
+        raise ValueError("KVM alignment requires level=0xe with a zero terminal basic leaf")
     if basic > 255 or not 0x80000000 <= extended <= 0x800000ff:
         raise ValueError("unbounded reference leaf range")
     populated = set(constants) | {leaf for leaf, sub in indexed} | set(topology)

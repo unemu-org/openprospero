@@ -109,7 +109,7 @@ impl ReferenceCpu {
             }
         }
         if fields.get("status") != Some(&"derived-assumed") {
-            return Err("reference must label its O6 capture and ASSUMED S24 signature overlay");
+            return Err("reference must label its O6 capture and ASSUMED S24/KVM-alignment overlay");
         }
         for key in [
             "source",
@@ -125,6 +125,21 @@ impl ReferenceCpu {
             "overlay",
             "overlay_1_eax",
             "overlay_80000001_eax",
+            "overlay_7_0_ebx_rdseed",
+            "overlay_1_ecx_monitor_x2apic",
+            "overlay_1_edx_vme",
+            "overlay_80000001_ecx_svm",
+            "overlay_80000001_edx_vme",
+            "overlay_8000000a_svm",
+            "overlay_40000000_hypervisor",
+            "overlay_40000001_hypervisor",
+            "overlay_80000008_guest_phys_bits",
+            "overlay_0_eax_level",
+            "overlay_e_terminal",
+            "overlay_fallback_terminal",
+            "inactive_xsave_policy",
+            "inactive_xsave_board_rows",
+            "inactive_xsave_source",
         ] {
             if !fields.contains_key(key) {
                 return Err("incomplete reference provenance");
@@ -139,6 +154,19 @@ impl ReferenceCpu {
             || fields["overlay"] != overlay::SUFFIX
             || fields["overlay_1_eax"] != "ASSUMED"
             || fields["overlay_80000001_eax"] != "ASSUMED"
+            || fields["overlay_7_0_ebx_rdseed"] != "ASSUMED"
+            || fields["overlay_1_ecx_monitor_x2apic"] != "ASSUMED"
+            || fields["overlay_1_edx_vme"] != "ASSUMED"
+            || fields["overlay_80000001_ecx_svm"] != "ASSUMED"
+            || fields["overlay_80000001_edx_vme"] != "ASSUMED"
+            || fields["overlay_8000000a_svm"] != "ASSUMED"
+            || fields["overlay_40000000_hypervisor"] != "ASSUMED"
+            || fields["overlay_40000001_hypervisor"] != "ASSUMED"
+            || fields["overlay_80000008_guest_phys_bits"] != "ASSUMED"
+            || fields["overlay_0_eax_level"] != "ASSUMED"
+            || fields["overlay_e_terminal"] != "ASSUMED"
+            || fields["overlay_fallback_terminal"] != "ASSUMED"
+            || fields["inactive_xsave_policy"] != "reference-or-zero; host-passthrough"
             || fields["qemu_version"] != "11.1.2"
             || fields["machine"] != "pc-q35-11.1"
             || fields["cpu"]
@@ -170,15 +198,21 @@ impl ReferenceCpu {
         Ok(reference)
     }
 
-    /// Compare all captured non-identity bits, including sparse/invalid replies.
-    /// No arbitrary host identity becomes guest data on a mismatch.
+    /// Validate the host and return its admitted guest table. Only inactive
+    /// XSAVE components may use host zeros instead of the captured tuple.
     pub fn validate_host(
         &self,
         mut cpuid: impl FnMut(u32, u32) -> CpuidRegisters,
         xcr0: u64,
-    ) -> Result<(), String> {
+    ) -> Result<CpuidTable, String> {
+        let mut table = self.table.clone();
+        let user = self.table.query(0xd, 0);
+        let supervisor = self.table.query(0xd, 1);
+        let supported = u64::from(user.eax | supervisor.ecx)
+            | (u64::from(user.edx | supervisor.edx) << 32);
+        let mut mismatches = Vec::new();
         if self.xcr0 != xcr0 {
-            return Err(format!(
+            mismatches.push(format!(
                 "reference CPU XCR0 mismatch: expected {:#x}, got {xcr0:#x}",
                 self.xcr0
             ));
@@ -207,6 +241,7 @@ impl ReferenceCpu {
             0xbfff_ffff,
             0x4000_0000,
             0x4000_0002,
+            0x4000_0010, // Optional KVM frequency leaf, suppressed by kvm=off.
             0x7fff_ffff,
             0xc000_0000,
             u32::MAX,
@@ -215,14 +250,34 @@ impl ReferenceCpu {
                 queries.push((leaf, sub));
             }
         }
+        queries.sort_unstable();
+        queries.dedup();
         for (leaf, subleaf) in queries {
-            let expected = normalize_identity(&self.table, leaf, self.table.query(leaf, subleaf));
-            let actual = normalize_identity(&self.table, leaf, cpuid(leaf, subleaf));
-            if actual != expected {
-                return Err(format!("reference CPU mismatch at leaf {leaf:#x}/{subleaf:#x}: expected {expected:?}, got {actual:?}"));
+            let expected = self.table.query(leaf, subleaf);
+            let actual = cpuid(leaf, subleaf);
+            if leaf == 0xd
+                && subleaf >= 2
+                && (subleaf >= 64 || supported & (1u64 << subleaf) == 0)
+                && (actual == expected || actual == CpuidRegisters::ZERO)
+            {
+                if let Some(CpuidLeaf::Indexed { subleaves, .. }) = table.leaves.get_mut(&leaf) {
+                    subleaves.insert(subleaf, actual);
+                }
+                continue;
+            }
+            if normalize_identity(&self.table, leaf, actual)
+                != normalize_identity(&self.table, leaf, expected)
+            {
+                // Retain every register in the diagnostic, including identity
+                // fields allowed to differ by the comparison above.
+                mismatches.push(format!("reference CPU mismatch at leaf {leaf:#x}/{subleaf:#x}: expected {expected:?}, got {actual:?}"));
             }
         }
-        Ok(())
+        if mismatches.is_empty() {
+            Ok(table)
+        } else {
+            Err(mismatches.join("\n"))
+        }
     }
 }
 
@@ -531,7 +586,9 @@ mod host {
         fn read_random(&self, _vcpu_id: u64, kind: RandomKind, size: u8) -> Option<u64> {
             if !match kind {
                 RandomKind::Rdrand => self.features.rdrand,
-                RandomKind::Rdseed => self.features.rdseed,
+                // O6 disables RDSEED independently of host support. Returning
+                // None prevents a host sample; the pin's N5 #UD gap remains.
+                RandomKind::Rdseed => false,
             } {
                 return None;
             }
@@ -546,9 +603,6 @@ mod host {
                 (RandomKind::Rdrand, 2) => sample!(_rdrand16_step, u16),
                 (RandomKind::Rdrand, 4) => sample!(_rdrand32_step, u32),
                 (RandomKind::Rdrand, 8) => sample!(_rdrand64_step, u64),
-                (RandomKind::Rdseed, 2) => sample!(_rdseed16_step, u16),
-                (RandomKind::Rdseed, 4) => sample!(_rdseed32_step, u32),
-                (RandomKind::Rdseed, 8) => sample!(_rdseed64_step, u64),
                 _ => None,
             }
         }
@@ -569,7 +623,7 @@ mod host {
 #[cfg(target_arch = "x86_64")]
 pub use host::*;
 
-/// ARM has no RDRAND/RDSEED instruction. Use the native OS entropy source for
+/// ARM has no RDRAND instruction. Use the native OS entropy source for
 /// each requested operand; CpuSource's Some/None still determines guest CF,
 /// while x86jit owns register-width and status-flag semantics on both hosts.
 #[cfg(target_arch = "aarch64")]
@@ -603,8 +657,11 @@ mod arm_host {
             // an x86 TSC frequency remains an explicit later milestone.
             TscSample { counter, aux: processor_slot(vcpu_id) }
         }
-        fn read_random(&self, _: u64, _: RandomKind, size: u8) -> Option<u64> {
-            super::host_random(size)
+        fn read_random(&self, _: u64, kind: RandomKind, size: u8) -> Option<u64> {
+            match kind {
+                RandomKind::Rdrand => super::host_random(size),
+                RandomKind::Rdseed => None, // O6 disables RDSEED; see N5.
+            }
         }
     }
     pub fn seed_selectors(cpu: &mut CpuState) {
@@ -623,10 +680,10 @@ mod tests {
 
     #[cfg(target_arch = "aarch64")]
     #[test]
-    fn arm_entropy_supports_both_instructions_and_operand_widths() {
+    fn arm_entropy_supports_rdrand_operand_widths() {
         use x86jit_core::{CpuSource, RandomKind};
         let source = HostCpuSource::default();
-        for kind in [RandomKind::Rdrand, RandomKind::Rdseed] {
+        for kind in [RandomKind::Rdrand] {
             for size in [2, 4, 8] {
                 let value = source.read_random(7, kind, size).expect("host entropy");
                 if size < 8 {
@@ -645,7 +702,7 @@ mod tests {
         use std::sync::Arc;
         use x86jit_core::{Backend, Exit, InterpreterBackend, Prot, Reg, RegionKind, Vm, VmConfig};
         for jit in [false, true] {
-            for opcode in [0xf0, 0xf8] { // RDRAND /6, RDSEED /7, destination RAX
+            for opcode in [0xf0] { // RDRAND /6, destination RAX
                 for (size, prefix) in [(2, &[0x66][..]), (4, &[][..]), (8, &[0x48][..])] {
                     let backend: Box<dyn Backend> = if jit {
                         Box::new(x86jit_cranelift::JitBackend::new())
@@ -675,6 +732,192 @@ mod tests {
         }
     }
 
+    #[test]
+    fn embedded_profile_and_host_source_do_not_supply_rdseed() {
+        use x86jit_core::{CpuSource, RandomKind};
+        let reference = ReferenceCpu::embedded().unwrap();
+        assert_eq!(reference.table.query(7, 0).ebx & (1 << 18), 0);
+        let leaf1 = reference.table.query(1, 0);
+        assert_eq!((leaf1.ecx, leaf1.edx), (0xfed8_3203, 0x178b_fbfd));
+        let extended = reference.table.query(0x8000_0001, 0);
+        assert_eq!((extended.ecx, extended.edx), (0x173, 0x2dd3_fbfd));
+        assert_eq!(reference.table.query(0x8000_000a, 0), CpuidRegisters::ZERO);
+        let source = HostCpuSource::default();
+        for size in [0, 1, 2, 3, 4, 8, 16, 255] {
+            assert_eq!(source.read_random(0, RandomKind::Rdseed, size), None);
+        }
+    }
+
+    // Keep the architectural contract executable while the pinned CpuSource API
+    // can report only a sample or sample failure, never an invalid opcode. Run
+    // explicitly with `cargo test -p orbis-xlate --lib hidden_rdseed -- --ignored`.
+    // Remove the ignores when x86jit can return #UD before committing any state.
+    fn check_hidden_rdseed_faults(jit: bool, cold: bool) {
+        use std::sync::Arc;
+        use x86jit_core::{
+            Backend, BlockKey, CachedBlock, CpuMode, Exit, InterpreterBackend,
+            Prot, Reg, RegionKind, Vm, VmConfig,
+        };
+
+        let mut failures = Vec::new();
+        for (size, prefix) in [(2, &[0x66][..]), (4, &[][..]), (8, &[0x48][..])] {
+            let backend: Box<dyn Backend> = if jit {
+                Box::new(x86jit_cranelift::JitBackend::new())
+            } else {
+                Box::new(InterpreterBackend)
+            };
+            let reference = ReferenceCpu::embedded().unwrap();
+            let mut vm = Vm::with_backend(VmConfig::flat(0x3000), backend);
+            vm.set_cpuid_table(Some(reference.table));
+            vm.set_cpu_source(Some(Arc::new(HostCpuSource::default())));
+            if cold {
+                vm.set_tier_up_after(Some(10));
+            }
+            vm.map(0x1000, 0x1000, Prot::RX, RegionKind::Ram).unwrap();
+            // MOV EBX,42; RDSEED AX/EAX/RAX; MOV EDX,99; HLT. An instruction
+            // before the fault must retire, while the instruction after must not.
+            // HLT and a budget bound the current buggy sample-failure behavior.
+            let code = [
+                &[0xbb, 42, 0, 0, 0][..], prefix, &[0x0f, 0xc7, 0xf8],
+                &[0xba, 99, 0, 0, 0, 0xf4],
+            ].concat();
+            vm.write_bytes(0x1000, &code).unwrap();
+            let mut cpu = vm.new_vcpu();
+            assert_eq!(cpu.cpu.cpuid(7, 0).ebx & (1 << 18), 0);
+            cpu.set_reg(Reg::Rip, 0x1000);
+            cpu.set_reg(Reg::Rax, 0x1234_5678_9abc_def0);
+            cpu.set_reg(Reg::Rbx, u64::MAX);
+            cpu.set_reg(Reg::Rdx, u64::MAX);
+            cpu.cpu.flags.set_flags16(0x8d5); // all six status flags set
+            let flags = cpu.cpu.rflags();
+            let exit = cpu.run(&vm, Some(100));
+            // Prove the eager case compiled, and the cold case stayed interpreted.
+            let block = vm.cache.get(BlockKey::new(0x1000, CpuMode::Long64));
+            assert!(if jit && !cold {
+                matches!(block, Some(CachedBlock::Compiled { .. }))
+            } else {
+                matches!(block, Some(CachedBlock::Interpreted(_)))
+            }, "unexpected execution tier: size={size}, jit={jit}, cold={cold}");
+            let actual = (
+                cpu.reg(Reg::Rip), cpu.reg(Reg::Rax), cpu.reg(Reg::Rbx),
+                cpu.reg(Reg::Rdx), cpu.cpu.rflags(),
+            );
+            let expected = (0x1005, 0x1234_5678_9abc_def0, 42, u64::MAX, flags);
+            if !matches!(exit, Exit::Exception { vector: 6, addr: 0x1005, .. })
+                || actual != expected
+            {
+                failures.push(format!(
+                    "size={size}, jit={jit}, cold={cold}: exit={exit:?}, \
+                     (RIP,RAX,RBX,RDX,RFLAGS)={actual:#x?}, expected={expected:#x?}"
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "hidden RDSEED must raise #UD without retiring:\n{}",
+                failures.join("\n"));
+    }
+
+    #[test]
+    #[ignore = "P1: pinned x86jit CpuSource cannot raise #UD for hidden RDSEED"]
+    fn hidden_rdseed_faults_in_interpreter() {
+        check_hidden_rdseed_faults(false, false);
+    }
+
+    #[test]
+    #[ignore = "P1: pinned x86jit CpuSource cannot raise #UD for hidden RDSEED"]
+    fn hidden_rdseed_faults_in_eager_jit() {
+        check_hidden_rdseed_faults(true, false);
+    }
+
+    #[test]
+    #[ignore = "P1: pinned x86jit CpuSource cannot raise #UD for hidden RDSEED"]
+    fn hidden_rdseed_faults_in_cold_fallback() {
+        check_hidden_rdseed_faults(true, true);
+    }
+
+    #[test]
+    fn startup_reports_every_mismatch_even_with_wrong_xcr0() {
+        let reference = ReferenceCpu::embedded().unwrap();
+        let targets = [(1, 0), (0xd, 3), (0xd, 4), (0x4000_0010, 0), (0x8000_0008, 0), (u32::MAX, 63)];
+        for xcr0 in [reference.xcr0, 3] {
+            let mut visited = std::collections::BTreeSet::new();
+            let error = reference
+                .validate_host(
+                    |leaf, sub| {
+                        assert!(visited.insert((leaf, sub)), "duplicate CPUID query");
+                        let mut r = reference.table.query(leaf, sub);
+                        if targets.contains(&(leaf, sub)) {
+                            r.eax ^= 1;
+                            r.ebx ^= 2;
+                            r.ecx ^= 4;
+                            r.edx ^= 8;
+                        }
+                        r
+                    },
+                    xcr0,
+                )
+                .unwrap_err();
+            let lines: Vec<_> = error.lines().collect();
+            let offset = usize::from(xcr0 != reference.xcr0);
+            assert_eq!(lines.len(), targets.len() + offset, "{error}");
+            if offset != 0 {
+                assert_eq!(lines[0], "reference CPU XCR0 mismatch: expected 0x7, got 0x3");
+            }
+            for ((leaf, sub), line) in targets.into_iter().zip(&lines[offset..]) {
+                assert!(visited.contains(&(leaf, sub)));
+                let expected = reference.table.query(leaf, sub);
+                let actual = regs(expected.eax ^ 1, expected.ebx ^ 2, expected.ecx ^ 4, expected.edx ^ 8);
+                assert_eq!(*line, format!("reference CPU mismatch at leaf {leaf:#x}/{sub:#x}: expected {expected:?}, got {actual:?}"));
+            }
+            assert!(visited.contains(&(u32::MAX, u32::MAX)));
+        }
+    }
+
+    #[test]
+    fn startup_rejects_host_still_advertising_disabled_features_or_svm_leaf() {
+        let reference = ReferenceCpu::embedded().unwrap();
+        for (target, bit, register) in [
+            (7, 1 << 18, 1),
+            (1, 1 << 3, 2),
+            (1, 1 << 21, 2),
+            (1, 1 << 1, 3),
+            (0x8000_0001, 1 << 2, 2),
+            (0x8000_0001, 1 << 1, 3),
+            (0x8000_000a, 1, 0),
+            (0x8000_000a, 1, 1),
+            (0x8000_000a, 1, 2),
+            (0x8000_000a, 1, 3),
+            (0x4000_0000, 1, 0),
+            (0x4000_0000, 1, 1),
+            (0x4000_0000, 1, 2),
+            (0x4000_0000, 1, 3),
+            (0x4000_0001, 1, 0),
+            (0x4000_0001, 1, 1),
+            (0x4000_0001, 1, 2),
+            (0x4000_0001, 1, 3),
+            (0x8000_0008, 40 << 16, 0),
+        ] {
+            let error = reference
+                .validate_host(
+                    |leaf, subleaf| {
+                        let mut r = reference.table.query(leaf, subleaf);
+                        if (leaf, subleaf) == (target, 0) {
+                            match register {
+                                0 => r.eax |= bit,
+                                1 => r.ebx |= bit,
+                                2 => r.ecx |= bit,
+                                3 => r.edx |= bit,
+                                _ => unreachable!(),
+                            }
+                        }
+                        r
+                    },
+                    reference.xcr0,
+                )
+                .unwrap_err();
+            assert!(error.contains(&format!("leaf {target:#x}/0x0")), "{error}");
+        }
+    }
+
     /// Model QEMU's dispatch, independently of ReferenceCpu/CpuidTable. Valid
     /// replies come from the original own O6 probe, with the S24 signatures.
     /// Range selection/redirect is cpu.c:8624-8643; count is never changed.
@@ -688,10 +931,10 @@ mod tests {
             0xc000_0000.. => 0, // O6 has no Centaur range (cpuid_xlevel2).
             0x8000_0000.. => capture.constants[&0x8000_0000][0],
             0x4000_0000.. => 0x4000_0001,
-            _ => capture.constants[&0][0],
+            _ => 0xe, // Explicit level=0xe, above the XSAVE feature floor.
         };
         if leaf > limit {
-            leaf = capture.constants[&0][0];
+            leaf = 0xe;
         }
         let mut r = if let Some(r) = capture.constants.get(&leaf) {
             *r
@@ -700,8 +943,33 @@ mod tests {
         } else {
             [0; 4]
         };
+        if leaf == 0 {
+            r[0] = 0xe;
+        }
         if matches!(leaf, 1 | 0x8000_0001) {
             r[0] = 0x0071_0f31;
+        }
+        // QEMU kvm/kvm-cpu.c:175-187, cpu.c:880-890,10150-10156:
+        // explicit MONITOR/X2APIC/VME/SVM removals align the accelerators.
+        if leaf == 1 {
+            r[2] &= !((1 << 3) | (1 << 21));
+            r[3] &= !(1 << 1);
+        } else if leaf == 0x8000_0001 {
+            r[2] &= !(1 << 2);
+            r[3] &= !(1 << 1);
+        } else if leaf == 0x8000_000a {
+            // cpu.c:9236-9248: SVM off zeros the dependent leaf.
+            r = [0; 4];
+        }
+        if matches!(leaf, 0x4000_0000 | 0x4000_0001) {
+            r = [0; 4]; // kvm=off,tcg-cpuid=off
+        }
+        if leaf == 0x8000_0008 {
+            r[0] &= !0x00ff_0000; // guest-phys-bits=0
+        }
+        if (leaf, sub) == (7, 0) {
+            // cpu.c:1185-1202,8789: -rdseed clears only EBX bit 18.
+            r[1] &= !(1 << 18);
         }
         // cpu.c: leaf 1 uses APIC ID in EBX[31:24]; B uses EDX even
         // for terminal levels; 8000001E is generated despite -topoext.
@@ -716,37 +984,110 @@ mod tests {
     }
 
     #[test]
-    fn startup_accepts_qemu_range_dispatch_and_rejects_legacy_fixed_fallback() {
+    fn inactive_xsave_rows_admit_both_hosts_and_execute_the_host_reply() {
+        use x86jit_core::{Backend, Exit, InterpreterBackend, Prot, Reg, RegionKind, Vm, VmConfig};
+        let capture = profile::Profile::parse(overlay::CAPTURE).unwrap();
+        let reference = ReferenceCpu::embedded().unwrap();
+        for kvm in [false, true] {
+            let host = |leaf, sub| {
+                if kvm && leaf == 0xd && sub >= 3 {
+                    CpuidRegisters::ZERO
+                } else {
+                    qemu_o6_s24(&capture, leaf, sub, 0)
+                }
+            };
+            let table = reference.validate_host(host, reference.xcr0).unwrap();
+            // Both the reference and the active AVX component stay unchanged.
+            assert_eq!(reference.table.query(0xd, 3), regs(0x40, 0x3c0, 0, 0));
+            assert_eq!(table.query(0xd, 2), reference.table.query(0xd, 2));
+            for jit in [false, true] {
+                let backend: Box<dyn Backend> = if jit {
+                    Box::new(x86jit_cranelift::JitBackend::new())
+                } else {
+                    Box::new(InterpreterBackend)
+                };
+                let mut vm = Vm::with_backend(VmConfig::flat(0x3000), backend);
+                vm.set_cpuid_table(Some(table.clone()));
+                vm.map(0x1000, 0x1000, Prot::RX, RegionKind::Ram).unwrap();
+                vm.write_bytes(0x1000, &[0x0f, 0xa2, 0xf4]).unwrap(); // CPUID; HLT
+                for sub in [2, 3, 4, 5, 6, 7, 9, 63, 64, 255, 256, u32::MAX] {
+                    let mut cpu = vm.new_vcpu();
+                    assign_context(&mut cpu.cpu);
+                    cpu.set_reg(Reg::Rip, 0x1000);
+                    cpu.set_reg(Reg::Rax, 0xd);
+                    cpu.set_reg(Reg::Rcx, u64::from(sub));
+                    assert!(matches!(cpu.run(&vm, None), Exit::Hlt));
+                    let actual = regs(cpu.reg(Reg::Rax) as u32, cpu.reg(Reg::Rbx) as u32,
+                                      cpu.reg(Reg::Rcx) as u32, cpu.reg(Reg::Rdx) as u32);
+                    assert_eq!(actual, host(0xd, sub), "kvm={kvm}, jit={jit}, D/{sub}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn inactive_xsave_third_values_and_active_component_changes_still_refuse() {
+        let reference = ReferenceCpu::embedded().unwrap();
+        for sub in [0, 1, 2, 3, 4, 5, 6, 7, 9, 63, 64, 255, 256] {
+            let error = reference.validate_host(|leaf, index| {
+                if (leaf, index) == (0xd, sub) {
+                    if sub == 2 { CpuidRegisters::ZERO } else { regs(1, 2, 3, 4) }
+                } else {
+                    reference.table.query(leaf, index)
+                }
+            }, reference.xcr0).unwrap_err();
+            assert!(error.contains(&format!("leaf 0xd/{sub:#x}")), "{error}");
+        }
+    }
+
+    #[test]
+    fn xsave_activity_uses_both_reference_support_masks_including_high_bits() {
+        for supervisor in [false, true] {
+            for component in [3, 9, 33, 63] {
+                let mut reference = ReferenceCpu::embedded().unwrap();
+                let Some(CpuidLeaf::Indexed { subleaves, .. }) = reference.table.leaves.get_mut(&0xd) else {
+                    panic!("missing XSAVE table");
+                };
+                let mask = subleaves.get_mut(&u32::from(supervisor)).unwrap();
+                if component >= 32 {
+                    mask.edx |= 1 << (component - 32);
+                } else if supervisor {
+                    mask.ecx |= 1 << component;
+                } else {
+                    mask.eax |= 1 << component;
+                }
+                subleaves.insert(component, regs(0x40, 0x400, 0, 0));
+                let error = reference.validate_host(|leaf, sub| {
+                    if (leaf, sub) == (0xd, component) { CpuidRegisters::ZERO }
+                    else { reference.table.query(leaf, sub) }
+                }, reference.xcr0).unwrap_err();
+                assert!(error.contains(&format!("leaf 0xd/{component:#x}")), "{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn startup_accepts_zero_terminal_range_and_rejects_legacy_fallback() {
         let capture = profile::Profile::parse(overlay::CAPTURE).unwrap();
         let host = |leaf, sub| qemu_o6_s24(&capture, leaf, sub, 0);
-        assert_eq!(host(0xe, 0), regs(7, 0x340, 0x340, 0));
-        assert_eq!(host(0xe, 1), regs(5, 0x340, 0, 0));
-        assert_eq!(host(0xe, 2), regs(0x100, 0x240, 0, 0));
-        for leaf in [
-            0xe,
-            0x1f,
-            0x4000_0002,
-            0x7fff_ffff,
-            0x8000_001f,
-            0xbfff_ffff,
-            0xc000_0000,
-            u32::MAX,
-        ] {
-            assert_eq!(host(leaf, 1), regs(5, 0x340, 0, 0));
-            assert_eq!(host(leaf, 256), CpuidRegisters::ZERO);
+        assert_eq!(host(0, 0).eax, 0xe);
+        // level=0xe leaves XSAVE enumeration intact.
+        assert_eq!(host(0xd, 0), regs(7, 0x340, 0x340, 0));
+        for leaf in [0xe, 0xf, 0x1f, 0x4000_0002, 0x7fff_ffff,
+                     0x8000_001f, 0xbfff_ffff, 0xc000_0000, u32::MAX] {
+            for sub in [0, 1, 2, 3, 63, 255, 256, u32::MAX] {
+                assert_eq!(host(leaf, sub), CpuidRegisters::ZERO);
+            }
         }
-        // In-range hypervisor/extended replies must not redirect.
+        assert_eq!(host(0x4000_0000, 0), CpuidRegisters::ZERO);
         assert_eq!(host(0x4000_0001, 1), CpuidRegisters::ZERO);
-        assert_eq!(host(0x8000_001e, 1), CpuidRegisters::ZERO);
         let reference = ReferenceCpu::embedded().unwrap();
         reference.validate_host(host, 7).unwrap();
-        let legacy =
-            ReferenceCpu::parse(&SEED.replace("out_of_range=highest-basic", "out_of_range=fixed"))
-                .unwrap();
-        assert!(legacy
-            .validate_host(host, 7)
-            .unwrap_err()
-            .contains("leaf 0xe/0x1"));
+        let legacy = ReferenceCpu::parse(&SEED
+            .replace("out_of_range=highest-basic", "out_of_range=fixed")
+            .replace("fallback=0x0,0x0,0x0,0x0", "fallback=0x7,0x340,0x340,0x0"))
+            .unwrap();
+        assert!(legacy.validate_host(host, 7).unwrap_err().contains("leaf 0xf/0x0"));
     }
 
     #[test]
@@ -869,8 +1210,8 @@ mod tests {
             seed.xcr0,
         )
         .unwrap();
-        // The own O6 capture is attested; only the two S24 EAX fields remain
-        // ASSUMED. Hash and overlay verification are independent checks.
+        // The own O6 capture is attested; S24 signatures and KVM-alignment fields
+        // remain ASSUMED. Hash and overlay verification are independent checks.
         let metadata = include_str!("../../profiles/reference.meta");
         let unavailable = metadata.replace("status=derived-assumed", "status=seed-not-effective");
         assert!(ReferenceCpu::verified(SEED, &unavailable)
@@ -886,19 +1227,64 @@ mod tests {
         for (from, to) in [
             ("qemu_version=11.1.2", "qemu_version=unknown"),
             ("overlay_1_eax=ASSUMED", "overlay_1_eax=MEASURED"),
+            ("overlay_7_0_ebx_rdseed=ASSUMED", "overlay_7_0_ebx_rdseed=MEASURED"),
+            ("overlay_1_ecx_monitor_x2apic=ASSUMED", "overlay_1_ecx_monitor_x2apic=MEASURED"),
+            ("overlay_1_edx_vme=ASSUMED", "overlay_1_edx_vme=MEASURED"),
+            ("overlay_80000001_ecx_svm=ASSUMED", "overlay_80000001_ecx_svm=MEASURED"),
+            ("overlay_80000001_edx_vme=ASSUMED", "overlay_80000001_edx_vme=MEASURED"),
+            ("overlay_8000000a_svm=ASSUMED", "overlay_8000000a_svm=MEASURED"),
+            ("overlay_40000000_hypervisor=ASSUMED", "overlay_40000000_hypervisor=MEASURED"),
+            ("overlay_40000001_hypervisor=ASSUMED", "overlay_40000001_hypervisor=MEASURED"),
+            ("overlay_80000008_guest_phys_bits=ASSUMED", "overlay_80000008_guest_phys_bits=MEASURED"),
+            ("overlay_0_eax_level=ASSUMED", "overlay_0_eax_level=MEASURED"),
+            ("overlay_e_terminal=ASSUMED", "overlay_e_terminal=MEASURED"),
+            ("overlay_fallback_terminal=ASSUMED", "overlay_fallback_terminal=MEASURED"),
+            ("inactive_xsave_policy=reference-or-zero; host-passthrough", "inactive_xsave_policy=any-host-value"),
+            ("inactive_xsave_source=kvm-supported.json (collect-kvm.py)\n", ""),
+            ("inactive_xsave_board_rows=MEASURED D/3,D/4,D/5,D/6,D/7,D/9=(0,0,0,0); KVM_X86_XCOMP_GUEST_SUPP=0x7\n", ""),
+            (",level=0xe", ""),
+            (",kvm=off", ""),
+            (",tcg-cpuid=off", ""),
+            (",guest-phys-bits=0", ""),
+            (",-rdseed", ""),
+            (",-monitor", ""),
+            (",-x2apic", ""),
+            (",-vme", ""),
+            (",-svm", ""),
             ("machine=pc-q35-11.1", "machine=pc"),
         ] {
             assert!(ReferenceCpu::verified(SEED, &metadata.replace(from, to)).is_err());
         }
-        let bad = SEED.replace("0x219c01a9", "0x219c01a8");
-        let rehashed = metadata.replace(
-            &sha256::digest(SEED.as_bytes()),
-            &sha256::digest(bad.as_bytes()),
-        );
-        assert!(ReferenceCpu::verified(&bad, &rehashed)
-            .err()
-            .unwrap()
-            .contains("exactly"));
+        for (from, to) in [
+            ("0x219801a9", "0x219801a8"),
+            ("0x219801a9", "0x219c01a9"),
+            ("0xfed83203", "0xfed8320b"), // Restore MONITOR.
+            ("0xfed83203", "0xfef83203"), // Enable X2APIC.
+            ("0x178bfbfd", "0x178bfbff"), // Enable VME.
+            ("0x173,0x2dd3fbfd", "0x177,0x2dd3fbfd"), // Restore SVM.
+            ("0x173,0x2dd3fbfd", "0x173,0x2dd3fbff"), // Enable VME alias.
+            ("constant=0x40000000,0x0,0x0,0x0,0x0", "constant=0x40000000,0x40000001,0x54474354,0x43544743,0x47435447"),
+            ("constant=0x40000001,0x0,0x0,0x0,0x0", "constant=0x40000001,0x1,0x0,0x0,0x0"),
+            ("constant=0x80000008,0x3028,", "constant=0x80000008,0x283028,"),
+            // Embedded reference bytes stay attested even though the admitted
+            // guest table may pass through inactive host zeros.
+            ("indexed=0xd,0x3,0x40,0x3c0,0x0,0x0", "indexed=0xd,0x3,0x0,0x0,0x0,0x0"),
+            (
+                "constant=0x8000000a,0x0,0x0,0x0,0x0",
+                "constant=0x8000000a,0x1,0x10,0x0,0x1",
+            ),
+        ] {
+            let bad = SEED.replace(from, to);
+            assert_ne!(bad, SEED);
+            let rehashed = metadata.replace(
+                &sha256::digest(SEED.as_bytes()),
+                &sha256::digest(bad.as_bytes()),
+            );
+            assert!(ReferenceCpu::verified(&bad, &rehashed)
+                .err()
+                .unwrap()
+                .contains("exactly"));
+        }
     }
 
     #[test]
@@ -936,7 +1322,7 @@ mod tests {
             for sub in (0..=256).chain([u32::MAX]) {
                 assert_eq!(
                     reference.table.query(leaf, sub),
-                    reference.table.query(0xd, sub)
+                    reference.table.query(0xe, sub)
                 );
             }
         }

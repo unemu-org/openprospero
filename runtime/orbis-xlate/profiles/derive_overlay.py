@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause
-"""Generate/check O6 plus the S24 signatures and QEMU's range rule."""
+"""Generate/check O6 plus S24 signatures, KVM alignment and QEMU's range rule."""
 import argparse
 import ast
 import hashlib
@@ -29,6 +29,7 @@ def overlay(capture):
     signature = (15 << 8) | ((family - 15) << 20)
     signature |= ((model & 15) << 4) | ((model >> 4) << 16) | stepping
     found = set()
+    rdseed_found = False
     output = []
     for line in capture.splitlines(keepends=True):
         if line.startswith("out_of_range="):
@@ -38,25 +39,59 @@ def overlay(capture):
             # correct the rule from QEMU 11.1.2 target/i386/cpu.c:8624-8641:
             # every range overflow redirects to cpuid_level, retaining count.
             output.append("out_of_range=highest-basic\n")
+            # level=0xe: the highest basic leaf is reserved and returns zero.
+            # This aligns TCG redirection with AMD KVM's undefined-leaf zeros.
+            line = "fallback=0x0,0x0,0x0,0x0\n"
         if line.startswith("constant="):
             values = line.removeprefix("constant=").strip().split(",")
             leaf = int(values[0], 0)
-            if leaf in (1, 0x80000001):
+            if leaf == 0xe:
+                raise ValueError("O6 capture unexpectedly contains the added terminal leaf")
+            if leaf in (0, 1, 0x80000001, 0x8000000a, 0x80000008, 0x40000000, 0x40000001):
                 if leaf in found:
                     raise ValueError("duplicate overlay leaf")
                 found.add(leaf)
-                eax = int(values[1], 0)
-                values[1] = hex((eax & ~SIGNATURE_MASK) | signature)
+                if leaf == 0:
+                    # cpu.c:8646-8650,10802: explicit level, vendor unchanged.
+                    values[1] = "0xe"
+                elif leaf in (0x8000000a, 0x40000000, 0x40000001):
+                    # QEMU cpu.c:9236-9248: SVM off zeros the dependent leaf.
+                    # cpu.c:9072-9094 and kvm/kvm.c:2383-2397: disabling
+                    # both accelerator signatures removes their private leaves.
+                    values[1:] = ["0x0"] * 4
+                elif leaf == 0x80000008:
+                    # kvm-cpu.c:90-93: explicit zero skips host-width inference.
+                    # cpu.c:9203-9211: EAX[23:16] carries guest-phys-bits.
+                    values[1] = hex(int(values[1], 0) & ~0x00ff0000)
+                else:
+                    eax = int(values[1], 0)
+                    values[1] = hex((eax & ~SIGNATURE_MASK) | signature)
+                    # QEMU kvm/kvm-cpu.c:175-187 defaults; cpu.c:880-890
+                    # omits VME from TCG; :10150-10156 mirrors AMD EDX aliases.
+                    ecx_mask = (1 << 3) | (1 << 21) if leaf == 1 else 1 << 2
+                    values[3] = hex(int(values[3], 0) & ~ecx_mask)
+                    values[4] = hex(int(values[4], 0) & ~(1 << 1))
                 line = "constant=" + ",".join(values) + "\n"
+        if line.startswith("indexed=0x7,0x0,"):
+            if rdseed_found:
+                raise ValueError("duplicate RDSEED overlay subleaf")
+            rdseed_found = True
+            values = line.removeprefix("indexed=").strip().split(",")
+            # QEMU cpu.c:1185-1202 maps rdseed to CPUID[7,0].EBX[18].
+            values[3] = hex(int(values[3], 0) & ~(1 << 18))
+            line = "indexed=" + ",".join(values) + "\n"
         output.append(line)
-    if found != {1, 0x80000001}:
+    if not rdseed_found:
+        raise ValueError("missing RDSEED overlay subleaf")
+    if found != {0, 1, 0x80000001, 0x8000000a, 0x80000008, 0x40000000, 0x40000001}:
         raise ValueError("missing overlay leaf")
+    output.append("constant=0xe,0x0,0x0,0x0,0x0\n")
     return "".join(output)
 
 
 def check(capture, profile):
     if profile != overlay(capture):
-        raise ValueError("profile differs from O6 capture plus exactly the S24 EAX overlay and QEMU range rule")
+        raise ValueError("profile differs from O6 capture plus exactly the S24 EAX overlay, disabled RDSEED/MONITOR/X2APIC/VME/SVM, accelerator leaves/guest physical width/zero terminal leaf and QEMU range rule")
 
 
 def digest(data):
@@ -79,6 +114,21 @@ def runtime_metadata(metadata):
         "overlay": metadata["overlay"],
         "overlay_1_eax": "ASSUMED",
         "overlay_80000001_eax": "ASSUMED",
+        "overlay_7_0_ebx_rdseed": "ASSUMED",
+        "overlay_1_ecx_monitor_x2apic": "ASSUMED",
+        "overlay_1_edx_vme": "ASSUMED",
+        "overlay_80000001_ecx_svm": "ASSUMED",
+        "overlay_80000001_edx_vme": "ASSUMED",
+        "overlay_8000000a_svm": "ASSUMED",
+        "overlay_40000000_hypervisor": "ASSUMED",
+        "overlay_40000001_hypervisor": "ASSUMED",
+        "overlay_80000008_guest_phys_bits": "ASSUMED",
+        "overlay_0_eax_level": "ASSUMED",
+        "overlay_e_terminal": "ASSUMED",
+        "overlay_fallback_terminal": "ASSUMED",
+        "inactive_xsave_policy": metadata["inactive_xsave"]["policy"],
+        "inactive_xsave_board_rows": metadata["inactive_xsave"]["board_rows"],
+        "inactive_xsave_source": metadata["inactive_xsave"]["source"],
         "sha256": metadata["sha256"],
     }
     return "".join(f"{key}={value}\n" for key, value in fields.items())
@@ -95,6 +145,10 @@ def main():
     if digest(capture) != CAPTURE_SHA256 or metadata["capture_sha256"] != CAPTURE_SHA256:
         raise ValueError("O6 capture hash mismatch")
     expected = overlay(capture.decode()).encode()
+    base_cpu = (ROOT.parents[2] / "tools/qemu/amd64-cpu.txt").read_text().strip()
+    if (metadata["base_cpu"] != base_cpu or metadata["cpu"] != base_cpu + suffix()
+            or metadata["overlay"] != suffix()):
+        raise ValueError("O6/S24 CPU configuration drift")
     if args.write:
         args.profile.write_bytes(expected)
         (ROOT / "reference.sha256").write_text(digest(expected) + "\n")
@@ -105,12 +159,9 @@ def main():
     actual = digest(args.profile.read_bytes())
     if actual != metadata["sha256"] or actual != (ROOT / "reference.sha256").read_text().strip():
         raise ValueError("reference hash mismatch")
-    base_cpu = (ROOT.parents[2] / "tools/qemu/amd64-cpu.txt").read_text().strip()
-    if metadata["cpu"] != base_cpu + suffix() or metadata["overlay"] != suffix():
-        raise ValueError("O6/S24 CPU configuration drift")
     if (ROOT / "reference.meta").read_text() != runtime_metadata(metadata):
         raise ValueError("runtime provenance differs from reference.json")
-    print("PASS: O6 capture + two ASSUMED signature fields + QEMU range rule; sha256=" + actual)
+    print("PASS: O6 capture + two ASSUMED signatures + ASSUMED shared-profile removals/guest width + zero terminal leaf/range rule; inactive XSAVE reference-or-zero admission with host passthrough; sha256=" + actual)
 
 
 if __name__ == "__main__":

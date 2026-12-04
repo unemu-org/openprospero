@@ -1434,16 +1434,25 @@ general CPU-equivalence claim.
 - **N3 — Reference CPU and topology bounds (M2t-3; V pending).** Runtime
   identity now comes from the embedded `profiles/reference.cpuid`, with its
   hash/provenance checked at startup. The host must match that effective O6/S24
-  profile and XCR0; a mismatch fails instead of adopting host identity. Each
+  profile and XCR0 under the inactive-XSAVE rule below; a refused mismatch fails
+  before guest execution. Each
   execution context uses modeled slot `source_id % 8`: leaf-1 initial APIC ID,
   all materialized topology EDX fields through subleaf 255 (including tails),
   and RDTSCP AUX agree. A new thread retains its fresh identity after inheriting
   register/FP state. Absent topology leaves are not invented; QEMU overflow
   redirects to the highest basic leaf with ECX preserved. The topology fallback
   above 255 remains the captured fixed invalid reply. Full 32-bit topology
-  input coverage remains an upstream limitation. The S24 signature overlay is
+  input coverage remains an upstream limitation. The S24 signatures and 2026-12-04
+  RDSEED/MONITOR/X2APIC/VME/SVM alignment, zero accelerator leaves, explicit
+  guest physical width and zero terminal basic leaf E are
   labelled ASSUMED in the data until supervisor V validates it; see
-  `profiles/README.md` and `profiles/reference.meta`.
+  `profiles/README.md` and `profiles/reference.meta`. Round 3 admits an inactive
+  XSAVE component (D/n, n >= 2 absent from both reference D/0 and D/1 supported
+  masks) only when the host returns the reference tuple or all zeros, and passes
+  that host reply to translated CPUID, including after exec. D/0, D/1 and every
+  active component remain strict. The supervisor's `kvm-supported.json`
+  (`collect-kvm.py`) supplies MEASURED board support mask 7 and zero rows
+  D/3..7 and D/9. Every refused mismatch is reported before exit 70.
 - **N4 — Oracle CPU state (M2t-3; V pending).** The amd64 counter remains the
   native VM TSC, read with RDTSCP or LFENCE;RDTSC, without a clamp, inflation,
   epoch reset or offset. RDTSCP AUX now identifies the modeled slot above.
@@ -1453,10 +1462,14 @@ general CPU-equivalence claim.
   cross-architecture metadata remain future work, with no XI v2 layout change.
   The main vCPU gets host selectors and verified reference XCR0; child vCPUs
   inherit register/FP state while preserving their new identity and overrides.
-- **N5 — Random instructions.** One host RDRAND/RDSEED of the requested width
-  supplies each sample, with CF reflected by success/failure. An unadvertised
-  instruction returns CF=0 translated instead of native #UD (ASSUMED: lifting
-  does not enforce CPUID). No retries or synthetic entropy are added.
+- **N5 — Random instructions.** One host RDRAND of the requested width supplies
+  each amd64 sample; arm64 uses OS entropy. CF reflects success/failure.
+  O6 disables RDSEED as of 2026-12-04; neither host source supplies an RDSEED
+  sample, even on a capable host. The pinned engine still returns CF=0 for
+  that unadvertised guest instruction instead of native #UD: `random_run`
+  interprets `None` as sample failure, and lifting does not enforce CPUID.
+  This remains an open correctness gap for `op-49p.11`; changing only CPUID
+  or the entropy source cannot close it. No retries are added.
 - **N6 — Fault and privilege state.** Exact host-fault RIP/GPRs use recovery integrated since v3;
   x86jit has opt-in FreeBSD fault recovery (292970d), but XI v2 does not use it.
   Packet U3 enforces execute permission through the host-map fetch policy above. G13 misaligned vector

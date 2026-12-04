@@ -1,17 +1,29 @@
 {
-  "status": "O6 capture READ; S24 overlay leaves ASSUMED pending supervisor validation V",
+  "status": "O6 capture READ; S24 signatures and shared-profile alignment ASSUMED pending supervisor validation V; inactive XSAVE board rows MEASURED; supervisor-approved reference-or-zero admission with host passthrough",
   "source": "Own KIT cpuid.c, CPU0, c1run cpu_profile export; supplied /private/tmp/m2t3/P/o6-cpuid.out",
   "capture_run": "20261106-pilot5 tcg-preflight",
   "capture_date": "2026-11-06",
   "capture_sha256": "9c065b44e44867adbec72137aee4093950f9710b5bd4b1ae33432b5c426d0391",
-  "base_cpu": "EPYC-Rome-v1,-fxsr-opt,-misalignsse,-osvw,-topoext,-perfctr-core,-clzero,-ibpb,-amd-stibp,-nrip-save,-xsavec,-xsaves",
-  "cpu": "EPYC-Rome-v1,-fxsr-opt,-misalignsse,-osvw,-topoext,-perfctr-core,-clzero,-ibpb,-amd-stibp,-nrip-save,-xsavec,-xsaves,family=22,model=19,stepping=1",
+  "base_cpu": "EPYC-Rome-v1,-fxsr-opt,-misalignsse,-osvw,-topoext,-perfctr-core,-clzero,-ibpb,-amd-stibp,-nrip-save,-xsavec,-xsaves,-rdseed,-monitor,-x2apic,-vme,-svm,kvm=off,tcg-cpuid=off,guest-phys-bits=0,level=0xe",
+  "cpu": "EPYC-Rome-v1,-fxsr-opt,-misalignsse,-osvw,-topoext,-perfctr-core,-clzero,-ibpb,-amd-stibp,-nrip-save,-xsavec,-xsaves,-rdseed,-monitor,-x2apic,-vme,-svm,kvm=off,tcg-cpuid=off,guest-phys-bits=0,level=0xe,family=22,model=19,stepping=1",
   "overlay": ",family=22,model=19,stepping=1",
   "overlay_status": {
     "0x1:EAX": "ASSUMED",
-    "0x80000001:EAX": "ASSUMED"
+    "0x80000001:EAX": "ASSUMED",
+    "0x7/0:EBX[18]": "ASSUMED",
+    "0x1:ECX[3,21]": "ASSUMED",
+    "0x1:EDX[1]": "ASSUMED",
+    "0x80000001:ECX[2]": "ASSUMED",
+    "0x80000001:EDX[1]": "ASSUMED",
+    "0x8000000a:EAX,EBX,ECX,EDX": "ASSUMED",
+    "0x40000000:EAX,EBX,ECX,EDX": "ASSUMED",
+    "0x40000001:EAX,EBX,ECX,EDX": "ASSUMED",
+    "0x80000008:EAX[23:16]": "ASSUMED",
+    "0x0:EAX": "ASSUMED",
+    "0xe:EAX,EBX,ECX,EDX": "ASSUMED",
+    "fallback:terminal zero sample": "ASSUMED"
   },
-  "overlay_rule": "Preserve all bits except mask 0x0fff0fff; family=22 => base 15 + extended 7; model=19 => base 3 + extended 1; stepping=1 => signature 0x00710f31. Both leaves read env->cpuid_version.",
+  "overlay_rule": "Preserve signature bits outside mask 0x0fff0fff; family=22, model=19, stepping=1 gives signature 0x00710f31 in leaves 1 and 0x80000001. Clear CPUID[7,0].EBX[18] for -rdseed; CPUID[1,0].ECX[3,21] for -monitor/-x2apic; CPUID[1,0].EDX[1] and CPUID[0x80000001,0].EDX[1] for -vme; CPUID[0x80000001,0].ECX[2] for -svm; zero dependent leaf 0x8000000a. X2APIC and both VME bits were already zero in the TCG capture. Zero accelerator leaves 0x40000000/1 for kvm=off,tcg-cpuid=off. Explicitly keep CPUID[0x80000008].EAX[23:16] zero for guest-phys-bits=0, bypassing KVM host-width inference. For level=0xe, set leaf 0 EAX=0xe, add constant E=(0,0,0,0), and derive fallback=(0,0,0,0). Preserve every other byte and feature bit, including inactive XSAVE components; reference bytes stay unchanged; the round 3 admission rule passes through admitted inactive host rows in the runtime table.",
   "overlay_sources": [
     "tests/orbis/syscore_explore.py:305-306",
     "tools/qemu/amd64-cpu.txt:1",
@@ -19,7 +31,19 @@
     "~/src/orbkit-dev/qemu-src/target/i386/cpu.c:7584-7585",
     "~/src/orbkit-dev/qemu-src/target/i386/cpu.c:7618-7619",
     "~/src/orbkit-dev/qemu-src/target/i386/cpu.c:8650-8651",
-    "~/src/orbkit-dev/qemu-src/target/i386/cpu.c:9108-9109"
+    "~/src/orbkit-dev/qemu-src/target/i386/cpu.c:9108-9109",
+    "QEMU revision 4fc49f46dc95d4a27de2509e7fceb2931e91faeb target/i386/cpu.c:1185-1202",
+    "QEMU same revision target/i386/cpu.h:921",
+    "QEMU same revision target/i386/cpu.c:8789",
+    "QEMU same revision target/i386/kvm/kvm-cpu.c:175-187",
+    "QEMU same revision target/i386/cpu.c:880-890",
+    "QEMU same revision target/i386/cpu.c:10150-10156",
+    "QEMU same revision target/i386/cpu.c:9236-9248",
+    "QEMU same revision target/i386/cpu.c:1051,1067-1072,1102",
+    "QEMU same revision target/i386/cpu.c:9072-9094,9203-9211,10794-10796,10819",
+    "QEMU same revision target/i386/kvm/kvm-cpu.c:21-40,90-93",
+    "QEMU same revision target/i386/kvm/kvm.c:2383-2397",
+    "QEMU same revision target/i386/cpu.c:8646-8650,9339-9345,9875-9876,10802"
   ],
   "qemu_version": "11.1.2",
   "accelerator": "TCG",
@@ -29,11 +53,20 @@
   "missing_leaf": "zero",
   "out_of_range": "highest-basic redirect (input ECX preserved)",
   "indexed_policy": "All captured bounded subleaves retained. Topology tail expanded to 255; above 255 uses fixed first-invalid reply (N3). No new topology leaves.",
-  "sha256": "5b4d8de19de1981676fb39660425d72a000753bb1c6533763b0107675d386ed7",
+  "sha256": "4fd5c0a41b2b9abb63bba1a2184ceb634664b57da6f6badeef0d4ef4fb8547ab",
   "out_of_range_status": "READ from QEMU source; corrects legacy export policy, not a fresh capture",
-  "out_of_range_rule": "QEMU selects cpuid_level below 0x40000000, 0x40000001 below 0x80000000, cpuid_xlevel below 0xc0000000, and cpuid_xlevel2 otherwise. If EAX exceeds that limit, redirect to cpuid_level while retaining input ECX. O6 has no Centaur range. The legacy fallback row is only the subleaf-zero sample.",
+  "out_of_range_rule": "QEMU selects cpuid_level below 0x40000000, 0x40000001 below 0x80000000, cpuid_xlevel below 0xc0000000, and cpuid_xlevel2 otherwise. Overflow redirects to cpuid_level while retaining input ECX. O6 has no Centaur range. The explicit level=0xe selects a reserved zero terminal leaf, so every redirected reply and its fallback sample are zero, matching AMD KVM undefined-leaf zeros without changing either range rule. The original D/0 fallback sample remains attested in o6.cpuid.",
   "out_of_range_sources": [
     "QEMU 11.1.2 target/i386/cpu.c:8624-8641",
     "QEMU 11.1.2 target/i386/cpu.c:8860-8895"
-  ]
+  ],
+  "capture_cpu": "EPYC-Rome-v1,-fxsr-opt,-misalignsse,-osvw,-topoext,-perfctr-core,-clzero,-ibpb,-amd-stibp,-nrip-save,-xsavec,-xsaves",
+  "inactive_xsave": {
+    "policy": "reference-or-zero; host-passthrough",
+    "definition": "Leaf 0xd subleaf n >= 2 is inactive when bit n is absent from both reference support masks: D/0 EAX|EDX<<32 and D/1 ECX|EDX<<32. Subleaves >=64 have no supported component bit. Every other row remains strict under the existing identity policy.",
+    "board_rows": "MEASURED D/3,D/4,D/5,D/6,D/7,D/9=(0,0,0,0); KVM_X86_XCOMP_GUEST_SUPP=0x7",
+    "source": "kvm-supported.json (collect-kvm.py)",
+    "measurement_scope": "Supervisor-collected BC-250 KVM_GET_SUPPORTED_CPUID and KVM_X86_XCOMP_GUEST_SUPP, consumed by make-kvm-diff.py; not a new complete FreeBSD guest capture or validation V.",
+    "decision": "Supervisor BRIEF3.md, 2026-12-04, round 3; reject third tuples with the other mismatches and exit 70; translated reply equals admitted host reply on each host."
+  }
 }

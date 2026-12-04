@@ -172,6 +172,33 @@ native compiler-cache integration with a persistent cache outside the object
 root; it neither grants cold-build permission nor guarantees cache hits.
 See [tools/README.md](../../tools/README.md) for setup, preflight and recovery.
 
+## Amendment 2026-12-04 (op-49p.11): shared TCG/KVM CPU profile
+
+The O6 CPU decision above is amended by the shared
+`tools/qemu/amd64-cpu.txt` profile. Alongside the existing removals, it adds
+`-rdseed,-monitor,-x2apic,-vme,-svm,kvm=off,tcg-cpuid=off,guest-phys-bits=0,level=0xe`.
+Mac TCG and BC-250 KVM use `pc-q35-11.1` and the reference topology (eight cores,
+one thread per core, one package); S24 adds its family/model/stepping identity.
+Disabling accelerator-private CPUID leaves, fixing guest physical-width reporting
+and using a zero terminal basic leaf align otherwise different TCG/KVM replies.
+Disabling KVM identification also removes guest kvmclock use, so clock validation
+remains necessary.
+
+Translator admission reports every refused CPUID/XCR0 mismatch before exit 70.
+For inactive XSAVE components (D/n, n >= 2, absent from both reference user and
+supervisor supported masks), only the reference tuple or all zeros is admitted;
+translated CPUID receives that admitted host reply, including after exec.
+D/0, D/1 and active components remain strict. Arm64 keeps the modeled reference.
+The embedded reference and overlay/hash guards remain intact. Board collector
+evidence measures inactive zero rows, while the derived effective profile remains
+labelled ASSUMED pending validation V; this is not a full guest validation claim.
+Provenance and admission details: [profiles/README.md](../../runtime/orbis-xlate/profiles/README.md).
+
+Hiding RDSEED does not yet enforce native #UD in translated execution: the pinned
+x86jit engine reports sample failure for that unadvertised instruction. The engine
+change remains review debt (`op-49p.15`). The KVM FP and IPMI failures are recorded
+in [chapter 12](12-tests.md); CPU admission alone does not establish a full gate pass.
+
 ## Sources
 
 - OpenProspero technical plan v3, section "Environments and hardware".

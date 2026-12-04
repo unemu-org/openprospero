@@ -4967,7 +4967,7 @@ class M2t3Trace(unittest.TestCase):
         self.assertEqual(xcr0, 7)
         self.assertEqual(table[1][0], 0x710f31)
         self.assertEqual([table[i][2] for i in (4, 5, 6)], [2, 3, 255])
-        self.assertEqual(table[7], (7, 0x340, 0x340, 0))  # absent 1F redirects to D/0
+        self.assertEqual(table[7], (0, 0, 0, 0))  # absent 1F redirects to zero leaf E/0
         self.assertEqual(table[8], (0, 0, 0, 0))  # D/255 invalid
 
     def test_cpu_native_topology_is_relational_and_keeps_every_other_bit(self):

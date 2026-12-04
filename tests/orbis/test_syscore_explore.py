@@ -390,5 +390,6 @@ class RetailCpu(unittest.TestCase):
         self.assertEqual(eax, 0x00710f31)
         self.assertEqual(s24.RETAIL_CPU,
                          "EPYC-Rome-v1,-fxsr-opt,-misalignsse,-osvw,-topoext,-perfctr-core,"
-                         "-clzero,-ibpb,-amd-stibp,-nrip-save,-xsavec,-xsaves"
+                         "-clzero,-ibpb,-amd-stibp,-nrip-save,-xsavec,-xsaves,"
+                         "-rdseed,-monitor,-x2apic,-vme,-svm,kvm=off,tcg-cpuid=off,guest-phys-bits=0,level=0xe"
                          f",family={family},model={model},stepping={stepping}")
