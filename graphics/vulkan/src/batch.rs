@@ -37,6 +37,11 @@ pub struct PhaseStats {
     pub staged_bytes: u64,
     /// GPU heap zero-fill bytes, including valid-prefix replay.
     pub cleared_bytes: u64,
+    /// Input commands examined per recording, including valid-prefix replay.
+    pub upload_commands: u64,
+    pub clear_commands: u64,
+    /// Subphase of staging_us spent detecting redundant writes.
+    pub redundant_writes_us: u64,
     pub staging_us: u64,
     pub record_us: u64,
     pub wait_us: u64,
@@ -570,6 +575,81 @@ fn upload_ranges(commands: &[Command]) -> impl Iterator<Item = (vk::Buffer, u64,
 // records ensure shaders cannot modify these mirror bytes. Legacy draws keep
 // their old shared status word and therefore invalidate this knowledge.
 fn redundant_writes(commands: &[Command]) -> Vec<bool> {
+    indexed_redundant_writes(commands, || {})
+}
+
+// Count ordered-map operations in tests without a clock or production overhead.
+fn indexed_redundant_writes(commands: &[Command], mut operation: impl FnMut()) -> Vec<bool> {
+    use std::collections::BTreeMap;
+    use std::ops::Bound::{Excluded, Unbounded};
+
+    // Retained nonempty intervals never overlap. Empty writes can coexist at
+    // their endpoints, so key by both bounds rather than just the start.
+    let mut known: BTreeMap<vk::Buffer, BTreeMap<(u64, u64), &Command>> = BTreeMap::new();
+    commands
+        .iter()
+        .map(|c| {
+            let Some((buffer, lo, len)) = c.written_range() else {
+                if matches!(c, Command::Draw { prepared, .. } if prepared.launch.is_none()) {
+                    known.clear();
+                }
+                return false;
+            };
+            let hi = lo + len as u64;
+            operation();
+            let writes = known.entry(buffer).or_default();
+            operation();
+            // Only the predecessor can contain this range. Never join adjacent
+            // writes or retain fragments: the old algorithm discards an entire
+            // prior write on any overlap, even when some bytes remain intact.
+            let redundant =
+                writes
+                    .range(..=(lo, u64::MAX))
+                    .next_back()
+                    .is_some_and(|(&(a, z), old)| {
+                        if z < hi {
+                            return false;
+                        }
+                        let prior = match old {
+                            Command::Upload { bytes, .. } => {
+                                Some(&bytes[(lo - a) as usize..(hi - a) as usize])
+                            }
+                            _ => None,
+                        };
+                        match (c, prior) {
+                            (Command::Upload { bytes, .. }, Some(prior)) => bytes == prior,
+                            (Command::Upload { bytes, .. }, None) => bytes.iter().all(|v| *v == 0),
+                            (Command::Clear { .. }, Some(prior)) => prior.iter().all(|v| *v == 0),
+                            _ => true,
+                        }
+                    });
+            if !redundant {
+                // Visit overlaps from right to left, then remove each once.
+                // Across the batch there are at most N insertions/removals,
+                // each O(log N), including disjoint and nested write streams.
+                loop {
+                    operation();
+                    let overlap = writes
+                        .range((Unbounded, Excluded((hi, 0))))
+                        .next_back()
+                        .map(|(&range, _)| range)
+                        .filter(|&(_, z)| z > lo);
+                    let Some(range) = overlap else { break };
+                    operation();
+                    writes.remove(&range);
+                }
+                operation();
+                writes.insert((lo, hi), c);
+            }
+            redundant
+        })
+        .collect()
+}
+
+// Frozen pre-index implementation: compare every result bit, including empty
+// ranges, Clear/Upload equivalence and legacy Draw knowledge resets.
+#[cfg(test)]
+fn redundant_writes_oracle(commands: &[Command]) -> Vec<bool> {
     let mut known: Vec<&Command> = Vec::new();
     commands
         .iter()
@@ -2180,7 +2260,14 @@ impl Vk {
             .iter()
             .filter(|c| matches!(c, Command::Draw { .. }))
             .count();
+        let redundant_started = std::time::Instant::now();
         let redundant = redundant_writes(commands);
+        let redundant_writes_us = redundant_started.elapsed().as_micros() as u64;
+        let (upload_commands, clear_commands) = commands.iter().fold((0, 0), |(u, z), c| match c {
+            Command::Upload { .. } => (u + 1, z),
+            Command::Clear { .. } => (u, z + 1),
+            _ => (u, z),
+        });
         let groups = render_groups(commands, &redundant);
         let mut group_at = vec![None; commands.len()];
         for (g, draws) in groups.iter().enumerate() {
@@ -2200,6 +2287,9 @@ impl Vk {
             .sum();
         {
             let mut batch = self.lane.batch.lock().unwrap();
+            batch.stats.upload_commands += upload_commands;
+            batch.stats.clear_commands += clear_commands;
+            batch.stats.redundant_writes_us += redundant_writes_us;
             batch.stats.render_passes += groups.len() as u64;
             batch.stats.merged_draws += (count - groups.len()) as u64;
             batch.stats.attachment_copies += groups
@@ -4023,6 +4113,118 @@ mod tests {
             vec![false, true, false, false, false, true, false, false]
         );
     }
+    #[test]
+    fn indexed_redundant_writes_match_frozen_oracle() {
+        // Deterministic random streams exercise multiple buffers, touching and
+        // overlapping ranges, equal/subset writes, zero lengths and both draw
+        // kinds. Small domains deliberately make collisions frequent.
+        let mut seed = 0x49_0006u64;
+        let mut random = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for stream in 0..256 {
+            let mut commands = Vec::new();
+            for _ in 0..512 {
+                let kind = random() % 20;
+                if kind < 2 {
+                    commands.push(if kind == 0 {
+                        draw()
+                    } else {
+                        private_draw(false, false)
+                    });
+                    continue;
+                }
+                let buffer = vk::Buffer::from_raw(1 + random() % 3);
+                let offset = random() % 129;
+                let len = (random() % 33) as usize;
+                commands.push(if kind < 8 {
+                    Command::Clear {
+                        buffer,
+                        offset,
+                        len,
+                    }
+                } else {
+                    let value = (random() % 3) as u8;
+                    let mut bytes = vec![value; len];
+                    if kind == 19 {
+                        for b in &mut bytes {
+                            *b = random() as u8;
+                        }
+                    }
+                    Command::Upload {
+                        buffer,
+                        offset,
+                        bytes,
+                    }
+                });
+            }
+            assert_eq!(
+                redundant_writes(&commands),
+                redundant_writes_oracle(&commands),
+                "stream {stream}"
+            );
+        }
+    }
+
+    #[test]
+    fn indexed_redundant_writes_preserve_empty_endpoints_and_whole_write_invalidation() {
+        let commands = vec![
+            clear(8, 0),
+            upload(8, 8, 5), // Empty and nonempty writes share a start.
+            upload(16, 0, 0),
+            upload(12, 4, 5), // Redundant subset does not replace its container.
+            clear(12, 4),     // Discards the whole [8, 16) prior write.
+            upload(8, 4, 5),  // Must remain even though those bytes were untouched.
+            clear(8, 0),
+            upload(0, 16, 0),
+            clear(16, 0),
+            clear(4, 0),
+            private_draw(false, false),
+            clear(0, 16),
+            draw(),
+            clear(0, 16), // Legacy draw clears knowledge.
+            clear(16, 8), // Adjacent writes cannot prove their union redundant.
+            clear(0, 24),
+        ];
+        assert_eq!(
+            redundant_writes(&commands),
+            redundant_writes_oracle(&commands)
+        );
+        assert_eq!(
+            redundant_writes(&commands),
+            vec![
+                false, false, true, true, false, false, true, false, true, true, false, true,
+                false, false, false, false
+            ]
+        );
+    }
+
+    #[test]
+    fn indexed_redundant_writes_bound_disjoint_upload_operations() {
+        const N: usize = 50_000;
+        let mut commands: Vec<_> = (0..N).map(|i| upload(i as u64 * 8, 4, 1)).collect();
+        let mut operations = 0;
+        let redundant = indexed_redundant_writes(&commands, || operations += 1);
+        assert!(redundant.iter().all(|&r| !r));
+        // Four ordered-map operations per disjoint write, each O(log N).
+        assert!(
+            operations <= 4 * N,
+            "{operations} map operations for {N} uploads"
+        );
+        // A covering write removes each old interval once, rather than
+        // repeatedly scanning them. Then its subset writes are redundant.
+        commands.push(clear(0, N * 8));
+        commands.extend((0..N).map(|i| upload(i as u64 * 8, 4, 0)));
+        operations = 0;
+        let redundant = indexed_redundant_writes(&commands, || operations += 1);
+        assert!(!redundant[N]);
+        assert!(redundant[N + 1..].iter().all(|&r| r));
+        assert!(operations <= 8 * N + 4, "{operations} map operations");
+    }
+
     #[test]
     fn launch_relocation_only_changes_private_pointers() {
         let launch = LaunchSnapshot {

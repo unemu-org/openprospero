@@ -753,6 +753,17 @@ Strategy: S10 (`op-5ry.14`).
   - Accepted limit: in byte-capture debugging mode the publisher flushes GPU work before every command,
     so a control can still exceed its 1 s budget there.
 
+- **Amendment 2026-12-04 (copy-path staging cost, op-49p.6):** on the BC-250 copy path one MAP
+  metadata rebuild stalled a submit for 16 s: every changed 4-byte word became its own upload and the
+  batch's redundant-write detection was quadratic. Metadata rebuilds keep the canonical CPU vector
+  authoritative and report at most one upload span per changed 4 KiB metadata page, from its first
+  changed word to its last. The Vulkan batch removes duplicate uploads and zero fills with an ordered
+  interval index per buffer (O(N log N) bookkeeping plus payload comparisons), keeping whole-write
+  invalidation and the draw knowledge reset of the old algorithm. The draw_batch phase reports
+  upload_commands, clear_commands and redundant_writes_us; the redundancy timer is a subphase of
+  staging_us and is not added to it. Mac A/B on the same Celeste scene: no fps change (4.7-4.8 fps
+  against 4.8 on main).
+
 ## Elements
 
 | Element | Location |

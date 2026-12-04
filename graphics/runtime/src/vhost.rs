@@ -899,7 +899,7 @@ impl<C: Clock> Session<C> {
                     .map(|(why, n)| format!("{why}:{n}"))
                     .collect::<Vec<_>>()
                     .join(",");
-                let diagnostics = format!("deferred_htile_draws={} htile_fallbacks_cumulative={} sync_reasons={} clean_drops={} immediate_draws={} reloads_same_surface={} feedback_retries={} target_loads={} target_readbacks={} read_set_bytes={} read_set_attachment_bytes={} dma_read_tags={} dma_memory={} dma_fill={} dma_zero={} labels={} batches={} queued_draws={} staged_bytes={} cleared_bytes={} buffer_allocs={} buffer_alloc_us={} mirror_rebuild_missing={} mirror_rebuild_ctx={} mirror_rebuild_maps={} mirror_rebuild_layout={} mirror_changed_entering={} mirror_changed_revalidated={} mirror_refresh_us={} target_check_us={} target_load_read_us={} publication_read_us={} texture_refresh_us={} stencil_read_us={}",
+                let diagnostics = format!("deferred_htile_draws={} htile_fallbacks_cumulative={} sync_reasons={} clean_drops={} immediate_draws={} reloads_same_surface={} feedback_retries={} target_loads={} target_readbacks={} read_set_bytes={} read_set_attachment_bytes={} dma_read_tags={} dma_memory={} dma_fill={} dma_zero={} labels={} batches={} queued_draws={} upload_commands={} clear_commands={} redundant_writes_us={} staged_bytes={} cleared_bytes={} buffer_allocs={} buffer_alloc_us={} mirror_rebuild_missing={} mirror_rebuild_ctx={} mirror_rebuild_maps={} mirror_rebuild_layout={} mirror_changed_entering={} mirror_changed_revalidated={} mirror_refresh_us={} target_check_us={} target_load_read_us={} publication_read_us={} texture_refresh_us={} stencil_read_us={}",
                     d.deferred_htile_draws-old_counters[8], htile_fallbacks,
                     sync_reasons,
                     d.clean_drops-old_counters[0],
@@ -917,6 +917,9 @@ impl<C: Clock> Session<C> {
                     summary.labels,
                     phases.batches-old.batches,
                     phases.queued_draws-old.queued_draws,
+                    phases.upload_commands-old.upload_commands,
+                    phases.clear_commands-old.clear_commands,
+                    phases.redundant_writes_us-old.redundant_writes_us,
                     phases.staged_bytes-old.staged_bytes,
                     phases.cleared_bytes-old.cleared_bytes,
                     phases.buffer_allocs-old.buffer_allocs,

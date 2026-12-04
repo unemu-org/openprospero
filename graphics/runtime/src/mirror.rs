@@ -514,15 +514,18 @@ impl Mirror {
             let mut changed = Vec::new();
             for (i, bytes) in metadata.chunks(PAGE).enumerate() {
                 let at = i * PAGE;
+                // Metadata is canonical, including nonresident sentinels. One
+                // span per changed page bounds uploads while avoiding unchanged
+                // prefixes/suffixes on small permission or pointer updates.
                 if at + bytes.len() > valid {
                     changed.push((at, bytes.len()));
                 } else if self.bytes.get(at..at + bytes.len()) != Some(bytes) {
-                    for (word, new) in bytes.chunks_exact(4).enumerate() {
-                        let off = at + word * 4;
-                        if self.bytes[off..off + 4] != *new {
-                            changed.push((off, 4));
-                        }
-                    }
+                    let mut words = bytes
+                        .chunks_exact(4)
+                        .zip(self.bytes[at..at + bytes.len()].chunks_exact(4));
+                    let first = words.clone().position(|(new, old)| new != old).unwrap();
+                    let last = words.rposition(|(new, old)| new != old).unwrap();
+                    changed.push((at + first * 4, (last - first + 1) * 4));
                 }
             }
             // The copy arena's offsets never depend on table/mask counts. Move
@@ -2385,6 +2388,101 @@ mod tests {
         assert_eq!(mirror.copied_bytes, 2 * super::PAGE);
         assert!(mirror.relocate(0x200000).is_empty());
         assert_eq!(word(&mirror, 0x8000, false), Some([9; 4]));
+    }
+
+    #[test]
+    fn map_rebuild_batches_nonresident_sentinels_by_metadata_page() {
+        let mut maps = Mappings::default();
+        maps.create(1).unwrap();
+        maps.map(
+            1,
+            mapping(super::PAGE as u64, super::PAGE as u64, GPU_READ, 1),
+        )
+        .unwrap();
+        let mut backing = PageImages::default();
+        backing.insert(1, 0, vec![0x5a; super::PAGE]).unwrap();
+        let mut mirror = Mirror::build(&maps, &backing, 1).unwrap_or_else(|_| panic!("mirror"));
+        mirror.relocate(0x4000);
+        // A copied payload materializes the canonical arena beyond metadata;
+        // new tables therefore lie within the old vector, the old word-diff path.
+        let mut gpu = mirror.bytes.clone();
+        let old_metadata = mirror.metadata_bytes;
+        let added_pages = 32_768;
+        maps.map(
+            1,
+            mapping(
+                2 * super::PAGE as u64,
+                added_pages * super::PAGE as u64,
+                GPU_READ,
+                2,
+            ),
+        )
+        .unwrap();
+        let mut stats = MirrorStats::default();
+        let changes = mirror
+            .refresh_ranges(
+                &maps,
+                &backing,
+                1,
+                Some(&[(super::PAGE as u64, super::PAGE as u64 + 4)]),
+                &mut stats,
+            )
+            .unwrap_or_else(|_| panic!("bounded rebuild"));
+        assert_eq!(stats.rebuild_maps, 1);
+        assert_eq!(mirror.residents.len(), 1);
+        assert_eq!(mirror.copied_bytes, super::PAGE);
+        let metadata_end = old_metadata
+            .max(mirror.metadata_bytes)
+            .next_multiple_of(TAIL);
+        // One range per changed metadata page, plus the old launch tail.
+        assert!(
+            changes.len() <= metadata_end / super::PAGE + 1,
+            "{} ranges",
+            changes.len()
+        );
+        let changed_pages = gpu[..metadata_end]
+            .chunks(super::PAGE)
+            .zip(mirror.bytes[..metadata_end].chunks(super::PAGE))
+            .filter(|(old, new)| old != new)
+            .count();
+        let metadata_ranges: Vec<_> = changes
+            .iter()
+            .copied()
+            .filter(|&(at, _)| at < metadata_end)
+            .collect();
+        assert_eq!(metadata_ranges.len(), changed_pages);
+        assert!(metadata_ranges
+            .iter()
+            .all(|&(at, n)| n <= super::PAGE && at / super::PAGE == (at + n - 1) / super::PAGE));
+        assert!(
+            metadata_ranges.iter().map(|&(_, n)| n).sum::<usize>() <= changed_pages * super::PAGE
+        );
+        for p in &mirror.pages[1..] {
+            assert_eq!(&mirror.bytes[p.entry..p.entry + 8], &1u64.to_le_bytes());
+        }
+        // Reconstruct metadata independently with the same bounded selection.
+        let mut expected = Mirror::layout_imported(
+            &maps,
+            &backing,
+            1,
+            Some(&[(super::PAGE as u64, super::PAGE as u64 + 4)]),
+            None,
+        )
+        .unwrap_or_else(|_| panic!("reference layout"));
+        expected.relocate(0x4000);
+        assert_eq!(
+            &mirror.bytes[..metadata_end],
+            &expected.bytes[..metadata_end]
+        );
+        // Applying only reported ranges must reproduce all canonical bytes,
+        // including the unchanged resident payload and the reset launch tail.
+        let tail = gpu.len() - TAIL;
+        gpu[tail..].fill(0xa5);
+        for (at, n) in changes {
+            gpu[at..at + n].copy_from_slice(&mirror.bytes[at..at + n]);
+        }
+        assert_eq!(gpu, mirror.bytes);
+        assert_eq!(word(&mirror, super::PAGE as u64, false), Some([0x5a; 4]));
     }
 
     #[test]
