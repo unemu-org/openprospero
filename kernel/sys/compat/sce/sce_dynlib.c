@@ -55,6 +55,7 @@
 #include <compat/sce/sce_evf.h>
 #include <compat/sce/sce_sema.h>
 #include <compat/sce/sce_image.h>
+#include <compat/sce/sce_format.h>
 
 MALLOC_DEFINE(M_SCE_DYNLIB, "sce_dynlib", "Sony dynamic linker");
 
@@ -237,7 +238,7 @@ sce_proc_get(struct proc *p)
 {
 	struct sce_proc *sp, *old;
 
-	KASSERT(sce_exec_sysvec != NULL && p->p_sysent == sce_exec_sysvec,
+	KASSERT(sce_is_sony_sysvec(p->p_sysent),
 	    ("sce_proc_get: process %p does not run the Sony sysvec", p));
 	sp = p->p_emuldata;
 	if (sp != NULL)
@@ -278,7 +279,7 @@ sce_proc_exec(struct proc *p)
 {
 	struct sce_proc *sp;
 
-	if (sce_exec_sysvec != NULL && p->p_sysent == sce_exec_sysvec)
+	if (sce_is_sony_sysvec(p->p_sysent))
 		sce_proc_free(p);
 	sp = sce_proc_alloc(sce_aspace_alloc());
 	PROC_LOCK(p);
@@ -339,7 +340,7 @@ sce_proc_hold(struct proc *p)
 	struct sce_proc *sp;
 
 	PROC_LOCK_ASSERT(p, MA_OWNED);
-	if (sce_exec_sysvec == NULL || p->p_sysent != sce_exec_sysvec)
+	if (!sce_is_sony_sysvec(p->p_sysent))
 		return (NULL);
 	sp = p->p_emuldata;
 	if (sp != NULL)
@@ -516,6 +517,49 @@ sce_libref(struct sce_obj *obj, uint64_t val, struct sce_libref *ref)
 	ref->version = (val >> 32) & 0xffff;
 }
 
+/* File-only tables for either format; the caller owns both allocations. */
+static int
+sce_read_dynamic(struct thread *td, const struct sce_image *image,
+    struct sce_obj *obj, Elf64_Dyn **dynp, size_t *ndynp,
+    const char **whyp)
+{
+	const Elf64_Phdr *ph;
+	int error, i;
+
+	obj->prospero = image->prospero;
+	for (i = 0; i < image->ehdr.e_phnum; i++) {
+		ph = &image->phdr[i];
+		if (ph->p_type == PT_DYNAMIC) {
+			if (*dynp != NULL || ph->p_filesz > SCE_DYNLIB_MAX_DYNAMIC) {
+				*whyp = "a second PT_DYNAMIC, or one above 16 KiB";
+				return (ENOEXEC);
+			}
+			*ndynp = ph->p_filesz / sizeof(**dynp);
+			*dynp = malloc(ph->p_filesz, M_SCE_DYNLIB, M_WAITOK);
+			error = sce_image_read(td, image, ph->p_offset, *dynp,
+			    ph->p_filesz, UIO_SYSSPACE);
+		} else if ((!image->prospero && ph->p_type == PT_SCE_DYNLIBDATA) ||
+		    (image->prospero && ph->p_type == PT_LOAD &&
+		    (ph->p_flags & (PF_R | PF_W | PF_X)) == 0)) {
+			if (obj->dynlib != NULL ||
+			    ph->p_filesz > SCE_DYNLIB_MAX_DYNDATA) {
+				*whyp = "a second PT_SCE_DYNLIBDATA, or one above 16 MiB";
+				return (ENOEXEC);
+			}
+			obj->dynlib_size = ph->p_filesz;
+			obj->dynlib_vaddr = image->prospero ? ph->p_vaddr : 0;
+			obj->dynlib = malloc(ph->p_filesz, M_SCE_DYNLIB, M_WAITOK);
+			error = sce_image_read(td, image, ph->p_offset, obj->dynlib,
+			    ph->p_filesz, UIO_SYSSPACE);
+		} else {
+			continue;
+		}
+		if (error != 0)
+			return (error);
+	}
+	return (0);
+}
+
 /* NULL when the tables are usable, otherwise why they are not. */
 static const char *
 sce_parse_dynamic(struct sce_obj *obj, const Elf64_Dyn *dyn, size_t ndyn)
@@ -528,7 +572,7 @@ sce_parse_dynamic(struct sce_obj *obj, const Elf64_Dyn *dyn, size_t ndyn)
 
 	/* Tables first: names need the strtab. */
 	for (i = 0; i < ndyn && dyn[i].d_tag != DT_NULL; i++) {
-		switch (dyn[i].d_tag) {
+		switch (sce_format_tag(obj->prospero, dyn[i].d_tag)) {
 		case DT_SCE_STRTAB: strtab = dyn[i].d_un.d_val; break;
 		case DT_SCE_STRSZ: strsz = dyn[i].d_un.d_val; break;
 		case DT_SCE_SYMTAB: symtab = dyn[i].d_un.d_val; break;
@@ -553,6 +597,27 @@ sce_parse_dynamic(struct sce_obj *obj, const Elf64_Dyn *dyn, size_t ndyn)
 				return ("DT_SCE_RELAENT is not sizeof(Elf64_Rela)");
 			break;
 		}
+	}
+	if (obj->prospero) {
+		if (i == ndyn)
+			return ("unterminated Prospero dynamic table");
+		if (strsz == 0 || strtab < obj->dynlib_vaddr ||
+		    (symsz != 0 && symtab < obj->dynlib_vaddr) ||
+		    (relasz != 0 && rela < obj->dynlib_vaddr) ||
+		    (jmprelsz != 0 && jmprel < obj->dynlib_vaddr) ||
+		    symsz % sizeof(Elf64_Sym) != 0 ||
+		    relasz % sizeof(Elf64_Rela) != 0 ||
+		    jmprelsz % sizeof(Elf64_Rela) != 0)
+			return ("invalid Prospero table address or size");
+		strtab -= obj->dynlib_vaddr;
+		symtab = symsz != 0 ? symtab - obj->dynlib_vaddr : 0;
+		rela = relasz != 0 ? rela - obj->dynlib_vaddr : 0;
+		jmprel = jmprelsz != 0 ? jmprel - obj->dynlib_vaddr : 0;
+		/* Kernel allocations are aligned; VA deltas must preserve that. */
+		if ((symsz != 0 && symtab % _Alignof(Elf64_Sym) != 0) ||
+		    (relasz != 0 && rela % _Alignof(Elf64_Rela) != 0) ||
+		    (jmprelsz != 0 && jmprel % _Alignof(Elf64_Rela) != 0))
+			return ("unaligned Prospero table");
 	}
 	obj->strtab = sce_dyn_at(obj, strtab, strsz);
 	obj->strsz = strsz;
@@ -581,7 +646,7 @@ sce_parse_dynamic(struct sce_obj *obj, const Elf64_Dyn *dyn, size_t ndyn)
 		struct sce_libref *ref = NULL;
 		const void *fingerprint;
 
-		switch (dyn[i].d_tag) {
+		switch (sce_format_tag(obj->prospero, dyn[i].d_tag)) {
 		case DT_NEEDED:
 			if (obj->nneeded_files == SCE_DYNLIB_MAX_LIBS)
 				return ("too many DT_NEEDED filenames");
@@ -648,9 +713,9 @@ sce_prot(uint32_t flags)
 }
 
 static bool
-sce_is_mapped(const Elf64_Phdr *ph)
+sce_is_mapped(bool prospero, const Elf64_Phdr *ph)
 {
-	return (ph->p_type == PT_LOAD || ph->p_type == PT_SCE_RELRO);
+	return (sce_format_mapped(prospero, ph));
 }
 
 /* Whether [vaddr, vaddr + len) lies inside [lo, hi), without overflow. */
@@ -670,29 +735,16 @@ sce_dynlib_vnode_matches(struct thread *td, struct vnode *vp, const char *name)
  struct sce_image *image;
  struct sce_obj *obj;
  Elf64_Dyn *dyn = NULL;
- const Elf64_Phdr *ph;
  size_t ndyn = 0;
- int i, error;
+ const char *why = NULL;
+ int error;
  image = malloc(sizeof(*image), M_TEMP, M_WAITOK);
  obj = malloc(sizeof(*obj), M_SCE_DYNLIB, M_WAITOK | M_ZERO);
  error = sce_image_open(td, vp, image);
  if (error != 0) goto out;
  if (image->ehdr.e_type != ET_SCE_DYNAMIC) { error = ENOEXEC; goto out; }
- for (i = 0; i < image->ehdr.e_phnum; i++) {
-  ph = &image->phdr[i];
-  if (ph->p_type == PT_DYNAMIC) {
-   if (dyn != NULL || ph->p_filesz > SCE_DYNLIB_MAX_DYNAMIC) { error = ENOEXEC; goto out; }
-   ndyn = ph->p_filesz / sizeof(*dyn);
-   dyn = malloc(ph->p_filesz, M_SCE_DYNLIB, M_WAITOK);
-   error = sce_image_read(td, image, ph->p_offset, dyn, ph->p_filesz, UIO_SYSSPACE);
-  } else if (ph->p_type == PT_SCE_DYNLIBDATA) {
-   if (obj->dynlib != NULL || ph->p_filesz > SCE_DYNLIB_MAX_DYNDATA) { error = ENOEXEC; goto out; }
-   obj->dynlib_size = ph->p_filesz;
-   obj->dynlib = malloc(ph->p_filesz, M_SCE_DYNLIB, M_WAITOK);
-   error = sce_image_read(td, image, ph->p_offset, obj->dynlib, ph->p_filesz, UIO_SYSSPACE);
-  }
-  if (error != 0) goto out;
- }
+ error = sce_read_dynamic(td, image, obj, &dyn, &ndyn, &why);
+ if (error != 0) goto out;
  if (dyn == NULL || obj->dynlib == NULL || sce_parse_dynamic(obj, dyn, ndyn) != NULL)
   error = ENOEXEC;
  else
@@ -798,7 +850,7 @@ sce_dynlib_load(struct thread *td, struct sce_proc *sp, struct vnode *vp,
 	lo = ~(vm_offset_t)0;
 	hi = 0;
 	for (i = 0; i < ehdr.e_phnum; i++) {
-		if (!sce_is_mapped(&phdr[i]))
+		if (!sce_is_mapped(image->prospero, &phdr[i]))
 			continue;
 		/* Before the empty-segment skip: the fill below reads p_filesz. */
 		if (phdr[i].p_filesz > phdr[i].p_memsz) {
@@ -832,7 +884,8 @@ sce_dynlib_load(struct thread *td, struct sce_proc *sp, struct vnode *vp,
 		s = phdr[i].p_vaddr;
 		e = roundup2(phdr[i].p_vaddr + phdr[i].p_memsz, SCE_PAGE_SIZE);
 		for (j = 0; j < i; j++) {
-			if (!sce_is_mapped(&phdr[j]) || phdr[j].p_memsz == 0)
+			if (!sce_is_mapped(image->prospero, &phdr[j]) ||
+			    phdr[j].p_memsz == 0)
 				continue;
 			if (s < roundup2(phdr[j].p_vaddr + phdr[j].p_memsz,
 			    SCE_PAGE_SIZE) && phdr[j].p_vaddr < e) {
@@ -853,6 +906,7 @@ sce_dynlib_load(struct thread *td, struct sce_proc *sp, struct vnode *vp,
 	obj = malloc(sizeof(*obj), M_SCE_DYNLIB, M_WAITOK | M_ZERO);
 	strlcpy(obj->path, path, sizeof(obj->path));
 	obj->is_exec = is_exec;
+	obj->prospero = image->prospero;
 	obj->compiled_sdk_version = image->compiled_sdk_version;
 	obj->is_libkernel = role == SCE_ROLE_LIBKERNEL;
 	obj->refs = 1;
@@ -904,7 +958,8 @@ sce_dynlib_load(struct thread *td, struct sce_proc *sp, struct vnode *vp,
 
 	/* Fill the segments from the file. */
 	for (i = 0; i < ehdr.e_phnum; i++) {
-		if (!sce_is_mapped(&phdr[i]) || phdr[i].p_filesz == 0)
+		if (!sce_is_mapped(image->prospero, &phdr[i]) ||
+		    phdr[i].p_filesz == 0)
 			continue;
 		/* Only into the reservation, whatever the checks above missed. */
 		if (!sce_in_span(lo, hi, phdr[i].p_vaddr, phdr[i].p_filesz)) {
@@ -919,34 +974,11 @@ sce_dynlib_load(struct thread *td, struct sce_proc *sp, struct vnode *vp,
 			goto out_unmap;
 	}
 
-	/* PT_DYNAMIC and PT_SCE_DYNLIBDATA are read from the file: neither is
-	 * in a mapped segment in Sony's layout. */
+	error = sce_read_dynamic(td, image, obj, &dyn, &ndyn, &why);
+	if (error != 0)
+		goto out_unmap;
 	for (i = 0; i < ehdr.e_phnum; i++) {
 		switch (phdr[i].p_type) {
-		case PT_DYNAMIC:
-			if (dyn != NULL || phdr[i].p_filesz > SCE_DYNLIB_MAX_DYNAMIC) {
-				why = "a second PT_DYNAMIC, or one above 16 KiB";
-				error = ENOEXEC;
-				goto out_unmap;
-			}
-			ndyn = phdr[i].p_filesz / sizeof(Elf64_Dyn);
-			dyn = malloc(phdr[i].p_filesz, M_SCE_DYNLIB, M_WAITOK);
-			error = sce_image_read(td, image, phdr[i].p_offset, dyn,
-			    phdr[i].p_filesz, UIO_SYSSPACE);
-			break;
-		case PT_SCE_DYNLIBDATA:
-			if (obj->dynlib != NULL ||
-			    phdr[i].p_filesz > SCE_DYNLIB_MAX_DYNDATA) {
-				why = "a second PT_SCE_DYNLIBDATA, or one above 16 MiB";
-				error = ENOEXEC;
-				goto out_unmap;
-			}
-			obj->dynlib_size = phdr[i].p_filesz;
-			obj->dynlib = malloc(obj->dynlib_size, M_SCE_DYNLIB,
-			    M_WAITOK);
-			error = sce_image_read(td, image, phdr[i].p_offset, obj->dynlib,
-			    obj->dynlib_size, UIO_SYSSPACE);
-			break;
 		case PT_TLS:
 			/* Validated by sce_image_open, before exec replaces VM. */
 			have_tls = true;
@@ -992,6 +1024,8 @@ sce_dynlib_load(struct thread *td, struct sce_proc *sp, struct vnode *vp,
 			break;
 		case PT_SCE_RELRO:
 		case PT_LOAD:
+			if (!sce_is_mapped(image->prospero, &phdr[i]))
+				break;
 			/*
 			 * What relocations may write: writable segments and
 			 * RELRO (made read-only below, written through
@@ -1079,7 +1113,8 @@ sce_dynlib_load(struct thread *td, struct sce_proc *sp, struct vnode *vp,
 
 	/* Final protections; relocations write through proc_writemem(). */
 	for (i = 0; i < ehdr.e_phnum; i++) {
-		if (!sce_is_mapped(&phdr[i]) || phdr[i].p_memsz == 0)
+		if (!sce_is_mapped(image->prospero, &phdr[i]) ||
+		    phdr[i].p_memsz == 0)
 			continue;
 		s = obj->base + rounddown2(phdr[i].p_vaddr, SCE_PAGE_SIZE);
 		e = obj->base + roundup2(phdr[i].p_vaddr + phdr[i].p_memsz,
@@ -1091,6 +1126,21 @@ sce_dynlib_load(struct thread *td, struct sce_proc *sp, struct vnode *vp,
 		if (rv != KERN_SUCCESS) {
 			error = vm_mmap_to_errno(rv);
 			goto out_unmap;
+		}
+	}
+
+	if (image->prospero) {
+		for (i = 0; i < ehdr.e_phnum; i++) {
+			if (phdr[i].p_type != PT_GNU_RELRO || phdr[i].p_memsz == 0)
+				continue;
+			s = obj->base + phdr[i].p_vaddr;
+			e = s + phdr[i].p_memsz;
+			rv = vm_map_protect(map, s, e, VM_PROT_READ, 0,
+			    VM_MAP_PROTECT_SET_PROT);
+			if (rv != KERN_SUCCESS) {
+				error = vm_mmap_to_errno(rv);
+				goto out_unmap;
+			}
 		}
 	}
 

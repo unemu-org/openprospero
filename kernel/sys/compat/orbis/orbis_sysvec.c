@@ -53,6 +53,9 @@
 #include <compat/orbis/orbis_proto.h>
 #include <compat/orbis/orbis_syscall.h>
 #include <compat/orbis/orbis_signal.h>
+#if defined(SCE_HOST_AMD64)
+#include <compat/prospero/prospero.h>
+#endif
 
 /* At most this many "unknown syscall" lines per second (chapter 10). */
 #define	ORBIS_NOSYS_PPS		10
@@ -503,8 +506,11 @@ orbis_sysvec_install(const struct sysentvec *native)
 		}
 	}
 
-	/* Until Prospero exists, every Sony executable is an Orbis one. */
+	/* Publish both personalities after their shared hooks are initialized. */
 	sce_exec_sysvec = &orbis_sysvec;
+#if defined(SCE_HOST_AMD64)
+	prospero_sysvec_install(&orbis_sysvec);
+#endif
 }
 #if defined(SCE_HOST_AMD64)
 static void
@@ -557,6 +563,7 @@ orbis_sysvec_uninit(void *arg __unused)
 	if (orbis_native_exec_tag != NULL)
 		EVENTHANDLER_DEREGISTER(process_exec, orbis_native_exec_tag);
 #endif
+	sce_prospero_sysvec = NULL;
 	if (sce_exec_sysvec == &orbis_sysvec)
 		sce_exec_sysvec = NULL;
 }

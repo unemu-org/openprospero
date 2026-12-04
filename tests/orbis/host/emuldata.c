@@ -233,6 +233,28 @@ sony_without_state(void)
 	assert(!allocations(2));
 }
 
+/* Both Sony sysvecs own state; an exec between them drops the old image. */
+static void
+prospero_to_orbis(void)
+{
+	struct sce_proc *old, *reader, *sp;
+
+	proc.p_sysent = sce_prospero_sysvec;
+	proc.p_emuldata = NULL;
+	old = sce_proc_get(&proc);
+	assert(fresh(old));
+	old->prospero_nosys[9] = UINT64_C(1) << 23;
+	strcpy(old->sandbox_word, "prospero");
+	reader = hold();
+	assert(reader == old);
+	sp = exec_sony(0);
+	assert(sp != old && sp->prospero_nosys[9] == 0);
+	assert(strcmp(sp->sandbox_word, "prospero") == 0);
+	sce_proc_release(reader);
+	sce_proc_free(&proc);
+	assert(!allocations(0) && !allocations(1) && !allocations(2));
+}
+
 static int
 get_on_native_aborts(void)
 {
@@ -263,6 +285,7 @@ main(void)
 		sony_to_sony(0);	/* sce_proc_exec frees if onexec_old did not */
 		sony_without_state();
 		explicit_budget_exec();
+		prospero_to_orbis();
 	}
 	assert(get_on_native_aborts());
 	assert(!evf_detaches && !sema_detaches && !ipmi_detaches);

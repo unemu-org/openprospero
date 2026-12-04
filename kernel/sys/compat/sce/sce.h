@@ -1,7 +1,7 @@
 /*-
  * SPDX-License-Identifier: BSD-2-Clause
  *
- * Shared by the Sony personalities (Orbis now, Prospero later): image
+ * Shared by the Orbis and Prospero personalities: image
  * format constants, the image activator and the mdbg_service (601) logger.
  * docs/architecture/03-personality.md, 04-loader-dynlib.md, 06-processes-threads.md.
  */
@@ -66,8 +66,17 @@ struct sysentvec;
 struct thread;
 struct sce_proc;
 
-/* The sysentvec a Sony executable runs with; set by the personality. */
+/* Orbis default and Prospero sysvecs, published by the personality module. */
 extern struct sysentvec *sce_exec_sysvec;
+extern struct sysentvec *sce_prospero_sysvec;
+
+/* p_emuldata belongs to either Sony personality; never inspect a foreign ABI. */
+static inline bool
+sce_is_sony_sysvec(const struct sysentvec *sv)
+{
+	return (sv != NULL && (sv == sce_exec_sysvec || sv == sce_prospero_sysvec));
+}
+
 
 struct rtprio;
 struct thr_param;

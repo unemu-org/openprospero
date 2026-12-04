@@ -38,10 +38,45 @@ tracing. It differs in the syscall table, the module format and the devices. Sha
 
 | Element | Location |
 |---|---|
-| `prospero_syscalls.master`, `prospero_sysvec.c` | `sys/compat/prospero` |
-| PS5 format loader | `sys/compat/sce/imgact_sce.c` (PS5 branch) |
+| `prospero_sysent.c`, `prospero_sysvec.c` (built into `orbis.ko`) | `sys/compat/prospero` |
+| PS5 format loader | `sys/compat/sce/sce_format.h`, `sce_image.c`, `imgact_sce.c`, `sce_dynlib.c` (per-image branch) |
 | PS5 devices | `sys/compat/prospero/dev/*` |
 | AGC frontend | `graphics/agc/` |
+
+## Implementation status (amendment 2026-12-04, op-3p0.1)
+
+**Loader.** The shared SCE activator picks the process personality from the main image's validated
+format; the format is chosen again for every loaded image, so `PT_SCE_DYNLIBDATA` selects Orbis tables
+even inside a Prospero process. There is no second activator. Prospero metadata is read from the
+permissionless LOAD into a bounded kernel copy. Standard table VAs are translated relative to that
+LOAD; module and library names stay offsets into the string table. The metadata LOAD is never mapped,
+filled, published as a module-info segment or protected, so its shared `.bss` page keeps the preceding
+RW mapping. `PT_GNU_RELRO` is an overlay inside an existing writable LOAD, protected after all LOAD
+protections. TLS alignment 0 counts as 1. The upper word of ProcParam +0x10 is snapshotted for the
+0x60-byte layout; reading it as the compiled SDK still waits for console evidence (orbatlas
+decision-23).
+
+**Personality skeleton.** Native amd64 only, in `sys/compat/prospero/`, built into the existing
+`orbis.ko`: both vectors share the activator and the SCE state owner, and unload is refused while
+either is in use. Prospero on arm64 and XI-selected PS5 exec are refused before the old VM is
+replaced. Stack, exec register/FPU setup and signals provisionally reuse the Orbis hooks; that is an
+implementation choice, not a PS5 ABI fact. The table admits only 4 and 20, each with PS4/PS5 stub and
+argument evidence (orbdata `9ba1c240`) beside the entry; their argument and result interpretation is an
+explicit compatibility assumption. Every other number is unnamed and returns ENOSYS, logged once per
+number per process image with process, number and caller RIP (numbers beyond the 1024-slot table share
+one suppression slot). FreeBSD indirect dispatch through 0 and 198 is disabled. 599 and 596 stay
+unknown although they match PS4 numbers.
+
+**Evidence.** The host harness compiles the production format and dynamic-table code. On the local
+input all 413 PS4 common SPRXs match the pre-change parser exactly (table digest, mapped PHDRs, SDK
+snapshot, result). Of 537 PS5 paths 536 parse: 535 PS5-format images and the PS4-format `store.prx`;
+the 60-byte `libkernel_sys.sprx` is refused and the census (`tests/experiments/prospero-loader/`)
+exits nonzero for it. ASan/UBSan finds nothing in the 949 valid images. In the VM, the decrypted
+exec-type `system/common/lib/citroncore.elf` (`0xfe10`, entry 0x70) runs under the Prospero
+personality with 59 staged modules, reaches libkernel startup and stops at its first syscall, 599
+(`prospero: ... unknown syscall 599`), as S12 predicted. It then dies with SIGBUS because the call
+fails. The next step is S13 (`op-5ry.17`): record 599's registers, buffers and result on the owner's
+7.00 console, compare with the Orbis contract, and only then admit the number.
 
 ## What we do not do
 
@@ -51,7 +86,8 @@ tracing. It differs in the syscall table, the module format and the devices. Sha
 ## Unknowns
 
 - The meaning of the additional PS5 procparam fields (+0x10 lower half, +0x58): bead from S12.
-- What M4.0 tests exec on: no decrypted PS5 game executable (bead from S12).
+- What M4.0 tests exec on: no decrypted PS5 game executable; the decrypted system executable
+  `citroncore.elf` serves for personality bring-up (owner decision 2026-12-04, `op-5ry.49`).
 - Semantics of PS5 syscalls: S13 (`op-5ry.17`).
 - PS5 harness: S14 (`op-5ry.18`).
 - authinfo: S16 (`op-5ry.20`).

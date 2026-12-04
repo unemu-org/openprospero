@@ -70,6 +70,7 @@
 #include <compat/sce/sce_cpuset.h>
 
 struct sysentvec *sce_exec_sysvec;
+struct sysentvec *sce_prospero_sysvec;
 
 /*
  * Not registered in elf_brand_list: imgact_elf never sees these images.
@@ -214,7 +215,7 @@ imgact_sce(struct image_params *imgp)
 	vm_offset_t entry;
 	struct thread *td = curthread;
 	Elf64_Auxargs *aa;
-	bool sony_jail;
+	bool sony_jail, prospero;
 	int error;
 
 	hdr = (const Elf64_Ehdr *)imgp->image_header;
@@ -248,6 +249,7 @@ imgact_sce(struct image_params *imgp)
 		return (error);
 	}
 	ehdr = image->ehdr;
+	prospero = image->prospero;
 	error = sce_image_exec(image) ? 0 : ENOEXEC;
 	free(image, M_TEMP);
 	if (error != 0)
@@ -255,7 +257,7 @@ imgact_sce(struct image_params *imgp)
 	hdr = &ehdr;
 
 	/* A Sony image from here on: errors are errno values, not -1. */
-	sv = sce_exec_sysvec;
+	sv = prospero ? sce_prospero_sysvec : sce_exec_sysvec;
 	if (sv == NULL) {
 		uprintf("imgact_sce: no Sony personality loaded\n");
 		return (ENOEXEC);
@@ -287,8 +289,14 @@ imgact_sce(struct image_params *imgp)
 
 	VOP_UNLOCK(imgp->vp);
 	error = sce_xi_exec_select_image(imgp, &selection);
+	if (error == 0 && prospero && selection.selected) {
+		/* This skeleton admits native amd64 only; XI is Orbis-specific. */
+		error = ENOEXEC;
+	}
 	xvp = selection.translator;
 	if (error != 0) {
+		if (xvp != NULL)
+			vrele(xvp);
 		vn_lock(imgp->vp, LK_SHARED | LK_RETRY);
 		return (error);
 	}
@@ -474,7 +482,7 @@ sce_inuse(void)
 		return (false);
 	sx_slock(&allproc_lock);
 	FOREACH_PROC_IN_SYSTEM(p) {
-		if (p->p_sysent == sce_exec_sysvec) {
+		if (sce_is_sony_sysvec(p->p_sysent)) {
 			busy = true;
 			break;
 		}

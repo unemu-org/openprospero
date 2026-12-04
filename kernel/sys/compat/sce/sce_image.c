@@ -19,6 +19,7 @@
 #include <compat/sce/sce.h>
 #include <compat/sce/sce_dynlib.h>
 #include <compat/sce/sce_image.h>
+#include <compat/sce/sce_format.h>
 
 struct sce_self_header {
 	uint32_t magic;
@@ -293,7 +294,7 @@ sce_image_structure(const struct sce_image *im)
 		if (ph->p_type == PT_SCE_DYNLIBDATA &&
 		    (++dynlibdata != 1 || ph->p_filesz == 0))
 			return ("duplicate or empty PT_SCE_DYNLIBDATA");
-		if (ph->p_type != PT_LOAD && ph->p_type != PT_SCE_RELRO)
+		if (!sce_format_mapped(im->prospero, ph))
 			continue;
 		if (ph->p_filesz > ph->p_memsz)
 			return ("a segment with p_filesz above p_memsz");
@@ -308,7 +309,7 @@ sce_image_structure(const struct sce_image *im)
 		end = roundup2(ph->p_vaddr + ph->p_memsz, SCE_PAGE_SIZE);
 		for (j = 0; j < i; j++) {
 			other = &im->phdr[j];
-			if ((other->p_type == PT_LOAD || other->p_type == PT_SCE_RELRO) &&
+			if (sce_format_mapped(im->prospero, other) &&
 			    other->p_memsz != 0 && ph->p_vaddr <
 			    roundup2(other->p_vaddr + other->p_memsz, SCE_PAGE_SIZE) &&
 			    other->p_vaddr < end)
@@ -317,8 +318,60 @@ sce_image_structure(const struct sce_image *im)
 		lo = MIN(lo, ph->p_vaddr);
 		hi = MAX(hi, end);
 	}
-	if ((dynamic == 0) != (dynlibdata == 0))
+	if (!im->prospero && (dynamic == 0) != (dynlibdata == 0))
 		return ("PT_DYNAMIC or PT_SCE_DYNLIBDATA missing");
+	if (im->prospero) {
+		const Elf64_Phdr *metadata = NULL;
+
+		for (i = 0; i < im->ehdr.e_phnum; i++) {
+			ph = &im->phdr[i];
+			if (ph->p_type != PT_LOAD ||
+			    (ph->p_flags & (PF_R | PF_W | PF_X)) != 0)
+				continue;
+			if (metadata != NULL || ph->p_filesz == 0 ||
+			    ph->p_filesz > ph->p_memsz ||
+			    ph->p_filesz > SCE_DYNLIB_MAX_DYNDATA ||
+			    ph->p_vaddr > VM_MAXUSER_ADDRESS ||
+			    ph->p_memsz > VM_MAXUSER_ADDRESS - ph->p_vaddr)
+				return ("invalid Prospero metadata LOAD");
+			metadata = ph;
+		}
+		if (metadata == NULL)
+			return ("PT_DYNAMIC or PT_SCE_DYNLIBDATA missing");
+		for (i = 0; i < im->ehdr.e_phnum; i++) {
+			ph = &im->phdr[i];
+			if (ph->p_type == PT_DYNAMIC &&
+			    (ph->p_vaddr < metadata->p_vaddr ||
+			    !sce_range(metadata->p_filesz,
+			    ph->p_vaddr - metadata->p_vaddr, ph->p_filesz) ||
+			    ph->p_offset < metadata->p_offset ||
+			    ph->p_offset - metadata->p_offset !=
+			    ph->p_vaddr - metadata->p_vaddr))
+				return ("PT_DYNAMIC outside Prospero metadata LOAD");
+			if (ph->p_type != PT_GNU_RELRO)
+				continue;
+			if (ph->p_filesz > ph->p_memsz ||
+			    (ph->p_vaddr & SCE_PAGE_MASK) != 0 ||
+			    (ph->p_memsz & SCE_PAGE_MASK) != 0)
+				return ("invalid Prospero RELRO");
+			for (j = 0; j < im->ehdr.e_phnum; j++) {
+				other = &im->phdr[j];
+				if (other->p_type == PT_LOAD &&
+				    (other->p_flags & PF_W) != 0 &&
+				    ph->p_vaddr >= other->p_vaddr &&
+				    sce_range(roundup2(other->p_memsz, SCE_PAGE_SIZE),
+				    ph->p_vaddr - other->p_vaddr, ph->p_memsz) &&
+				    sce_range(other->p_filesz,
+				    ph->p_vaddr - other->p_vaddr, ph->p_filesz) &&
+				    ph->p_offset >= other->p_offset &&
+				    ph->p_offset - other->p_offset ==
+				    ph->p_vaddr - other->p_vaddr)
+					break;
+			}
+			if (j == im->ehdr.e_phnum)
+				return ("Prospero RELRO outside writable LOAD");
+		}
+	}
 	if (hi <= lo || hi - lo > SCE_IMAGE_MAX_OFFSET)
 		return ("no mapped segment, or a span above 1 GiB");
 	for (i = 0; i < im->ehdr.e_phnum; i++) {
@@ -594,6 +647,7 @@ sce_image_open(struct thread *td, struct vnode *vp, struct sce_image *im)
 		if (duplicate[i])
 			im->phdr[i].p_type = PT_NULL;
 structure:
+	im->prospero = sce_format_prospero(im->phdr, eh->e_phnum);
 	why = sce_image_structure(im);
 	if (why != NULL)
 		goto bad;
@@ -611,11 +665,14 @@ structure:
 			why = NULL;
 			goto out;
 		}
-		if (!sce_procparam_valid(&pp, ph))
+		if (!sce_procparam_valid(&pp, ph) ||
+		    (im->prospero && pp.size != 0x60))
 			goto bad;
-		/* Same word read by libkernel's sceKernelGetCompiledSdkVersion.
-		 * Snapshot the executable, never a target's mutable user mapping. */
-		error = sce_image_read(td, im, ph->p_offset + 0x10,
+		/* PS4: libkernel's SDK word. PS5: S12's upper word at +0x14;
+		 * its SDK interpretation still needs console confirmation (S13).
+		 * Snapshot the file, never a target's mutable user mapping. */
+		error = sce_image_read(td, im,
+		    ph->p_offset + (im->prospero ? 0x14 : 0x10),
 		    &im->compiled_sdk_version, sizeof(im->compiled_sdk_version),
 		    UIO_SYSSPACE);
 		if (error != 0)

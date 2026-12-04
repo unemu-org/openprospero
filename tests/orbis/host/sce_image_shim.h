@@ -31,6 +31,8 @@
 #define EM_X86_64 62
 #define PF_X 1
 #define PF_R 4
+#define PF_W 2
+#define PT_GNU_RELRO 0x6474e552
 #define ET_EXEC 2
 #define IS_ELF(e) (memcmp((e).e_ident,"\177ELF",4)==0)
 #define CTASSERT(e) _Static_assert(e, #e)
@@ -75,3 +77,16 @@ static int vn_rdwr(int rw,struct vnode *vp,void *buf,size_t len,off_t off,enum u
 static void sce_dynlib_refused(struct thread *td,const char *path,const char *why) { last_reason=why; last_kind=path; refused_count++; }
 #define malloc(n,t,f) calloc(1,n)
 #define free(p,t) free(p)
+
+#define DT_PLTRELSZ 2
+#define DT_PLTGOT 3
+#define DT_HASH 4
+#define DT_STRTAB 5
+#define DT_SYMTAB 6
+#define DT_RELA 7
+#define DT_RELASZ 8
+#define DT_RELAENT 9
+#define DT_STRSZ 10
+#define DT_SYMENT 11
+#define DT_PLTREL 20
+#define DT_JMPREL 23

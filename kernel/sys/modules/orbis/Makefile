@@ -2,8 +2,7 @@
 # built out of tree as a LOCAL_MODULES entry of buildkernel
 # (tools/build/build.sh sets LOCAL_MODULES_DIR to this tree).
 #
-# sys/compat/sce is compiled into this module for now; it becomes its own
-# module when a second personality (Prospero) needs it.
+# Both personalities share this module and one SCE lifecycle owner.
 
 .PATH:	${.CURDIR}/../../compat/orbis ${.CURDIR}/../../compat/sce
 
@@ -15,6 +14,10 @@
 KMOD=	orbis
 SRCS=	orbis_sysvec.c orbis_misc.c orbis_sysent.c orbis_syscalls.c
 SRCS+=	orbis_socket.c
+.if ${MACHINE_CPUARCH} == "amd64"
+.PATH: ${.CURDIR}/../../compat/prospero
+SRCS+= prospero_sysvec.c prospero_sysent.c
+.endif
 # XI guest-state adapters are shared. Host signal transport is MD.
 SRCS+= orbis_signal.c sce_xi_exec.c sce_xi.c sce_xi_decode.c sce_xi_signal.c sce_xi_trap.c
 .if ${MACHINE_CPUARCH} == "amd64"

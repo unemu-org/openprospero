@@ -27,27 +27,38 @@ def no_includes(text):
     return re.sub(r"^#include[^\n]*\n", "", text, flags=re.M)
 
 
-def compile_reader(out, cc, image_source=None):
+def compile_reader(out, cc, image_source=None, dynlib_source=None):
     """Compile the real image parser and dynamic read/validation/decision blocks.
 
     Only OS includes are replaced. The extracted dynlib block still makes its
     original static/dynamic decision; this is not a Python parser oracle.
     """
-    dynlib = (SCE / "sce_dynlib.c").read_text()
+    dynlib = dynlib_source or (SCE / "sce_dynlib.c").read_text()
     tables = dynlib[dynlib.index("static const char *\nsce_str("):
                     dynlib.index("static vm_prot_t\nsce_prot(")]
     decision = dynlib[dynlib.index("\tif (dyn == NULL && obj->dynlib == NULL && is_exec)"):
                       dynlib.index("\tif (obj->is_libkernel && strcmp")]
-    reads = dynlib[dynlib.index("\t\tcase PT_DYNAMIC:"):
-                   dynlib.index("\t\tcase PT_TLS:")]
     mapped = dynlib[dynlib.index("static bool\nsce_is_mapped("):
                     dynlib.index("/* Whether [vaddr, vaddr + len)")]
+    if "static int\nsce_read_dynamic(" in dynlib:
+        read_tables = "error=sce_read_dynamic(td,image,obj,&dyn,&ndyn,&why);"
+    else:
+        # Differential mode: run the pre-Prospero C, including its original
+        # table-read switch. The ignored bool only adapts the host API.
+        cases = dynlib[dynlib.index("\t\tcase PT_DYNAMIC:"):
+                       dynlib.index("\t\tcase PT_TLS:")]
+        read_tables = ("Elf64_Phdr *phdr=im.phdr;"
+                       "for(int i=0;i<ehdr.e_phnum;i++) { switch(phdr[i].p_type) {"
+                       + cases + "default: break; } if(error) goto out_unmap; }")
+        mapped = mapped.replace("sce_is_mapped(const Elf64_Phdr *ph)",
+                                "sce_is_mapped(bool ignored, const Elf64_Phdr *ph)")
     publication = dynlib[dynlib.index("\tobj->pending = !obj->relocated;"):
                          dynlib.index("\tsce_dbg_mapped(td->td_proc, obj);")]
     types = r"""
 struct sce_libref { const char *name; uint16_t id, version; };
 struct sce_obj {
  TAILQ_ENTRY(sce_obj) link;
+ bool prospero; uint64_t dynlib_vaddr;
  uint64_t base, init, fini, pltgot;
  char *dynlib; size_t dynlib_size;
  const char *strtab; size_t strsz;
@@ -106,7 +117,7 @@ int mapped_layout(const char *path, Elf64_Phdr *segments, int *count) {
  if(!e) {
   *count=0;
   for(int i=0;i<im.ehdr.e_phnum;i++)
-   if(sce_is_mapped(&im.phdr[i])) segments[(*count)++]=im.phdr[i];
+   if(sce_is_mapped(im.prospero, &im.phdr[i])) segments[(*count)++]=im.phdr[i];
  }
  fclose(vp.fp); return e;
 }
@@ -128,6 +139,41 @@ int read_image(const char *path, uint64_t off, void *buf, size_t len, int short_
  }
  fault(-1,0,0); fclose(vp.fp); return e;
 }
+/* Stable summary of parser outputs, never a copy of firmware bytes. */
+static uint64_t last_digest;
+static uint64_t digest_bytes(uint64_t h, const void *data, size_t size) {
+ const unsigned char *p=data;
+ for(size_t i=0;i<size;i++) { h^=p[i]; h*=UINT64_C(1099511628211); }
+ return h;
+}
+static uint64_t parsed_digest(const struct sce_obj *obj) {
+ uint64_t h=UINT64_C(14695981039346656037);
+ const uint64_t counts[]={obj->strsz,obj->nsyms,obj->nrela,obj->njmprel,
+  obj->nneeded_files,obj->nneeded,obj->nexports,obj->nimports,obj->init,obj->fini,obj->pltgot};
+ h=digest_bytes(h,counts,sizeof(counts));
+ h=digest_bytes(h,obj->strtab,obj->strsz);
+ h=digest_bytes(h,obj->symtab,obj->nsyms*sizeof(Elf64_Sym));
+ h=digest_bytes(h,obj->rela,obj->nrela*sizeof(Elf64_Rela));
+ h=digest_bytes(h,obj->jmprel,obj->njmprel*sizeof(Elf64_Rela));
+ const struct sce_libref *tables[]={&obj->module,obj->needed,obj->exports,obj->imports};
+ const size_t sizes[]={obj->module.name ? 1:0,obj->nneeded,obj->nexports,obj->nimports};
+ for(size_t i=0;i<4;i++) for(size_t j=0;j<sizes[i];j++) {
+  const struct sce_libref *r=&tables[i][j];
+  h=digest_bytes(h,&r->id,sizeof(r->id));
+  h=digest_bytes(h,&r->version,sizeof(r->version));
+  h=digest_bytes(h,r->name,strlen(r->name)+1);
+ }
+ for(int i=0;i<obj->nneeded_files;i++)
+  h=digest_bytes(h,obj->needed_files[i],strlen(obj->needed_files[i])+1);
+ return h;
+}
+uint64_t table_digest(void) { return last_digest; }
+int image_format(const char *path) {
+ struct vnode vp={.v_type=VREG,.fp=fopen(path,"rb")}; struct thread td={0}; struct sce_image im;
+ if(!vp.fp) return -1;
+ int e=sce_image_open(&td,&vp,&im); fclose(vp.fp);
+ return e ? -1 : im.prospero;
+}
 static int last_static, last_separate, last_listed;
 static uint8_t last_fingerprint[20];
 void fingerprint(void *out) { memcpy(out,last_fingerprint,sizeof(last_fingerprint)); }
@@ -139,33 +185,31 @@ int classify(const char *path) {
  struct sce_image im; struct sce_obj storage={0}, *obj=&storage;
  struct sce_aspace sa={0}; struct sce_proc proc={.aspace=&sa}, *sp=&proc;
  TAILQ_INIT(&sa.objs); last_separate=-1;
- struct sce_image *image=&im; Elf64_Ehdr ehdr; Elf64_Phdr *phdr;
+ struct sce_image *image=&im; Elf64_Ehdr ehdr;
  Elf64_Dyn *dyn=NULL; size_t ndyn=0; const char *why=NULL;
  bool is_exec=true; reset_logs(); last_static=-1; if(!vp.fp) return errno;
  int error=sce_image_open(td,&vp,&im); if(error) goto out_unmap;
- ehdr=im.ehdr; phdr=im.phdr;
- for(int i=0;i<ehdr.e_phnum;i++) {
-  switch(phdr[i].p_type) {
-@READS@
-  default: break;
-  }
-  if(error) goto out_unmap;
- }
+ ehdr=im.ehdr;
+ @READ_TABLES@
+ if(error) goto out_unmap;
 @DECISION@
 @PUBLICATION@
  last_separate=sa.static_exec != NULL;
  last_listed=TAILQ_FIRST(&sa.objs) == obj;
  last_static=obj->relocated;
+ last_digest=parsed_digest(obj);
  memcpy(last_fingerprint,obj->fingerprint,sizeof(last_fingerprint));
 out_unmap:
  if(error==ENOEXEC && why) sce_dynlib_refused(td,"dynamic",why);
  free(dyn,M_TEMP); free(obj->dynlib,M_TEMP); fclose(vp.fp); return error;
 }
-""".replace("@DECISION@", decision).replace("@READS@", reads).replace("@PUBLICATION@", publication)
+""".replace("@DECISION@", decision).replace("@PUBLICATION@", publication).replace("@READ_TABLES@", read_tables)
     text = ((HERE / "host/sce_image_shim.h").read_text()
             + (SCE / "sce.h").read_text()
             + no_includes((SCE / "sce_dynlib.h").read_text().split("#ifdef _KERNEL")[0])
             + "\n#endif\n"  # header guard of sce_dynlib.h
+            + (no_includes((SCE / "sce_format.h").read_text())
+               if "sce_read_dynamic(" in dynlib else "")
             + no_includes((SCE / "sce_image.h").read_text())
             + no_includes(image_source or (SCE / "sce_image.c").read_text())
             + types + tables + mapped + api)
@@ -183,6 +227,8 @@ out_unmap:
                                   ctypes.POINTER(ctypes.c_int)]
     lib.text_index.argtypes = [ctypes.c_char_p]
     lib.classify.argtypes = [ctypes.c_char_p]
+    lib.image_format.argtypes = [ctypes.c_char_p]
+    lib.table_digest.restype = ctypes.c_uint64
     lib.fingerprint.argtypes = [ctypes.c_void_p]
     lib.reason.restype = lib.kind.restype = ctypes.c_char_p
     lib.fault.argtypes = [ctypes.c_int64, ctypes.c_int, ctypes.c_int]

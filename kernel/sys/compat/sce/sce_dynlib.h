@@ -146,6 +146,8 @@ struct sce_libref {
 /* One loaded executable or module. */
 struct sce_obj {
 	TAILQ_ENTRY(sce_obj) link;
+	bool		prospero; /* per-image format, not the process ABI */
+	uint64_t	dynlib_vaddr; /* PS5 metadata LOAD VA; PS4 offsets start at 0 */
 	int		handle;
 	int		refs;
 	bool		relocated;
@@ -259,7 +261,8 @@ struct sce_sema_owner;
  *
  * Ownership of p_emuldata follows the process's current sysvec, as in
  * FreeBSD's Linux ABI: the pointer is a Sony sce_proc only while p_sysent is
- * sce_exec_sysvec. FreeBSD never initialises the field (proc_init does not,
+ * recognized by sce_is_sony_sysvec(). FreeBSD never initialises the field
+ * (proc_init does not,
  * fork1's zero and copy ranges exclude it, proc_zone items are reused), so a
  * process with another sysvec may hold a stale pointer or another ABI's
  * state there; Sony code never reads, frees or adopts it. Enforced at:
@@ -345,6 +348,8 @@ struct xi_prepared;
 struct sce_xi_sigstate;
 struct sce_xi_lifecycle;
 
+/* The last slot suppresses arbitrary out-of-table numbers with bounded storage. */
+#define SCE_PROSPERO_NOSYS_SLOTS 1025
 struct sce_proc {
 	/* Fresh at exec; copying XI fork installs a gated child bootstrap. */
 	struct sce_xi_proc xi;
@@ -370,6 +375,8 @@ struct sce_proc {
 	struct sx	lock;
 	struct sce_aspace *aspace;	/* immutable; owns one reference */
 	struct knlist	events;		/* Sony kernel-raised events (sce_event.c) */
+	/* PROC_LOCK; fresh at exec/fork, independent of the shared aspace. */
+	uint64_t	prospero_nosys[(SCE_PROSPERO_NOSYS_SLOTS + 63) / 64];
 	u_int		clock_logged[2]; /* refused clock ids logged: gettime, getres (sce_clock.c) */
 	/* Immutable birth projection, sp->lock; never inherited from a parent.
 	 * Recomputed from the same birth timestamp on exec, not registration. */

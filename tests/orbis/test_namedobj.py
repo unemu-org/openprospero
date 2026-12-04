@@ -107,6 +107,10 @@ static void sx_xunlock(struct sx *s) { sce_locked--; assert(!pthread_mutex_unloc
 #define KASSERT(c, m) assert(c)
 /* The Sony sysvec; a process with another p_sysent owns no Sony state. */
 static void *sce_exec_sysvec = (void *)1;
+static void *sce_prospero_sysvec = (void *)2;
+static bool sce_is_sony_sysvec(const void *sv) {
+ return sv && (sv==sce_exec_sysvec || sv==sce_prospero_sysvec);
+}
 struct proc { pthread_mutex_t mutex; void *p_emuldata; void *p_sysent; };
 #define MA_OWNED 1
 #define PROC_LOCK(p) assert(!pthread_mutex_lock(&(p)->mutex))

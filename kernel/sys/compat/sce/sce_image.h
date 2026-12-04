@@ -24,7 +24,8 @@ struct sce_image {
 	uint64_t	file_size;
 	uint64_t	header_offset, header_size;
 	bool		self;
-	uint32_t	compiled_sdk_version; /* validated ProcParam +0x10; absent: 0 (ASSUMED) */
+	bool		prospero; /* format of this image, independent of personality */
+	uint32_t	compiled_sdk_version; /* validated ProcParam SDK word; absent: 0 (ASSUMED) */
 	Elf64_Ehdr	ehdr;
 	/* Validated loader view: redundant SELF LOADs become PT_NULL. */
 	Elf64_Phdr	phdr[SCE_MAX_PHDRS];
