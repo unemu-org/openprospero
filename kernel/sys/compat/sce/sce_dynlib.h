@@ -281,7 +281,8 @@ struct sce_sema_owner;
  * acquire sce_aspace_hold(sp->aspace) before sce_proc_release().
  *
  * sp->lock protects identity and handle tables (events use knlist locking,
- * clock_logged uses atomics); sa->lock protects all address-space state below.
+ * clock_logged and clock_failure_logged use atomics); sa->lock protects all
+ * address-space state below.
  * If both are needed, take sp->lock BEFORE sa->lock; never acquire sp->lock
  * while holding sa->lock. Both precede vnode/VM/object locks on paths using
  * them. Final release requires neither object's sx to be held and exclusive
@@ -378,11 +379,13 @@ struct sce_proc {
 	/* PROC_LOCK; fresh at exec/fork, independent of the shared aspace. */
 	uint64_t	prospero_nosys[(SCE_PROSPERO_NOSYS_SLOTS + 63) / 64];
 	u_int		clock_logged[2]; /* refused clock ids logged: gettime, getres (sce_clock.c) */
-	/* Immutable birth projection, sp->lock; never inherited from a parent.
-	 * Recomputed from the same birth timestamp on exec, not registration. */
+	/* Immutable per-image projection from a local correlation, sp->lock;
+	 * never inherited. Exec replaces sce_proc and reprojects p_start.
+	 * clock_error_ns bounds sampling only, not frequency estimation drift. */
 	uint64_t clock_ptc, clock_freq, clock_error_ns;
-	int clock_error;
+	int clock_error, clock_cpu;
 	bool clock_initialized;
+	u_int clock_failure_logged; /* atomic, one failure line per image */
 	u_int		audio_logged; /* atomic missing sink and Sony ioctl diagnostics */
 	u_int		flex_logged;	/* atomic once-per-process admission diagnostic */
 	u_int		umtx_logged[2];	/* atomic one-shot ABI diagnostics */

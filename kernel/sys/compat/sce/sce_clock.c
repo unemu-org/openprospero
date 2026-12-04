@@ -103,31 +103,34 @@ sce_clock_host_freq(void)
 
 #if defined(SCE_CLOCK_IDENTITY)
 #define SCE_CLOCK_MAX_ERROR_NS 1000000
-static struct {
+struct sce_clock_correlation {
 	struct timespec uptime;
 	uint64_t counter, freq, error_ns;
-	int error;
-} sce_clock_origin = { .error = EOPNOTSUPP };
+	int cpu;
+};
 
 /* Bound F so fractional products fit uint64_t. Wide signed additions and
- * multiplication handle births before the correlation without underflow;
- * division stays 64-bit (no compiler runtime 128-bit divide in the kernel). */
+ * multiplication avoid underflow; division stays 64-bit (no compiler runtime
+ * 128-bit divide in the kernel). Birth cannot follow the local correlation,
+ * so a successful projection cannot exceed its sampled counter. */
 static int
-sce_clock_project(const struct timeval *birth, uint64_t *ptc)
+sce_clock_project(const struct sce_clock_correlation *sample,
+    const struct timeval *birth, uint64_t *ptc)
 {
 	__int128 value;
 	int64_t ns;
 	uint64_t product, fraction;
 
-	if (sce_clock_origin.error != 0)
-		return (sce_clock_origin.error);
 	if (birth->tv_sec < 0 || birth->tv_usec < 0 || birth->tv_usec >= 1000000)
 		return (EINVAL);
-	value = (__int128)sce_clock_origin.counter +
-	    ((__int128)birth->tv_sec - sce_clock_origin.uptime.tv_sec) *
-	    sce_clock_origin.freq;
-	ns = birth->tv_usec * 1000 - sce_clock_origin.uptime.tv_nsec;
-	product = (uint64_t)(ns < 0 ? -ns : ns) * sce_clock_origin.freq;
+	if (birth->tv_sec > sample->uptime.tv_sec ||
+	    (birth->tv_sec == sample->uptime.tv_sec &&
+	    birth->tv_usec * 1000 > sample->uptime.tv_nsec))
+		return (EIO);
+	value = (__int128)sample->counter +
+	    ((__int128)birth->tv_sec - sample->uptime.tv_sec) * sample->freq;
+	ns = birth->tv_usec * 1000 - sample->uptime.tv_nsec;
+	product = (uint64_t)(ns < 0 ? -ns : ns) * sample->freq;
 	fraction = product / 1000000000;
 	/* floor of a negative fraction, rather than C's truncation to zero. */
 	if (ns < 0)
@@ -140,74 +143,123 @@ sce_clock_project(const struct timeval *birth, uint64_t *ptc)
 	return (0);
 }
 
-static void
-sce_clock_init(void *arg __unused)
+static int
+sce_clock_sample(struct sce_clock_correlation *sample)
 {
 	struct timespec resolution;
 	uint64_t before, after, span, f, error_ns;
 	int error;
 
-	f = sce_clock_host_freq();
-	if (f == 0 || f > UINT64_MAX / 1000000000)
-		goto out;
 	error = kern_clock_getres(curthread, CLOCK_MONOTONIC, &resolution);
 	if (error != 0 || resolution.tv_sec != 0 || resolution.tv_nsec < 0 ||
 	    resolution.tv_nsec > SCE_CLOCK_MAX_ERROR_NS)
-		goto out;
+		return (EOPNOTSUPP);
+	/* Prevent migration across the uptime/counter correlation. */
+	critical_enter();
+	f = sample->freq = sce_clock_host_freq();
+	sample->cpu = curcpu;
+	if (f == 0 || f > UINT64_MAX / 1000000000) {
+		critical_exit();
+		return (EOPNOTSUPP);
+	}
 	before = sce_clock_counter();
-	nanouptime(&sce_clock_origin.uptime);
+	nanouptime(&sample->uptime);
 	after = sce_clock_counter();
-	if (after < before || sce_clock_host_freq() != f)
-		goto out;
+	error = after < before || sce_clock_host_freq() != f;
+	critical_exit();
+	if (error != 0)
+		return (EOPNOTSUPP);
 	span = after - before;
-	/* Full sampling bracket, uptime resolution, microsecond birth
-	 * precision, and two conversion ticks. Retain the conservative bound.
-	 * Wide brackets fail instead of silently weakening the 1 ms cap. */
+	/* Sampling uncertainty only: full bracket, uptime resolution,
+	 * microsecond birth precision, and two conversion ticks. Frequency
+	 * estimation adds an error proportional to process age at init,
+	 * rather than uptime since boot; it is not included in this bound. */
 	if (span > f / 1000)
-		goto out;
+		return (EOPNOTSUPP);
 	error_ns = (span * 1000000000 + f - 1) / f;
 	error_ns += resolution.tv_nsec + 1000 +
 	    2 * ((1000000000ULL + f - 1) / f);
 	if (error_ns > SCE_CLOCK_MAX_ERROR_NS)
-		goto out;
-	sce_clock_origin.counter = before + span / 2;
-	sce_clock_origin.freq = f;
-	sce_clock_origin.error_ns = error_ns;
-	sce_clock_origin.error = 0;
-out:
-	printf("sce: process clock correlation: error %d, bound %ju ns\n",
-	    sce_clock_origin.error, (uintmax_t)sce_clock_origin.error_ns);
+		return (EOPNOTSUPP);
+	sample->counter = before + span / 2;
+	sample->error_ns = error_ns;
+	return (0);
 }
-SYSINIT(sce_clock, SI_SUB_EXEC, SI_ORDER_ANY, sce_clock_init, NULL);
 #endif
 
 /* Called before exec userspace startup and from schedtail after FreeBSD sets
  * the child's p_start. Repeated/concurrent callers publish exactly once.
+ * Exec replaces sce_proc and takes a fresh correlation for the same p_start.
  * Errors are sticky, too. No lock survives into a syscall's user copyout. */
 void
 sce_clock_proc_init(struct proc *p, struct sce_proc *sp)
 {
+#if defined(SCE_CLOCK_IDENTITY)
+	struct sce_clock_correlation sample = { .cpu = -1 };
+#endif
 
 	sx_xlock(&sp->lock);
 	if (!sp->clock_initialized) {
 		sp->clock_error = EOPNOTSUPP;
 #if defined(SCE_CLOCK_IDENTITY)
-		sp->clock_error = sce_clock_project(&p->p_stats->p_start,
-		    &sp->clock_ptc);
-		if (sp->clock_error == 0 && sp->clock_ptc > sce_clock_counter())
-			sp->clock_error = EIO;
-		sp->clock_freq = sce_clock_origin.freq;
-		sp->clock_error_ns = sce_clock_origin.error_ns;
+		sp->clock_error = sce_clock_sample(&sample);
+		if (sp->clock_error == 0)
+			sp->clock_error = sce_clock_project(&sample,
+			    &p->p_stats->p_start, &sp->clock_ptc);
+		sp->clock_freq = sample.freq;
+		sp->clock_error_ns = sample.error_ns;
+		sp->clock_cpu = sample.cpu;
 #endif
 		sp->clock_initialized = true;
 	}
 	sx_xunlock(&sp->lock);
 }
 
+#if defined(SCE_CLOCK_IDENTITY)
+/* At most one failure line per Sony image, shared by sysctls and clock 15.
+ * Successful reads need neither uptime sampling nor console output. */
+static void
+sce_clock_failed(struct thread *td, struct sce_proc *sp, int error,
+    const char *reason, uint64_t now)
+{
+	struct timespec uptime;
+	uint64_t before, after, freq, ptc, birth_freq, error_ns;
+	int cpu, sample_cpu;
+
+	if (atomic_testandset_int(&sp->clock_failure_logged, 0))
+		return;
+	sx_slock(&sp->lock);
+	ptc = sp->clock_ptc;
+	birth_freq = sp->clock_freq;
+	sample_cpu = sp->clock_cpu;
+	error_ns = sp->clock_error_ns;
+	sx_sunlock(&sp->lock);
+	critical_enter();
+	before = sce_clock_counter();
+	nanouptime(&uptime);
+	after = sce_clock_counter();
+	cpu = curcpu;
+	freq = sce_clock_host_freq();
+	critical_exit();
+	log(LOG_WARNING, "sce: pid %d process clock: %s error %d "
+	    "birth %ju/%ju init_cpu %d sample_bound %ju ns now %ju freq %ju "
+	    "uptime %jd.%09ld bracket %ju..%ju cpu %d p_start %jd.%06ld\n",
+	    td->td_proc->p_pid, reason, error, (uintmax_t)ptc,
+	    (uintmax_t)birth_freq, sample_cpu, (uintmax_t)error_ns, (uintmax_t)now,
+	    (uintmax_t)freq, (intmax_t)uptime.tv_sec, uptime.tv_nsec,
+	    (uintmax_t)before, (uintmax_t)after, cpu,
+	    (intmax_t)td->td_proc->p_stats->p_start.tv_sec,
+	    (long)td->td_proc->p_stats->p_start.tv_usec);
+}
+#endif
+
 int
 sce_clock_snapshot(struct thread *td, uint64_t *ptc, uint64_t *freq)
 {
 	struct sce_proc *sp = sce_proc_get(td->td_proc);
+#if defined(SCE_CLOCK_IDENTITY)
+	uint64_t now;
+#endif
 	int error;
 
 	sx_slock(&sp->lock);
@@ -217,8 +269,18 @@ sce_clock_snapshot(struct thread *td, uint64_t *ptc, uint64_t *freq)
 	sx_sunlock(&sp->lock);
 #if defined(SCE_CLOCK_IDENTITY)
 	/* Reject a changed native frequency rather than mix counter scales. */
-	if (error == 0 && (*freq == 0 || sce_clock_host_freq() != *freq))
+	if (error == 0 && (*freq == 0 || sce_clock_host_freq() != *freq)) {
 		error = EIO;
+		sce_clock_failed(td, sp, error, "frequency changed", sce_clock_counter());
+	} else if (error != 0) {
+		sce_clock_failed(td, sp, error, "birth unavailable", sce_clock_counter());
+	} else {
+		now = sce_clock_counter();
+		if (now < *ptc) {
+			error = EIO;
+			sce_clock_failed(td, sp, error, "counter before birth", now);
+		}
+	}
 #endif
 	return (error);
 }
@@ -259,8 +321,11 @@ sce_process_time(struct thread *td, struct timespec *ts)
 	if (error != 0)
 		return (error);
 	now = sce_clock_counter();
-	if (now < ptc)
+	if (now < ptc) {
+		sce_clock_failed(td, sce_proc_get(td->td_proc), EIO,
+		    "counter before birth", now);
 		return (EIO);
+	}
 	ticks = now - ptc;
 	if (ticks / freq > INT64_MAX)
 		return (EOVERFLOW);

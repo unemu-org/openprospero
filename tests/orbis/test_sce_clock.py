@@ -23,6 +23,8 @@ SHIM = r'''
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdarg.h>
+#include <stdatomic.h>
 #include <string.h>
 #include <sys/time.h>
 #define SCE_HOST_AMD64 1
@@ -34,19 +36,39 @@ struct sx { pthread_mutex_t mutex; };
 struct sce_proc {
  struct sx lock;
  uint64_t clock_ptc, clock_freq, clock_error_ns;
- int clock_error;
+ int clock_error, clock_cpu;
  bool clock_initialized;
+ unsigned int clock_failure_logged;
 };
 struct pstats { struct timeval p_start; };
-struct proc { struct pstats *p_stats; struct sce_proc *state; };
+struct proc { struct pstats *p_stats; struct sce_proc *state; int p_pid; };
 struct thread { struct proc *td_proc; };
 static struct sce_proc state = { .lock = { PTHREAD_MUTEX_INITIALIZER } };
 static struct pstats stats;
-static struct proc process = { &stats, &state };
+static struct proc process = { &stats, &state, 42 };
 static struct thread td = { &process };
 static struct thread *curthread = &td;
-static uint64_t tsc_freq, raw_counter, raw_step;
+static uint64_t tsc_freq, raw_step, changed_freq;
+static _Atomic uint64_t raw_counter;
+static _Atomic int uptime_reads;
+static int diagnostics, curcpu = 7;
+static _Thread_local int critical_depth;
+static char last_diagnostic[1024];
+static void critical_enter(void) { assert(critical_depth++ == 0); }
+static void critical_exit(void) { assert(--critical_depth == 0); }
+static int atomic_testandset_int(unsigned int *p, unsigned int bit) {
+ return (__atomic_fetch_or(p,1U<<bit,__ATOMIC_RELAXED) & (1U<<bit)) != 0;
+}
+#define LOG_WARNING 4
+static void test_log(int level, const char *fmt, ...) {
+ assert(level == LOG_WARNING && critical_depth == 0);
+ va_list args; va_start(args,fmt);
+ vsnprintf(last_diagnostic,sizeof(last_diagnostic),fmt,args);
+ va_end(args); diagnostics++;
+}
+#define log test_log
 static long resolution_ns;
+static struct timespec uptime_now = {100,500000000};
 static void sx_xlock(struct sx *s) { assert(!pthread_mutex_lock(&s->mutex)); }
 static void sx_xunlock(struct sx *s) { assert(!pthread_mutex_unlock(&s->mutex)); }
 #define sx_slock sx_xlock
@@ -54,24 +76,28 @@ static void sx_xunlock(struct sx *s) { assert(!pthread_mutex_unlock(&s->mutex));
 static struct sce_proc *sce_proc_get(struct proc *p) { return p->state; }
 static __attribute__((unused)) void lfence(void) {}
 static __attribute__((unused)) uint64_t rdtsc(void) {
- uint64_t result=raw_counter; raw_counter+=raw_step; return result;
+ return atomic_fetch_add(&raw_counter,raw_step);
 }
-static void nanouptime(struct timespec *ts) { *ts=(struct timespec){100,500000000}; }
+static void nanouptime(struct timespec *ts) {
+ assert(critical_depth == 1); uptime_reads++; *ts=uptime_now;
+ if (changed_freq) { tsc_freq=changed_freq; changed_freq=0; }
+}
 static int kern_clock_getres(struct thread *t, int id, struct timespec *ts) {
  (void)t; assert(id==CLOCK_MONOTONIC); *ts=(struct timespec){0,resolution_ns}; return 0;
 }
 '''
 API = r'''
-void origin(uint64_t freq, uint64_t sample, uint64_t step, long resolution) {
+void configure(uint64_t freq, uint64_t sample, uint64_t step, long resolution) {
  tsc_freq=freq; raw_counter=sample; raw_step=step; resolution_ns=resolution;
- memset(&sce_clock_origin,0,sizeof(sce_clock_origin));
- sce_clock_origin.error=EOPNOTSUPP; sce_clock_init(NULL);
+ changed_freq=0;
 }
-int origin_error(void) { return sce_clock_origin.error; }
-uint64_t bound(void) { return sce_clock_origin.error_ns; }
+uint64_t bound(void) { return state.clock_error_ns; }
 void reset(long sec, long usec) {
  stats.p_start=(struct timeval){sec,usec};
- state.clock_initialized=false;
+ state.clock_ptc=state.clock_freq=state.clock_error_ns=0;
+ state.clock_error=state.clock_cpu=0;
+ state.clock_initialized=false; state.clock_failure_logged=0;
+ diagnostics=uptime_reads=0; last_diagnostic[0]=0;
 }
 void initialize(void) { sce_clock_proc_init(&process,&state); }
 int snapshot(uint64_t *ptc, uint64_t *freq) { return sce_clock_snapshot(&td,ptc,freq); }
@@ -81,6 +107,12 @@ int elapsed(long *sec, long *ns) {
 }
 void counter(uint64_t value) { raw_counter=value; raw_step=0; }
 void frequency(uint64_t value) { tsc_freq=value; }
+void uptime(long sec, long ns) { uptime_now=(struct timespec){sec,ns}; }
+void change_frequency_during_sample(uint64_t value) { changed_freq=value; }
+void cpu(int value) { curcpu=value; }
+int diagnostic_count(void) { return diagnostics; }
+const char *diagnostic(void) { return last_diagnostic; }
+int uptime_count(void) { return uptime_reads; }
 '''
 
 
@@ -108,14 +140,20 @@ class ProcessClock(unittest.TestCase):
         if result.returncode:
             raise AssertionError(result.stderr)
         cls.lib = C.CDLL(str(path / 'test.so'))
-        cls.lib.origin.argtypes = [C.c_uint64, C.c_uint64, C.c_uint64, C.c_long]
+        cls.lib.configure.argtypes = [C.c_uint64, C.c_uint64, C.c_uint64, C.c_long]
         cls.lib.counter.argtypes = cls.lib.frequency.argtypes = [C.c_uint64]
         cls.lib.reset.argtypes = [C.c_long, C.c_long]
+        cls.lib.uptime.argtypes = [C.c_long, C.c_long]
         cls.lib.bound.restype = C.c_uint64
+        cls.lib.change_frequency_during_sample.argtypes = [C.c_uint64]
+        cls.lib.cpu.argtypes = [C.c_int]
+        cls.lib.diagnostic.restype = C.c_char_p
 
     def setUp(self):
         # Midpoint is 500,000,003,000 at uptime 100.5 s.
-        self.lib.origin(3000000000, 500000000000, 6000, 1)
+        self.lib.cpu(7)
+        self.lib.uptime(100, 500000000)
+        self.lib.configure(3000000000, 500000000000, 6000, 1)
         self.lib.reset(99, 250000)
 
     def snapshot(self):
@@ -129,30 +167,60 @@ class ProcessClock(unittest.TestCase):
         error = self.lib.elapsed(C.byref(sec), C.byref(ns))
         return error, sec.value * 1000000000 + ns.value
 
-    def test_birth_before_correlation_exec_and_child(self):
+    def test_local_correlation_publication_exec_and_child(self):
         self.lib.initialize()
         expected = (0, 496250003000, 3000000000)
         self.assertEqual(self.snapshot(), expected)
-        # Arbitrarily late registration/main/read cannot move the epoch.
-        self.lib.counter(900000000000)
+        self.assertEqual(self.lib.diagnostic_count(), 0)
+        # Late registration/read cannot move the epoch or resample uptime.
+        self.lib.uptime(200, 500000000)
+        self.lib.counter(800000003000)
         for _ in range(10):
             self.lib.initialize()
             self.assertEqual(self.snapshot(), expected)
-        # Fresh exec state projects the same birth; a fork gets its own birth.
+        self.assertEqual(self.lib.uptime_count(), 1)
+        # Exec replaces sce_proc: a fresh correlation projects the same
+        # p_start. With no drift, it yields the same birth counter.
         self.lib.reset(99, 250000)
         self.lib.initialize()
         self.assertEqual(self.snapshot(), expected)
-        self.lib.reset(101, 750000)
+        # A child's independent state uses its own p_start.
+        self.lib.reset(200, 250000)
         self.lib.initialize()
-        self.assertEqual(self.snapshot(), (0, 503750003000, 3000000000))
+        self.assertEqual(self.snapshot(), (0, 799250003000, 3000000000))
+
+    def test_exec_reprojects_same_birth_with_process_age_error(self):
+        for estimated in (1000001000, 999999000):
+            with self.subTest(frequency=estimated):
+                self.lib.configure(estimated, 1000000000000, 0, 1)
+                self.lib.reset(100, 500000)
+                self.lib.initialize()
+                first = self.snapshot()[1]
+                self.assertEqual(first, 1000000000000)
+                self.lib.uptime(4100, 500000000)
+                self.lib.counter(5000000000000)
+                self.lib.initialize()
+                self.assertEqual(self.snapshot()[1], first)
+                # Fresh per-image state loses the old PTC; the same native
+                # p_start is reprojected with 4,000 seconds of process age.
+                self.lib.reset(100, 500000)
+                self.lib.initialize()
+                error, ptc, _ = self.snapshot()
+                self.assertEqual(error, 0)
+                self.assertEqual(ptc - first, (1000000000 - estimated) * 4000)
+                self.lib.uptime(100, 500000000)
 
     def test_negative_fraction_is_floor_and_bound_is_retained(self):
-        self.lib.origin(3000000001, 500000000000, 0, 1)
-        self.lib.reset(100, 499999)
-        self.lib.initialize()
-        self.assertEqual(self.snapshot()[1], 500000000000 - 3001)
-        self.assertGreaterEqual(self.lib.bound(), 1001)
-        self.assertLessEqual(self.lib.bound(), 1000000)
+        self.lib.configure(3000000001, 500000000000, 0, 1)
+        for sec, usec in ((100, 499999), (99, 750000), (100, 500000)):
+            with self.subTest(birth=(sec, usec)):
+                self.lib.reset(sec, usec)
+                self.lib.initialize()
+                delta_ns = (sec - 100) * 1000000000 + usec * 1000 - 500000000
+                expected = 500000000000 + delta_ns * 3000000001 // 1000000000
+                self.assertEqual(self.snapshot(), (0, expected, 3000000001))
+                self.assertGreaterEqual(self.lib.bound(), 1001)
+                self.assertLessEqual(self.lib.bound(), 1000000)
 
     def test_concurrent_publication_and_reads(self):
         def read(_):
@@ -172,26 +240,56 @@ class ProcessClock(unittest.TestCase):
         self.lib.frequency(2999999999)
         self.assertEqual(self.snapshot()[0], errno.EIO)
 
-    def test_bad_origin_frequency_bracket_resolution(self):
-        for freq, step, resolution in ((0, 0, 1), (2**64-1, 0, 1),
-                                        (3000000000, 3000000, 1),
-                                        (3000000000, 1, 1000001),
-                                        (3000000000, 1, -1)):
-            self.lib.origin(freq, 500000000000, step, resolution)
-            self.assertNotEqual(self.lib.origin_error(), 0)
-            self.lib.reset(99, 0)
-            self.lib.initialize()
-            self.assertNotEqual(self.snapshot()[0], 0)
+    def test_frequency_estimation_error_after_long_uptime(self):
+        # Actual counter rate is 1 GHz. A +/-1 ppm estimate must not
+        # accumulate 4 ms of birth error over 4,000 seconds since boot.
+        for estimated in (1000001000, 999999000):
+            with self.subTest(frequency=estimated):
+                self.lib.uptime(100, 500000000)
+                self.lib.configure(estimated, 1000000000000, 0, 1)
+                self.lib.reset(4100, 500000)
+                self.lib.uptime(4100, 500100000)
+                now = 5000000100000
+                self.lib.counter(now)
+                self.lib.initialize()
+                error, ptc, freq = self.snapshot()
+                self.assertEqual(error, 0)
+                self.assertEqual(freq, estimated)
+                self.assertLessEqual(ptc, now)
+                self.assertLessEqual(abs(ptc - 5000000000000), 1)
+                error, elapsed = self.elapsed(now)
+                self.assertEqual(error, 0)
+                self.assertLessEqual(abs(elapsed - 100000), 2)
+
+    def test_bad_local_frequency_bracket_resolution(self):
+        for freq, sample, step, resolution in (
+                (0, 500000000000, 0, 1),
+                (2**64-1, 500000000000, 0, 1),
+                (3000000000, 500000000000, 3000000, 1),
+                (3000000000, 500000000000, 1, 1000001),
+                (3000000000, 500000000000, 1, -1),
+                (3000000000, 2**64-1, 1, 1)):
+            with self.subTest(frequency=freq, step=step, resolution=resolution):
+                self.lib.configure(freq, sample, step, resolution)
+                self.lib.reset(99, 0)
+                self.lib.initialize()
+                self.assertEqual(self.snapshot()[0], errno.EOPNOTSUPP)
+                self.assertEqual(self.lib.diagnostic_count(), 1)
+        self.lib.configure(3000000000, 500000000000, 0, 1)
+        self.lib.reset(99, 0)
+        self.lib.change_frequency_during_sample(2999999999)
+        self.lib.initialize()
+        self.assertEqual(self.snapshot()[0], errno.EOPNOTSUPP)
 
     def test_future_overflow_and_uninitialized_fail(self):
         self.assertEqual(self.snapshot()[0], errno.EIO)
         for sec, usec, error in ((102, 0, errno.EIO),
-                                 (2**63-1, 0, errno.EOVERFLOW),
+                                 (2**63-1, 0, errno.EIO),
                                  (-1, 0, errno.EINVAL), (99, 1000000, errno.EINVAL)):
             self.lib.reset(sec, usec)
             self.lib.initialize()
             self.assertEqual(self.snapshot()[0], error)
-        self.lib.origin(3000000000, 1000, 0, 1)
+        self.lib.configure(3000000000, 1000, 0, 1)
         self.lib.reset(0, 0)
         self.lib.initialize()
         self.assertEqual(self.snapshot()[0], errno.EOVERFLOW)
@@ -200,9 +298,45 @@ class ProcessClock(unittest.TestCase):
         self.lib.reset(102, 0)
         self.lib.initialize()
         self.assertEqual(self.snapshot()[0], errno.EIO)
+        # A retry with a valid local sample would succeed if it were allowed.
+        self.lib.uptime(200, 500000000)
         self.lib.counter(900000000000)
         self.lib.initialize()
         self.assertEqual(self.snapshot()[0], errno.EIO)
+        self.assertEqual(self.lib.uptime_count(), 2)  # init and failure diagnostic
+
+    def test_failure_diagnostic_is_shared_bounded_and_failure_only(self):
+        self.lib.initialize()
+        base = self.snapshot()[1]
+        self.assertEqual(self.lib.diagnostic_count(), 0)
+        self.assertEqual(self.lib.uptime_count(), 1)
+        # The failure's fresh bracket can be on a different CPU from init.
+        self.lib.cpu(9)
+        self.assertEqual(self.elapsed(base - 1)[0], errno.EIO)
+        for _ in range(20):
+            self.assertEqual(self.snapshot()[0], errno.EIO)
+            self.assertEqual(self.elapsed(base - 1)[0], errno.EIO)
+        self.assertEqual(self.lib.diagnostic_count(), 1)
+        self.assertEqual(self.lib.uptime_count(), 2)
+        line = self.lib.diagnostic().decode()
+        self.assertEqual(line.count('\n'), 1)
+        self.assertTrue(line.endswith('\n'))
+        self.assertIn('counter before birth error', line)
+        self.assertIn('birth 496250003000/3000000000 init_cpu 7', line)
+        self.assertIn('sample_bound ', line)
+        self.assertIn('now 496250002999 freq 3000000000', line)
+        self.assertIn('uptime 100.500000000 bracket ', line)
+        self.assertIn('cpu 9 p_start 99.250000', line)
+
+    def test_frequency_failure_diagnostic_and_concurrent_suppression(self):
+        self.lib.initialize()
+        self.lib.frequency(2999999999)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            errors = list(pool.map(lambda _: self.snapshot()[0], range(128)))
+        self.assertEqual(set(errors), {errno.EIO})
+        self.assertEqual(self.lib.diagnostic_count(), 1)
+        self.assertIn(b'frequency changed error', self.lib.diagnostic())
+        self.assertEqual(self.lib.uptime_count(), 2)
 
     def test_lifecycle_initializes_before_guest_startup_and_preserves_schedtail(self):
         source = (REPO / 'kernel/sys/compat/sce/imgact_sce.c').read_text()
