@@ -15,7 +15,7 @@ import run
 
 class Gate(unittest.TestCase):
     def execute(self, *args, orbis_status=None, pin_override="0", image_in_use=False,
-                gate_signal=None, orbis_print=""):
+                gate_signal=None, orbis_print="", cold_world=False):
         with tempfile.TemporaryDirectory() as d:
             repo = Path(d)
             for name in ("tools/build", "tools/contracts", "tools/qemu", "tests/orbis"):
@@ -25,12 +25,22 @@ class Gate(unittest.TestCase):
 FREEBSD_BRANCH=stable/15
 FREEBSD_PATCHES=x
 QEMU_TAG=v1.0
+QEMU_KVM_TAG=v2.0
+qemu_tag() { echo "${TEST_QEMU_TAG:-$QEMU_TAG}"; }
+freebsd_prepare() { return 0; }
 pin_check() { return 0; }
 freebsd_tree_check() { return 0; }
 pin_fail() { return 1; }
 ''')
+            (repo / "tools/test_no_sony_keys.py").write_text("pass\n")
             build = repo / "tools/build/build.sh"
-            build.write_text('#!/bin/sh\necho "build $*" >> "$CALLS"\n')
+            build.write_text('''#!/bin/sh
+echo "build $*" >> "$CALLS"
+if [ "$1" = preflight ] && [ "$TEST_COLD" = 1 ] && [ "${OP_ALLOW_COLD:-0}" != 1 ]; then
+    echo 'OP_COLD_WORLD: no matching completed world; budget about 75 minutes' >&2
+    exit 1
+fi
+''')
             build.chmod(0o755)
             qemu = repo / "qemu"
             qemu.write_text('#!/bin/sh\necho "QEMU emulator version 1.0"\n')
@@ -52,7 +62,7 @@ pin_fail() { return 1; }
                        if name == "orbis" else ''))
             env = dict(os.environ, MAKEOBJDIRPREFIX=str(repo / "obj"), QEMU=str(qemu),
                        FREEBSD_SRC=str(repo / "src"), CALLS=str(repo / "calls"),
-                       OP_PIN_OVERRIDE=pin_override)
+                       OP_PIN_OVERRIDE=pin_override, TEST_COLD=str(int(cold_world)), OP_ALLOW_COLD='0')
             lock = repo / "obj/image.lock"
             if image_in_use:
                 lock.parent.mkdir()
@@ -78,14 +88,28 @@ pin_fail() { return 1; }
     def test_full_gate_prepares_one_image_then_smoke_and_existing_image(self):
         result, calls, rows = self.execute("all")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(len(calls), 5)
-        self.assertEqual(calls[0], "contracts check")
-        self.assertEqual(calls[1], "build all")
-        self.assertIn("orbis --prepare-only", calls[2])
-        self.assertTrue(calls[3].startswith("smoke "))
-        self.assertIn("orbis --no-build --no-image", calls[4])
+        self.assertEqual(len(calls), 6)
+        self.assertEqual(calls[0], "build preflight")
+        self.assertEqual(calls[1], "contracts check")
+        self.assertEqual(calls[2], "build all")
+        self.assertIn("orbis --prepare-only", calls[3])
+        self.assertTrue(calls[4].startswith("smoke "))
+        self.assertIn("orbis --no-build --no-image", calls[5])
         self.assertIn("check (all): PASS", result.stdout)
-        self.assertEqual(len(rows), 7)  # header + six gate steps
+        self.assertEqual(len(rows), 9)  # header + eight gate steps
+
+    def test_cold_preflight_refuses_before_contracts_build_or_payloads(self):
+        result, calls, rows = self.execute('all', cold_world=True)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(calls, ['build preflight'])
+        self.assertIn('OP_COLD_WORLD', result.stderr)
+        self.assertIn('75 minutes', result.stderr)
+        self.assertTrue(rows[-1].endswith('\tFAIL'))
+
+    def test_explicit_cold_flag_reaches_preflight_and_gate(self):
+        result, calls, _ = self.execute('all', '--allow-cold', cold_world=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(calls[:3], ['build preflight', 'contracts check', 'build all'])
 
     def test_full_run_with_skip_returns_5_and_names_the_skips(self):
         skip = "SKIP  T1 title: fixture (OP_PS4_FW is not set)"
@@ -112,8 +136,8 @@ pin_fail() { return 1; }
     def test_partial_mode_passes_selection_to_both_runs_and_skips_smoke(self):
         result, calls, _ = self.execute("orbis", "--only", "594", "--only", "ipmi")
         self.assertEqual(result.returncode, 5, result.stdout + result.stderr)
-        self.assertEqual(len(calls), 4)
-        self.assertTrue(all("--only 594 --only ipmi" in c for c in calls[2:]))
+        self.assertEqual(len(calls), 5)
+        self.assertTrue(all("--only 594 --only ipmi" in c for c in calls[3:]))
         self.assertIn("PARTIAL PASS", result.stdout)
         self.assertIn("full gate required before every merge", result.stdout)
 
@@ -121,7 +145,7 @@ pin_fail() { return 1; }
         result, calls, rows = self.execute("kernel")
         self.assertEqual(result.returncode, 5, result.stdout + result.stderr)
         self.assertEqual(calls, ["contracts check", "build kernel"])
-        self.assertEqual(len(rows), 4)  # header + pins, contracts, kernel build
+        self.assertEqual(len(rows), 5)  # header + pins, keys, contracts, kernel build
         self.assertIn("check (kernel): PARTIAL PASS", result.stdout)
         self.assertIn("full gate required before every merge", result.stdout)
 
@@ -181,6 +205,7 @@ pin_fail() { return 1; }
 
 class RunnerExitStatus(unittest.TestCase):
     def test_full_and_partial_exit_statuses(self):
+        # Status belongs to finish_run; image-binding tests cover run.main's preparation.
         for partial, passed, skipped, expected in (
                 (False, True, False, 0), (False, False, False, 1),
                 (True, True, False, 5), (True, False, False, 1),
@@ -188,29 +213,17 @@ class RunnerExitStatus(unittest.TestCase):
             with self.subTest(partial=partial, passed=passed, skipped=skipped), \
                     tempfile.TemporaryDirectory() as d:
                 manifest = {"payloads": {"hello601": {"commit": "host-fixture"}}}
-                Path(d, "payloads.json").write_text(json.dumps(manifest))
                 hello = Path(run.REPO, "tests/experiments/hello601.expected").read_text()
                 hello = hello.replace("{commit}", "host-fixture").splitlines()
-                args = ["run.py", "--no-build", "--no-image", "--out", d,
-                        "--ps4abi", d]
-                if partial:
-                    args += ["--only", "ipmi"]
-
-                def checks(r, manifest):
-                    r.group("ipmi")
-                    r.check("host fixture", passed, "")
-                    if skipped:
-                        r.skip("host fixture skipped", "input absent")
-
-                with patch.object(run.sys, "argv", args), \
-                        patch.object(run, "Console"), patch.object(run, "Channel"), \
-                        patch.object(run.Run, "start_session"), \
-                        patch.object(run, "guest_checks", side_effect=checks), \
-                        patch.object(run, "contract_coverage", return_value={}), \
+                r = run.Run(None, selected={"ipmi"} if partial else None)
+                r.check('host fixture', passed, '')
+                if skipped:
+                    r.skip('host fixture skipped', 'input absent')
+                with patch.object(run, "contract_coverage", return_value={}), \
                         patch.object(run.klog, "text_of", return_value=hello), \
                         patch("dynlib_oracle.expected", return_value=[]), \
                         contextlib.redirect_stdout(io.StringIO()):
-                    self.assertEqual(run.main(), expected)
+                    self.assertEqual(run.finish_run(r, manifest, [], None, d, d), expected)
 
 
 if __name__ == "__main__":

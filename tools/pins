@@ -12,15 +12,45 @@ FREEBSD_URL=https://git.freebsd.org/src.git
 FREEBSD_BRANCH=stable/15
 FREEBSD_COMMIT=03d26200a599dfab5dfe4a1b5f1d2356d6210ef7
 # macos-* patches only on macOS hosts.
-FREEBSD_PATCHES="systrace-abi-header macos-libsysdecode-mktables umtx-copyops in6-oaliasreq sysentvec-signal-hooks membarrier-empty-cpuset"
+FREEBSD_PATCHES="systrace-abi-header macos-libsysdecode-mktables umtx-copyops in6-oaliasreq sysentvec-signal-hooks membarrier-empty-cpuset mtree-specspec-stat newvers-gnu-date"
 
 # QEMU for macOS with vhost-user (tools/qemu/build-qemu-macos.sh, ADR-011). The default patch
 # is vhost-user-kick-pipe; vhost-user-base-reconnect is optional (QEMU_EXTRA, op-5ry.34).
 QEMU_URL=https://gitlab.com/qemu-project/qemu.git
 QEMU_TAG=v11.1.2
+# Distribution QEMU on Linux KVM hosts: version only, no source/patch requirement.
+QEMU_KVM_TAG=v11.1.4
 QEMU_COMMIT=4fc49f46dc95d4a27de2509e7fceb2931e91faeb
 QEMU_PATCHES="vhost-user-kick-pipe"
 QEMU_OPTIONAL_PATCHES="vhost-user-base-reconnect"
+
+# QEMU binary release in force. The QEMU source builders keep their macOS tag and commit.
+qemu_tag() {
+	case "$(uname -s)" in
+	Linux) echo "$QEMU_KVM_TAG" ;;
+	*) echo "$QEMU_TAG" ;;
+	esac
+}
+
+# Apply only registered patches, then check their exact contents. Shared by the
+# gate's pins step and build.sh so a newly added patch needs no manual bootstrap.
+freebsd_prepare() {
+	_prepare_src=$1; _prepare_pd=$2
+	pin_check FreeBSD "$_prepare_src" "$FREEBSD_COMMIT" || return 1
+	# shellcheck disable=SC2086
+	patch_dir_check "$_prepare_pd" $FREEBSD_PATCHES || return 1
+	for _prepare_n in $(freebsd_patches); do
+		_prepare_p=$_prepare_pd/$_prepare_n.patch
+		if git -C "$_prepare_src" apply --check "$_prepare_p" 2>/dev/null; then
+			echo "==> applying $_prepare_n"
+			git -C "$_prepare_src" apply "$_prepare_p" || return 1
+		elif ! git -C "$_prepare_src" apply --check -R "$_prepare_p" 2>/dev/null; then
+			echo "patch error: $_prepare_p neither applies nor is applied" >&2
+			return 1
+		fi
+	done
+	freebsd_tree_check "$_prepare_src" "$_prepare_pd"
+}
 
 # Patch names in force on this host: FREEBSD_PATCHES without macos-* off macOS.
 freebsd_patches() {

@@ -20,6 +20,8 @@ Changes to the FreeBSD tree outside `sys/compat` are allowed only as named hooks
 | Optional sysentvec callback `sv_sigadmit` (S32 M3t-3, op-xe1.26.6) | `sys/sys/sysent.h`; `sys/kern/kern_sig.c` (signal selection before the pending signal is dequeued) | A translated Sony process that is forking must defer caught guest signals while keeping them pending in the native queue, so masks, counters and order stay native; fatal, stop and debugger signals keep native progress. NULL for every other ABI: behaviour unchanged. Design: private S32 M3t-3 slice and its packet-Q ledger | accepted by the owner 2026-11-07 for the S32 prototype; target code with review at M4 |
 
 | Upstream fix: empty CPU set in expedited `membarrier` (op-ddb.4) | `sys/kern/kern_membarrier.c`; `tools/build/patches/membarrier-empty-cpuset.patch` (+12/−2) | `do_membarrier_ipi` skips `smp_rendezvous_cpus` when the sampled CPU set is empty. On arm64 the set can be empty when the caller migrates during the unpinned walk, and the rendezvous then panics (S32 arm64 guest under x86jit source barriers, 2026-11-11); not a hook | accepted 2026-11-11 (owner); not reported upstream yet (embargo); removed once FreeBSD fixes it |
+| Linux host build fix: `<sys/stat.h>` in mtree `specspec.c` (op-49p.12) | `contrib/mtree/specspec.c`; `tools/build/patches/mtree-specspec-stat.patch` (+1) | On glibc 2.44 (CachyOS on the BC-250) no other header includes `<sys/stat.h>` before `mtree.h`, so the bootstrap `nmtree` fails with "NODE has no member st_mtim"; the include does not change the result on any host; not a hook | accepted 2026-12-04 (owner); to be reported upstream |
+| Linux host build fix: GNU `date` fallback in `newvers.sh` (op-49p.12) | `sys/conf/newvers.sh`, `stand/common/newvers.sh`; `tools/build/patches/newvers-gnu-date.patch` (+4/−2) | `build.sh` always exports `SOURCE_DATE_EPOCH`; BSD `date -ur` is tried first, GNU `date -u -d @N` second, so macOS and FreeBSD hosts see no change; not a hook | accepted 2026-12-04 (owner); to be reported upstream |
 
 ## Consequences
 
@@ -88,6 +90,15 @@ With every new hook and with every rebase onto a subsequent 15.x release.
   has the same code. The patch skips the rendezvous for an empty set and keeps both fences. A CPU
   that the walk missed already has this exposure today, and a context switch orders it. Any
   unprivileged process can reach the panic, so the bug stays under embargo until the owner reports it.
+
+- **2026-12-04 (owner decision, op-49p.12): the BC-250 is a build host.** The owner moved builds,
+  gates and VM runs to the BC-250 (CachyOS, x86_64 Linux) so the Mac only orchestrates. Two host
+  build fixes join the register (`mtree-specspec-stat`, `newvers-gnu-date`); both apply on every
+  host and change no build output. The QEMU pin becomes per host: macOS keeps the patched build at
+  `QEMU_TAG` (vhost-user kick patch, Mac only), and a Linux KVM host checks its distribution QEMU
+  against `QEMU_KVM_TAG` (11.1.4 on the BC-250, no patches). The guest CPU profile stays one string
+  for both accelerators (`tools/qemu/amd64-cpu.txt`, op-49p.11), so the pin difference does not
+  change what the guest sees.
 
 ## Sources
 

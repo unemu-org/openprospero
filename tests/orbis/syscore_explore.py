@@ -293,9 +293,10 @@ def image(a):
                     "--vmlib-only", "--out", str(vmlib)], check=True, stdout=subprocess.DEVNULL)
     shutil.copytree(vmlib / "extra" / "usr", extra / "usr")
     with Lock():
-        if a.kernel:
+        if a.kernel or getattr(a, 'build_all', False):
             with open(Path(a.out, "build.log"), "w") as f:
-                subprocess.run([os.path.join(REPO, "tools", "build", "build.sh"), "kernel"],
+                subprocess.run([os.path.join(REPO, "tools", "build", "build.sh"),
+                                "all" if getattr(a, 'build_all', False) else "kernel"],
                                check=True, stdout=f, stderr=subprocess.STDOUT)
         env = dict(os.environ, IMAGE_EXTRA=str(extra), IMAGE_SIZE=a.size, RETAIL_FIRMWARE=str(fw.resolve()))
         with open(Path(a.out, "mkimage.log"), "w") as f:
@@ -1455,6 +1456,7 @@ def main():
     i = sub.add_parser("image")
     i.add_argument('--arch', choices=('amd64', 'arm64'), default=argparse.SUPPRESS)
     i.add_argument("--kernel", action="store_true", help="build.sh kernel first")
+    i.add_argument('--build-all', action='store_true', help='build world and kernel under the image lock; no VM')
     i.add_argument("--firmware", default=os.environ.get(
         "OP_PS4_FW", os.path.expanduser("~/src/orbkit-dev/obj/ps4fw-11.00/11.00")))
     i.add_argument("--size", default="8g")

@@ -227,6 +227,42 @@ personality starts its threads with it (chapter 06, `docs/research/t1-mxcsr.md`)
 
 - PS5 harness: S14 (`op-5ry.18`).
 
+## Amendment 2026-12-04 (op-49p.8, op-49p.10): remote board gate and dev
+
+`tools/check.sh all --vm-host bc250` now sends committed HEAD as a verified Git
+bundle and runs the entire native gate on the BC-250 board: pins, keys,
+contracts, world/kernel, the single prepared test image, smoke and the full
+Orbis plan. The Mac orchestrates source transfer and evidence collection; it no
+longer builds or prepares the remote gate image. This supersedes the earlier
+Mac-built image transport. The existing runner, image/plan bindings and oracles
+remain authoritative. Native exit statuses are preserved (0 full pinned pass,
+1 failure, 3 busy, 4 unpinned, 5 partial/skipped success); transport or missing
+evidence is a failure. Logs, source identity, timings and Orbis evidence return
+to the client. `--dry-run` prints the plan without executing the job.
+
+Gate and dev share one reservation before source transfer or checkout changes.
+A user systemd unit owns each long job and its cleanup, using a private helper
+copy so later checkout changes cannot alter recovery. Stale reservations are
+refused and require inspection; a lost client can leave the unit running.
+Firmware-bearing gate staging is removed before completion evidence is
+published. Dev deliberately retains its image cache. SSH, rsync, Git and systemd
+wrap the existing runner rather than adding an agent or protocol (ADR-010).
+
+Normal `python3 -B tools/gate_remote.py dev up` builds on the board on a cache
+miss. The two-entry image cache covers kernel/runtime/image inputs, contract
+locks, toolchain overrides and firmware identity; graphics-only edits reuse the
+image. Only complete artifacts are published, and a failed rebuild preserves
+the previous image. `dev backend` rebuilds the backend and restarts the session
+with its saved image; `--rebuild-image` forces image rebuilding. An explicit
+`--image-dir` can still upload a prepared image. This shortens graphics
+iterations without reusing a previous gate image for a merge verdict.
+
+KVM has exposed 24 translator exact-state FP divergences (`op-49p.14`) and one
+IPMI two-process reject failure (`op-c1b.51`), tracked in beads. These are known
+failures, not skipped checks or evidence of a full pass. Operational setup,
+cache and recovery details: [tools/README.md](../../tools/README.md);
+build-host policy: [chapter 13](13-environments-build.md).
+
 ## Sources
 
 - ps4-abi-console-run `docs/console-experiments.md`; orbsdk `tools/orbis-elf.py`.

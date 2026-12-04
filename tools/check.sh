@@ -2,9 +2,14 @@
 #
 # The M0 check in one command (op-bmr.40), then a one-screen summary.
 #
-# Usage: tools/check.sh [all|kernel|orbis --only GROUP|IMAGE|RECORD|--help]
+# Usage: tools/check.sh [all [--vm-host HOST [--dry-run] [--allow-dirty]]|kernel|orbis --only GROUP|IMAGE|RECORD|--help]
 #   all     (default) pins, keys, contracts, build.sh all, mkimage.sh, tools/qemu/smoke.py,
 #           tests/orbis/run.py (the full gate is mandatory before EVERY merge)
+#           all --vm-host bc250 sends HEAD and runs every step on that KVM host.
+#           --allow-dirty sends committed HEAD only (local changes excluded).
+#           --dry-run prints commands without contacting the host or writing files.
+#           --allow-cold explicitly permits a cold world (~75 min on BC-250).
+#           Logs return to obj/check/<run-id>/. See tools/README.md for setup/recovery.
 #   kernel  pins, keys, contracts and build.sh kernel only: no image, no boot. It takes the lock all the same:
 #           build.sh applies the patches to the FreeBSD tree and writes the shared obj
 #           Reports PARTIAL; it never qualifies a merge.
@@ -34,7 +39,7 @@
 # as tools/build/build.sh (FREEBSD_SRC, MAKEOBJDIRPREFIX, JOBS, OP_PIN_OVERRIDE,
 # SOURCE_DATE_EPOCH, REPRODUCIBLE) and tests/orbis/run.py (PS4ABI_CONSOLE_RUN; for the title
 # check OP_PS4_FW, OP_TITLE_APP or ORBIS_KIT_DIR, OP_TITLE_REQUIRED). Logs go to
-# $MAKEOBJDIRPREFIX/check/<date>/.
+# $MAKEOBJDIRPREFIX/check/<date>/ (OP_CHECK_LOGS selects the board run's private staging directory).
 #
 # The lock: $MAKEOBJDIRPREFIX/image and the obj tree are shared by every run. The check takes
 # $MAKEOBJDIRPREFIX/image.lock, a symbolic link whose target is the owner's pid and
@@ -46,7 +51,8 @@
 # QEMU test sees only a VM that is already running.
 #
 # The QEMU pin: the pins step compares the version that qemu-system-x86_64 --version prints
-# with QEMU_TAG. It cannot see which commit or patches the binary was built from.
+# with QEMU_TAG on macOS, QEMU_KVM_TAG on Linux. It cannot see which commit or patches
+# the binary was built from.
 #
 # Signals: every step runs in its own process group (job control, set -m: a background job of
 # a shell without it starts with SIGINT ignored, so Ctrl-C would not reach it). On HUP, INT or
@@ -75,6 +81,24 @@ all|kernel|orbis) what=${1:-all}; [ "$#" -eq 0 ] || shift ;;
 *) echo "usage: $0 [all|kernel|orbis --only GROUP|IMAGE|RECORD|--help]" >&2; exit 2 ;;
 esac
 
+REPO=$(cd "$(dirname "$0")/.." && pwd)
+vm_host=""
+if [ "$what" = all ] && [ "${1:-}" = --vm-host ]; then
+	[ "$#" -ge 2 ] || { echo "check: --vm-host needs an SSH host" >&2; exit 2; }
+	vm_host=$2; shift 2
+	case "$vm_host" in
+	""|[!a-zA-Z0-9]*|*[!a-zA-Z0-9_.-]*) echo "check: --vm-host needs an SSH alias" >&2; exit 2 ;;
+	esac
+	# Delegate before any local pin check, directory creation, image lock or build.
+	exec python3 -B "$REPO/tools/gate_remote.py" --host "$vm_host" "$@"
+fi
+
+# Parse after remote delegation so the remote worker receives explicit consent.
+if [ "${1:-}" = --allow-cold ]; then
+	export OP_ALLOW_COLD=1
+	shift
+fi
+
 # Preserve the selection arguments for both image preparation and execution.
 if [ "$what" = orbis ]; then
 	[ "$#" -gt 0 ] || { echo "check: orbis requires --only <group|image|record>" >&2; exit 2; }
@@ -84,7 +108,6 @@ elif [ "$#" -ne 0 ]; then
 	exit 2
 fi
 
-REPO=$(cd "$(dirname "$0")/.." && pwd)
 MAKEOBJDIRPREFIX=${MAKEOBJDIRPREFIX:-$HOME/src/orbkit-dev/obj}
 FREEBSD_SRC=${FREEBSD_SRC:-$HOME/src/orbkit-dev/freebsd-src}
 export MAKEOBJDIRPREFIX FREEBSD_SRC
@@ -204,7 +227,7 @@ if [ "$what" != kernel ]; then
 	fi
 fi
 
-LOGS=$MAKEOBJDIRPREFIX/check/$(date '+%Y%m%d-%H%M%S')
+LOGS=${OP_CHECK_LOGS:-$MAKEOBJDIRPREFIX/check/$(date '+%Y%m%d-%H%M%S')}
 mkdir -p "$LOGS"
 printf 'step\tstart_epoch\tduration_s\tresult\n' > "$LOGS/timings.tsv"
 SUMMARY=""
@@ -260,21 +283,28 @@ $res  $name  ${dt} s  $LOGS/$name.log"
 # The pins: FreeBSD commit and tree (as build.sh checks them), and the QEMU that boots the
 # image: its version must be the pinned one.
 pins() {
-	pin_check FreeBSD "$FREEBSD_SRC" "$FREEBSD_COMMIT" || return 1
-	freebsd_tree_check "$FREEBSD_SRC" "$REPO/tools/build/patches" || return 1
+	freebsd_prepare "$FREEBSD_SRC" "$REPO/tools/build/patches" || return 1
 	echo "FreeBSD $FREEBSD_BRANCH $FREEBSD_COMMIT + $FREEBSD_PATCHES"
 	[ "$what" != kernel ] || return 0
 	q=$(command -v "${QEMU:-qemu-system-x86_64}") || { echo "no QEMU in PATH"; return 1; }
 	line=$("$q" --version | head -1)
 	v=$(echo "$line" | sed -n 's/^QEMU emulator version \([0-9][0-9.]*\).*/\1/p')
 	echo "QEMU $q: $line"
-	if [ "$v" != "${QEMU_TAG#v}" ]; then
-		pin_fail "QEMU $q is version '${v:-?}' (\"$line\"), tools/pins wants ${QEMU_TAG#v}" ||
+	wanted=$(qemu_tag)
+	if [ "$v" != "${wanted#v}" ]; then
+		pin_fail "QEMU $q is version '${v:-?}' (\"$line\"), tools/pins wants ${wanted#v}" ||
 		    return 1
 	fi
 }
 
 run pins pins
+if [ "$what" != kernel ]; then
+	# Refuse an unexpected cold world before contracts/payload preparation.
+	run world-preflight "$REPO/tools/build/build.sh" preflight
+	if [ $failed = 1 ] && [ -f "$LOGS/world-preflight.log" ]; then
+		cat "$LOGS/world-preflight.log" >&2
+	fi
+fi
 # ADR-016 decision 1: no Sony key material or key-bearing package step in tracked code
 # (tools/no_sony_keys.py; its test also scans the checkout).
 run keys python3 "$REPO/tools/test_no_sony_keys.py"

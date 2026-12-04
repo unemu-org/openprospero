@@ -1,0 +1,28 @@
+diff --git a/stand/common/newvers.sh b/stand/common/newvers.sh
+--- a/stand/common/newvers.sh
++++ b/stand/common/newvers.sh
+@@ -45,7 +45,9 @@
+ LC_ALL=C; export LC_ALL
+ u=${USER-root} h=${HOSTNAME-`hostname`}
+ if [ -n "$SOURCE_DATE_EPOCH" ]; then
+-	if ! t=$(date -ur $SOURCE_DATE_EPOCH 2>/dev/null); then
++	# BSD date takes -r <seconds>; GNU date (Linux build hosts) takes -d @<seconds>.
++	if ! t=$(date -ur $SOURCE_DATE_EPOCH 2>/dev/null) &&
++	    ! t=$(date -u -d "@$SOURCE_DATE_EPOCH" 2>/dev/null); then
+ 		echo "Invalid SOURCE_DATE_EPOCH" >&2
+ 		exit 1
+ 	fi
+diff --git a/sys/conf/newvers.sh b/sys/conf/newvers.sh
+--- a/sys/conf/newvers.sh
++++ b/sys/conf/newvers.sh
+@@ -194,7 +194,9 @@
+ d=$builddir
+ h=${HOSTNAME:-$(hostname)}
+ if [ -n "$SOURCE_DATE_EPOCH" ]; then
+-	if ! t=$(date -ur $SOURCE_DATE_EPOCH 2>/dev/null); then
++	# BSD date takes -r <seconds>; GNU date (Linux build hosts) takes -d @<seconds>.
++	if ! t=$(date -ur $SOURCE_DATE_EPOCH 2>/dev/null) &&
++	    ! t=$(date -u -d "@$SOURCE_DATE_EPOCH" 2>/dev/null); then
+ 		echo "Invalid SOURCE_DATE_EPOCH" >&2
+ 		exit 1
+ 	fi

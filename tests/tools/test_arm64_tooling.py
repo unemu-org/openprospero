@@ -26,10 +26,20 @@ EPOCH = "1793750400"
 # A single dispatcher makes every external operation observable. Absolute
 # Python shebang avoids recursion through the mocked python3 on PATH.
 MOCK = r'''
-import json, os, sys
+import json, os, subprocess, sys
 from pathlib import Path
 name = Path(sys.argv[0]).name
 a = sys.argv[1:]
+# This suite inspects make argv; the state driver's real execution/refusal is
+# covered by test_world_state.py. Forward its requested targets to the mock make.
+if name == 'python3' and a[:1] == ['-B'] and a[1].endswith('/world-state.py'):
+    what = a[a.index('--what') + 1]
+    command = a[a.index('--') + 1:]
+    targets = {'all': ['buildworld', 'buildkernel'], 'world': ['buildworld'],
+               'kernel': ['buildkernel'], 'kernel-toolchain': ['kernel-toolchain'], 'preflight': []}[what]
+    for target in targets:
+        subprocess.run([*command, target], check=True)
+    sys.exit(0)
 with open(os.environ["MOCK_LOG"], "a") as f:
     f.write(json.dumps({"tool": name, "args": a,
                         "epoch": os.getenv("SOURCE_DATE_EPOCH"),
@@ -69,6 +79,7 @@ elif name == "python3" and a[0].endswith("make.py"):
             metalog.write_text("./boot type=dir uname=root gname=wheel mode=0755\n"
                                "./etc type=dir uname=root gname=wheel mode=0755\n")
 elif name == "makefs":
+    if os.getenv('MOCK_IMAGE_FAIL'): sys.exit(9)
     Path(a[-2]).write_bytes(b"filesystem fixture")
 elif name == "mkimg":
     Path(a[a.index("-o") + 1]).write_bytes(b"GPT fixture")
@@ -84,7 +95,7 @@ class ToolingTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="op-s32-tools-")
         self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
+        self.root = Path(self.temp.name).resolve()
         self.repo = self.root / "repo"
         for name in (*SCRIPTS, "tools/qemu/amd64-cpu.txt", "tools/pins", "tools/build/jail.conf",
                      "tools/build/orbis-console.sh", "tools/build/orbis-jail.sh",
@@ -161,6 +172,10 @@ class ToolingTests(unittest.TestCase):
     def observed(self):
         commands = [c for c in self.calls if c["tool"] in
                     ("python3", "makefs", "mkimg", "qemu-img", "qemu")]
+        # Default-off ccache is an explicit new make knob; ignore it only in
+        # the historical command comparison (the new suite asserts this knob).
+        for call in commands:
+            call['args'] = [x for x in call['args'] if x != '-DWITHOUT_CCACHE_BUILD']
         image = self.root / "obj/image"
         files = {str(p.relative_to(image)): p.read_bytes() for p in image.rglob("*") if p.is_file()}
         return commands, files

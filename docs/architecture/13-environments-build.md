@@ -129,6 +129,49 @@ copied from the Mac, where everything is still built. Measured 2026-11-02 on Leg
 logged-in home screen, `dev deploy` 8 to 18 s, `dev reload-kernel` 140 s; the same S24 title run takes about 15 minutes
 under TCG on the Mac. The Mac remains the target for drawing runs (MoltenVK).
 
+## Amendment 2026-12-04 (op-49p.12): board build host and cold-build guard
+
+The BC-250 board is now the Linux build host for remote gate and dev runs; the
+Mac only orchestrates. One fixed managed repository checkout receives committed
+HEAD by Git bundle and checks it out detached at the verified SHA. Dirty trees
+are refused unless `--allow-dirty` explicitly selects committed HEAD alone.
+One fixed pinned FreeBSD checkout and persistent object root preserve incremental
+builds: FreeBSD's object path contains the physical source path. External
+checkouts, toolchains and private inputs are provisioned on the board. The
+persistent board environment is seeded once from `tools/board-env.sh` and is
+preserved on subsequent runs.
+
+The [ADR-011 amendment of 2026-12-04](../adr/ADR-011-hooks-and-patches.md#amendments)
+authorizes the two Linux host build fixes (mtree's missing stat include and the
+GNU-date fallback) and per-host QEMU pins. macOS retains its patched source
+build at `QEMU_TAG`; Linux verifies its distribution binary against
+`QEMU_KVM_TAG` (11.1.4), without a QEMU source/patch requirement. The board uses
+KVM without a TCG fallback. These host differences do not introduce a second
+guest CPU profile.
+
+`tools/build/world-state.py` reports `reuse`, `incremental`, or `cold` before
+world builds; the native gate preflights before contracts and payload preparation.
+It predicts FreeBSD's own clean decision from the pinned `depend-cleanup.sh`
+epoch and saved `.src_opts`, using evaluated source options and FreeBSD's ignore
+filter without executing cleanup. It also respects the build's clean and
+dependency-cleanup controls. A predicted cold build is refused with
+`OP_COLD_WORLD`, the reason (and option diff where applicable), object/source
+paths and an approximately 75-minute uncached board budget. Permission is per
+invocation: `OP_ALLOW_COLD=1` or `--allow-cold`, including on the remote gate;
+it should not be persisted in the board environment.
+
+A minimal `.op-world.json` completion stamp records verified FreeBSD HEAD,
+ordered patch content hashes and the full evaluated option list. Matching inputs
+and required artifacts permit skipping buildworld; `all` still runs FreeBSD's
+incremental buildkernel, including local modules. A missing, stale or unreadable
+stamp alone selects incremental buildworld, not a cold build. Failure removes
+reuse eligibility; success publishes a stamp only when artifacts exist and
+inputs remain unchanged. Pin overrides run buildworld without publishing a reuse
+stamp. A build lock refuses concurrent use. Optional `OP_CCACHE=1` uses FreeBSD's
+native compiler-cache integration with a persistent cache outside the object
+root; it neither grants cold-build permission nor guarantees cache hits.
+See [tools/README.md](../../tools/README.md) for setup, preflight and recovery.
+
 ## Sources
 
 - OpenProspero technical plan v3, section "Environments and hardware".

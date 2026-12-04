@@ -67,12 +67,19 @@ class Console:
             return False
         data = os.read(self.p.stdout.fileno(), 65536)
         if not data:
-            raise EOFError(what)
+            rc = self.p.poll()
+            status = f" (status {rc})" if rc is not None else ""
+            raise EOFError(f"QEMU console closed{status} while waiting for {what}\n"
+                           + self.output_tail())
         self.buf += data
         self._stamp(data)
         self.log.write(data)
         self.log.flush()
         return True
+
+    def output_tail(self):
+        return "QEMU output (last 8192 bytes):\n" + (
+            self.buf[-8192:].decode(errors="replace") or "<no output>")
 
     def wait_exit(self, timeout):
         """Log the console until QEMU exits (EOF on its stdout); TimeoutError if it does not,
@@ -87,7 +94,7 @@ class Console:
             except EOFError:
                 rc = self.p.wait(timeout=max(1, left))
                 if rc != 0:
-                    raise RuntimeError(f"QEMU exited with status {rc}")
+                    raise RuntimeError(f"QEMU exited with status {rc}\n{self.output_tail()}")
                 return
 
     def send(self, s, timeout=60):
@@ -230,8 +237,10 @@ def main():
             c.send("bt\r")
             c.expect(r"db> ", 60)
         except (TimeoutError, EOFError, OSError) as e:
-            print(f"\nSMOKE FAIL waiting for {e!r} after {c.elapsed():.1f}s",
-                  file=sys.stderr)
+            message = f"\nSMOKE FAIL after {c.elapsed():.1f}s: {type(e).__name__}: {e}"
+            print(message, file=sys.stderr)
+            log.write((message + "\n").encode())
+            log.flush()
             print(res)
             return 1
         finally:

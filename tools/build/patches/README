@@ -58,3 +58,22 @@ membarrier-empty-cpuset.patch (all hosts; upstream fix, op-ddb.4, owner decision
     S32 arm64 guest hit it under x86jit's source-publication barriers. The
     patch skips the rendezvous for an empty set; the fences stay. Not
     reported upstream yet: under embargo until the owner sends the report.
+
+mtree-specspec-stat.patch (all hosts; Linux host build fix, op-49p.12)
+    contrib/mtree/specspec.c relied on another header pulling in <sys/stat.h>
+    before mtree.h. With glibc 2.44 (CachyOS on the BC-250) none does, so
+    tools/build/cross-build's `#define st_mtimespec st_mtim` arrives after
+    NODE is declared and the bootstrap nmtree fails ("NODE has no member
+    st_mtim"). The patch includes <sys/stat.h> first, as compare.c, create.c,
+    misc.c, mtree.c, spec.c and verify.c already do. No effect on macOS or
+    FreeBSD hosts. Upstreamable (NetBSD mtree and FreeBSD cross-build).
+
+newvers-gnu-date.patch (all hosts; Linux host build fix, op-49p.12)
+    sys/conf/newvers.sh and stand/common/newvers.sh format SOURCE_DATE_EPOCH
+    with BSD `date -ur <seconds>`. The cross build links the host's date into
+    tmp/legacy, and GNU date reads -r as a reference file, so a Linux build
+    with WITH_REPRODUCIBLE_BUILD (build.sh default) stops with "Invalid
+    SOURCE_DATE_EPOCH" (first in stand/userboot vers.c). The patch falls back
+    to GNU `date -u -d @<seconds>`, which prints the same C-locale string.
+    BSD date takes the first branch, so macOS output is unchanged.
+    Upstreamable.

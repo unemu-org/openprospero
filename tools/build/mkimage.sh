@@ -31,6 +31,7 @@ esac
 
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
 FREEBSD_SRC=${FREEBSD_SRC:-$HOME/src/orbkit-dev/freebsd-src}
+FREEBSD_SRC=$(cd "$FREEBSD_SRC" && pwd -P)
 . "$REPO/tools/pins"
 pin_check FreeBSD "$FREEBSD_SRC" "$FREEBSD_COMMIT"
 # The same tree check as build.sh: the image installs from this tree.
@@ -53,6 +54,10 @@ Darwin)
 	TOOLCHAIN="--cross-toolchain=llvm@${LLVM_VERSION}" ;;
 Linux)
 	JOBS=${JOBS:-$(nproc)}
+	if [ -z "${LLVM_BINDIR:-}" ] && [ ! -d "/usr/lib/llvm-${LLVM_VERSION}/bin" ] &&
+	    [ -d "/usr/lib/llvm${LLVM_VERSION}/bin" ]; then
+		LLVM_BINDIR=/usr/lib/llvm${LLVM_VERSION}/bin	# Arch layout, as in build.sh
+	fi
 	TOOLCHAIN="--cross-bindir=${LLVM_BINDIR:-/usr/lib/llvm-${LLVM_VERSION}/bin}" ;;
 *)
 	echo "unsupported host: $(uname -s)" >&2; exit 1 ;;
@@ -75,8 +80,16 @@ mk() {
 }
 
 t0=$(date +%s)
+# Keep the full image assembly: payloads and jail metadata can change each run.
+# Phase timing distinguishes installworld cost from filesystem/image conversion.
+image_step() {
+	_image_name=$1; shift
+	_image_start=$(date +%s)
+	"$@"
+	echo "==> image $_image_name done in $(( $(date +%s) - _image_start )) s"
+}
 if [ -n "${RETAIL_FIRMWARE:-}" ]; then
-	python3 "$REPO/tools/build/retail-storage.py" "$RETAIL_FIRMWARE" "$OUT/retail"
+	image_step retail-storage python3 "$REPO/tools/build/retail-storage.py" "$RETAIL_FIRMWARE" "$OUT/retail"
 fi
 rm -rf "$STAGE"
 mkdir -p "$STAGE"
@@ -85,6 +98,7 @@ for target in installworld installkernel distribution; do
 	mk "$target"
 	echo "==> image $target done in $(( $(date +%s) - _step_start )) s"
 done
+config_start=$(date +%s)
 
 # Image-specific configuration. Every file added here must be in METALOG.
 add() {	# add <path> <mode> ; content on stdin
@@ -177,14 +191,15 @@ fi
 # makefs creates directories with mode 000 if their contents come first.
 env -i LC_COLLATE=C sort -u "$STAGE/METALOG" > "$STAGE/METALOG.sorted"
 mv -f "$STAGE/METALOG.sorted" "$STAGE/METALOG"
+echo "==> image configuration/extra done in $(( $(date +%s) - config_start )) s"
 
-( cd "$STAGE" && makefs -t ffs -B little -s "$IMAGE_SIZE" -D -N "$STAGE/etc" \
+( cd "$STAGE" && image_step makefs makefs -t ffs -B little -s "$IMAGE_SIZE" -D -N "$STAGE/etc" \
     -T "$SOURCE_DATE_EPOCH" \
     -o label=rootfs -o version=2 -o softupdates=1 \
     "$OUT/rootfs.ufs" METALOG )
 
 if [ "$ARCH" = amd64 ]; then
-mkimg -s gpt -f raw -t "$SOURCE_DATE_EPOCH" \
+image_step mkimg mkimg -s gpt -f raw -t "$SOURCE_DATE_EPOCH" \
     -b "$STAGE/boot/pmbr" \
     -p freebsd-boot/bootfs:="$STAGE/boot/gptboot" \
     -p freebsd-ufs/rootfs:="$OUT/rootfs.ufs" \
@@ -195,10 +210,10 @@ else
 	mkdir -p "$OUT/esp/EFI/BOOT"
 	cp -f "$STAGE/boot/loader.efi" "$OUT/esp/EFI/BOOT/BOOTAA64.EFI"
 	# -T precedes -o: msdos_parse_opts reads stampst while parsing options.
-	TZ=UTC makefs -t msdos -T "$SOURCE_DATE_EPOCH" -s 64m \
+	TZ=UTC image_step efi-makefs makefs -t msdos -T "$SOURCE_DATE_EPOCH" -s 64m \
 	    -o fat_type=32 -o sectors_per_cluster=1 -o volume_label=EFISYS \
 	    -o volume_id=1 "$OUT/esp.img" "$OUT/esp"
-	mkimg -s gpt -f raw -t "$SOURCE_DATE_EPOCH" \
+	image_step mkimg mkimg -s gpt -f raw -t "$SOURCE_DATE_EPOCH" \
 	    -p efi/efiboot0:="$OUT/esp.img" \
 	    -p freebsd-ufs/rootfs:="$OUT/rootfs.ufs" \
 	    -o "$OUT/openprospero.raw"
@@ -207,7 +222,7 @@ fi
 rm -f "$OUT/rootfs.ufs"
 
 if command -v qemu-img >/dev/null 2>&1; then
-	qemu-img convert -f raw -O qcow2 "$OUT/openprospero.raw" "$OUT/openprospero.qcow2"
+	image_step qcow2-convert qemu-img convert -f raw -O qcow2 "$OUT/openprospero.raw" "$OUT/openprospero.qcow2"
 fi
 echo "==> image done in $(( $(date +%s) - t0 )) s: $OUT"
 ls -l "$OUT"
