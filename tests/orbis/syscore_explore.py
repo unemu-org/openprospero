@@ -861,23 +861,38 @@ class NoDrawBackend:
         self.log = None
 
     @staticmethod
-    def ram_mode():
+    def ram_mode(dma_buf_capable=False):
         """macOS: POSIX shm guest RAM (chapter 09, S09). A shared file mapping makes the
         host write dirty guest pages back to disk; a 32 GiB guest on the private USB
         volume wrote 13 GiB in minutes and the Mac panicked in the storage stack
-        (2026-11-10). OP_OPGPU_RAM=file keeps the sparse file for diagnosis."""
-        mode = os.environ.get("OP_OPGPU_RAM") or ("shm" if sys.platform == "darwin" else "file")
-        if mode not in ("shm", "file"):
-            raise ValueError("OP_OPGPU_RAM must be shm or file")
+        (2026-11-10). OP_OPGPU_RAM=file keeps the sparse file for diagnosis. Linux defaults to
+        a sealed memfd when the backend advertises dma-buf RAM support."""
+        mode = os.environ.get("OP_OPGPU_RAM") or ("shm" if sys.platform == "darwin" else
+                                                    "memfd" if sys.platform == "linux" and dma_buf_capable else "file")
+        if mode not in ("shm", "file", "memfd"):
+            raise ValueError("OP_OPGPU_RAM must be shm, file or memfd")
+        if mode == "memfd" and sys.platform != "linux":
+            raise ValueError("OP_OPGPU_RAM=memfd requires Linux")
         return mode
+
+    def supports_dma_buf_ram(self):
+        if sys.platform != "linux" or os.environ.get("OP_OPGPU_RAM"):
+            return False
+        try:
+            output = subprocess.check_output([str(self.executable), "capabilities"],
+                                             stderr=subprocess.DEVNULL, timeout=5, text=True)
+            return "ram_memfd_dma_buf=true" in output.splitlines()
+        except (OSError, subprocess.SubprocessError):
+            return False
 
     def __enter__(self):
         ram = self.directory / "opgpu-ram"
         if any("," in str(v) for v in (ram, self.memory)):
             raise ValueError("opgpu shared RAM path and MEM cannot contain commas")
-        shm = self.ram_mode() == "shm"
+        mode = self.ram_mode(self.supports_dma_buf_ram())
+        shm = mode == "shm"
         try:
-            if not shm:
+            if mode == "file":
                 # ftruncate leaves holes; never write/preallocate tens of GiB of zeros.
                 with ram.open("xb") as backing:
                     backing.truncate(memory_bytes(self.memory))
@@ -907,7 +922,8 @@ class NoDrawBackend:
             self.pair[0].close()
             if self.process.poll() is not None:
                 raise RuntimeError("opgpu backend exited before QEMU startup; see opgpu-backend.log")
-            backend = (f"memory-backend-shm,id=opgpu_ram,size={memory_bytes(self.memory)},share=on,prealloc=off" if shm else
+            backend = (f"memory-backend-memfd,id=opgpu_ram,size={memory_bytes(self.memory)},share=on,seal=on,prealloc=off" if mode == "memfd" else
+                       f"memory-backend-shm,id=opgpu_ram,size={memory_bytes(self.memory)},share=on,prealloc=off" if shm else
                        f"memory-backend-file,id=opgpu_ram,size={memory_bytes(self.memory)},mem-path={ram},share=on,prealloc=off")
             self.args = ["-object", backend,
                          "-machine", "memory-backend=opgpu_ram", "-chardev",

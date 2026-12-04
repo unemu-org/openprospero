@@ -33,6 +33,11 @@ impl Sink for Output {
 }
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut args: Vec<_> = std::env::args().skip(1).collect();
+    if args == ["capabilities"] {
+        // Build capability only: driver/device/udmabuf access is qualified at startup.
+        println!("ram_memfd_dma_buf={}", cfg!(target_os = "linux"));
+        return Ok(());
+    }
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
         println!("opgpu vhost (--draws|--no-draw) (--fd FD|--socket PATH) [--window] [--pad-input keyboard]\n{}",opgpu_runtime::input::HELP);
         return Ok(());

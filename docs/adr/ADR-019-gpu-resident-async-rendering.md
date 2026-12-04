@@ -146,6 +146,12 @@ eager publication:
   the default only after a check mode that compares it with faithful passes on Celeste and on
   the first 3D title (S35, Little Nightmares).
 
+- **Amendment 2026-12-04 (op-49p.4):** Linux udmabuf/dma-buf imports of guest RAM are permitted on
+  integrated AMD GPUs under RADV, only under chapter 09's cached-coherent memory rule and its mandatory
+  alias probe. This changes the backing mechanism, not publication, observed completion or the CPU
+  release-store policy. The Apple-only direct GPU-label path stays Apple-only. A pass on one APU admits
+  neither discrete GPUs nor other drivers. `OPGPU_HOST_IMPORT=off` remains the global copy-path control.
+
 ## Sources
 
 - `docs/architecture/09-graphics.md` (publication rules, host import, S33 decision).

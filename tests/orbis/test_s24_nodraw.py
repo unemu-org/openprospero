@@ -56,6 +56,33 @@ class NoDrawS24(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'OP_OPGPU_RAM'):
                     s24.NoDrawBackend.ram_mode()
 
+    def test_linux_memfd_default_requires_backend_capability(self):
+        with patch.object(s24.sys, 'platform', 'linux'), patch.dict(os.environ, {}, clear=False):
+            os.environ.pop('OP_OPGPU_RAM', None)
+            with tempfile.TemporaryDirectory() as tmp:
+                d = Path(tmp); (d/'iso').mkdir(); (d/'iso/opgpu.ko').write_bytes(b'module')
+                process = Mock(); process.poll.return_value = None
+                for capable, kind in [(True, 'memfd'), (False, 'file')]:
+                    with self.subTest(capable=capable), \
+                            patch.object(s24.subprocess, 'check_output', return_value=(
+                                'ram_memfd_dma_buf=true\n' if capable else 'old backend')), \
+                            patch.object(s24.subprocess, 'Popen', return_value=process):
+                        with s24.NoDrawBackend(d, '/built/opgpu', '8G') as backend:
+                            self.assertIn('memory-backend-' + kind + ',', backend.args[1])
+                            self.assertEqual((d/'opgpu-ram').exists(), not capable)
+                            if capable:
+                                self.assertIn('share=on,seal=on', backend.args[1])
+                with patch.object(s24.subprocess, 'check_output', side_effect=OSError):
+                    self.assertFalse(s24.NoDrawBackend(d, '/old/opgpu', '8G').supports_dma_buf_ram())
+                with patch.dict(os.environ, OP_OPGPU_RAM='file'):
+                    self.assertEqual(s24.NoDrawBackend.ram_mode(True), 'file')
+                with patch.dict(os.environ, OP_OPGPU_RAM='memfd'):
+                    self.assertEqual(s24.NoDrawBackend.ram_mode(), 'memfd')
+            with patch.object(s24.sys, 'platform', 'darwin'), \
+                    patch.dict(os.environ, OP_OPGPU_RAM='memfd'):
+                with self.assertRaisesRegex(ValueError, 'requires Linux'):
+                    s24.NoDrawBackend.ram_mode(True)
+
     def test_scanout_options_reach_backend_and_launch_record(self):
         import json
         with tempfile.TemporaryDirectory() as tmp:

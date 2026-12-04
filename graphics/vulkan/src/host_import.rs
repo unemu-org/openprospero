@@ -3,16 +3,89 @@
 use super::*;
 use std::os::fd::AsRawFd;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SharedAliasContract {
+    MoltenVk,
+    Radv,
+}
+
 pub(super) fn shared_alias_contract(
     apple_silicon_macos: bool,
     driver: vk::DriverId,
     vendor: u32,
     device_type: vk::PhysicalDeviceType,
-) -> bool {
-    apple_silicon_macos
-        && driver == vk::DriverId::MOLTENVK
-        && vendor == 0x106b
-        && device_type == vk::PhysicalDeviceType::INTEGRATED_GPU
+    external_host: bool,
+    setting: Option<&std::ffi::OsStr>,
+) -> Result<SharedAliasContract, &'static str> {
+    if setting == Some(std::ffi::OsStr::new("off")) {
+        return Err("host_import_off");
+    }
+    if !external_host {
+        return Err("external_host_extension_missing");
+    }
+    if device_type != vk::PhysicalDeviceType::INTEGRATED_GPU {
+        return Err("unsupported_shared_alias_platform");
+    }
+    if apple_silicon_macos && driver == vk::DriverId::MOLTENVK && vendor == 0x106b {
+        Ok(SharedAliasContract::MoltenVk)
+    } else if driver == vk::DriverId::MESA_RADV && vendor == 0x1002 {
+        // Mesa's radv_GetMemoryHostPointerPropertiesEXT admits non-WC GTT;
+        // radv_amdgpu_winsys_bo_from_ptr imports the user's pages.
+        // HOST_CACHED plus the startup alias probe is required:
+        // Vulkan's coherent flag alone does not cover separate mmap aliases.
+        Ok(SharedAliasContract::Radv)
+    } else {
+        Err("unsupported_shared_alias_platform")
+    }
+}
+
+pub(super) const IMPORT_USAGE: vk::BufferUsageFlags = vk::BufferUsageFlags::from_raw(
+    vk::BufferUsageFlags::TRANSFER_SRC.as_raw()
+        | vk::BufferUsageFlags::TRANSFER_DST.as_raw()
+        | vk::BufferUsageFlags::STORAGE_BUFFER.as_raw()
+        | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS.as_raw(),
+);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ImportBackend {
+    HostPointer,
+    DmaBuf,
+}
+
+// Contract selection (including the kill switch) precedes transport selection.
+pub(super) fn select_import_backend(
+    contract: Option<SharedAliasContract>,
+    host_pointer: bool,
+    dma_buf: bool,
+) -> Option<ImportBackend> {
+    match contract {
+        Some(SharedAliasContract::Radv) if dma_buf => Some(ImportBackend::DmaBuf),
+        Some(_) if host_pointer => Some(ImportBackend::HostPointer),
+        _ => None,
+    }
+}
+
+pub(super) fn imported_memory_type(
+    memory: &vk::PhysicalDeviceMemoryProperties,
+    buffer_bits: u32,
+    pointer_bits: u32,
+    contract: SharedAliasContract,
+) -> Option<u32> {
+    let mask = buffer_bits & pointer_bits;
+    let coherent = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+    let find = |flags| {
+        (0..memory.memory_type_count).find(|&i| {
+            mask & (1 << i) != 0
+                && memory.memory_types[i as usize]
+                    .property_flags
+                    .contains(flags)
+        })
+    };
+    find(coherent | vk::MemoryPropertyFlags::HOST_CACHED).or_else(|| {
+        (contract == SharedAliasContract::MoltenVk)
+            .then(|| find(coherent))
+            .flatten()
+    })
 }
 
 struct Mapping {
@@ -27,12 +100,58 @@ impl Drop for Mapping {
     }
 }
 impl Vk {
+    /// Called only during construction, before the Device can be shared.
+    pub(super) fn initialize_host_import(&mut self) -> Result<(), String> {
+        if !self.supports_host_import() {
+            return Ok(());
+        }
+        let result = match self.host_import_probe() {
+            Err(e) if self.import_contract == Some(SharedAliasContract::MoltenVk) => {
+                return Err(format!("required host import probe: {e}"));
+            }
+            result => result,
+        };
+        // A probe never counts as guest work, on success or on a safe failure.
+        // Unconfirmed GPU completion retains the existing fail-stop (_exit(70)).
+        {
+            let mut imports = self.imports.lock().unwrap();
+            imports.destroy(&self.device);
+            *imports = Default::default();
+        }
+        *self.lane.batch.lock().unwrap() = Batch::default();
+        self.lane.wait_attribution.lock().unwrap().begin_submit();
+        match result {
+            Ok(report) => {
+                eprintln!("opgpu: phase=host_import_probe {report}");
+                eprintln!("opgpu: phase=host_import_contract enabled=true reason=alias_probe_passed contract={:?}", self.import_contract);
+            }
+            Err(reason) => {
+                let device = std::sync::Arc::get_mut(&mut self.shared)
+                    .expect("host import probe before sharing Device");
+                device.external_host = None;
+                #[cfg(target_os = "linux")]
+                {
+                    device.dma_import = None;
+                }
+                device.import_alignment = 0;
+                device.import_contract = None;
+                eprintln!("opgpu: phase=host_import_contract enabled=false reason=alias_probe_failed detail={reason:?}");
+            }
+        }
+        Ok(())
+    }
+
     pub fn host_import_probe(&self) -> Result<String, String> {
         if !self.supports_host_import() {
             return Ok("supported=false".into());
         }
         let alignment = self.import_alignment as usize;
         let length = (64 * 1024usize).next_multiple_of(alignment);
+        #[cfg(target_os = "linux")]
+        if self.dma_import.is_some() {
+            let file = crate::udmabuf::sealed_memfd(length)?;
+            return self.probe_shared_file(file, length);
+        }
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let path = std::env::temp_dir().join(format!(
             "opgpu-host-import-{}-{}",
@@ -47,6 +166,15 @@ impl Vk {
             .map_err(|e| e.to_string())?;
         std::fs::remove_file(path).map_err(|e| e.to_string())?;
         file.set_len(length as u64).map_err(|e| e.to_string())?;
+        self.probe_shared_file(file.into(), length)
+    }
+
+    pub(super) fn probe_shared_file(
+        &self,
+        file: std::os::fd::OwnedFd,
+        length: usize,
+    ) -> Result<String, String> {
+        let alignment = self.import_alignment;
         let ptr = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
@@ -62,26 +190,33 @@ impl Vk {
         }
         let mapping = Mapping { ptr, len: length };
         let source = SharedRegion {
-            file: std::sync::Arc::new(file.into()),
+            file: std::sync::Arc::new(file),
             region_offset: 0,
             region_len: length as u64,
             offset: 0,
             len: length,
         };
         // Exercise the production importer, with a distinct MAP_SHARED CPU alias
-        // exactly as vhost uses. Admission requires HOST_VISIBLE|HOST_COHERENT.
-        let imported = self
-            .import_shared(&source)
-            .ok_or("no usable coherent host import")?;
+        // exactly as vhost uses, including the contract's memory-type checks.
+        let imported = self.import_shared(&source).ok_or_else(|| {
+            format!(
+                "no usable coherent host import: {:?}",
+                self.host_import_fallbacks()
+            )
+        })?;
         let (buffer, offset) = self.imported_buffer(&imported)?;
         let mut copy = Buffer::new(
             self,
-            4,
+            length,
             vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
         )?;
         let _queue = self.submission.lock().map_err(|_| "queue poisoned")?;
-        unsafe {
-            std::ptr::write_volatile(mapping.ptr.cast::<u32>(), 0x7391a6c2);
+        // Cover many cache lines and every page, rather than a single word.
+        let pattern: Vec<u8> = (0..length / 4)
+            .flat_map(|i| (0x7391a6c2u32 ^ (i as u32).wrapping_mul(0x9e3779b9)).to_le_bytes())
+            .collect();
+        for (i, &byte) in pattern.iter().enumerate() {
+            unsafe { std::ptr::write_volatile(mapping.ptr.cast::<u8>().add(i), byte) };
         }
         self.commands(|d, cmd| unsafe {
             let b = [vk::MemoryBarrier::default()
@@ -103,7 +238,7 @@ impl Vk {
                 &[vk::BufferCopy {
                     src_offset: offset,
                     dst_offset: 0,
-                    size: 4,
+                    size: length as u64,
                 }],
             );
             let b = [vk::MemoryBarrier::default()
@@ -119,12 +254,15 @@ impl Vk {
                 &[],
             );
         })?;
-        let mut bytes = [0; 4];
+        let mut bytes = vec![0; length];
         copy.read(0, &mut bytes)?;
-        if u32::from_le_bytes(bytes) != 0x7391a6c2 {
+        if bytes != pattern {
             return Err("GPU did not read shared CPU writes".into());
         }
-        copy.write(0, &0x2ca61973u32.to_le_bytes())?;
+        for byte in &mut bytes {
+            *byte = !*byte;
+        }
+        copy.write(0, &bytes)?;
         self.commands(|d, cmd| unsafe {
             let b = [vk::MemoryBarrier::default()
                 .src_access_mask(vk::AccessFlags::HOST_WRITE)
@@ -145,7 +283,7 @@ impl Vk {
                 &[vk::BufferCopy {
                     src_offset: 0,
                     dst_offset: offset,
-                    size: 4,
+                    size: length as u64,
                 }],
             );
             let b = [vk::MemoryBarrier::default()
@@ -161,10 +299,14 @@ impl Vk {
                 &[],
             );
         })?;
-        if unsafe { std::ptr::read_volatile(mapping.ptr.cast::<u32>()) } != 0x2ca61973 {
-            return Err("GPU writes did not reach shared CPU mapping".into());
+        for (i, &byte) in bytes.iter().enumerate() {
+            if unsafe { std::ptr::read_volatile(mapping.ptr.cast::<u8>().add(i)) } != byte {
+                return Err(format!(
+                    "GPU writes did not reach shared CPU mapping at byte {i}"
+                ));
+            }
         }
-        Ok(format!("supported=true alignment={alignment} coherent=true shared_mmap_read_write=true buffer_device_address=true device_address_low_bits={}",imported.address()&16383))
+        Ok(format!("supported=true alignment={alignment} coherent=true shared_mmap_read_write=true round_trip_bytes={length} buffer_device_address=true device_address_low_bits={}",imported.address()&16383))
     }
 }
 #[cfg(test)]
@@ -187,10 +329,21 @@ mod tests {
             .unwrap();
         std::fs::remove_file(path).unwrap();
         file.set_len(65536).unwrap();
+        let file: std::os::fd::OwnedFd = file.into();
+        #[cfg(target_os = "linux")]
+        let file = if gpu.dma_import.is_some() {
+            crate::udmabuf::sealed_memfd(65536).unwrap()
+        } else {
+            file
+        };
+        exercise_fragmented_windows(&gpu, file);
+    }
+
+    fn exercise_fragmented_windows(gpu: &Vk, file: std::os::fd::OwnedFd) {
         let source = SharedRegion {
-            file: std::sync::Arc::new(file.into()),
+            file: std::sync::Arc::new(file),
             region_offset: 0,
-            region_len: 65536,
+            region_len: 32768,
             offset: 0,
             len: 4096,
         };
@@ -202,6 +355,7 @@ mod tests {
                 a.offset = (i / 1024 * 4096 + first_offset) as u64;
                 a.len = 4096 - first_offset;
                 let mut b = source.clone();
+                b.region_offset = 32768;
                 b.offset = 32768;
                 let parts = [
                     gpu.import_shared(&a).unwrap(),
@@ -275,6 +429,160 @@ mod tests {
             assert_eq!(stats.retired_views, (round + 1) * MAX_VIEWS as u64);
         }
     }
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires Linux RADV APU, memfd and /dev/udmabuf; every page, both directions"]
+    fn dma_buf_memfd_round_trip() {
+        let gpu = Vk::new().unwrap();
+        assert!(
+            gpu.dma_import.is_some(),
+            "dma-buf startup probe failed; inspect diagnostics"
+        );
+        assert_eq!(gpu.host_import_stats().regions, 0);
+        assert_eq!(gpu.phase_stats().command_buffers, 0);
+        let length = (64 * 1024usize).next_multiple_of(gpu.import_alignment as usize);
+        let report = gpu
+            .probe_shared_file(crate::udmabuf::sealed_memfd(length).unwrap(), length)
+            .unwrap();
+        assert!(report.contains("shared_mmap_read_write=true"));
+        assert_eq!(gpu.host_import_stats().regions, 1);
+        assert_eq!(gpu.phase_stats().command_buffers, 2);
+        eprintln!("dma_buf_memfd_round_trip {report}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires Linux RADV APU and /dev/udmabuf; fragmented windows, bounded churn, completed fences"]
+    fn dma_buf_fragmented_windows_and_retirement() {
+        let gpu = Vk::new().unwrap();
+        assert!(
+            gpu.dma_import.is_some(),
+            "dma-buf startup probe failed; inspect diagnostics"
+        );
+        exercise_fragmented_windows(&gpu, crate::udmabuf::sealed_memfd(65536).unwrap());
+        assert_eq!(gpu.host_import_stats().regions, 2);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires Linux RADV APU; diagnose anonymous versus memfd external-host userptr imports"]
+    fn radv_host_pointer_anonymous_vs_memfd() {
+        // Bypass only the startup probe, so its expected shared-file failure
+        // cannot hide the external-host extension from this diagnostic.
+        let gpu = Vk::new_with_import_probe(false).unwrap();
+        assert_eq!(gpu.import_contract, Some(SharedAliasContract::Radv));
+        assert!(gpu.external_host.is_some());
+        // Use the physical external-host limit even when dma-buf was selected.
+        let pd = unsafe { gpu.instance.enumerate_physical_devices().unwrap()[0] };
+        let mut host = vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
+        let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut host);
+        unsafe {
+            gpu.instance
+                .get_physical_device_properties2(pd, &mut properties);
+        }
+        let alignment = (host.min_imported_host_pointer_alignment as usize)
+            .max(crate::udmabuf::page_size().unwrap());
+        assert!(alignment.is_power_of_two());
+        let len = (65536usize).next_multiple_of(alignment);
+        let file = crate::udmabuf::sealed_memfd(len).unwrap();
+        let attempt = |shared: bool| {
+            let reserved = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    len + alignment,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                    -1,
+                    0,
+                )
+            };
+            assert_ne!(reserved, libc::MAP_FAILED);
+            let aligned = (reserved as usize + alignment - 1) & !(alignment - 1);
+            let prefix = aligned - reserved as usize;
+            let suffix = alignment - prefix;
+            unsafe {
+                if prefix != 0 {
+                    libc::munmap(reserved, prefix);
+                }
+                if suffix != 0 {
+                    libc::munmap((aligned + len) as *mut _, suffix);
+                }
+            }
+            let mapping = Mapping {
+                ptr: aligned as *mut _,
+                len,
+            };
+            if shared {
+                assert_eq!(
+                    unsafe {
+                        libc::mmap(
+                            mapping.ptr,
+                            len,
+                            libc::PROT_READ | libc::PROT_WRITE,
+                            libc::MAP_SHARED | libc::MAP_FIXED,
+                            file.as_raw_fd(),
+                            0,
+                        )
+                    },
+                    mapping.ptr
+                );
+            }
+            for i in (0..len).step_by(crate::udmabuf::page_size().unwrap()) {
+                unsafe {
+                    std::ptr::write_volatile(mapping.ptr.cast::<u8>().add(i), 0x57);
+                }
+            }
+            gpu.create_pointer_import(mapping.ptr, len)
+                .map(|buffer| unsafe { buffer.destroy(&gpu.device) })
+        };
+        let anonymous = attempt(false);
+        let shared = attempt(true);
+        eprintln!("radv_host_pointer anonymous={anonymous:?} memfd_shared={shared:?} bytes={len}");
+        assert!(
+            anonymous.is_ok(),
+            "anonymous host pointer should import: {anonymous:?}"
+        );
+        assert!(
+            shared
+                .as_ref()
+                .is_err_and(|e| e.contains("ERROR_INVALID_EXTERNAL_HANDLE")),
+            "expected memfd userptr rejection; recheck ANONONLY hypothesis: {shared:?}"
+        );
+    }
+
+    #[test]
+    fn backend_selection_respects_contract_and_transport_availability() {
+        use ImportBackend::*;
+        use SharedAliasContract::*;
+        assert_eq!(select_import_backend(Some(Radv), true, true), Some(DmaBuf));
+        assert_eq!(select_import_backend(Some(Radv), false, true), Some(DmaBuf));
+        assert_eq!(
+            select_import_backend(Some(Radv), true, false),
+            Some(HostPointer)
+        );
+        assert_eq!(select_import_backend(Some(Radv), false, false), None);
+        assert_eq!(
+            select_import_backend(Some(MoltenVk), true, true),
+            Some(HostPointer)
+        );
+        assert_eq!(select_import_backend(Some(MoltenVk), false, true), None);
+        for host in [false, true] {
+            for dma in [false, true] {
+                assert_eq!(select_import_backend(None, host, dma), None);
+            }
+        }
+        let off = shared_alias_contract(
+            false,
+            vk::DriverId::MESA_RADV,
+            0x1002,
+            vk::PhysicalDeviceType::INTEGRATED_GPU,
+            true,
+            Some(std::ffi::OsStr::new("off")),
+        )
+        .ok();
+        assert_eq!(select_import_backend(off, true, true), None);
+    }
+
     #[test]
     #[ignore = "requires Vulkan; evaluate installed driver's file-backed coherent host import"]
     fn shared_host_memory_import_capability_and_alias_probe() {
@@ -293,6 +601,25 @@ mod tests {
             .host_import_probe()
             .expect("required host import alias probe");
         eprintln!("host_import device={:?} {report}", gpu.name);
+    }
+
+    #[test]
+    #[ignore = "requires admitted Vulkan host import; strict startup alias probe and imported-buffer round trip"]
+    fn shared_host_memory_import_round_trip() {
+        let gpu = Vk::new().unwrap();
+        assert!(
+            gpu.supports_host_import(),
+            "host import disabled on {:?}; inspect startup diagnostics and OPGPU_HOST_IMPORT",
+            gpu.name
+        );
+        assert_eq!(gpu.host_import_stats().regions, 0);
+        assert_eq!(gpu.phase_stats().command_buffers, 0);
+        let report = gpu.host_import_probe().expect("imported-buffer round trip");
+        assert!(report.contains("supported=true"));
+        assert!(report.contains("shared_mmap_read_write=true"));
+        assert_eq!(gpu.host_import_stats().regions, 1);
+        assert_eq!(gpu.phase_stats().command_buffers, 2);
+        eprintln!("host_import_round_trip device={:?} {report}", gpu.name);
     }
 }
 /// Retained physical backing metadata. The caller obtains this only after MAP
@@ -496,7 +823,7 @@ impl Imports {
 }
 // The mmap is retained, never exposed as a Rust reference, and unmapped only
 // after completed submissions and buffer/memory destruction. Guest access is
-// through separate shared mappings under the admitted shared-MTLBuffer platform
+// through separate shared mappings under the admitted, probed platform
 // contract; Vulkan supplies execution dependencies, not portable alias coherence.
 unsafe impl Send for Mapping {}
 impl Vk {
@@ -569,7 +896,11 @@ impl Vk {
         self.imports.lock().unwrap().fallbacks.clone()
     }
     pub fn supports_host_import(&self) -> bool {
-        self.external_host.is_some() && self.import_alignment != 0
+        #[cfg(target_os = "linux")]
+        let dma = self.dma_import.is_some();
+        #[cfg(not(target_os = "linux"))]
+        let dma = false;
+        (self.external_host.is_some() || dma) && self.import_alignment != 0
     }
     /// Inspect admission arithmetic and retained windows without probing the
     /// driver, creating imports, or updating cache entries or counters.
@@ -614,19 +945,22 @@ impl Vk {
                 std::sync::Arc::ptr_eq(&e.file, &source.file) && e.start == start && e.end == stop
             })
             .unwrap_or_else(|| {
-                let made = self.create_host_import(&source.file, start, (stop - start) as usize);
+                let made = self.create_shared_import(&source.file, start, (stop - start) as usize);
                 let (buffer, mapping, failure) = match made {
                     Ok((b, m)) => {
                         imports.stats.regions += 1;
                         imports.stats.imported_bytes += stop - start;
                         eprintln!("opgpu: phase=host_import_window result=imported window_offset={start} window_bytes={} request_offset={} request_bytes={} device_address_low_bits={}",stop-start,source.offset,source.len,b.address&16383);
-                        (Some(b), Some(m),None)
+                        (Some(b), m,None)
                     }
                     Err(reason) => {
                         imports.stats.fallback_regions += 1;
                         let category=match reason.as_str(){
                             "host import unavailable"=>"external_host_unavailable",
                             "no coherent imported memory type"=>"no_coherent_memory_type",
+                            "no cached coherent imported memory type"|"no cached coherent dma-buf memory type"=>"no_cached_coherent_memory_type",
+                            r if r.starts_with("udmabuf incompatible memfd seals")=>"udmabuf_memfd_seals",
+                            r if r.starts_with("UDMABUF_CREATE")=>"udmabuf_create_failed",
                             "host import shared mmap"|"host import reservation"=>"host_mapping_failed",
                             "host import exceeds shared file"=>"shared_file_extent",
                             "host import allocation alignment"=>"allocation_alignment",
@@ -852,17 +1186,41 @@ impl Vk {
         }
         Ok((b.buffer, range.offset))
     }
+    fn create_shared_import(
+        &self,
+        file: &std::os::fd::OwnedFd,
+        offset: u64,
+        len: usize,
+    ) -> Result<(CachedBuffer, Option<Mapping>), String> {
+        #[cfg(target_os = "linux")]
+        if let Some(importer) = &self.dma_import {
+            return self
+                .create_dma_import(importer, file, offset, len)
+                .map(|b| (b, None));
+        }
+        self.create_host_import(file, offset, len)
+            .map(|(b, m)| (b, Some(m)))
+    }
+
     fn create_host_import(
         &self,
         file: &std::os::fd::OwnedFd,
         offset: u64,
         len: usize,
     ) -> Result<(CachedBuffer, Mapping), String> {
-        let ext = self
-            .external_host
-            .as_ref()
-            .ok_or("host import unavailable")?;
-        let alignment = self.import_alignment as usize;
+        if self.external_host.is_none() {
+            return Err("host import unavailable".into());
+        }
+        // mmap replacement/trimming also needs the OS page alignment, even
+        // when a driver reports a smaller host-pointer alignment.
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if page_size <= 0 {
+            return Err("host import page size".into());
+        }
+        let alignment = (self.import_alignment as usize).max(page_size as usize);
+        if !alignment.is_power_of_two() || len % alignment != 0 || offset % alignment as u64 != 0 {
+            return Err("host import allocation alignment".into());
+        }
         if offset > i64::MAX as u64 || len == 0 || len.checked_add(alignment).is_none() {
             return Err("host import extent".into());
         }
@@ -879,7 +1237,7 @@ impl Vk {
             return Err("host import exceeds shared file".into());
         }
         // Reserve our own address interval, then replace only pages we own.
-        // This also supplies 16 KiB alignment on hosts with 4 KiB mmap pages.
+        // The vhost mapping's virtual address does not constrain this alias.
         let reserve_len = len + alignment;
         let reserved = unsafe {
             libc::mmap(
@@ -922,6 +1280,21 @@ impl Vk {
         if ptr == libc::MAP_FAILED {
             return Err("host import shared mmap".into());
         }
+        let cached = self.create_pointer_import(ptr, len)?;
+        Ok((cached, mapping))
+    }
+
+    // Private raw-pointer entry: caller retains the mapping until GPU completion
+    // and after buffer/memory destruction. Production uses create_host_import.
+    fn create_pointer_import(
+        &self,
+        ptr: *mut libc::c_void,
+        len: usize,
+    ) -> Result<CachedBuffer, String> {
+        let ext = self
+            .external_host
+            .as_ref()
+            .ok_or("host import unavailable")?;
         let handle = vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT;
         let mut properties = vk::MemoryHostPointerPropertiesEXT::default();
         unsafe {
@@ -939,12 +1312,7 @@ impl Vk {
             self.device.create_buffer(
                 &vk::BufferCreateInfo::default()
                     .size(len as u64)
-                    .usage(
-                        vk::BufferUsageFlags::TRANSFER_SRC
-                            | vk::BufferUsageFlags::TRANSFER_DST
-                            | vk::BufferUsageFlags::STORAGE_BUFFER
-                            | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
-                    )
+                    .usage(IMPORT_USAGE)
                     .push_next(&mut external),
                 None,
             )
@@ -965,18 +1333,19 @@ impl Vk {
         if req.size > len as u64 {
             return Err("host import allocation alignment".into());
         }
-        let mask = req.memory_type_bits & properties.memory_type_bits;
-        let ty = (0..self.memory.memory_type_count)
-            .find(|&i| {
-                mask & (1 << i) != 0
-                    && self.memory.memory_types[i as usize]
-                        .property_flags
-                        .contains(
-                            vk::MemoryPropertyFlags::HOST_VISIBLE
-                                | vk::MemoryPropertyFlags::HOST_COHERENT,
-                        )
-            })
-            .ok_or("no coherent imported memory type")?;
+        let contract = self.import_contract.ok_or("host import unavailable")?;
+        let ty = imported_memory_type(
+            &self.memory,
+            req.memory_type_bits,
+            properties.memory_type_bits,
+            contract,
+        )
+        .ok_or(if contract == SharedAliasContract::Radv {
+            "no cached coherent imported memory type"
+        } else {
+            "no coherent imported memory type"
+        })?;
+        eprintln!("opgpu: phase=host_import_memory memory_type={ty} flags={:?} buffer_type_bits={:#x} pointer_type_bits={:#x}", self.memory.memory_types[ty as usize].property_flags, req.memory_type_bits, properties.memory_type_bits);
         let mut host = vk::ImportMemoryHostPointerInfoEXT::default()
             .handle_type(handle)
             .host_pointer(ptr);
@@ -1012,7 +1381,7 @@ impl Vk {
         };
         imported.buffer = vk::Buffer::null();
         imported.memory = vk::DeviceMemory::null();
-        Ok((cached, mapping))
+        Ok(cached)
     }
 }
 
@@ -1093,39 +1462,205 @@ fn import_window(source: &SharedRegion, alignment: u64) -> Result<(u64, u64), &'
 #[cfg(test)]
 mod window_tests {
     use super::*;
-    #[test]
-    fn shared_alias_contract_refuses_unproven_platforms() {
-        assert!(shared_alias_contract(
-            true,
-            vk::DriverId::MOLTENVK,
-            0x106b,
-            vk::PhysicalDeviceType::INTEGRATED_GPU
+
+    fn startup_probe_driver_failure_gpu(
+        contract: SharedAliasContract,
+    ) -> std::mem::ManuallyDrop<Vk> {
+        unsafe extern "system" fn reject_pointer(
+            _: vk::Device,
+            _: vk::ExternalMemoryHandleTypeFlags,
+            _: *const libc::c_void,
+            _: *mut vk::MemoryHostPointerPropertiesEXT<'_>,
+        ) -> vk::Result {
+            vk::Result::ERROR_INVALID_EXTERNAL_HANDLE
+        }
+        unsafe extern "system" fn lookup(
+            _: vk::Device,
+            name: *const std::ffi::c_char,
+        ) -> vk::PFN_vkVoidFunction {
+            if unsafe { std::ffi::CStr::from_ptr(name) } == c"vkGetMemoryHostPointerPropertiesEXT" {
+                Some(unsafe {
+                    std::mem::transmute::<
+                        vk::PFN_vkGetMemoryHostPointerPropertiesEXT,
+                        unsafe extern "system" fn(),
+                    >(reject_pointer)
+                })
+            } else {
+                None
+            }
+        }
+        let mut gpu = crate::lifetime_tests::gpu();
+        // Typed ash callbacks only: no Vulkan loader or instance creation.
+        let instance = unsafe {
+            ash::Instance::load_with(
+                |name| {
+                    if name == c"vkGetDeviceProcAddr" {
+                        lookup as *const () as *const _
+                    } else {
+                        std::ptr::null()
+                    }
+                },
+                vk::Instance::null(),
+            )
+        };
+        let device = std::sync::Arc::get_mut(&mut gpu.shared).unwrap();
+        device.external_host = Some(ash::ext::external_memory_host::Device::new(
+            &instance,
+            &device.device,
         ));
-        assert!(!shared_alias_contract(
-            false,
-            vk::DriverId::MOLTENVK,
-            0x106b,
-            vk::PhysicalDeviceType::INTEGRATED_GPU
-        ));
-        assert!(!shared_alias_contract(
-            true,
-            vk::DriverId::default(),
-            0x106b,
-            vk::PhysicalDeviceType::INTEGRATED_GPU
-        ));
-        assert!(!shared_alias_contract(
-            true,
-            vk::DriverId::MOLTENVK,
-            0x1002,
-            vk::PhysicalDeviceType::INTEGRATED_GPU
-        ));
-        assert!(!shared_alias_contract(
-            true,
-            vk::DriverId::MOLTENVK,
-            0x106b,
-            vk::PhysicalDeviceType::DISCRETE_GPU
-        ));
+        device.import_alignment = 4096;
+        device.import_contract = Some(contract);
+        gpu
     }
+
+    #[test]
+    fn startup_probe_driver_failure_is_required_for_moltenvk() {
+        let mut gpu = startup_probe_driver_failure_gpu(SharedAliasContract::MoltenVk);
+        assert!(gpu.supports_host_import());
+        let error = gpu.initialize_host_import().unwrap_err();
+        assert!(error.contains("required host import probe"), "{error}");
+        assert!(error.contains("driver_import_failed"), "{error}");
+    }
+
+    #[test]
+    fn startup_probe_driver_failure_disables_import_and_clears_probe_state() {
+        let mut gpu = startup_probe_driver_failure_gpu(SharedAliasContract::Radv);
+        assert!(gpu.supports_host_import());
+        gpu.initialize_host_import().unwrap();
+        assert!(!gpu.supports_host_import());
+        assert!(gpu.external_host.is_none());
+        assert!(gpu.import_contract.is_none());
+        assert_eq!(gpu.import_alignment, 0);
+        assert!(gpu.imports.lock().unwrap().entries.is_empty());
+        assert!(gpu.host_import_fallbacks().is_empty());
+        assert_eq!(gpu.host_import_stats().fallback_requests, 0);
+        assert_eq!(gpu.phase_stats().command_buffers, 0);
+        assert_eq!(gpu.host_import_probe().unwrap(), "supported=false");
+    }
+
+    #[test]
+    fn shared_alias_contract_admits_only_supported_integrated_devices() {
+        use vk::{DriverId as D, PhysicalDeviceType as T};
+        let cases = [
+            (
+                true,
+                D::MOLTENVK,
+                0x106b,
+                T::INTEGRATED_GPU,
+                Some(SharedAliasContract::MoltenVk),
+            ),
+            (false, D::MOLTENVK, 0x106b, T::INTEGRATED_GPU, None),
+            (true, D::MOLTENVK, 0x1002, T::INTEGRATED_GPU, None),
+            (true, D::MOLTENVK, 0x106b, T::DISCRETE_GPU, None),
+            (
+                false,
+                D::MESA_RADV,
+                0x1002,
+                T::INTEGRATED_GPU,
+                Some(SharedAliasContract::Radv),
+            ),
+            (false, D::MESA_RADV, 0x1002, T::DISCRETE_GPU, None),
+            (false, D::MESA_RADV, 0x106b, T::INTEGRATED_GPU, None),
+            (false, D::AMD_PROPRIETARY, 0x1002, T::INTEGRATED_GPU, None),
+            (false, D::MESA_LLVMPIPE, 0x10005, T::CPU, None),
+            (true, D::default(), 0x106b, T::INTEGRATED_GPU, None),
+        ];
+        for (apple, driver, vendor, device, expected) in cases {
+            assert_eq!(
+                shared_alias_contract(apple, driver, vendor, device, true, None).ok(),
+                expected,
+                "apple={apple} driver={driver:?} vendor={vendor:#x} device={device:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn shared_alias_contract_requires_extension_and_honors_env_kill_switch() {
+        for (apple, driver, vendor) in [
+            (true, vk::DriverId::MOLTENVK, 0x106b),
+            (false, vk::DriverId::MESA_RADV, 0x1002),
+        ] {
+            let device = vk::PhysicalDeviceType::INTEGRATED_GPU;
+            assert_eq!(
+                shared_alias_contract(apple, driver, vendor, device, false, None),
+                Err("external_host_extension_missing")
+            );
+            // Supply the environment value explicitly: no process-global env
+            // mutation that could race another host or GPU test.
+            assert_eq!(
+                shared_alias_contract(
+                    apple,
+                    driver,
+                    vendor,
+                    device,
+                    true,
+                    Some(std::ffi::OsStr::new("off"))
+                ),
+                Err("host_import_off")
+            );
+            assert!(shared_alias_contract(
+                apple,
+                driver,
+                vendor,
+                device,
+                true,
+                Some(std::ffi::OsStr::new("on"))
+            )
+            .is_ok());
+        }
+        assert!(shared_alias_contract(
+            false,
+            vk::DriverId::AMD_PROPRIETARY,
+            0x1002,
+            vk::PhysicalDeviceType::INTEGRATED_GPU,
+            true,
+            Some(std::ffi::OsStr::new("on"))
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn radv_import_requires_cached_coherent_memory_and_both_type_masks() {
+        use vk::MemoryPropertyFlags as F;
+        let mut memory = vk::PhysicalDeviceMemoryProperties {
+            memory_type_count: 4,
+            ..Default::default()
+        };
+        memory.memory_types[0].property_flags = F::HOST_VISIBLE | F::HOST_COHERENT; // WC GTT
+        memory.memory_types[1].property_flags = F::HOST_VISIBLE | F::HOST_COHERENT | F::HOST_CACHED;
+        memory.memory_types[2].property_flags = F::HOST_VISIBLE | F::HOST_CACHED; // not coherent
+        memory.memory_types[3].property_flags = F::HOST_COHERENT | F::HOST_CACHED; // not host visible
+        assert_eq!(
+            imported_memory_type(&memory, 0xf, 0xf, SharedAliasContract::Radv),
+            Some(1)
+        );
+        assert_eq!(
+            imported_memory_type(&memory, 0xf, 1, SharedAliasContract::Radv),
+            None
+        );
+        assert_eq!(
+            imported_memory_type(&memory, 1, 0xf, SharedAliasContract::Radv),
+            None
+        );
+        assert_eq!(
+            imported_memory_type(&memory, 0xc, 0xc, SharedAliasContract::Radv),
+            None
+        );
+        assert_eq!(
+            imported_memory_type(&memory, 0, 0xf, SharedAliasContract::Radv),
+            None
+        );
+        // The established shared-MTLBuffer contract retains its coherent fallback.
+        assert_eq!(
+            imported_memory_type(&memory, 0xf, 0xf, SharedAliasContract::MoltenVk),
+            Some(1)
+        );
+        assert_eq!(
+            imported_memory_type(&memory, 1, 1, SharedAliasContract::MoltenVk),
+            Some(0)
+        );
+    }
+
     #[test]
     fn fragmented_view_pressure_and_allocation_failure_use_fallback() {
         let mut imports = Imports::default();

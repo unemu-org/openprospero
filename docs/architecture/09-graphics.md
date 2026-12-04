@@ -764,6 +764,24 @@ Strategy: S10 (`op-5ry.14`).
   staging_us and is not added to it. Mac A/B on the same Celeste scene: no fps change (4.7-4.8 fps
   against 4.8 on main).
 
+- **Amendment 2026-12-04 (zero-copy guest RAM on Linux/RADV, op-49p.4):** the shared-alias contract
+  also admits MESA_RADV on integrated AMD GPUs (vendor 0x1002). On Linux, QEMU RAM is
+  `memory-backend-memfd,share=on,seal=on` when the selected opgpu advertises `ram_memfd_dma_buf=true`
+  (older backends keep the file default; `OP_OPGPU_RAM=file` stays available). The backend exports each
+  bounded, aligned RAM window through `/dev/udmabuf` and imports the dma-buf with
+  `VK_EXT_external_memory_dma_buf` and `VK_KHR_external_memory_fd`, with no payload copy. The importer
+  checks file extent, page alignment and seals (GROW and SHRINK, no WRITE or FUTURE_WRITE), intersects
+  the buffer's memory types with `vkGetMemoryFdPropertiesKHR` and requires HOST_VISIBLE, HOST_COHERENT and
+  HOST_CACHED; a write-combined-only match uses copies. Vulkan owns the fd only after a successful
+  allocation. A startup alias probe on a sealed memfd (CPU write seen by a GPU read and GPU write seen by
+  the CPU mapping, every byte of 64 KiB) must pass before imports are enabled; any failure logs its
+  reason and selects copies, and `OPGPU_HOST_IMPORT=off` forces copies everywhere. Shared-file host
+  pointers are not used on amdgpu (the kernel rejects file-backed userptr). On the MoltenVK contract a
+  failed startup probe still fails construction. Windows are pinned on first use and released at device
+  teardown after GPU completion. Measured on the BC-250 (CachyOS 7.3.7, Mesa RADV, KVM guest, 8 GiB):
+  the probe passed and Celeste's title menu ran at 19.3 flips/s over 120 s in steady state (median
+  interval 50.8 ms, median execute 0.9 ms). Mac gate 574/574; Mac A/B showed no fps regression.
+
 ## Elements
 
 | Element | Location |

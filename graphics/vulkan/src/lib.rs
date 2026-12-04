@@ -15,6 +15,8 @@ pub use gfx7::{BlendState, DepthFormat, StencilState};
 mod guest_surface;
 pub use guest_surface::{SurfaceResult, SurfaceSource};
 mod host_import;
+#[cfg(target_os = "linux")]
+mod udmabuf;
 pub use host_import::{
     HostImportFallbackStats, HostImportStats, ImportedRange, SharedImportStatus, SharedRegion,
 };
@@ -82,7 +84,10 @@ pub struct Device {
     sampled_formats: std::collections::HashMap<i32, vk::FormatFeatureFlags>,
     bda: ash::khr::buffer_device_address::Device,
     external_host: Option<ash::ext::external_memory_host::Device>,
+    #[cfg(target_os = "linux")]
+    dma_import: Option<udmabuf::Importer>,
     import_alignment: u64,
+    import_contract: Option<host_import::SharedAliasContract>,
     identity: u64,
     imports: Mutex<host_import::Imports>,
     pub name: String,
@@ -349,6 +354,10 @@ impl Vk {
             .save(&self.device)
     }
     pub fn new() -> Result<Self, String> {
+        Self::new_with_import_probe(true)
+    }
+
+    fn new_with_import_probe(probe: bool) -> Result<Self, String> {
         let entry = load()?;
         let portability = c"VK_KHR_portability_enumeration";
         // SAFETY: plain Vulkan calls with valid create infos; every handle is destroyed in
@@ -472,44 +481,123 @@ impl Vk {
                 return Err(format!("{name}: no VK_KHR_buffer_device_address"));
             }
             dext.push(c"VK_KHR_buffer_device_address".as_ptr());
-            // Original host-pointer aliases are outside Vulkan's mapped-memory
-            // coherence guarantee. Admit only the documented shared-MTLBuffer
-            // contract; HOST_COHERENT alone is insufficient (t5-host-import.md).
+            // Separate mmap aliases require a platform contract and a startup
+            // probe; HOST_COHERENT alone is insufficient (t5-host-import.md).
+            let import_setting = std::env::var_os("OPGPU_HOST_IMPORT");
+            #[cfg(target_os = "linux")]
+            let mut udmabuf_device = if driver_info.driver_id == vk::DriverId::MESA_RADV
+                && props.vendor_id == 0x1002
+                && props.device_type == vk::PhysicalDeviceType::INTEGRATED_GPU
+                && import_setting.as_deref() != Some(std::ffi::OsStr::new("off"))
+                && dexts.iter().any(|e| e == "VK_EXT_external_memory_dma_buf")
+                && dexts.iter().any(|e| e == "VK_KHR_external_memory_fd")
+            {
+                match udmabuf::open() {
+                    Ok(file) => Some(file),
+                    Err(e) => {
+                        eprintln!("opgpu: phase=dma_buf_import result=unavailable reason={e:?}");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            #[cfg(target_os = "linux")]
+            let dma_available = udmabuf_device.is_some();
+            #[cfg(not(target_os = "linux"))]
+            let dma_available = false;
             let import_contract = host_import::shared_alias_contract(
                 cfg!(all(target_os = "macos", target_arch = "aarch64")),
                 driver_info.driver_id,
                 props.vendor_id,
                 props.device_type,
+                dexts.iter().any(|e| e == "VK_EXT_external_memory_host") || dma_available,
+                import_setting.as_deref(),
             );
-            eprintln!("opgpu: phase=host_import_contract enabled={import_contract} driver={:?} vendor={:#x} device_type={:?}", driver_info.driver_id, props.vendor_id, props.device_type);
-            let has_external_host = if import_contract
+            let mut import_reason = import_contract
+                .as_ref()
+                .err()
+                .copied()
+                .unwrap_or("probe_pending");
+            let mut has_external_host = if import_contract.is_ok()
                 && dexts.iter().any(|e| e == "VK_EXT_external_memory_host")
             {
                 let info = vk::PhysicalDeviceExternalBufferInfo::default()
-                    .usage(
-                        vk::BufferUsageFlags::TRANSFER_SRC
-                            | vk::BufferUsageFlags::TRANSFER_DST
-                            | vk::BufferUsageFlags::STORAGE_BUFFER
-                            | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
-                    )
+                    .usage(host_import::IMPORT_USAGE)
                     .handle_type(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT);
                 let mut external = vk::ExternalBufferProperties::default();
                 instance.get_physical_device_external_buffer_properties(pd, &info, &mut external);
-                external
-                    .external_memory_properties
+                let p = external.external_memory_properties;
+                let supported = p
                     .external_memory_features
                     .contains(vk::ExternalMemoryFeatureFlags::IMPORTABLE)
+                    && !p
+                        .external_memory_features
+                        .contains(vk::ExternalMemoryFeatureFlags::DEDICATED_ONLY)
+                    && p.compatible_handle_types
+                        .contains(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT);
+                if !supported {
+                    import_reason = "external_host_buffer_incompatible";
+                    eprintln!("opgpu: phase=host_import_external_buffer properties={p:?}");
+                }
+                supported
             } else {
                 false
             };
             let mut import_alignment = 0;
             if has_external_host {
-                dext.push(c"VK_EXT_external_memory_host".as_ptr());
                 let mut host = vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
                 let mut props = vk::PhysicalDeviceProperties2::default().push_next(&mut host);
                 instance.get_physical_device_properties2(pd, &mut props);
                 import_alignment = host.min_imported_host_pointer_alignment;
+                if !import_alignment.is_power_of_two() || import_alignment > usize::MAX as u64 {
+                    has_external_host = false;
+                    import_alignment = 0;
+                    import_reason = "invalid_import_alignment";
+                } else {
+                    dext.push(c"VK_EXT_external_memory_host".as_ptr());
+                }
             }
+            #[cfg(target_os = "linux")]
+            if udmabuf_device.is_some() {
+                let info = vk::PhysicalDeviceExternalBufferInfo::default()
+                    .usage(host_import::IMPORT_USAGE)
+                    .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+                let mut external = vk::ExternalBufferProperties::default();
+                instance.get_physical_device_external_buffer_properties(pd, &info, &mut external);
+                let p = external.external_memory_properties;
+                if p.external_memory_features
+                    .contains(vk::ExternalMemoryFeatureFlags::IMPORTABLE)
+                    && p.compatible_handle_types
+                        .contains(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT)
+                {
+                    match udmabuf::page_size() {
+                        Ok(alignment) => {
+                            dext.push(c"VK_EXT_external_memory_dma_buf".as_ptr());
+                            dext.push(c"VK_KHR_external_memory_fd".as_ptr());
+                            import_alignment = alignment as u64;
+                            import_reason = "dma_buf_probe_pending";
+                        }
+                        Err(reason) => {
+                            eprintln!(
+                                "opgpu: phase=dma_buf_import result=unavailable reason={reason:?}"
+                            );
+                            udmabuf_device = None;
+                        }
+                    }
+                } else {
+                    eprintln!("opgpu: phase=dma_buf_import result=unavailable reason=external_buffer_incompatible properties={p:?}");
+                    udmabuf_device = None;
+                }
+            }
+            #[cfg(target_os = "linux")]
+            let dma_available = udmabuf_device.is_some();
+            let import_backend = host_import::select_import_backend(
+                import_contract.as_ref().ok().copied(),
+                has_external_host,
+                dma_available,
+            );
+            eprintln!("opgpu: phase=host_import_contract enabled=false eligible={eligible} backend={import_backend:?} reason={import_reason} contract={:?} driver={:?} vendor={:#x} device_type={:?} alignment={import_alignment}", import_contract.as_ref().ok(), driver_info.driver_id, props.vendor_id, props.device_type, eligible = import_backend.is_some());
             let prio = [1.0f32];
             let qci = [vk::DeviceQueueCreateInfo::default()
                 .queue_family_index(family)
@@ -588,8 +676,13 @@ impl Vk {
                             | vk::FormatFeatureFlags::TRANSFER_DST,
                     )
             });
+            #[cfg(target_os = "linux")]
+            let dma_import = udmabuf_device.map(|file| udmabuf::Importer {
+                file,
+                external: ash::khr::external_memory_fd::Device::new(&instance, &device),
+            });
             instance_guard.0 = None;
-            let gpu = Vk {
+            let mut gpu = Vk {
                 shared: std::sync::Arc::new(Device {
                     _entry: entry,
                     instance,
@@ -614,7 +707,10 @@ impl Vk {
                     depth_renderpasses: Mutex::default(),
                     bda,
                     external_host,
+                    #[cfg(target_os = "linux")]
+                    dma_import,
                     import_alignment,
+                    import_contract: import_contract.ok().filter(|_| import_backend.is_some()),
                     identity: next_identity(),
                     imports: Mutex::default(),
                     name,
@@ -623,21 +719,8 @@ impl Vk {
                 }),
                 lane: Lane::default(),
             };
-            // A supported import path must establish both alias directions at
-            // startup. Probe failures are errors, never an unsupported skip.
-            if gpu.supports_host_import() {
-                let report = gpu
-                    .host_import_probe()
-                    .map_err(|e| format!("required host import probe: {e}"))?;
-                eprintln!("opgpu: phase=host_import_probe {report}");
-                // Startup validation is not guest draw work. Its temporary
-                // windows and two transfer fences must not count as draw/import
-                // selection evidence or change the public draw fence gates.
-                let mut imports = gpu.imports.lock().unwrap();
-                imports.destroy(&gpu.device);
-                *imports = Default::default();
-                *gpu.lane.batch.lock().unwrap() = Batch::default();
-                gpu.lane.wait_attribution.lock().unwrap().begin_submit();
+            if probe {
+                gpu.initialize_host_import()?;
             }
             Ok(gpu)
         }
@@ -3059,7 +3142,10 @@ mod tests {
                     depth_renderpasses: Mutex::default(),
                     bda,
                     external_host: None,
+                    #[cfg(target_os = "linux")]
+                    dma_import: None,
                     import_alignment: 0,
+                    import_contract: None,
                     identity: next_identity(),
                     imports: Mutex::default(),
                     name: String::new(),

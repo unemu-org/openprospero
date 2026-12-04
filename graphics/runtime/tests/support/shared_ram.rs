@@ -3,10 +3,63 @@
 //! alignment padding are mapped; GPU VA authority still belongs to Mappings.
 use opgpu_runtime::Backing;
 use opgpu_vhost::mem::GuestRam;
-use std::{
-    collections::BTreeMap,
-    os::{fd::IntoRawFd, unix::fs::OpenOptionsExt},
-};
+#[cfg(not(target_os = "linux"))]
+use std::os::unix::fs::OpenOptionsExt;
+use std::{collections::BTreeMap, os::fd::IntoRawFd};
+
+fn replay_file(length: u64, id: u32) -> Result<std::fs::File, String> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        let name = std::ffi::CString::new(format!("opgpu-shared-replay-{id}")).unwrap();
+        let fd = unsafe {
+            libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING)
+        };
+        if fd < 0 {
+            return Err(format!(
+                "shared replay memfd: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let file = unsafe { std::fs::File::from_raw_fd(fd) };
+        file.set_len(length)
+            .map_err(|e| format!("shared replay length: {e}"))?;
+        if unsafe {
+            libc::fcntl(
+                file.as_raw_fd(),
+                libc::F_ADD_SEALS,
+                libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL,
+            )
+        } != 0
+        {
+            return Err(format!(
+                "shared replay seals: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(file)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "opgpu-shared-replay-{}-{}-{id}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .map_err(|e| format!("shared replay file: {e}"))?;
+        std::fs::remove_file(path).map_err(|e| format!("shared replay unlink: {e}"))?;
+        file.set_len(length)
+            .map_err(|e| format!("shared replay length: {e}"))?;
+        Ok(file)
+    }
+}
 pub struct SharedRam {
     ram: BTreeMap<u32, GuestRam>,
     ranges: BTreeMap<u32, Vec<(u64, u64)>>,
@@ -14,7 +67,6 @@ pub struct SharedRam {
 impl SharedRam {
     pub fn new(pages: &[(u32, u64, Vec<u8>)], budget: u64) -> Result<Self, String> {
         const ALIGN: u64 = 16384;
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let mut ranges: BTreeMap<u32, Vec<(u64, u64)>> = BTreeMap::new();
         for (id, off, bytes) in pages {
             if bytes.is_empty() {
@@ -66,24 +118,10 @@ impl SharedRam {
         for (id, spans) in aligned {
             let mut region = GuestRam::default();
             for (lo, hi) in spans {
-                // Captured data stays outside the repository. Unlink immediately;
-                // GuestRam and SharedRegion retain ownership through their fds.
-                let path = std::env::temp_dir().join(format!(
-                    "opgpu-shared-replay-{}-{}-{id}",
-                    std::process::id(),
-                    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                ));
-                let file = std::fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .open(&path)
-                    .map_err(|e| format!("shared replay file: {e}"))?;
-                std::fs::remove_file(path).map_err(|e| format!("shared replay unlink: {e}"))?;
+                // Linux matches QEMU's sealed memfd; macOS keeps its shared file.
+                // GuestRam and SharedRegion retain the fd through GPU completion.
                 let length = hi - lo;
-                file.set_len(length)
-                    .map_err(|e| format!("shared replay length: {e}"))?;
+                let file = replay_file(length, id)?;
                 region.add(file.into_raw_fd(), lo, length, lo, 0)?;
             }
             ram.insert(id, region);

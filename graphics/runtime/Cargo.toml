@@ -27,3 +27,6 @@ name = "opgpu"
 path = "src/main.rs"
 
 [workspace]
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+libc = "=0.2.191"
