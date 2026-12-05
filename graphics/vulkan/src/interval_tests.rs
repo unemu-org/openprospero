@@ -697,8 +697,10 @@ fn eager_fixture(gpu: &Vk, policy: EagerSubmit) {
 }
 
 #[test]
-fn eager_policy_defaults_to_idle_and_off_keeps_s1_submission() {
-    assert_eq!(EagerSubmit::parse(None), EagerSubmit::Idle);
+fn eager_policy_defaults_to_bounded_and_off_keeps_s1_submission() {
+    assert_eq!(EagerSubmit::parse(None), EagerSubmit::Bounded);
+    assert_eq!(EagerSubmit::parse(Some("bounded")), EagerSubmit::Bounded);
+    assert_eq!(EagerSubmit::parse(Some("unknown")), EagerSubmit::Bounded);
     assert_eq!(EagerSubmit::parse(Some("idle")), EagerSubmit::Idle);
     assert_eq!(EagerSubmit::parse(Some("0")), EagerSubmit::Off);
     assert_eq!(EagerSubmit::parse(Some("all")), EagerSubmit::All);
@@ -818,7 +820,12 @@ fn idle_submits_only_after_the_queue_drains_and_keeps_a_prefix_without_reading_r
 
 #[test]
 fn eager_submissions_preserve_all_fault_prefixes_and_overlapping_heap_bytes_in_every_arm() {
-    for policy in [EagerSubmit::Off, EagerSubmit::Idle, EagerSubmit::All] {
+    for policy in [
+        EagerSubmit::Off,
+        EagerSubmit::Idle,
+        EagerSubmit::Bounded,
+        EagerSubmit::All,
+    ] {
         for bad in [None, Some(0), Some(1), Some(2)] {
             for flag in [1u32, 2, 4, 8, 0x8000_0000] {
                 let gpu = gpu();
@@ -1112,4 +1119,139 @@ fn another_lane_retains_heaps_without_evicting_an_eager_producers_heap() {
     assert_eq!(a.submitted_interval_count(), 0);
     assert!(a.lane.batch.lock().unwrap().retired.is_empty());
     a.destroy_resource_pools();
+}
+
+#[test]
+fn bounded_eager_admits_two_busy_submissions_and_polls_without_observing_results() {
+    use crate::lifetime_tests::{complete_oldest_fence, fence_tracking, track_fences};
+    let gpu = gpu();
+    let heap = fixture(&gpu, None);
+    track_fences();
+    let intervals = std::mem::take(&mut gpu.lane.batch.lock().unwrap().sealed);
+    for (i, interval) in intervals.iter().enumerate() {
+        gpu.lane.batch.lock().unwrap().sealed.push(interval.clone());
+        assert_eq!(gpu.submit_sealed(EagerSubmit::Bounded), (i + 1).min(2));
+    }
+    assert_eq!(gpu.outstanding_intervals(), 2);
+    assert!(!gpu.eager_submission_ready(EagerSubmit::Bounded));
+    assert_eq!(gpu.phase_stats().queue_submissions, 2);
+    assert_eq!(gpu.phase_stats().fence_waits, 0);
+    assert_eq!(gpu.phase_stats().resolved_intervals, 0);
+    assert!(matches!(
+        *intervals[2].state.lock().unwrap(),
+        IntervalState::Sealed
+    ));
+    let status_memory = gpu
+        .lane
+        .batch
+        .lock()
+        .unwrap()
+        .join
+        .as_ref()
+        .unwrap()
+        .status
+        .memory;
+    watch_status(status_memory);
+    complete_oldest_fence();
+    assert_eq!(gpu.submit_sealed(EagerSubmit::Bounded), 3);
+    assert_eq!(gpu.outstanding_intervals(), 2);
+    assert_eq!(fence_tracking().2, 2);
+    assert!(fence_tracking().1.is_empty());
+    assert!(!events().contains(&Event::StatusRead));
+    // Polling a completed owner does not validate or release it.
+    assert!(intervals
+        .iter()
+        .all(|i| matches!(*i.state.lock().unwrap(), IntervalState::Submitted(..))));
+    gpu.complete_for_host_consumer().unwrap();
+    assert_eq!(gpu.phase_stats().resolved_intervals, 3);
+    assert_eq!(gpu.phase_stats().fence_waits, 1);
+    drop(intervals);
+    drop(heap);
+    gpu.destroy_resource_pools();
+}
+
+#[test]
+fn bounded_consumer_waits_for_oldest_slot_then_latest_completion_at_every_join() {
+    use crate::lifetime_tests::{fence_tracking, track_fences};
+    for reason in ["resource_budget", "htile_metadata_read", "eop_label"] {
+        for bad in [None, Some(0), Some(1), Some(2)] {
+            let gpu = gpu();
+            let mut heap = fixture(&gpu, bad);
+            track_fences();
+            eager_fixture(&gpu, EagerSubmit::Bounded);
+            assert_eq!(gpu.phase_stats().queue_submissions, 2);
+            let status_memory = gpu
+                .lane
+                .batch
+                .lock()
+                .unwrap()
+                .join
+                .as_ref()
+                .unwrap()
+                .status
+                .memory;
+            watch_status(status_memory);
+            let _scope = gpu.wait_scope(reason, "status_and_publication", "none", 9);
+            let completed = gpu.complete_for_host_consumer().unwrap();
+            let (submitted, waits, peak) = fence_tracking();
+            assert_eq!(peak, 2, "the join tail must obey the same cap");
+            assert_eq!(
+                &waits[..2],
+                &[submitted[0], submitted[2]],
+                "admission waits on its oldest owner; publication waits for the tail"
+            );
+            assert_eq!(completed.len(), 3);
+            assert_eq!(word(&mut heap), bad.map_or(22, |i| 10 + i as u32));
+            for (i, result) in completed.iter().enumerate() {
+                assert_eq!(result.cancelled, bad.is_some_and(|b| i > b));
+                assert_eq!(result.result.first_bad, (bad == Some(i)).then_some(0));
+            }
+            let ev = events();
+            let first_read = ev.iter().position(|e| *e == Event::StatusRead).unwrap();
+            assert_eq!(
+                ev[..first_read]
+                    .iter()
+                    .filter(|e| **e == Event::FenceComplete)
+                    .count(),
+                2,
+                "never inspect status at the admission-only wait"
+            );
+            assert!(gpu.wait_origin_summary().contains(reason));
+            assert!(gpu.wait_origin_us_summary().contains(reason));
+            let durations = gpu.wait_origin_us_summary();
+            let total: u64 = durations
+                .trim_matches(['{', '}'])
+                .split(',')
+                .map(|s| s.rsplit_once(':').unwrap().1.parse::<u64>().unwrap())
+                .sum();
+            assert_eq!(total, gpu.phase_stats().wait_us);
+            assert_eq!(gpu.attributed_waits(), gpu.phase_stats().fence_waits);
+            drop(heap);
+            gpu.destroy_resource_pools();
+        }
+    }
+}
+
+#[test]
+fn overlap_ab_arms_keep_their_admission_behavior_with_busy_fences() {
+    use crate::lifetime_tests::{fence_tracking, track_fences};
+    for (policy, expected) in [
+        (EagerSubmit::Off, 0),
+        (EagerSubmit::Idle, 1),
+        (EagerSubmit::Bounded, 2),
+        (EagerSubmit::All, 3),
+    ] {
+        let gpu = gpu();
+        let heap = fixture(&gpu, None);
+        track_fences();
+        eager_fixture(&gpu, policy);
+        assert_eq!(gpu.phase_stats().queue_submissions, expected);
+        assert_eq!(gpu.outstanding_intervals() as u64, expected);
+        assert_eq!(fence_tracking().2 as u64, expected);
+        assert_eq!(gpu.phase_stats().fence_waits, 0);
+        gpu.complete_for_host_consumer().unwrap();
+        assert_eq!(gpu.phase_stats().resolved_intervals, 3);
+        drop(heap);
+        gpu.destroy_resource_pools();
+    }
 }

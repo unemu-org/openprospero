@@ -1002,6 +1002,11 @@ impl DrawEngine {
             .map(|g| g.phase_stats())
             .unwrap_or_default()
     }
+    pub fn wait_origin_us_summary(&self) -> String {
+        self.gpu
+            .as_ref()
+            .map_or_else(|| "{}".into(), |g| g.wait_origin_us_summary())
+    }
     pub fn wait_origin_summary(&self) -> String {
         self.gpu
             .as_ref()
@@ -2038,6 +2043,18 @@ impl DrawEngine {
         self.pending_physical(maps)
             .and_then(|pending| maps.physical_aliases(ctx, &pending))
             .unwrap_or_default()
+    }
+
+    fn htile_metadata_requires_completion(
+        &self,
+        maps: &Mappings,
+        ctx: u32,
+        base: u64,
+        bytes: u64,
+    ) -> bool {
+        // The held-depth path below reuses already expanded pixels and never
+        // decodes guest metadata. It has no CPU metadata consumer to join for.
+        self.held_depth.is_none() && self.sealed_overlap(maps, ctx, base, bytes)
     }
 
     fn sealed_read_dependencies(
@@ -3469,9 +3486,9 @@ impl DrawEngine {
                 if self.depth_resident.is_none() {
                     // Only a new host metadata interpretation needs completion.
                     // A compatible native restore already owns its expanded state.
-                    if htile_layout
-                        .is_some_and(|h| self.sealed_overlap(maps, ctx, h.base, h.bytes as u64))
-                    {
+                    if htile_layout.is_some_and(|h| {
+                        self.htile_metadata_requires_completion(maps, ctx, h.base, h.bytes as u64)
+                    }) {
                         self.flush_draw_for_consumer(
                             "htile_metadata_read",
                             "host_decoded_metadata",

@@ -3582,3 +3582,45 @@ fn texture_snapshot_baselines_block_in_flight_colour_depth_and_stencil_before_gp
         assert!(engine.gpu.is_none());
     }
 }
+
+#[test]
+fn htile_completion_requires_an_actual_metadata_decode_and_tracks_physical_aliases() {
+    let (maps, backing, mut engine, _) = shader_host_read_fixture(true, true);
+    let metadata = SHADER_TEST_ALIAS + SHADER_TEST_DIRTY;
+    engine.intervals.push(DrawInterval {
+        target: resident_fixture(1),
+        depth: None,
+        pending: vec![],
+        reason: "acquire_mem",
+        keep_native: false,
+        outputs: [None, None],
+        submitted: false,
+        spans: vec![(99, SHADER_TEST_DIRTY, 0x100)],
+    });
+    let reads = backing.reads.get();
+    assert!(engine.sealed_overlap(&maps, fixture::CTX, metadata, 4));
+    assert!(
+        !engine.htile_metadata_requires_completion(&maps, fixture::CTX, metadata, 4),
+        "held expanded pixels never decode the overlapping guest metadata"
+    );
+    engine.held_depth = None;
+    for submitted in [false, true] {
+        engine.intervals[0].submitted = submitted;
+        assert!(
+            engine.htile_metadata_requires_completion(&maps, fixture::CTX, metadata, 4),
+            "fresh HTILE decoding must join both sealed and submitted owners"
+        );
+        assert!(!engine.htile_metadata_requires_completion(
+            &maps,
+            fixture::CTX,
+            metadata + 0x100,
+            4
+        ));
+        assert!(!engine.htile_metadata_requires_completion(&maps, fixture::CTX, metadata - 4, 4));
+    }
+    assert_eq!(
+        backing.reads.get(),
+        reads,
+        "dependency selection never reads pending metadata"
+    );
+}

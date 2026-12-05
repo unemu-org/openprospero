@@ -270,6 +270,14 @@ impl Vk {
     pub fn wait_origin_summary(&self) -> String {
         self.lane.wait_attribution.lock().unwrap().summary()
     }
+    /// Microseconds inside successful fence waits, keyed exactly like counts.
+    pub fn wait_origin_us_summary(&self) -> String {
+        self.lane
+            .wait_attribution
+            .lock()
+            .unwrap()
+            .duration_summary()
+    }
     pub fn join_origin_summary(&self) -> String {
         self.lane.wait_attribution.lock().unwrap().join_summary()
     }
@@ -1943,11 +1951,16 @@ impl Vk {
             self.device.wait_for_fences(&[fence], true, 5_000_000_000)?;
         }
         let completed = std::time::Instant::now();
-        self.lane.wait_attribution.lock().unwrap().record(site);
+        let wait_us = completed.duration_since(waiting).as_micros() as u64;
+        self.lane
+            .wait_attribution
+            .lock()
+            .unwrap()
+            .record(site, wait_us);
         trace::mark("gpu_completion", "");
         let mut batch = self.lane.batch.lock().unwrap();
         batch.stats.fence_waits += 1;
-        batch.stats.wait_us += completed.duration_since(waiting).as_micros() as u64;
+        batch.stats.wait_us += wait_us;
         batch.completed = Some(completed);
         Ok(())
     }

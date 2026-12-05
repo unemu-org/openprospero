@@ -19,6 +19,36 @@ thread_local! {
     static EVENTS: RefCell<Vec<Event>> = const { RefCell::new(Vec::new()) };
     static ALLOW_NATIVE_IMAGES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
+// Optional per-fence completion model. Existing tests retain their scripted
+// status callbacks; overlap tests keep submitted fences outstanding until a wait
+// (or an explicit simulated GPU completion) completes their queue prefix.
+#[derive(Default)]
+struct FenceTracking {
+    submitted: Vec<u64>,
+    completed: usize,
+    waits: Vec<u64>,
+    peak: usize,
+}
+thread_local! {
+    static FENCES: RefCell<Option<FenceTracking>> = const { RefCell::new(None) };
+}
+pub(super) fn track_fences() {
+    FENCES.with(|f| *f.borrow_mut() = Some(FenceTracking::default()));
+}
+pub(super) fn complete_oldest_fence() {
+    FENCES.with(|f| {
+        let mut f = f.borrow_mut();
+        let f = f.as_mut().unwrap();
+        f.completed = (f.completed + 1).min(f.submitted.len());
+    });
+}
+pub(super) fn fence_tracking() -> (Vec<u64>, Vec<u64>, usize) {
+    FENCES.with(|f| {
+        let f = f.borrow();
+        let f = f.as_ref().unwrap();
+        (f.submitted.clone(), f.waits.clone(), f.peak)
+    })
+}
 fn record(event: Event) {
     if FORBID_RELEASE.with(|flag| flag.get())
         && matches!(
@@ -70,11 +100,17 @@ unsafe extern "system" fn submit(
     _: vk::Queue,
     count: u32,
     submits: *const vk::SubmitInfo<'_>,
-    _: vk::Fence,
+    fence: vk::Fence,
 ) -> vk::Result {
     if take_failure("submit") {
         return vk::Result::ERROR_DEVICE_LOST;
     }
+    FENCES.with(|f| {
+        if let Some(f) = f.borrow_mut().as_mut() {
+            f.submitted.push(fence.as_raw());
+            f.peak = f.peak.max(f.submitted.len() - f.completed);
+        }
+    });
     record(Event::Submit);
     if DEFER_COMMANDS.with(|d| d.get()) {
         for submit in unsafe { std::slice::from_raw_parts(submits, count as usize) } {
@@ -97,13 +133,21 @@ unsafe extern "system" fn submit(
 unsafe extern "system" fn wait(
     _: vk::Device,
     _: u32,
-    _: *const vk::Fence,
+    fences: *const vk::Fence,
     _: vk::Bool32,
     _: u64,
 ) -> vk::Result {
     if take_failure("wait") {
         return vk::Result::TIMEOUT;
     }
+    FENCES.with(|f| {
+        if let Some(f) = f.borrow_mut().as_mut() {
+            let fence = unsafe { (*fences).as_raw() };
+            let owner = f.submitted.iter().position(|v| *v == fence).unwrap();
+            f.completed = f.completed.max(owner + 1);
+            f.waits.push(fence);
+        }
+    });
     record(Event::FenceComplete);
     vk::Result::SUCCESS
 }
@@ -382,6 +426,7 @@ pub(super) fn gpu_with_native_images() -> ManuallyDrop<Vk> {
 }
 pub(super) fn gpu() -> ManuallyDrop<Vk> {
     FORBID_RELEASE.with(|flag| flag.set(false));
+    FENCES.with(|f| *f.borrow_mut() = None);
     DEFER_COMMANDS.with(|d| d.set(false));
     PENDING_COMMANDS.with(|p| p.borrow_mut().clear());
     STATUS_MEMORY.with(|m| m.set(0));
@@ -1365,12 +1410,27 @@ unsafe extern "system" fn begin_command(
     }
     vk::Result::SUCCESS
 }
-unsafe extern "system" fn fence_status(_: vk::Device, _: vk::Fence) -> vk::Result {
+unsafe extern "system" fn fence_status(_: vk::Device, fence: vk::Fence) -> vk::Result {
     if take_failure("status") {
         return vk::Result::ERROR_DEVICE_LOST;
     }
     if take_failure("not_ready") {
         return vk::Result::NOT_READY;
+    }
+    if let Some(ready) = FENCES.with(|f| {
+        f.borrow().as_ref().map(|f| {
+            f.submitted
+                .iter()
+                .position(|v| *v == fence.as_raw())
+                .unwrap()
+                < f.completed
+        })
+    }) {
+        return if ready {
+            vk::Result::SUCCESS
+        } else {
+            vk::Result::NOT_READY
+        };
     }
     vk::Result::SUCCESS
 }

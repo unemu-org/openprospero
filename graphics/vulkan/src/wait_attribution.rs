@@ -60,10 +60,16 @@ struct Origin {
 }
 
 #[derive(Default)]
+struct WaitTotals {
+    count: u64,
+    micros: u64,
+}
+
+#[derive(Default)]
 pub(crate) struct Attribution {
     context: Context,
     interval: u64,
-    origins: BTreeMap<Origin, u64>,
+    origins: BTreeMap<Origin, WaitTotals>,
     joins: Vec<(Context, u64, usize, Vec<(usize, usize)>)>,
 }
 
@@ -96,10 +102,10 @@ impl Attribution {
             ..Context::default()
         };
     }
-    pub(crate) fn record(&mut self, site: impl Into<Site>) {
+    pub(crate) fn record(&mut self, site: impl Into<Site>, micros: u64) {
         let site = site.into();
         let c = self.context;
-        *self
+        let totals = self
             .origins
             .entry(Origin {
                 file: site.file,
@@ -111,13 +117,22 @@ impl Attribution {
                 overlap: c.overlap,
                 recovery: c.recovery,
             })
-            .or_default() += 1;
+            .or_default();
+        totals.count += 1;
+        totals.micros += micros;
     }
     pub(crate) fn summary(&self) -> String {
+        self.summary_by(|totals| totals.count)
+    }
+    pub(crate) fn duration_summary(&self) -> String {
+        self.summary_by(|totals| totals.micros)
+    }
+    fn summary_by(&self, value: impl Fn(&WaitTotals) -> u64) -> String {
         let entries = self
             .origins
             .iter()
-            .map(|(o, count)| {
+            .map(|(o, totals)| {
+                let count = value(totals);
                 // Call sites are static compiler locations; no stack walk or format
                 // work occurs on the wait path itself.
                 let file = o.file.rsplit('/').next().unwrap_or(o.file);
@@ -137,7 +152,7 @@ impl Attribution {
         format!("{{{entries}}}")
     }
     pub(crate) fn count(&self) -> u64 {
-        self.origins.values().sum()
+        self.origins.values().map(|t| t.count).sum()
     }
     pub(crate) fn join(&mut self, submitted: usize, outstanding: Vec<(usize, usize)>) {
         self.joins
@@ -231,28 +246,34 @@ mod tests {
                 "candidate_alias",
                 7,
             );
-            state.lock().unwrap().record(site);
+            state.lock().unwrap().record(site, 7);
             {
                 let _recovery = recovery_scope(&state);
-                state.lock().unwrap().record(site);
-                state.lock().unwrap().record(site);
+                state.lock().unwrap().record(site, 7);
+                state.lock().unwrap().record(site, 7);
             }
-            state.lock().unwrap().record(site);
+            state.lock().unwrap().record(site, 7);
         }
         let state = state.lock().unwrap();
-        assert_eq!(state.origins.values().sum::<u64>(), 4);
+        assert_eq!(state.origins.values().map(|t| t.count).sum::<u64>(), 4);
         assert_eq!(state.origins.len(), 2);
         assert_eq!(
             state
                 .origins
                 .iter()
                 .find(|(o, _)| o.recovery)
-                .map(|(_, n)| *n),
+                .map(|(_, n)| n.count),
             Some(2)
         );
         assert!(state
             .summary()
             .contains("@host_read_alias/i0/d7/shader_code/candidate_alias/r0:2"));
+        assert!(state
+            .duration_summary()
+            .contains("@host_read_alias/i0/d7/shader_code/candidate_alias/r0:14"));
+        assert!(state
+            .duration_summary()
+            .contains("@host_read_alias/i0/d7/shader_code/candidate_alias/r1:14"));
         assert_eq!(state.context.reason, "device_preparation");
     }
 
@@ -263,7 +284,7 @@ mod tests {
         {
             let _recovery = recovery_scope(&state);
             let _read = host_read_scope(&state, "depth_plane_publication");
-            state.lock().unwrap().record(Location::caller());
+            state.lock().unwrap().record(Location::caller(), 11);
         }
         let state = state.lock().unwrap();
         assert!(state
@@ -276,13 +297,14 @@ mod tests {
     #[test]
     fn intervals_and_sites_remain_distinct_and_submit_reset_removes_stale_waits() {
         let mut state = Attribution::default();
-        state.record(Location::caller());
+        state.record(Location::caller(), 11);
         state.advance_interval();
-        state.record(Location::caller());
+        state.record(Location::caller(), 11);
         assert_eq!(state.origins.len(), 2);
         assert!(state.summary().contains("/i1/"));
         state.begin_submit();
         assert_eq!(state.summary(), "{}");
+        assert_eq!(state.duration_summary(), "{}");
         assert_eq!(state.interval, 0);
     }
 }

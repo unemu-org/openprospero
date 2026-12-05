@@ -289,13 +289,16 @@ struct JoinGroup {
     submissions: Vec<Submission>,
     stopped: bool,
     eager: bool,
+    in_flight_limit: Option<usize>,
 }
 
-/// Eager submission is selected once per draw engine. `all` is a measurement arm.
+/// Selected once per draw engine. The default admits two outstanding queue
+/// submissions per join group; `idle` and unbounded `all` remain A/B arms.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EagerSubmit {
     Off,
     Idle,
+    Bounded,
     All,
 }
 impl EagerSubmit {
@@ -303,7 +306,14 @@ impl EagerSubmit {
         match value {
             Some("0") => Self::Off,
             Some("all") => Self::All,
-            _ => Self::Idle,
+            Some("idle") => Self::Idle,
+            _ => Self::Bounded,
+        }
+    }
+    fn in_flight_limit(self) -> Option<usize> {
+        match self {
+            Self::Bounded => Some(2),
+            _ => None,
         }
     }
 }
@@ -1001,7 +1011,14 @@ impl Vk {
         if group.stopped {
             return false;
         }
-        policy == EagerSubmit::All || self.group_idle(group)
+        match policy {
+            EagerSubmit::Off => false,
+            EagerSubmit::Idle => self.group_idle(group),
+            EagerSubmit::Bounded => {
+                self.outstanding_submissions(group) < policy.in_flight_limit().unwrap()
+            }
+            EagerSubmit::All => true,
+        }
     }
 
     fn group_idle(&self, group: &JoinGroup) -> bool {
@@ -1026,6 +1043,7 @@ impl Vk {
             let mut batch = self.lane.batch.lock().unwrap();
             (batch.sealed.clone(), batch.join.take().unwrap_or_default())
         };
+        group.in_flight_limit = policy.in_flight_limit();
         let offset = group.next_status;
         let recorded = (|| {
             self.prepare_group(&mut group)?;
@@ -1073,6 +1091,14 @@ impl Vk {
             .filter(|s| self.submission_outstanding(s))
             .map(|s| s.last - s.first + 1)
             .sum()
+    }
+
+    fn outstanding_submissions(&self, group: &JoinGroup) -> usize {
+        group
+            .submissions
+            .iter()
+            .filter(|s| self.submission_outstanding(s))
+            .count()
     }
 
     fn submission_outstanding(&self, submission: &Submission) -> bool {
@@ -1730,6 +1756,23 @@ impl Vk {
         if selected.is_empty() {
             return Ok(());
         }
+        // A consumer may have a sealed tail after eager admission hit its cap.
+        // Observe only the oldest outstanding owner needed for a slot before
+        // enqueueing it. Do not read status, recover, publish, or release group
+        // resources here: those still require observation of the entire group.
+        if let Some(limit) = group.in_flight_limit {
+            while self.outstanding_submissions(group) >= limit {
+                // Keep the oldest unobserved owner even if it has just
+                // signalled. Skipping it via a second poll could unnecessarily
+                // wait on a later busy owner after a slot has already freed.
+                let owner = group
+                    .submissions
+                    .iter()
+                    .position(|s| s.objects.in_flight)
+                    .expect("outstanding submission has an unobserved owner");
+                self.observe_submission(intervals, group, owner);
+            }
+        }
         let mut objects = Objects::new(self);
         objects.fence = unsafe {
             self.device
@@ -1770,44 +1813,52 @@ impl Vk {
         intervals: &[std::sync::Arc<SealedInterval>],
         group: &mut JoinGroup,
     ) {
+        for n in (0..group.submissions.len()).rev() {
+            self.observe_submission(intervals, group, n);
+        }
+    }
+    fn observe_submission(
+        &self,
+        intervals: &[std::sync::Arc<SealedInterval>],
+        group: &mut JoinGroup,
+        n: usize,
+    ) {
         let submissions = group.submissions.len();
-        for n in (0..submissions).rev() {
-            let submission = &mut group.submissions[n];
-            if !submission.objects.in_flight {
-                continue;
-            }
-            let result = if n + 1 == submissions && !group.eager {
-                self.observe_commands(
+        let submission = &mut group.submissions[n];
+        if !submission.objects.in_flight {
+            return;
+        }
+        let result = if n + 1 == submissions && !group.eager {
+            self.observe_commands(
+                submission.objects.fence,
+                submission.timing.unwrap(),
+                wait_attribution::Site::new(file!(), 1240),
+            )
+        } else {
+            match unsafe { self.device.get_fence_status(submission.objects.fence) } {
+                Ok(true) => Ok(()),
+                Ok(false) => self.observe_commands(
                     submission.objects.fence,
                     submission.timing.unwrap(),
                     wait_attribution::Site::new(file!(), 1240),
-                )
-            } else {
-                match unsafe { self.device.get_fence_status(submission.objects.fence) } {
-                    Ok(true) => Ok(()),
-                    Ok(false) => self.observe_commands(
-                        submission.objects.fence,
-                        submission.timing.unwrap(),
-                        wait_attribution::Site::new(file!(), 1240),
-                    ),
-                    Err(e) => Err(e),
-                }
-            };
-            if let Err(error) = result {
-                fatal_in_flight(error);
+                ),
+                Err(e) => Err(e),
             }
-            submission.objects.in_flight = false;
-            for interval in &intervals[submission.first..=submission.last] {
-                let mut state = interval.state.lock().unwrap();
-                if matches!(&*state, IntervalState::Submitted(_, owner) if *owner == n) {
-                    let IntervalState::Submitted(mut r, _) =
-                        std::mem::replace(&mut *state, IntervalState::Sealed)
-                    else {
-                        unreachable!()
-                    };
-                    r.in_flight = false;
-                    *state = IntervalState::Observed(r);
-                }
+        };
+        if let Err(error) = result {
+            fatal_in_flight(error);
+        }
+        submission.objects.in_flight = false;
+        for interval in &intervals[submission.first..=submission.last] {
+            let mut state = interval.state.lock().unwrap();
+            if matches!(&*state, IntervalState::Submitted(_, owner) if *owner == n) {
+                let IntervalState::Submitted(mut r, _) =
+                    std::mem::replace(&mut *state, IntervalState::Sealed)
+                else {
+                    unreachable!()
+                };
+                r.in_flight = false;
+                *state = IntervalState::Observed(r);
             }
         }
     }
