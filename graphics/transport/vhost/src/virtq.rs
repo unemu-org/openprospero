@@ -32,6 +32,7 @@ pub struct Queue {
     desc: *mut u8,
     avail: *mut u8,
     used: *mut u8,
+    used_gpa: u64,
 }
 
 unsafe impl Send for Queue {}
@@ -84,6 +85,15 @@ impl Queue {
             desc,
             avail,
             used,
+            used_gpa: ram
+                .regions
+                .iter()
+                .find_map(|r| {
+                    let end = addr.used.checked_add(6 + 8 * n)?;
+                    (addr.used >= r.uaddr && end <= r.uaddr + r.size)
+                        .then(|| r.gpa + (addr.used - r.uaddr))
+                })
+                .ok_or("used ring physical identity unavailable")?,
         })
     }
 
@@ -101,6 +111,8 @@ impl Queue {
 
     /// avail_event (EVENT_IDX): ask for a kick once the driver's avail idx passes this value.
     pub fn set_avail_event(&self, v: u16) {
+        let _write =
+            crate::write_tracking::begin_host_write(self.used_gpa + 4 + 8 * self.num as u64, 2);
         unsafe {
             std::ptr::write_volatile(
                 self.used.add(4 + 8 * self.num as usize) as *mut u16,
@@ -112,6 +124,7 @@ impl Queue {
 
     /// used->flags (bit 0: VRING_USED_F_NO_NOTIFY, the device does not need kicks).
     pub fn set_used_flags(&self, f: u16) {
+        let _write = crate::write_tracking::begin_host_write(self.used_gpa, 2);
         unsafe { std::ptr::write_volatile(self.used as *mut u16, f.to_le()) };
         fence(Ordering::SeqCst);
     }
@@ -179,6 +192,8 @@ impl Queue {
     }
 
     pub fn push(&mut self, head: u16, written: u32) {
+        let _write =
+            crate::write_tracking::begin_host_write(self.used_gpa, 6 + 8 * self.num as usize);
         let slot = (self.used_idx % self.num) as usize;
         unsafe {
             let e = self.used.add(4 + 8 * slot);
@@ -241,11 +256,34 @@ mod tests {
     fn resume_preserves_used_index_with_preposted_receives_in_flight() {
         let (mut b, ram, addr) = ring();
         b.0[0x2002..0x2004].copy_from_slice(&3u16.to_le_bytes());
-        let mut q=Queue::new(&ram,8,addr,7).unwrap();
-        assert_eq!(q.last_avail,7);
-        assert_eq!(q.used_idx,3);
-        q.push(6,44);
-        assert_eq!(u16::from_le_bytes(b.0[0x2002..0x2004].try_into().unwrap()),4);
+        let mut q = Queue::new(&ram, 8, addr, 7).unwrap();
+        assert_eq!(q.last_avail, 7);
+        assert_eq!(q.used_idx, 3);
+        q.push(6, 44);
+        assert_eq!(
+            u16::from_le_bytes(b.0[0x2002..0x2004].try_into().unwrap()),
+            4
+        );
+    }
+
+    #[test]
+    fn high_frontend_addresses_preserve_physical_ring_identity() {
+        let mut b = Box::new(Mem([0u8; 0x4000]));
+        let high = u64::MAX - 0x7fff;
+        let mut ram = GuestRam::default();
+        ram.add_raw(0x10000, high, b.0.as_mut_ptr(), b.0.len() as u64);
+        let q = Queue::new(
+            &ram,
+            8,
+            VringAddr {
+                desc: high,
+                avail: high + 0x1000,
+                used: high + 0x2000,
+            },
+            0,
+        )
+        .unwrap();
+        assert_eq!(q.used_gpa, 0x12000);
     }
 
     #[test]

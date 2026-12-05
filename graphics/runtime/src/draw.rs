@@ -194,6 +194,8 @@ pub struct DrawEngine {
     pub shader_refusals: BTreeMap<&'static str, u64>,
     resident: Option<Resident>,
     uploaded: BTreeMap<u32, u64>,
+    // Host changes or staged heap writes that an abandoned attempt must revoke.
+    mirror_upload_pending: Option<u32>,
     last_heap_context: Option<u32>,
     mirrors: crate::mirror::Cache,
     pub mirror_stats: crate::mirror::MirrorStats,
@@ -285,6 +287,7 @@ struct DrawInterval {
     outputs: [Option<opgpu_vulkan::SurfaceResult>; 2],
     spans: Vec<(u32, u64, usize)>,
     submitted: bool,
+    gpu_writes: Option<opgpu_vhost::write_tracking::GpuWriteGuard>,
 }
 impl DrawInterval {
     fn tokens(&self) -> impl Iterator<Item = opgpu_vulkan::SurfaceResult> + '_ {
@@ -1494,8 +1497,14 @@ impl DrawEngine {
                     || !pending.iter().any(|p| p.depth_write)
                     || !depth_planes.is_empty())
                 && self.intervals.len() < 63;
-            if !self.resolving_intervals && (can_seal || !self.intervals.is_empty()) {
-                let mut spans = Vec::new();
+            let seal = !self.resolving_intervals && (can_seal || !self.intervals.is_empty());
+            let track_writes = opgpu_vhost::write_tracking::enabled()
+                && self.resolved_interval.is_none()
+                && ((!keep_native
+                    && (destinations.iter().any(Option::is_some) || !depth_planes.is_empty()))
+                    || held_publication.is_some());
+            let mut spans = Vec::new();
+            if seal || track_writes {
                 if target.colour {
                     spans.extend(maps.write_segments(
                         target.ctx,
@@ -1511,6 +1520,24 @@ impl DrawEngine {
                         prior_depth_writes.1 || pending.iter().any(|p| p.stencil_write),
                     )?);
                 }
+            }
+            if track_writes && held_publication.is_some() {
+                if let Some((depth, _)) = &self.held_depth {
+                    spans.extend(maps.write_segments(
+                        depth.ctx,
+                        depth.frame.surface.base,
+                        depth.frame.surface.bytes as usize,
+                    )?);
+                }
+            }
+            // All possible guest destinations, including independent Z/S/HTILE
+            // planes, stay unknown until this publication's ordered completion.
+            let gpu_writes = if track_writes {
+                backing.begin_gpu_write(&spans)
+            } else {
+                None
+            };
+            if seal {
                 let sealed = gpu.seal_interval_planes(
                     pixels.len(),
                     destinations,
@@ -1556,6 +1583,7 @@ impl DrawEngine {
                     outputs,
                     spans,
                     submitted: false,
+                    gpu_writes,
                 });
                 self.try_submit_sealed();
                 if let Some(mut depth) = native_depth {
@@ -1589,6 +1617,9 @@ impl DrawEngine {
                 gpu.finish_batch_publishing(&mut pixels, destinations, held_publication)
                     .map_err(|e| Fault::packet(0, e))?
             };
+            if let Some(writes) = gpu_writes {
+                writes.complete();
+            }
             if let Some(old) = previous_native {
                 gpu.discard_surface(old);
             }
@@ -1832,7 +1863,12 @@ impl DrawEngine {
                 return Err(Fault::packet(0, error));
             }
         };
-        let intervals = std::mem::take(&mut self.intervals);
+        let mut intervals = std::mem::take(&mut self.intervals);
+        for interval in &mut intervals {
+            if let Some(writes) = interval.gpu_writes.take() {
+                writes.complete();
+            }
+        }
         // No CPU publication/recovery reads are allowed before this wait.
         // Later native freshness reads can now inspect the completed backing.
         assert_eq!(completed.len(), intervals.len());
@@ -2146,8 +2182,17 @@ impl DrawEngine {
                     size,
                     true,
                 )? {
+                    let writes = if opgpu_vhost::write_tracking::enabled() {
+                        let spans = maps.write_segments(target.ctx, target.surface.base, size)?;
+                        backing.begin_gpu_write(&spans)
+                    } else {
+                        None
+                    };
                     gpu.publish_surface(result, destination, true)
                         .map_err(|e| Fault::packet(0, e))?;
+                    if let Some(writes) = writes {
+                        writes.complete();
+                    }
                     backing.publish().map_err(|e| Fault::packet(0, e))?;
                     imported_publication = true;
                     Ok(())
@@ -2548,6 +2593,44 @@ impl DrawEngine {
     pub fn inventory_counts(&self) -> impl Iterator<Item = (&str, u64)> {
         self.inventory.iter().map(|(s, (_, _, n))| (s.as_str(), *n))
     }
+    /// Advance the coherent host mirror without discarding a valid device
+    /// upload certificate. The successful caller consumes the precise ranges;
+    /// abandoned preparation is invalidated by run() before another attempt.
+    fn refresh_mirror(
+        &mut self,
+        maps: &Mappings,
+        backing: &impl Backing,
+        ctx: u32,
+        ranges: Option<&[(u64, u64)]>,
+    ) -> Result<Vec<(usize, usize)>, DrawError> {
+        let import_gpu = self
+            .gpu
+            .as_ref()
+            .filter(|_| !self.cpu_tiling && !self.disable_host_import);
+        let result = self.mirrors.refresh_cached(
+            maps,
+            backing,
+            ctx,
+            ranges,
+            &mut self.mirror_stats,
+            import_gpu,
+        );
+        if result.as_ref().map_or(true, |changed| !changed.is_empty()) {
+            self.mirror_upload_pending = Some(ctx);
+        }
+        if result.is_err() {
+            self.abandon_mirror_upload(ctx);
+        }
+        result
+    }
+
+    fn abandon_mirror_upload(&mut self, ctx: u32) {
+        if self.mirror_upload_pending == Some(ctx) {
+            self.uploaded.remove(&ctx);
+            self.mirror_upload_pending = None;
+        }
+    }
+
     fn run(
         &mut self,
         maps: &Mappings,
@@ -2591,8 +2674,13 @@ impl DrawEngine {
                 || self.preparation_epoch.invalidated(epoch)
                 || matches!(result, Err(DrawError::Skip("retry_preparation")));
             let cleanup = if result.is_err() || retry {
+                // Preparation may have advanced the host mirror, then lost its
+                // local changed ranges. Only abandoned attempts revoke the
+                // device certificate; successful draws retain precise uploads.
+                self.abandon_mirror_upload(ctx);
                 self.cancel_failed_draw(maps, guarded.inner)
             } else {
+                self.mirror_upload_pending = None;
                 Ok(())
             };
             if let Some(gpu) = &self.gpu {
@@ -3659,10 +3747,6 @@ impl DrawEngine {
         if self.gpu.is_none() {
             self.gpu = Some(self.create_gpu()?);
         }
-        let import_gpu = self
-            .gpu
-            .as_ref()
-            .filter(|_| !self.cpu_tiling && !self.disable_host_import);
         let parameters_bytes: usize = runtime_parameters.iter().map(|v| v.len() * 4).sum();
         let feedback_prep = self.prep_mark();
         let mut feedback = self.feedback_cache.get(&aliases, &self.preparation_profile);
@@ -3679,14 +3763,7 @@ impl DrawEngine {
         // still go through DrawBacking; copied sealed dependencies below still
         // complete and retry preparation before recording this draw.
         let mirror_prep = self.prep_mark();
-        let construction = self.mirrors.refresh_cached(
-            maps,
-            &backing.mirror(),
-            ctx,
-            reads.bounded(),
-            &mut self.mirror_stats,
-            import_gpu,
-        );
+        let construction = self.refresh_mirror(maps, &backing.mirror(), ctx, reads.bounded());
         self.prep_finish(mirror_prep, PrepPhase::VertexMirror);
         if self.mirror_stats.certification_hits + self.mirror_stats.certification_misses
             != certifications_before
@@ -3794,6 +3871,9 @@ impl DrawEngine {
                 &mut self.texture_mode,
                 crate::native_textures::TextureMode::Software,
             );
+            // The recursive fallback refreshes the same host mirror and cannot
+            // inherit this attempt's local upload ranges.
+            self.abandon_mirror_upload(ctx);
             let result = self.run_inner(maps, backing, ctx, regs, d, preparation_epoch);
             self.texture_mode = mode;
             return result;
@@ -3989,6 +4069,7 @@ impl DrawEngine {
         } else {
             (changed, Vec::new())
         };
+        self.mirror_upload_pending = Some(ctx);
         if !clears.is_empty() {
             heap.clear_ranges(
                 &clears
@@ -5693,8 +5774,34 @@ impl DepthFrame {
                     }
                 }
                 if imported {
+                    let writes = if opgpu_vhost::write_tracking::enabled() {
+                        let mut spans = Vec::new();
+                        if self.write_depth {
+                            spans.extend(maps.write_segments(ctx, self.surface.base, size)?);
+                            if let Some(h) = &self.htile {
+                                spans.extend(maps.write_segments(
+                                    ctx,
+                                    h.layout.base,
+                                    h.layout.bytes,
+                                )?);
+                            }
+                        }
+                        if let Some(s) = self.stencil.as_ref().filter(|_| self.write_stencil) {
+                            spans.extend(maps.write_segments(
+                                ctx,
+                                s.surface.base,
+                                s.surface.bytes as usize,
+                            )?);
+                        }
+                        backing.begin_gpu_write(&spans)
+                    } else {
+                        None
+                    };
                     gpu.publish_surface_planes(result, &planes)
                         .map_err(gpu_fault)?;
+                    if let Some(writes) = writes {
+                        writes.complete();
+                    }
                     backing.publish().map_err(gpu_fault)?;
                 } else {
                     let baseline = gpu.read_surface_baseline(result).map_err(gpu_fault)?;
@@ -6696,6 +6803,7 @@ impl DrawEngine {
             outputs: [None, None],
             spans: vec![],
             submitted: false,
+            gpu_writes: None,
         });
     }
 }

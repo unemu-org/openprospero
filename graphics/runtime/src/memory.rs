@@ -12,6 +12,23 @@ const VA_END: u64 = 1 << 40;
 /// access; writes are synchronous and visible through aliases when they return.
 /// The transport must serialize region replacement against this borrowed service.
 pub trait Backing {
+    /// A submit boundary, before any input freshness query.
+    fn submit_ingress(&mut self) -> Result<(), crate::Fault> {
+        Ok(())
+    }
+    /// Completed memory acquire/control dependency, including a GPU producer
+    /// that transitively acquired CPU writes through its own submission/wait.
+    /// Notify after the successful memory observation, before later input queries.
+    /// GPU publications, cache barriers and CE/DE counters are not CPU acquires.
+    fn cpu_memory_wait(&self) {}
+    /// Retain destination ownership until observed device completion.
+    fn begin_gpu_write(
+        &self,
+        _spans: &[(u32, u64, usize)],
+    ) -> Option<opgpu_vhost::write_tracking::GpuWriteGuard> {
+        None
+    }
+
     /// Validate all physical fragments before a CPU snapshot reads any bytes.
     /// DrawBacking implements the single pending-output barrier here.
     fn guard_read(&self, _id: u32, _offset: u64, _len: usize) -> Result<(), String> {
@@ -60,8 +77,10 @@ pub trait Backing {
         None
     }
 
-    /// Exact monotonically changing generation for every byte in this range.
-    /// None means external writes are not tracked: callers must read again.
+    /// Monotonically changing generation covering ordered writes to every byte.
+    /// External CPU writes require submit_ingress / cpu_memory_wait ordering;
+    /// writes racing GPU execution need not change the token within that interval.
+    /// None means no proof is available: callers must read again.
     fn generation(&self, _id: u32, _offset: u64, _len: usize) -> Result<Option<u64>, String> {
         Ok(None)
     }

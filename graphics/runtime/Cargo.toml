@@ -30,3 +30,6 @@ path = "src/main.rs"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 libc = "=0.2.191"
+
+[dev-dependencies]
+opgpu-vhost = { path = "../transport/vhost", features = ["tracker-test-source"] }

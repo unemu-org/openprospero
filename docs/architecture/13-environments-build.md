@@ -199,6 +199,21 @@ x86jit engine reports sample failure for that unadvertised instruction. The engi
 change remains review debt (`op-49p.15`). The KVM FP and IPMI failures are recorded
 in [chapter 12](12-tests.md); CPU admission alone does not establish a full gate pass.
 
+## Amendment 2026-12-05 (op-1y2.25): Linux write-tracker build
+
+The Linux distribution-QEMU default in the op-49p.12 amendment remains valid in
+the repository: stock QEMU with tracking off keeps working, and unsupported or
+missing transport returns unknown. To use the write tracker, build the carried
+`QEMU_KVM_TAG` patch with `tools/qemu/build-qemu-kvm.sh` into a fresh isolated
+output root and point `QEMU` at its installed x86_64 binary, with `ACCEL=kvm`.
+Never replace /usr/bin and never add a TCG fallback. Each VM gets a fresh private
+`OPGPU_TRACK_FILE`, given to both QEMU and the backend.
+`OPGPU_WRITE_TRACKING=check` selects the byte oracle; `on` uses the qualified
+generations. Owner decision 2026-12-05: the BC-250 environment
+(`~/op-gate/env.sh`) runs the patched build with tracking `on` for dev runs and
+play; record build-identity.txt and the backend binary hash with measurements.
+The board remains the build and execution host; the Mac orchestrates.
+
 ## Sources
 
 - OpenProspero technical plan v3, section "Environments and hardware".

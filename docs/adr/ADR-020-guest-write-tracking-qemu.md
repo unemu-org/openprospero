@@ -1,4 +1,4 @@
-# ADR-020 — Guest write tracking through a carried QEMU HVF patch
+# ADR-020 — Guest write tracking through carried QEMU CPU-source patches
 
 Status: accepted 2026-11-14. Owner decision on carrying the QEMU patch: "Zgadzam się, potem i tak
 będziemy robić swoje qemu - ale dopiero po 60 fps" (2026-11-14). The spike behind it is S34
@@ -63,3 +63,79 @@ będziemy robić swoje qemu - ale dopiero po 60 fps" (2026-11-14). The spike beh
   which is written as target code with review.
 - Every QEMU update now has to carry and re-qualify the patch.
 - Resident mode (ADR-019 decision 4) may become viable with tracking; that is measured separately.
+
+## Amendments
+
+**Amendment 2026-12-05 (op-1y2.25):** the same physical write ledger
+and private subscription/result/live-dirty transport serve native x86_64/KVM
+and ARM/HVF. The carried production candidate is
+`tools/qemu/patches/linux/opgpu-write-tracker.patch`, against `QEMU_KVM_TAG`
+v11.1.4. It extracts the S34 transport, RAM identity validation, software/DMA
+leases and HVF arbiter into common system code and adds the KVM CPU source.
+The old experimental patch is not applied on top. The Mac production builder
+and pin remain unchanged pending a separate rebase/build qualification.
+
+KVM uses bitmap logging. QEMU retains `KVM_MEM_LOG_DIRTY_PAGES` at slot level
+independently of ordinary migration/VGA dirty masks; no migration bit is
+borrowed. Every slot GET feeds the private accumulator and ordinary dirty maps
+before another client can consume/overwrite it. Every manual CLEAR preserves
+captured evidence for both consumers. A harvest GETs only subscribed slots and
+re-protects only subscribed pages. It runs without stopping vCPUs only when the
+host KVM is known not to buffer dirty records per vCPU: an Intel host with
+`kvm_intel pml=N`, or an AMD host with `kvm_amd pml=N` or whose CPUID
+0x8000000A ECX bit 4 (SVM PML, Zen 6 and later) is clear. Otherwise, or if
+detection fails, every harvest runs inside a vCPU rendezvous; CPUs resume before
+replying and before GPU preparation. Freshness follows the GPU/CPU synchronization model: a guest CPU write is ordered
+before a GPU read only by a later guest submission or by a GPU wait on
+CPU-dependent memory (WAIT_REG_MEM and other memory-dependent waits, including
+waits that inherit CPU writes through another queue). The tracker therefore
+collects at the first generation query after each submission (one serial shared
+by all threads and contexts) and after each completed memory-dependent wait;
+other queries in the same submit reuse that harvest. Unordered CPU writes
+concurrent with GPU execution are data races; check mode reports them. GPU
+write leases only mark destination ownership as pending-unknown.
+Dirty rings, guest_memfd and unsupported writers fail qualification.
+
+The shared ABI reports the actual host page granule (4 KiB on BC-250; 16 KiB
+on Mac HVF), revision, capacity, epoch, status and inspectable physical RAM file
+identities. A newly subscribed page stays unknown until a successful harvest.
+The backend cross-checks its file-byte table with QEMU's physical topology.
+Physical aliases (multiple GPAs for the same host/file bytes) are rejected;
+guest virtual aliases of one GPA share a token. The bounded aperture is
+2^22 granules (16 GiB on a 4 KiB host), with at most 64 QEMU RAM topology rows.
+All complete RAM sections must fit/aligned, even if not yet subscribed.
+
+QEMU host mutation and pointer/cache leases cover the full mutation interval,
+including writes before ordinary dirty notification. Active leases re-dirty at
+every harvest. Backend host writes account before/after under the ledger mutex;
+direct GPU publication leases survive recording/submission through observed
+completion, and completion advances tokens before removing ownership or
+publishing guest release labels. An abandoned completion keeps ranges unknown.
+All tokens share one monotone clock; bounded change history cannot hide a write
+to an older page behind an unrelated newer page's version.
+
+Disconnect, backend RAM-table replacement/reset, post-harvest QEMU RAM changes,
+device realize/unrealize, VM stop/reset, malformed/stale replies and failed
+harvests revoke proofs. A failed session cannot reconnect into its old tokens:
+restart both processes with fresh tracker files. Unsupported external mappings
+are refused, including non-opgpu vhost, VFIO, ivshmem, balloon/memory devices,
+TAP, and uninspectable RAM. No unaccounted external process may map RAM writable.
+
+`OPGPU_WRITE_TRACKING=off` remains the default. `check` compares candidate
+same-token ranges with exact current bytes, reports discrepancies, disables
+imported reads, and returns unknown to cache consumers so byte refresh remains
+authoritative. `on` uses qualified generations without freshness byte scans.
+Stock QEMU, absent/incompatible transport and unknown coverage keep returning
+None. Check is a diagnostic implementation, not a performance comparison arm.
+KVM's live CPU dirtiness is visible only after collection: an observed live byte
+difference can be an allowed concurrent CPU race. Require zero diagnostics in
+synchronized tests and investigate any live difference; do not silently waive it.
+
+Qualified on the BC-250 (q35, KVM, Celeste) on 2026-12-05: check mode with zero
+missed writes, racing differences and faults; fresh-VM A/B with the tracker
+on 24.4 fps (median frame 38.6 ms) against off 18.5 fps (52.0 ms), backend
+execute 28.2 against 41.6 ms per frame, tracker cost 1.3 ms per frame, about one
+harvest per frame. Host/model tests cover synchronized
+first writes and re-arm, aliases, multiple vCPUs, independent dirty clients,
+DMA/cache leases, CPU/GPU backend stores, faults, remaps and reset/reconnect.
+ADR-019 publication, labels, completion, permissions and mode policy are unchanged. Owner approval of this text: 2026-12-05.

@@ -24,6 +24,8 @@ pub mod pad;
 mod ping;
 pub mod proto;
 pub mod virtq;
+mod write_ledger;
+pub mod write_tracking;
 
 use mem::GuestRam;
 use std::io::{Read, Write};
@@ -750,6 +752,7 @@ fn serve(sock: UnixStream, dev: Device, opts: &Opts) -> std::io::Result<()> {
         // drain their RAM accesses before the transport releases its mappings.
         backend.lock().unwrap().reset();
     }
+    crate::write_tracking::disconnect();
     if let Some(fd) = backend_fd {
         unsafe { libc::close(fd) };
     }
@@ -894,6 +897,7 @@ fn handle_request(
                 if let Device::Runtime(backend) = dev {
                     backend.lock().unwrap().memory_changed();
                 }
+                crate::write_tracking::memory_changed();
                 *ram.write().unwrap() = r;
                 // A table update while running (the guest's memory layout changed): restart the
                 // rings that were running against the new mappings.
@@ -926,6 +930,7 @@ fn handle_request(
                     }
                     if let Device::Runtime(backend) = dev {
                         if i == 0 && v == 0 {
+                            crate::write_tracking::disconnect();
                             backend.lock().unwrap().reset();
                         } else if i == 0 {
                             backend.lock().unwrap().stopped();

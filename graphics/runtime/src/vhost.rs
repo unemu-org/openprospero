@@ -54,11 +54,44 @@ fn flip_profile_line(bytes: &[u8], t_us: u128, flip_us: u128, ok: bool) -> Optio
 /// SET_MEM_TABLE; the worker holds its read lock for this entire borrowed call.
 pub struct RamBacking<'a>(pub &'a GuestRam);
 impl Backing for RamBacking<'_> {
+    fn cpu_memory_wait(&self) {
+        opgpu_vhost::write_tracking::cpu_memory_wait();
+    }
+
+    fn submit_ingress(&mut self) -> Result<(), Fault> {
+        opgpu_vhost::write_tracking::ingress(self.0);
+        Ok(())
+    }
+    fn generation(&self, id: u32, off: u64, len: usize) -> Result<Option<u64>, String> {
+        if !opgpu_vhost::write_tracking::enabled() {
+            return Ok(None);
+        }
+        self.check(id, off, len, false)?;
+        Ok(opgpu_vhost::write_tracking::generation_checked(
+            self.0, off, len,
+        ))
+    }
+    fn revision(&self) -> Option<u64> {
+        opgpu_vhost::write_tracking::revision()
+    }
+    fn changes_since(&self, rev: u64) -> Option<Vec<(u32, u64, u64)>> {
+        opgpu_vhost::write_tracking::changes_since(rev)
+    }
+    fn begin_gpu_write(
+        &self,
+        spans: &[(u32, u64, usize)],
+    ) -> Option<opgpu_vhost::write_tracking::GpuWriteGuard> {
+        opgpu_vhost::write_tracking::begin_gpu_write(spans)
+    }
+
     fn gpu_publication(&self) -> bool {
         true
     }
 
     fn shared_regions(&self) -> Option<Vec<(u32, u64, opgpu_vulkan::SharedRegion)>> {
+        if opgpu_vhost::write_tracking::check_active() {
+            return None;
+        }
         Some(
             self.0
                 .regions
@@ -83,7 +116,7 @@ impl Backing for RamBacking<'_> {
     }
 
     fn shared_region(&self, id: u32, off: u64, len: usize) -> Option<opgpu_vulkan::SharedRegion> {
-        if id != 0 {
+        if id != 0 || opgpu_vhost::write_tracking::check_active() {
             return None;
         }
         let (file, region_offset, region_len, offset) = self.0.shared_file(off, len)?;
@@ -113,7 +146,8 @@ impl Backing for RamBacking<'_> {
     }
     fn write(&mut self, id: u32, off: u64, data: &[u8]) -> Result<(), String> {
         self.check(id, off, data.len(), true)?;
-        self.0.write(off, data)
+        self.0.write(off, data)?;
+        Ok(())
     }
     fn write_release(&mut self, spans: &[(u32, u64, usize)], data: &[u8]) -> Result<(), String> {
         let mut at = 0;
@@ -152,6 +186,7 @@ enum Admission {
     Waiting(SharedResult),
 }
 struct Command {
+    received_us: u128,
     head: u16,
     bytes: Vec<u8>,
     request: Option<Request>,
@@ -322,7 +357,7 @@ impl<C: Clock> Session<C> {
         if let Some(r) = &request {
             r.emit("ingress", "");
         }
-        self.command_traced(ram, bytes, request, None, None)
+        self.command_traced(ram, bytes, request, None, None, None)
     }
     fn command_traced(
         &mut self,
@@ -331,7 +366,9 @@ impl<C: Clock> Session<C> {
         request: Option<Request>,
         admission: Option<Admission>,
         async_head: Option<u16>,
+        received_us: Option<u128>,
     ) -> Vec<Vec<u8>> {
+        let dispatch_us = received_us.map(|_| self.clock.elapsed_ns() / 1000);
         let _scope = request.clone().map(Scope::enter);
         let mut completion = Some((0, false)); // Rejections perform no execution.
         let frames = self.command_frames(ram, bytes, &mut completion, admission, async_head);
@@ -364,7 +401,14 @@ impl<C: Clock> Session<C> {
                                 self.profiled.remove(&old);
                             }
                         }
-                        println!("{line}");
+                        // Distinguish time awaiting a guest submission from
+                        // backend queueing and execution when diagnosing tails.
+                        if let (Some(received_us), Some(dispatch_us)) = (received_us, dispatch_us) {
+                            println!("{line} received_us={received_us} dispatch_us={dispatch_us} queue_us={}",
+                                dispatch_us.saturating_sub(received_us));
+                        } else {
+                            println!("{line}");
+                        }
                     }
                 }
             }
@@ -987,9 +1031,10 @@ impl<C: Clock> Session<C> {
                     d.mirror_stats.residency_walk_pages - old_m.residency_walk_pages,
                     d.mirror_stats.refresh_walk_pieces - old_m.refresh_walk_pieces,
                 );
+                let tracker = opgpu_vhost::write_tracking::profile_fields();
                 let summary_log_us = summary_log_started.elapsed().as_micros();
                 println!(
-                    "opgpu: phase=draw_batch ctx={ctx} submit={submit_id} draws={} pipelines_created={} distinct_keys={} pipeline_hits={} compile_us={} fence_waits={} wait_origins={wait_origins} wait_origin_us={wait_origin_us} join_origins={join_origins} eager_submit={eager_submit:?} overlap_us={overlap_us} queue_submissions={} command_buffers={} vertex_prepasses={} render_passes={} merged_draws={} attachment_copies={} sync_points={} resource_drains={} recovery_waits={} mirror_refreshed_bytes={} mirror_uploaded_bytes={} mirror_reused_bytes={} mirror_checked_pieces={} mirror_layout_reused_pieces={layout_reused} mirror_changed_pieces={} mirror_bounded_draws={} mirror_wide_draws={} mirror_rebuilds={} mirror_metadata_bytes={} mirror_copied_payload_bytes={} mirror_launch_bytes={} mirror_residency_checked_pages={} mirror_residency_entered_pages={} mirror_residency_left_pages={} staging_us={} record_us={} wait_us={} queue_submit_us={} queue_idle_us={} gpu_draw_ns={} gpu_batch_ns={} readback_us={} tiling_us={tiling_us} refresh_us={refresh_us} log_us={log_us} writeback_us={writeback_us} other_us={other_us} execute_us={execute_us} phase_overlap_us={phase_overlap_us} summary_log_us={summary_log_us} target_written_bytes={} unchanged_publications={} mode={mode:?} {residency} {heaps} {diagnostics} {range_diagnostics} {preparation}",
+                    "opgpu: phase=draw_batch ctx={ctx} submit={submit_id} draws={} pipelines_created={} distinct_keys={} pipeline_hits={} compile_us={} fence_waits={} wait_origins={wait_origins} wait_origin_us={wait_origin_us} join_origins={join_origins} eager_submit={eager_submit:?} overlap_us={overlap_us} queue_submissions={} command_buffers={} vertex_prepasses={} render_passes={} merged_draws={} attachment_copies={} sync_points={} resource_drains={} recovery_waits={} mirror_refreshed_bytes={} mirror_uploaded_bytes={} mirror_reused_bytes={} mirror_checked_pieces={} mirror_layout_reused_pieces={layout_reused} mirror_changed_pieces={} mirror_bounded_draws={} mirror_wide_draws={} mirror_rebuilds={} mirror_metadata_bytes={} mirror_copied_payload_bytes={} mirror_launch_bytes={} mirror_residency_checked_pages={} mirror_residency_entered_pages={} mirror_residency_left_pages={} staging_us={} record_us={} wait_us={} queue_submit_us={} queue_idle_us={} gpu_draw_ns={} gpu_batch_ns={} readback_us={} tiling_us={tiling_us} refresh_us={refresh_us} log_us={log_us} writeback_us={writeback_us} other_us={other_us} execute_us={execute_us} phase_overlap_us={phase_overlap_us} summary_log_us={summary_log_us} target_written_bytes={} unchanged_publications={} mode={mode:?} {residency} {heaps} {diagnostics} {range_diagnostics} {preparation} {tracker}",
                     d.executed - old_draws,
                     pipelines.pipelines_created - old_p.pipelines_created,
                     pipelines.distinct_keys,
@@ -1376,6 +1421,7 @@ impl<C: Clock + Send> Backend for Session<C> {
                     }
                     let admission = self.reserve_command(&bytes);
                     self.commands.push_back(Command {
+                        received_us: self.clock.elapsed_ns() / 1000,
                         head,
                         bytes,
                         request,
@@ -1417,6 +1463,7 @@ impl<C: Clock + Send> Backend for Session<C> {
                 break;
             };
             let Command {
+                received_us,
                 head,
                 bytes,
                 request,
@@ -1425,7 +1472,14 @@ impl<C: Clock + Send> Backend for Session<C> {
             self.pending_head = Some(head);
             self.pending_trace = request.clone();
             self.pending = self
-                .command_traced(ram, &bytes, request, Some(admission), Some(head))
+                .command_traced(
+                    ram,
+                    &bytes,
+                    request,
+                    Some(admission),
+                    Some(head),
+                    Some(received_us),
+                )
                 .into();
             if self.flips.values().any(|f| f.head == head) {
                 self.pending_head = None;

@@ -279,6 +279,7 @@ impl Runtime {
         clock: &mut impl Clock,
         sink: &mut impl Sink,
     ) -> Result<Summary, Fault> {
+        backing.submit_ingress()?;
         self.lane.checkpoints.clear();
         let trace = self.fault_dump.begin();
         if let Some(trace) = &trace {
@@ -539,6 +540,17 @@ impl<B> CommandBacking<'_, B> {
     }
 }
 impl<B: Backing> Backing for CommandBacking<'_, B> {
+    fn cpu_memory_wait(&self) {
+        self.inner.cpu_memory_wait();
+    }
+
+    fn begin_gpu_write(
+        &self,
+        spans: &[(u32, u64, usize)],
+    ) -> Option<opgpu_vhost::write_tracking::GpuWriteGuard> {
+        self.inner.begin_gpu_write(spans)
+    }
+
     fn gpu_publication(&self) -> bool {
         self.inner.gpu_publication()
     }
@@ -1598,6 +1610,11 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
                             w.reference, w.mask, w.function(),
                         ),
                     ));
+                }
+                // A constant condition observes no CPU-to-GPU dependency.
+                // The ordinary first successful poll still counts as an acquire.
+                if w.function() != opgpu_pm4::packet::Compare::Always && w.mask != 0 {
+                    self.backing.cpu_memory_wait();
                 }
             }
             Op::DrawIndex2 { .. }

@@ -109,6 +109,17 @@ impl<'a, B: Backing> DrawBacking<'a, B> {
 }
 
 impl<B: Backing> Backing for DrawBacking<'_, B> {
+    fn cpu_memory_wait(&self) {
+        self.inner.cpu_memory_wait();
+    }
+
+    fn begin_gpu_write(
+        &self,
+        spans: &[(u32, u64, usize)],
+    ) -> Option<opgpu_vhost::write_tracking::GpuWriteGuard> {
+        self.inner.begin_gpu_write(spans)
+    }
+
     fn guard_read(&self, id: u32, off: u64, len: usize) -> Result<(), String> {
         self.guard(id, off, len)
     }
@@ -170,6 +181,10 @@ impl<B: Backing> Backing for DrawBacking<'_, B> {
 /// after publication its next refresh must fill the omitted bytes.
 pub(super) struct MirrorBacking<'a, 'b, B>(&'a DrawBacking<'b, B>);
 impl<B: Backing> Backing for MirrorBacking<'_, '_, B> {
+    fn cpu_memory_wait(&self) {
+        self.0.cpu_memory_wait();
+    }
+
     fn shared_regions(&self) -> Option<Vec<(u32, u64, opgpu_vulkan::SharedRegion)>> {
         self.0.shared_regions()
     }

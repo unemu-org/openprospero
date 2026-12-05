@@ -626,6 +626,10 @@ struct ObservedBacking<'a, B> {
     reads: RefCell<RangePlan<'a>>,
 }
 impl<B: Backing> Backing for ObservedBacking<'_, B> {
+    fn cpu_memory_wait(&self) {
+        self.inner.cpu_memory_wait();
+    }
+
     fn guard_read(&self, id: u32, offset: u64, len: usize) -> Result<(), String> {
         self.inner.guard_read(id, offset, len)
     }

@@ -40,6 +40,7 @@ fn pending_serial_bounds_cover_sealed_prefixes_active_tails_and_skipped_gaps() {
             keep_native: false,
             outputs: [None, None],
             submitted: false,
+            gpu_writes: None,
             spans: Vec::new(),
         });
         assert_eq!(engine.pending_serial_bounds(), Some((2, serial)));
@@ -1524,6 +1525,7 @@ fn retained_untracked_colour_preparation(textured: bool, submitted: bool) {
             outputs: [None, None],
             spans,
             submitted: true,
+            gpu_writes: None,
         });
     }
     engine.resident = Some(resident);
@@ -3596,6 +3598,7 @@ fn htile_completion_requires_an_actual_metadata_decode_and_tracks_physical_alias
         outputs: [None, None],
         submitted: false,
         spans: vec![(99, SHADER_TEST_DIRTY, 0x100)],
+        gpu_writes: None,
     });
     let reads = backing.reads.get();
     assert!(engine.sealed_overlap(&maps, fixture::CTX, metadata, 4));
@@ -3622,5 +3625,90 @@ fn htile_completion_requires_an_actual_metadata_decode_and_tracks_physical_alias
         backing.reads.get(),
         reads,
         "dependency selection never reads pending metadata"
+    );
+}
+
+#[test]
+fn mirror_refresh_preserves_incremental_uploads_and_revokes_failed_preparation() {
+    // Untracked backing exercises the default/off-mode byte refresh path.
+    struct Untracked(PageImages);
+    impl Backing for Untracked {
+        fn check(&self, id: u32, off: u64, n: usize, write: bool) -> Result<(), String> {
+            self.0.check(id, off, n, write)
+        }
+        fn read(&self, id: u32, off: u64, out: &mut [u8]) -> Result<(), String> {
+            self.0.read(id, off, out)
+        }
+        fn write(&mut self, id: u32, off: u64, bytes: &[u8]) -> Result<(), String> {
+            self.0.write(id, off, bytes)
+        }
+    }
+    let mut maps = Mappings::default();
+    maps.create(1).unwrap_or_else(|_| panic!("mirror refresh"));
+    maps.map(
+        1,
+        crate::Map {
+            va: 0x4000,
+            size: 65536,
+            attr: crate::GPU_READ | crate::GPU_WRITE,
+            backing: 0,
+            backing_offset: 0,
+        },
+    )
+    .unwrap_or_else(|_| panic!("mirror refresh"));
+    let mut pages = PageImages::default();
+    pages
+        .insert(0, 0, vec![17; 65536])
+        .unwrap_or_else(|_| panic!("mirror refresh"));
+    let mut backing = Untracked(pages);
+    let mut engine = DrawEngine::default();
+    engine
+        .refresh_mirror(&maps, &backing, 1, None)
+        .unwrap_or_else(|_| panic!("mirror refresh"));
+    engine.uploaded.insert(1, 7);
+    backing
+        .write(0, 4096, &[23; 4096])
+        .unwrap_or_else(|_| panic!("mirror refresh"));
+    let changed = engine
+        .refresh_mirror(&maps, &backing, 1, None)
+        .unwrap_or_else(|_| panic!("mirror refresh"));
+    assert!(!changed.is_empty());
+    assert!(changed.iter().map(|(_, n)| n).sum::<usize>() < 65536);
+    assert_eq!(
+        engine.uploaded.get(&1),
+        Some(&7),
+        "successful refresh retains the device certificate"
+    );
+    assert!(engine
+        .refresh_mirror(&maps, &backing, 1, None)
+        .unwrap_or_else(|_| panic!("mirror refresh"))
+        .is_empty());
+    // Abandon an attempt after advancing the mirror. Even a subsequent attempt
+    // whose byte refresh finds no changes must not trust the previous upload.
+    let (_, _, states) = crate::capture_states::rectangle_capture_states(&fixture::fixture());
+    let mut empty = states[0].clone();
+    empty.draw.count = 0;
+    // A prior successful draw consumed its changed ranges. A later early
+    // refusal must keep the certificate and the next draw's incremental path.
+    engine.mirror_upload_pending = None;
+    assert!(engine
+        .run(&maps, &mut backing, 1, &Default::default(), &empty)
+        .is_err());
+    assert_eq!(engine.uploaded.get(&1), Some(&7));
+    backing.write(0, 4096, &[29; 4096]).unwrap();
+    assert!(!engine
+        .refresh_mirror(&maps, &backing, 1, None)
+        .unwrap_or_else(|_| panic!("mirror refresh"))
+        .is_empty());
+    assert!(engine
+        .run(&maps, &mut backing, 1, &Default::default(), &empty)
+        .is_err());
+    assert!(!engine.uploaded.contains_key(&1));
+    engine.uploaded.insert(1, 8);
+    backing.0 = PageImages::default();
+    assert!(engine.refresh_mirror(&maps, &backing, 1, None).is_err());
+    assert!(
+        !engine.uploaded.contains_key(&1),
+        "failed refresh revokes the certificate"
     );
 }

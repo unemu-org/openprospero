@@ -13,6 +13,7 @@ Changes to the FreeBSD tree outside `sys/compat` are allowed only as named hooks
 | `SYSTRACE_ABI_HEADER` | `sys/cddl/dev/systrace/systrace.c` (+20 lines) | DTrace provider for ABI outside the tree; dependency on the native `systrace` (S17) | accepted; to be reported upstream |
 | Host patch `mktables` | `lib/libsysdecode/mktables` | Build from macOS (S08); does not change the result | accepted; to be reported upstream |
 | QEMU kick patch | `tools/qemu/patches/vhost-user-kick-pipe.patch` (QEMU hw/virtio/vhost-user.c, 3 lines) | vhost-user on macOS: notifier kick is a pipe, a write to the read end gives EBADF (S09); build on Mac only | accepted; patch ready to be reported upstream |
+| QEMU shared guest-write tracker (op-1y2.25) | `tools/qemu/patches/linux/opgpu-write-tracker.patch`; QEMU common writer leases/transport, KVM slot logging, HVF arbiter; builder `tools/qemu/build-qemu-kvm.sh` | Complete physical write generations for reusable GPU inputs; one shared transport/ledger, no guest protocol or daemon | accepted 2026-12-05 (ADR-020 amendment); repo default off, enabled in the BC-250 environment |
 | kqueue slot −12 (dependency without a patch) | sys/compat/sce/sce_event.c (kqueue_add_filteropts) | Sony filters −13/−14/−15/−20/−23 in the free EVFILT_SENDFILE slot, with the filter packed into the upper byte of the ident, unique thanks to validation (S03, op-5xv.6); works as long as stable/15 does not use the slot | accepted 2026-10-18; hook in kern_event.c only if Prospero needs more filters |
 | Export `kern__umtx_op` and the existing `struct umtx_copyops` (op-mol.21) | `sys/kern/kern_umtx.c`, `sys/sys/umtx.h`; `tools/build/patches/umtx-copyops.patch` (+21/−14) | Orbis `_umtx_op` reuses the existing freebsd32 copy-operations dispatch; Sony selector, flag and clock policy stays in `sys/compat/sce/sce_umtx.c`; no operation body changes | accepted 2026-10-22; to be reported upstream |
 | Upstream fix: `OSIOCAIFADDR_IN6` compat conversion (op-ddb.3) | `sys/netinet6/in6.c`; `tools/build/patches/in6-oaliasreq.patch` (+4/−2) | Verbatim FreeBSD main c109a681 (2026-10-05): the pre-10.x request is converted in a local `struct in6_aliasreq` instead of storing `ifra_vhid` past the 128-byte buffer `sys_ioctl` copied in (stack-protector panic when SceShellCore issues the command, S24 r36/r38); not a hook | accepted 2026-10-22 (owner); removed once the MFC reaches the pinned stable/15 |
@@ -99,6 +100,18 @@ With every new hook and with every rebase onto a subsequent 15.x release.
   against `QEMU_KVM_TAG` (11.1.4 on the BC-250, no patches). The guest CPU profile stays one string
   for both accelerators (`tools/qemu/amd64-cpu.txt`, op-49p.11), so the pin difference does not
   change what the guest sees.
+- 2026-12-05 (op-1y2.25): the BC-250 build-host decision and per-host
+QEMU pins remain. Stock `/usr/bin/qemu-system-x86_64` 11.1.4 remains the default
+Linux binary. An explicitly selected isolated source build at `QEMU_KVM_TAG`
+may additionally carry the guest-write-tracker patch. Its builder is
+`tools/qemu/build-qemu-kvm.sh`: Linux x86_64, x86_64-softmmu only, KVM enabled,
+TCG disabled, vhost-user and slirp enabled. It refuses dirty/wrong-tag source and
+an existing output root, never edits the input checkout, and records release
+commit, patch digest, configure identity, submodule commits, binary hash and
+tool versions. Source/submodules are release-pinned; bit-identical binaries
+across different toolchains/paths are not claimed. A pin update requires patch
+rebase and qualification. The existing macOS builder/pin and the common guest
+CPU profile remain unchanged. No tools/pins changes belong to this phase. Owner approval of this text: 2026-12-05.
 
 ## Sources
 

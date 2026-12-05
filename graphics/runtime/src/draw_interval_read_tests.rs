@@ -84,6 +84,7 @@ fn memory(forbidden: u64) -> (Mappings, Reads, DrawEngine) {
         keep_native: false,
         outputs: [None, None],
         submitted: false,
+        gpu_writes: None,
         spans: vec![(3, forbidden, 4)],
     });
     (maps, pages, engine)

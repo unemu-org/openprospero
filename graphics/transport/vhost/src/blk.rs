@@ -67,6 +67,7 @@ impl Blk {
                 for b in data {
                     if !b.write { ok = false; break }
                     let Some(p) = ram.gpa(b.gpa, b.len as u64) else { ok = false; break };
+                    let _write = crate::write_tracking::begin_host_write(b.gpa, b.len as usize);
                     let dst = unsafe { std::slice::from_raw_parts_mut(p, b.len as usize) };
                     if self.file.read_exact_at(dst, off).is_err() { ok = false; break }
                     let (Some(o), Some(w)) = (off.checked_add(b.len as u64), written.checked_add(b.len)) else {
@@ -95,6 +96,7 @@ impl Blk {
                 if let Some(b) = data.first().filter(|b| b.write) {
                     if let Some(p) = ram.gpa(b.gpa, b.len as u64) {
                         let n = id.len().min(b.len as usize);
+                        let _write = crate::write_tracking::begin_host_write(b.gpa, n);
                         unsafe { std::ptr::copy_nonoverlapping(id.as_ptr(), p, n) };
                         written += n as u32;
                     }
@@ -111,6 +113,7 @@ impl Blk {
         match ram.gpa(status.gpa, 1) {
             Some(p) => {
                 // SAFETY: one byte inside guest RAM (checked by gpa()).
+                let _write = crate::write_tracking::begin_host_write(status.gpa, 1);
                 unsafe { *p = st };
                 written.saturating_add(1)
             }

@@ -98,7 +98,10 @@ fn handle_inner(ram: &GuestRam, shm: Option<&Shm>, dedup: &Mutex<Dedup>, bufs: &
     let out = (rs.len as usize).min(FULL);
     let send = |reply: &[u8]| -> u32 {
         let k = out.min(reply.len());
-        // SAFETY: `out` bytes of guest RAM, checked by gpa() above.
+        // Keep gpa()'s whole-range selection, including overlapping tables.
+        // GuestRam::write uses a different, fragment-first selection rule.
+        let _write = crate::write_tracking::begin_host_write(rs.gpa, k);
+        // SAFETY: `out` bytes of this destination were checked by gpa() above.
         unsafe { std::ptr::copy_nonoverlapping(reply.as_ptr(), dst, k) };
         k as u32
     };
@@ -226,6 +229,33 @@ mod tests {
         }
         let (_, h, _) = r.call(&msg(2, PING, 6, &[0u8; 16]));
         assert_eq!(h.ty, proto::ERROR, "version 2 is BAD_MESSAGE");
+    }
+
+    #[test]
+    fn replies_preserve_whole_range_mapping_with_overlapping_ram_rows() {
+        // gpa() selects the second row for the full 32-byte reply; fragment
+        // writes would redirect its first eight bytes into the earlier row.
+        // The default/off path and unknown overlapping coverage keep main's
+        // exact pointer selection for PONG, errors and replayed v1 responses.
+        let mut short = vec![0x5a; 4096];
+        let mut whole = vec![0; 8192];
+        let mut request = vec![0; 4096];
+        let mut ram = GuestRam::default();
+        ram.add_raw(0x1000, 0, short.as_mut_ptr(), short.len() as u64);
+        ram.add_raw(0x1000, 0, whole.as_mut_ptr(), whole.len() as u64);
+        ram.add_raw(0x4000, 0, request.as_mut_ptr(), request.len() as u64);
+        let dedup = Mutex::new(Dedup::default());
+        for bytes in [msg(1, PING, 1, &[17; 16]), msg(99, PING, 2, &[0; 16]),
+                      submit(3, 1), submit(3, 1)] {
+            request[..bytes.len()].copy_from_slice(&bytes);
+            whole[4088..4120].fill(0);
+            let bufs = [Buf { gpa: 0x4000, len: bytes.len() as u32, write: false },
+                        Buf { gpa: 0x1ff8, len: 32, write: true }];
+            assert_eq!(handle(&ram, None, &dedup, &bufs), 32);
+            let reply = Header::parse(&whole[4088..4120]).unwrap();
+            assert_eq!(reply.ty, if reply.seq == 1 { PING + 1 } else { proto::ERROR });
+            assert_eq!(short, vec![0x5a; 4096], "no reply prefix may move to another row");
+        }
     }
 
     #[test]

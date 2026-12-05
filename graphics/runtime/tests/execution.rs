@@ -2406,6 +2406,24 @@ fn measured_load_const_ram_write_dump_and_draw_preamble_reach_eop() {
 
 #[test]
 fn ce_de_waits_yield_both_ways_and_protect_the_reused_constant_slot() {
+    struct CountedWaits {
+        pages: PageImages,
+        boundaries: std::cell::Cell<usize>,
+    }
+    impl Backing for CountedWaits {
+        fn cpu_memory_wait(&self) {
+            self.boundaries.set(self.boundaries.get() + 1);
+        }
+        fn check(&self, id: u32, off: u64, n: usize, write: bool) -> Result<(), String> {
+            self.pages.check(id, off, n, write)
+        }
+        fn read(&self, id: u32, off: u64, bytes: &mut [u8]) -> Result<(), String> {
+            self.pages.read(id, off, bytes)
+        }
+        fn write(&mut self, id: u32, off: u64, bytes: &[u8]) -> Result<(), String> {
+            self.pages.write(id, off, bytes)
+        }
+    }
     let mut ce = Vec::new();
     for value in [11, 22, 33] {
         ce.extend(packet(op::WAIT_ON_DE_COUNTER_DIFF, &[1]));
@@ -2438,7 +2456,14 @@ fn ce_de_waits_yield_both_ways_and_protect_the_reused_constant_slot() {
         s.ibs[0].kind = kind;
         add_ib(&mut r, &mut p, &mut s, 1 - kind, second);
         let mut c = Capture::default();
+        let mut p = CountedWaits {
+            pages: p,
+            boundaries: std::cell::Cell::new(0),
+        };
         r.submit(&s, &mut p, &mut Time(0), &mut c).unwrap();
+        // Only the three memory waits observe possible CPU responses.
+        // CE dumps, labels and CE/DE counter waits are GPU-to-CPU/GPU ordering.
+        assert_eq!(p.boundaries.get(), 3);
         assert_eq!(read(&r, &p, 1, LABEL, 16), to_bytes(&[33, 11, 22, 33]));
         assert_eq!(r.state(1).unwrap().ce.de_count, 3);
     }
@@ -2931,5 +2956,332 @@ fn dma_zero_byte_forms_count_only_zero_and_preserve_synchronization() {
         );
         assert_eq!(summary.labels, 1);
         assert_eq!(labels(&c), [(LABEL, 7, 4, 2)]);
+    }
+}
+
+#[test]
+fn only_completed_memory_waits_acquire_cpu_freshness() {
+    use std::cell::Cell;
+    struct Handoff {
+        pages: PageImages,
+        boundaries: Cell<usize>,
+        polls: Cell<usize>,
+    }
+    impl Backing for Handoff {
+        fn cpu_memory_wait(&self) {
+            let n = self.boundaries.get();
+            // WAIT's notification must follow its successful poll, including
+            // when earlier labels released memory to the CPU.
+            assert_eq!(n, 0);
+            assert_eq!(self.polls.get(), 2);
+            self.boundaries.set(n + 1);
+        }
+        fn check(&self, id: u32, off: u64, n: usize, write: bool) -> Result<(), String> {
+            self.pages.check(id, off, n, write)
+        }
+        fn read(&self, id: u32, off: u64, out: &mut [u8]) -> Result<(), String> {
+            if off == 0x5008 && out.len() == 4 {
+                // The authored CPU waits for EOP, updates its payload, then
+                // release-stores the flag. Model the second poll observing it.
+                assert_eq!(self.boundaries.get(), 0);
+                let mut label = [0; 4];
+                self.pages.read(9, 0x5000, &mut label)?;
+                assert_eq!(u32::from_le_bytes(label), 9);
+                self.polls.set(self.polls.get() + 1);
+                out.copy_from_slice(&u32::from(self.polls.get() == 2).to_le_bytes());
+                return Ok(());
+            }
+            self.pages.read(id, off, out)
+        }
+        fn write(&mut self, id: u32, off: u64, bytes: &[u8]) -> Result<(), String> {
+            self.pages.write(id, off, bytes)
+        }
+    }
+    let mut words = eop(LABEL, 1, 0, 9, false);
+    words.extend(eop(LABEL + 4, 1, 0, 10, true));
+    words.extend(write(LABEL + 12, 0x500, &[11]));
+    words.extend(packet(
+        op::WAIT_REG_MEM,
+        &[
+            0x13,
+            (LABEL + 8) as u32,
+            ((LABEL + 8) >> 32) as u32,
+            1,
+            !0,
+            10,
+        ],
+    ));
+    words.extend(packet(op::SURFACE_SYNC, &[0; 4]));
+    words.extend(packet(op::ACQUIRE_MEM, &[0; 6]));
+    words.extend(packet(op::PFP_SYNC_ME, &[0]));
+    let (mut runtime, pages, submit) = setup(&words);
+    let mut backing = Handoff {
+        pages,
+        boundaries: Cell::new(0),
+        polls: Cell::new(0),
+    };
+    runtime
+        .submit(&submit, &mut backing, &mut Time(0), &mut Capture::default())
+        .unwrap();
+    assert_eq!(backing.boundaries.get(), 1);
+}
+
+#[test]
+fn memory_wait_acquires_after_first_success_but_not_timeout_or_constant_condition() {
+    struct Waits {
+        pages: PageImages,
+        acquires: std::cell::Cell<usize>,
+    }
+    impl Backing for Waits {
+        fn cpu_memory_wait(&self) {
+            self.acquires.set(self.acquires.get() + 1);
+        }
+        fn check(&self, id: u32, off: u64, n: usize, write: bool) -> Result<(), String> {
+            self.pages.check(id, off, n, write)
+        }
+        fn read(&self, id: u32, off: u64, out: &mut [u8]) -> Result<(), String> {
+            self.pages.read(id, off, out)
+        }
+        fn write(&mut self, id: u32, off: u64, bytes: &[u8]) -> Result<(), String> {
+            self.pages.write(id, off, bytes)
+        }
+    }
+    for (control, reference, mask, ok, acquires) in [
+        (0x13, 1, !0, true, 1),  // first poll observes a CPU release
+        (0x13, 2, !0, false, 0), // timeout is not an acquire
+        (0x10, 2, !0, true, 0),  // ALWAYS has no memory dependency
+        (0x13, 0, 0, true, 0),   // mask eliminates the memory dependency
+        (0x03, 1, !0, false, 0), // register waits remain unsupported
+    ] {
+        let words = packet(
+            op::WAIT_REG_MEM,
+            &[
+                control,
+                LABEL as u32,
+                (LABEL >> 32) as u32,
+                reference,
+                mask,
+                0,
+            ],
+        );
+        let (mut runtime, mut pages, submit) = setup(&words);
+        pages.write(9, 0x5000, &1u32.to_le_bytes()).unwrap();
+        let mut backing = Waits {
+            pages,
+            acquires: std::cell::Cell::new(0),
+        };
+        runtime.limits.wait_polls = 2;
+        assert_eq!(
+            runtime
+                .submit(&submit, &mut backing, &mut Time(0), &mut Capture::default())
+                .is_ok(),
+            ok
+        );
+        assert_eq!(backing.acquires.get(), acquires);
+    }
+}
+
+#[test]
+fn unimplemented_cpu_memory_dependencies_remain_strict_faults() {
+    // These can synchronize or select control flow on real hardware. They must
+    // use cpu_memory_wait after their observation if support is added later.
+    for (opcode, body) in [
+        (0x22, vec![0; 4]),  // COND_EXEC
+        (0x23, vec![0; 1]),  // PRED_EXEC
+        (0x39, vec![0; 3]),  // MEM_SEMAPHORE
+        (0x45, vec![0; 8]),  // COND_WRITE
+        (0x59, vec![0; 1]),  // REWIND
+        (0x1e, vec![0; 8]),  // ATOMIC_MEM (including looping compare)
+        (0x3f, vec![0; 13]), // conditional INDIRECT_BUFFER form
+        (op::SET_PREDICATION, vec![0, 1 << 16]),
+    ] {
+        let mut words = packet(opcode, &body);
+        words.extend(eop(LABEL, 1, 0, 42, false));
+        let (mut runtime, mut pages, submit) = setup(&words);
+        let mut capture = Capture::default();
+        assert!(
+            runtime
+                .submit(&submit, &mut pages, &mut Time(0), &mut capture)
+                .is_err(),
+            "opcode={opcode:#x}"
+        );
+        assert!(labels(&capture).is_empty());
+    }
+}
+
+#[test]
+fn cpu_written_nested_ib_is_fetched_after_its_memory_wait() {
+    struct LateCommands {
+        pages: RefCell<PageImages>,
+        replacement: Vec<u8>,
+        acquired: std::cell::Cell<bool>,
+    }
+    impl Backing for LateCommands {
+        fn cpu_memory_wait(&self) {
+            self.acquired.set(true);
+        }
+        fn check(&self, id: u32, off: u64, n: usize, write: bool) -> Result<(), String> {
+            self.pages.borrow().check(id, off, n, write)
+        }
+        fn read(&self, id: u32, off: u64, out: &mut [u8]) -> Result<(), String> {
+            if off == 0x5000 && out.len() == 4 {
+                // After submission the CPU writes nested commands then releases
+                // the waited-on flag. Neither store uses the GPU write hooks.
+                let mut pages = self.pages.borrow_mut();
+                pages.write(9, 0x2000, &self.replacement)?;
+                pages.write(9, 0x5000, &1u32.to_le_bytes())?;
+            }
+            if off == 0x2000 {
+                assert!(self.acquired.get(), "nested fetch preceded CPU acquire");
+            }
+            self.pages.borrow().read(id, off, out)
+        }
+        fn write(&mut self, id: u32, off: u64, bytes: &[u8]) -> Result<(), String> {
+            self.pages.borrow_mut().write(id, off, bytes)
+        }
+    }
+    let nested = IB + 0x1000;
+    let replacement = write(LABEL + 4, 0x500, &[42]);
+    let mut words = packet(
+        op::WAIT_REG_MEM,
+        &[0x13, LABEL as u32, (LABEL >> 32) as u32, 1, !0, 0],
+    );
+    words.extend(jump(nested, replacement.len() as u32, false, false));
+    let (mut runtime, mut pages, submit) = setup(&words);
+    pages
+        .insert(9, 0x2000, to_bytes(&write(LABEL + 4, 0x500, &[17])))
+        .unwrap();
+    runtime
+        .device
+        .mappings
+        .map(
+            1,
+            map(nested, replacement.len() as u64 * 4, GPU_READ, 0x2000),
+        )
+        .unwrap();
+    let mut backing = LateCommands {
+        pages: RefCell::new(pages),
+        replacement: to_bytes(&replacement),
+        acquired: std::cell::Cell::new(false),
+    };
+    let mut capture = Capture::default();
+    runtime
+        .submit(&submit, &mut backing, &mut Time(0), &mut capture)
+        .unwrap();
+    assert_eq!(labels(&capture), vec![(LABEL + 4, 42, 4, 0)]);
+}
+
+#[test]
+fn cp_publications_and_gpu_barriers_do_not_acquire_cpu_freshness() {
+    use std::cell::Cell;
+    struct CpuProducer {
+        pages: PageImages,
+        waits: Cell<usize>,
+    }
+    impl Backing for CpuProducer {
+        fn cpu_memory_wait(&self) {
+            self.waits.set(self.waits.get() + 1);
+        }
+        fn check(&self, id: u32, off: u64, n: usize, write: bool) -> Result<(), String> {
+            self.pages.check(id, off, n, write)
+        }
+        fn read(&self, id: u32, off: u64, out: &mut [u8]) -> Result<(), String> {
+            self.pages.read(id, off, out)
+        }
+        fn write(&mut self, id: u32, off: u64, bytes: &[u8]) -> Result<(), String> {
+            self.pages.write(id, off, bytes)?;
+            // CPU polls the publication and responds without a GPU acquire.
+            self.pages.write(9, 0x9000, &44u32.to_le_bytes())
+        }
+    }
+    let dma = |control, src: u64, command| {
+        packet(
+            op::DMA_DATA,
+            &[
+                control,
+                src as u32,
+                (src >> 32) as u32,
+                LABEL as u32,
+                (LABEL >> 32) as u32,
+                command,
+            ],
+        )
+    };
+    let mut dump = packet(op::WRITE_CONST_RAM, &[0, 9]);
+    dump.extend(packet(
+        op::DUMP_CONST_RAM,
+        &[0, 1, LABEL as u32, (LABEL >> 32) as u32],
+    ));
+    let mut read_tags = MEASURED_DMA[0];
+    read_tags[1] = LABEL as u32;
+    read_tags[2] = (LABEL >> 32) as u32;
+    read_tags[5] = (1 << 27) | (1 << 29) | 4;
+    for (name, mut words, kind, publishes) in [
+        ("write_data", write(LABEL, 0x500, &[9]), 0, true),
+        ("eop", eop(LABEL, 1, 0, 9, false), 0, true),
+        ("release", eop(LABEL, 2, 0, 9, true), 0, true),
+        ("dma_copy", dma(0, LABEL + 16, 4), 0, true),
+        ("dma_fill", dma(0x40000000, 9, 4), 0, true),
+        ("dma_fixed", dma(0, LABEL + 16, 8 | (1 << 29)), 0, true),
+        ("dump_const_ram", dump, 1, true),
+        ("zero_dma", dma(0, LABEL + 16, 0), 0, false),
+        ("read_tags", packet(op::DMA_DATA, &read_tags), 0, false),
+    ] {
+        if kind == 0 {
+            words.extend(packet(op::ACQUIRE_MEM, &[0; 6]));
+            words.extend(packet(op::SURFACE_SYNC, &[0; 4]));
+        } else {
+            words.extend(packet(op::WAIT_ON_DE_COUNTER_DIFF, &[1]));
+        }
+        let (mut runtime, mut pages, mut submit) = setup(&words);
+        submit.ibs[0].kind = kind;
+        pages
+            .insert(9, 0x9000, 17u32.to_le_bytes().to_vec())
+            .unwrap();
+        let mut backing = CpuProducer {
+            pages,
+            waits: Cell::new(0),
+        };
+        runtime
+            .submit(&submit, &mut backing, &mut Time(0), &mut Capture::default())
+            .unwrap();
+        assert_eq!(
+            backing.waits.get(),
+            0,
+            "publication/barrier must not acquire CPU freshness: {name}"
+        );
+        let mut bytes = [0; 4];
+        backing.pages.read(9, 0x9000, &mut bytes).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(bytes),
+            if publishes { 44 } else { 17 },
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn unimplemented_pm4_memory_writers_fault_before_publication() {
+    // These are not admitted memory write paths. In particular EOS has its
+    // own decoded Op, while COPY_DATA/atomics remain unknown strict faults.
+    for words in [
+        packet(0x40, &[0x500, LABEL as u32, (LABEL >> 32) as u32, 9, 0]),
+        packet(
+            0x1e,
+            &[0, LABEL as u32, (LABEL >> 32) as u32, 9, 0, 0, 0, 0],
+        ),
+        packet(0x1d, &[0; 4]),
+        packet(
+            op::EVENT_WRITE_EOS,
+            &[0x62f, LABEL as u32, (LABEL >> 32) as u32 | (2 << 29), 9],
+        ),
+    ] {
+        let (mut runtime, mut pages, submit) = setup(&words);
+        let mut capture = Capture::default();
+        assert!(runtime
+            .submit(&submit, &mut pages, &mut Time(0), &mut capture)
+            .is_err());
+        assert_eq!(read(&runtime, &pages, 1, LABEL, 64), vec![0xa5; 64]);
+        assert!(labels(&capture).is_empty());
     }
 }

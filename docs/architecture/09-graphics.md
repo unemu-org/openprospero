@@ -782,6 +782,27 @@ Strategy: S10 (`op-5ry.14`).
   the probe passed and Celeste's title menu ran at 19.3 flips/s over 120 s in steady state (median
   interval 50.8 ms, median execute 0.9 ms). Mac gate 574/574; Mac A/B showed no fps regression.
 
+- **Amendment 2026-12-05 (op-1y2.25): physical guest write ledger.**
+  `graphics/transport/vhost` owns one shared physical generation ledger fed by
+  the QEMU KVM/HVF source and backend host/GPU writes. `RamBacking::generation`
+  checks the current physical range and source/table identity, subscribes it,
+  and returns a known token only after harvest and with no live/pending writer.
+  Revision/history are unknown while subscriptions are unharvested or writers
+  remain. `native_textures` preserves content IDs on complete unchanged tokens;
+  unknown generations keep the existing refresh path. This adds neither an
+  opgpu wire-protocol extension nor a daemon, consistent with ADR-010.
+
+  Check mode retains bounded exact byte baselines (128 MiB / 256 ranges, up to
+  64 MiB per range) and never authorizes reuse; on mode has no generation byte
+  scan. CPU writes, release scalars and virtqueue raw stores account both sides
+  of mutation. Direct GPU colour/Z/stencil/HTILE destinations retain physical
+  leases through observed completion, including across sealed intervals; failed
+  completion leaves unknown. Host-mirror refresh also revokes device upload
+  certificates immediately when bytes change or refresh fails, so a preparation
+  retry cannot discard the only upload obligation. Existing dependency, alias,
+  faithful/resident/verify, fault-prefix and publication rules remain authoritative.
+  Default off and hardware qualification requirements are in ADR-020.
+
 ## Elements
 
 | Element | Location |

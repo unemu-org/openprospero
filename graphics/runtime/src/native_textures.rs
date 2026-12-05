@@ -1183,7 +1183,7 @@ mod tests {
             );
         }
     }
-    fn setup() -> (Mappings, PageImages, Resource) {
+    pub(super) fn setup() -> (Mappings, PageImages, Resource) {
         let mut maps = Mappings::default();
         maps.create(1).unwrap();
         maps.map(
@@ -1281,3 +1281,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "native_texture_write_tracker_tests.rs"]
+mod write_tracker_tests;

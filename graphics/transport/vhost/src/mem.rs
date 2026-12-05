@@ -49,6 +49,16 @@ pub struct GuestRam {
     pub regions: Vec<Arc<Region>>,
 }
 
+#[cfg(feature = "tracker-test-source")]
+thread_local! {
+    static CHECK_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+/// Per-thread validation work, exposed only to authored transport regressions.
+#[cfg(feature = "tracker-test-source")]
+pub fn test_check_calls() -> usize {
+    CHECK_CALLS.with(|n| n.get())
+}
+
 impl GuestRam {
     // Preserve spans()'s first-containing-region precedence, including a
     // fragmented/overlapping table. gpa() instead finds a whole-range region.
@@ -79,6 +89,8 @@ impl GuestRam {
         Ok(out)
     }
     pub fn check(&self, gpa: u64, len: usize) -> Result<(), String> {
+        #[cfg(feature = "tracker-test-source")]
+        CHECK_CALLS.with(|n| n.set(n.get() + 1));
         if len == 0 || self.single_span(gpa, len).is_some() {
             Ok(())
         } else {
@@ -129,6 +141,7 @@ impl GuestRam {
         if data.is_empty() {
             return Ok(());
         }
+        let _write = crate::write_tracking::begin_host_write(gpa, data.len());
         if let Some(p) = self.single_span(gpa, data.len()) {
             unsafe {
                 write_shared(p, data);
@@ -163,6 +176,7 @@ impl GuestRam {
         if p as usize & (data.len() - 1) != 0 {
             return Err("completion scalar has an unaligned host mapping".into());
         }
+        let _write = crate::write_tracking::begin_host_write(gpa, data.len());
         // SAFETY: spans validated every byte of this live writable mapping and
         // native scalar alignment. The guest accesses fence scalars atomically;
         // all runtime accesses are serialized on the queue worker. from_ne_bytes
