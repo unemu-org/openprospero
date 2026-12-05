@@ -72,21 +72,53 @@ impl KeyHistogram {
 // and Kind. Main programs are always Shader; fetched programs always Subroutine.
 // Include instruction offsets and ordered subroutine bodies. Runtime target
 // addresses are checked against the per-draw target table, not baked into code.
-type Code = Vec<(usize, Instruction)>;
+pub(super) struct Code {
+    insts: Vec<(usize, Instruction)>,
+    hash: u64,
+}
+impl PartialEq for Code {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other) || self.hash == other.hash && self.insts == other.insts
+    }
+}
+impl Eq for Code {}
+impl Code {
+    pub fn new(p: &Program) -> Self {
+        Self {
+            insts: p.insts.clone(),
+            hash: crate::shader::key_fingerprint(&p.insts),
+        }
+    }
+}
+impl std::hash::Hash for Code {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        state.write_u64(self.hash);
+    }
+}
 #[derive(Hash, PartialEq, Eq)]
 struct Key {
-    program: Code,
-    subroutines: Vec<Code>,
+    program: Arc<Code>,
+    subroutines: Vec<Arc<Code>>,
     abi: AbiKey,
     // Options::default currently has exactly one input: NanMode::Gcn.
     // Persist nothing here, so ABI/compiler versions cannot cross process runs.
     gcn_nan: bool,
 }
-#[derive(Default)]
 pub(super) struct Translations {
     words: HashMap<Key, (Arc<[u32]>, ShaderShape)>,
     pub stats: TranslationStats,
     pub histogram: KeyHistogram,
+    diagnostic_hits: bool,
+}
+impl Default for Translations {
+    fn default() -> Self {
+        Self {
+            words: HashMap::new(),
+            stats: TranslationStats::default(),
+            histogram: KeyHistogram::default(),
+            diagnostic_hits: std::env::var_os("OPGPU_CACHE_KEY_DIAGNOSTICS").is_some(),
+        }
+    }
 }
 impl Translations {
     #[cfg(test)]
@@ -96,15 +128,17 @@ impl Translations {
         subs: &BTreeMap<u64, Program>,
         abi: &mut GraphicsAbi,
     ) -> Result<Arc<[u32]>, CompileError> {
-        self.compile_profiled(p, subs, abi, &opgpu_vulkan::PreparationProfile::default())
+        let prepared = super::program_cache::Prepared::for_test(p, subs);
+        self.compile_profiled(&prepared, abi, &opgpu_vulkan::PreparationProfile::default())
     }
     pub fn compile_profiled(
         &mut self,
-        p: &Program,
-        subs: &BTreeMap<u64, Program>,
+        prepared: &super::program_cache::Prepared,
         abi: &mut GraphicsAbi,
         profile: &opgpu_vulkan::PreparationProfile,
     ) -> Result<Arc<[u32]>, CompileError> {
+        let p = &prepared.main.program;
+        let subs = &prepared.subroutines;
         let prep = profile.mark();
         debug_assert_eq!(p.kind, opgpu_gcn::cfg::Kind::Shader);
         debug_assert!(subs
@@ -113,33 +147,41 @@ impl Translations {
         abi.set_subroutines(subs.keys().copied());
         let options = Options::default();
         let key = Key {
-            program: p.insts.clone(),
-            subroutines: subs.values().map(|p| p.insts.clone()).collect(),
+            program: prepared.main.code.clone(),
+            subroutines: prepared.subcodes.clone(),
             abi: abi.compilation_key(),
             gcn_nan: options.nan == opgpu_gcn_spirv::NanMode::Gcn,
         };
-        let mut fields = abi.specialization_fields();
-        fields.insert("code", fingerprint(&key.program, profile));
-        fields.insert("subroutine_code", fingerprint(&key.subroutines, profile));
-        fields.insert(
-            "subroutine_addresses",
-            fingerprint(&subs.keys().collect::<Vec<_>>(), profile),
-        );
-        fields.insert(
-            "legacy_key",
-            fingerprint(
-                &(
-                    &key.program,
-                    subs.iter()
-                        .map(|(va, p)| (*va, &p.insts))
-                        .collect::<Vec<_>>(),
-                    fields["legacy_abi"],
-                ),
-                profile,
-            ),
-        );
-        self.histogram.observe(fields);
         let cached = self.words.get(&key);
+        if cached.is_none() || self.diagnostic_hits {
+            let mut fields = abi.specialization_fields();
+            fields.insert("code", fingerprint(&key.program.insts, profile));
+            fields.insert(
+                "subroutine_code",
+                fingerprint(
+                    &key.subroutines.iter().map(|p| &p.insts).collect::<Vec<_>>(),
+                    profile,
+                ),
+            );
+            fields.insert(
+                "subroutine_addresses",
+                fingerprint(&subs.keys().collect::<Vec<_>>(), profile),
+            );
+            fields.insert(
+                "legacy_key",
+                fingerprint(
+                    &(
+                        &key.program.insts,
+                        subs.iter()
+                            .map(|(va, p)| (*va, &p.insts))
+                            .collect::<Vec<_>>(),
+                        fields["legacy_abi"],
+                    ),
+                    profile,
+                ),
+            );
+            self.histogram.observe(fields);
+        }
         profile.finish(prep, opgpu_vulkan::PrepPhase::TranslationKey, 0);
         if let Some((words, shape)) = cached {
             profile.count(opgpu_vulkan::PrepCounter::TranslationHits, 1);
@@ -252,6 +294,58 @@ mod tests {
             9,
             true,
         )
+    }
+    #[test]
+    fn shared_code_hash_collisions_still_compare_instructions() {
+        let first = Program::build(&[0x7e0002f0, 0xbf810000], Kind::Shader).unwrap();
+        let second = Program::build(&[0x7e0002f2, 0xbf810000], Kind::Shader).unwrap();
+        let first = Code::new(&first);
+        let mut second = Code::new(&second);
+        second.hash = first.hash;
+        assert!(first != second);
+    }
+
+    #[test]
+    fn hits_only_fingerprint_and_observe_histograms_when_diagnostics_are_enabled() {
+        let p = Program::build(
+            &[
+                0x7e0002f0, 0x7e0202f2, 0x7e040280, 0x7e0602f2, 0xf800180f, 0x03020100, 0xbf810000,
+            ],
+            Kind::Shader,
+        )
+        .unwrap();
+        let prepared = super::super::program_cache::Prepared::for_test(&p, &BTreeMap::new());
+        let profile = opgpu_vulkan::PreparationProfile::default();
+        profile.set_enabled(true);
+        let mut cache = Translations {
+            diagnostic_hits: false,
+            ..Default::default()
+        };
+        let first = cache
+            .compile_profiled(&prepared, &mut abi(), &profile)
+            .unwrap();
+        // Clear telemetry to make any hit-side observation visible.
+        cache.histogram = KeyHistogram::default();
+        let before = profile.stats();
+        let hit = cache
+            .compile_profiled(&prepared, &mut abi(), &profile)
+            .unwrap();
+        assert!(Arc::ptr_eq(&first, &hit));
+        assert!(cache.histogram.stats().distinct.is_empty());
+        assert!(profile
+            .stats()
+            .fields_since(before, 0)
+            .contains("prep_translation_fingerprint_bytes=0"));
+        cache.diagnostic_hits = true;
+        let before = profile.stats();
+        cache
+            .compile_profiled(&prepared, &mut abi(), &profile)
+            .unwrap();
+        assert!(!cache.histogram.stats().distinct.is_empty());
+        assert!(!profile
+            .stats()
+            .fields_since(before, 0)
+            .contains("prep_translation_fingerprint_bytes=0"));
     }
     #[test]
     fn translation_cache_reuses_words_but_observes_code_launch_and_subroutine_changes() {

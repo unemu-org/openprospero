@@ -19,6 +19,8 @@ mod cache;
 mod draw_backing;
 #[path = "draw_geometry.rs"]
 mod geometry;
+#[path = "draw_programs.rs"]
+mod program_cache;
 use draw_backing::DrawBacking;
 #[cfg(test)]
 #[path = "draw_host_tests.rs"]
@@ -143,6 +145,7 @@ pub struct DrawEngine {
     pub host: HostStats,
     gpu: Option<opgpu_vulkan::Vk>,
     translations: cache::Translations,
+    programs: program_cache::Programs,
     geometry: geometry::Cache,
     feedback_cache: crate::feedback::Cache,
     native_textures: crate::native_textures::Cache,
@@ -873,16 +876,17 @@ impl DrawEngine {
         ctx: u32,
         va: u64,
         kind: Kind,
-    ) -> Result<Program, Fault> {
-        read_program_prefix(
-            maps,
-            backing,
-            ctx,
-            va,
-            kind,
-            self.shader_read_words(maps, ctx, va),
-        )?
-        .ok_or_else(|| Fault::packet(va, "shader read requires pending GPU publication"))
+    ) -> Result<std::sync::Arc<program_cache::Analyzed>, Fault> {
+        self.programs
+            .read(
+                maps,
+                backing,
+                ctx,
+                va,
+                kind,
+                self.shader_read_words(maps, ctx, va),
+            )?
+            .ok_or_else(|| Fault::packet(va, "shader read requires pending GPU publication"))
     }
     fn needs_shader_host_read(
         &self,
@@ -891,7 +895,7 @@ impl DrawEngine {
         ctx: u32,
         shader: &state::Shader,
     ) -> bool {
-        let p = match read_program_prefix(
+        let p = match self.programs.read(
             maps,
             backing,
             ctx,
@@ -905,21 +909,19 @@ impl DrawEngine {
             // further. Preserve the normal fault/refusal path without a cut.
             Err(_) => return false,
         };
-        for block in &p.blocks {
-            if let Terminator::Call { target, .. } = block.term {
-                if let Some(va) = shader.user_pointer(target as usize) {
-                    match read_program_prefix(
-                        maps,
-                        backing,
-                        ctx,
-                        va,
-                        Kind::Subroutine,
-                        self.shader_read_words(maps, ctx, va),
-                    ) {
-                        Ok(None) => return true,
-                        Ok(Some(_)) => (),
-                        Err(_) => (),
-                    }
+        for &target in &p.calls {
+            if let Some(va) = shader.user_pointer(target as usize) {
+                match self.programs.read(
+                    maps,
+                    backing,
+                    ctx,
+                    va,
+                    Kind::Subroutine,
+                    self.shader_read_words(maps, ctx, va),
+                ) {
+                    Ok(None) => return true,
+                    Ok(Some(_)) => (),
+                    Err(_) => (),
                 }
             }
         }
@@ -927,7 +929,7 @@ impl DrawEngine {
         // for the GPU feedback guard. Descriptor discovery needs current scalar
         // data for CPU admission, so guard its exact loads. Image sampling ranges
         // are checked separately before native texture preparation.
-        p.insts.iter().any(|(_, i)| i.format == Format::Mimg)
+        p.images
             && crate::textures::needs_host_read(maps, backing, ctx, shader, &p, &mut |va, len| {
                 if self.mode == GpuMode::Resident {
                     self.needs_memory_read(maps, ctx, va, len)
@@ -2716,29 +2718,25 @@ impl DrawEngine {
                     }
                     _ => DrawError::Fault(e),
                 })?;
-            if p.insts.iter().any(|(_, i)| {
-                i.format == Format::Ds || matches!(i.body, Body::Buffer { lds: true, .. })
-            }) {
+            if p.lds {
                 return skip("skipped_lds_8f");
             }
             programs.push(p);
         }
-        let mut subroutines = Vec::new();
+        let mut prepared = Vec::new();
         for (shader, p) in d.shaders.iter().zip(&programs) {
             let mut subs = BTreeMap::new();
-            for block in &p.blocks {
-                if let Terminator::Call { target, .. } = block.term {
-                    let va = shader
-                        .user_pointer(target as usize)
-                        .ok_or(DrawError::Skip("skipped_fetch_target_not_user_pointer"))?;
-                    let sub = self
-                        .read_current_program(maps, backing, ctx, va, Kind::Subroutine)
-                        .map_err(|e| match e {
-                            Fault::BadPacket { .. } => DrawError::Skip("skipped_fetch_shader_cfg"),
-                            _ => DrawError::Fault(e),
-                        })?;
-                    subs.insert(va, sub);
-                }
+            for &target in &p.calls {
+                let va = shader
+                    .user_pointer(target as usize)
+                    .ok_or(DrawError::Skip("skipped_fetch_target_not_user_pointer"))?;
+                let sub = self
+                    .read_current_program(maps, backing, ctx, va, Kind::Subroutine)
+                    .map_err(|e| match e {
+                        Fault::BadPacket { .. } => DrawError::Skip("skipped_fetch_shader_cfg"),
+                        _ => DrawError::Fault(e),
+                    })?;
+                subs.insert(va, sub);
             }
             for (code_va, q) in
                 std::iter::once((shader.addr, p)).chain(subs.iter().map(|(&va, p)| (va, p)))
@@ -2746,7 +2744,8 @@ impl DrawEngine {
                 if shader.stage == Stage::Ps {
                     validate_rectangle_interp(d, q)?;
                 }
-                if let Err(error) = validate_program(q) {
+                if let Err(reason) = q.validation {
+                    let error = DrawError::Skip(reason);
                     if let DrawError::Skip(reason) = &error {
                         if let Some((offset, instruction)) = q
                             .insts
@@ -2762,33 +2761,22 @@ impl DrawEngine {
                     return Err(error);
                 }
             }
-            subroutines.push(subs);
+            prepared.push(self.programs.prepare(p.clone(), subs));
         }
+        let subroutines: Vec<_> = prepared.iter().map(|p| &p.subroutines).collect();
         for (shader, p) in d.shaders.iter().zip(&programs) {
             if shader.stage == Stage::Vs && d.io.ps_inputs() != 0 {
-                if p.blocks
-                    .iter()
-                    .any(|b| matches!(b.term, Terminator::Branch { .. }))
-                {
+                if p.conditional {
                     return skip("skipped_conditional_parameter_exports");
                 }
                 for param in 0..d.io.vs_exports() {
-                    if p.insts.iter().filter(|(_, i)| matches!(i.body, Body::Exp { target: opgpu_gcn::decode::ExportTarget::Param(n), en: 15, compr: false, .. } if u32::from(n) == param)).count() != 1 {
+                    if p.parameter_exports.get(&param).copied().unwrap_or(0) != 1 {
                         return skip("skipped_parameter_export_sequence");
                     }
                 }
             }
-            let target = if shader.stage == Stage::Vs {
-                opgpu_gcn::decode::ExportTarget::Pos(0)
-            } else {
-                opgpu_gcn::decode::ExportTarget::Mrt(0)
-            };
-            if p.insts
-                .iter()
-                .filter(|(_, i)| matches!(i.body,Body::Exp{target:t,..} if t==target))
-                .count()
-                != 1
-            {
+            let output = usize::from(shader.stage != Stage::Vs);
+            if p.output_exports[output] != 1 {
                 return skip("skipped_graphics_export_sequence");
             }
         }
@@ -3146,8 +3134,7 @@ impl DrawEngine {
             let words = self
                 .translations
                 .compile_profiled(
-                    p,
-                    &subroutines[shaders.len()],
+                    &prepared[shaders.len()],
                     &mut abi,
                     &self.preparation_profile,
                 )
@@ -3173,8 +3160,7 @@ impl DrawEngine {
                 let compute = self
                     .translations
                     .compile_profiled(
-                        p,
-                        &subroutines[shaders.len()],
+                        &prepared[shaders.len()],
                         &mut abi,
                         &self.preparation_profile,
                     )
@@ -3637,7 +3623,7 @@ impl DrawEngine {
             backing,
             ctx,
             d,
-            &programs,
+            &programs.iter().map(|p| &p.program).collect::<Vec<_>>(),
             &subroutines,
             &host_aliases,
         )?;
@@ -4395,6 +4381,7 @@ impl DrawEngine {
             depth_frame,
             heap,
         ));
+        drop(prepared);
         self.prep_finish(cleanup, PrepPhase::RunCleanup);
         if let Some(before) = detail_before {
             let log = std::time::Instant::now();
@@ -4455,8 +4442,8 @@ pub(crate) fn read_set(
     backing: &impl Backing,
     ctx: u32,
     d: &DrawState,
-    programs: &[Program],
-    subroutines: &[BTreeMap<u64, Program>],
+    programs: &[&Program],
+    subroutines: &[&BTreeMap<u64, Program>],
     aliases: &[(u64, u64)],
 ) -> Result<
     (
@@ -5915,6 +5902,16 @@ fn read_program_prefix(
     kind: Kind,
     limit: usize,
 ) -> Result<Option<Program>, Fault> {
+    Ok(read_program_prefix_words(maps, backing, ctx, va, kind, limit)?.map(|(program, _)| program))
+}
+fn read_program_prefix_words(
+    maps: &Mappings,
+    backing: &impl Backing,
+    ctx: u32,
+    va: u64,
+    kind: Kind,
+    limit: usize,
+) -> Result<Option<(Program, Vec<u32>)>, Fault> {
     // Grow the prefix geometrically to bound decoding cost. Failed speculative
     // reads fall back to one word, so code ending before a MAP hole still works.
     // Only reachable instructions are part of Program, including when a prefix
@@ -5945,7 +5942,10 @@ fn read_program_prefix(
                 .map(|v| u32::from_le_bytes(*v)),
         );
         match Program::build(&words, kind) {
-            Ok(p) => return Ok(Some(p)),
+            Ok(p) => {
+                words.truncate(p.extent());
+                return Ok(Some((p, words)));
+            }
             Err(opgpu_gcn::cfg::CfgError::RunsOffEnd { .. })
             | Err(opgpu_gcn::cfg::CfgError::TargetOutOfRange { target: 0.., .. })
             | Err(opgpu_gcn::cfg::CfgError::Decode {

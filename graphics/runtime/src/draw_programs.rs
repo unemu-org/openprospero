@@ -1,0 +1,457 @@
+// SPDX-License-Identifier: BSD-2-Clause
+//! Byte-checked program analysis shared by dependency probing and execution.
+use super::{cache::Code, read_program_prefix_words, validate_program, DrawError};
+use crate::{Backing, Fault, Mappings};
+use opgpu_gcn::{
+    cfg::{Kind, Program, Terminator},
+    decode::{Body, ExportTarget, Format},
+};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, HashMap},
+    hash::{Hash, Hasher},
+    sync::Arc,
+};
+
+// Bound both caches independently. Eviction loses only host preparation work;
+// active draws and translations retain their immutable inputs through Arc.
+const CAPACITY: usize = 256;
+
+pub(super) struct Analyzed {
+    pub program: Program,
+    pub code: Arc<Code>,
+    pub calls: Vec<u8>,
+    pub images: bool,
+    pub lds: bool,
+    pub conditional: bool,
+    pub parameter_exports: BTreeMap<u32, usize>,
+    pub output_exports: [usize; 2],
+    pub validation: Result<(), &'static str>,
+}
+impl Analyzed {
+    fn new(program: Program) -> Self {
+        let validation = match validate_program(&program) {
+            Ok(()) => Ok(()),
+            Err(DrawError::Skip(reason)) => Err(reason),
+            Err(DrawError::Fault(_)) => unreachable!("program validation is byte-only"),
+        };
+        let mut parameter_exports = BTreeMap::new();
+        let mut output_exports = [0; 2];
+        for (_, instruction) in &program.insts {
+            if let Body::Exp {
+                target, en, compr, ..
+            } = instruction.body
+            {
+                match target {
+                    ExportTarget::Param(n) if en == 15 && !compr => {
+                        *parameter_exports.entry(u32::from(n)).or_default() += 1;
+                    }
+                    ExportTarget::Pos(0) => output_exports[0] += 1,
+                    ExportTarget::Mrt(0) => output_exports[1] += 1,
+                    _ => (),
+                }
+            }
+        }
+        Self {
+            conditional: program
+                .blocks
+                .iter()
+                .any(|b| matches!(b.term, Terminator::Branch { .. })),
+            parameter_exports,
+            output_exports,
+            code: Arc::new(Code::new(&program)),
+            calls: program
+                .blocks
+                .iter()
+                .filter_map(|b| match b.term {
+                    Terminator::Call { target, .. } => Some(target),
+                    _ => None,
+                })
+                .collect(),
+            images: program.insts.iter().any(|(_, i)| i.format == Format::Mimg),
+            lds: program.insts.iter().any(|(_, i)| {
+                i.format == Format::Ds || matches!(i.body, Body::Buffer { lds: true, .. })
+            }),
+            program,
+            validation,
+        }
+    }
+}
+impl std::ops::Deref for Analyzed {
+    type Target = Program;
+    fn deref(&self) -> &Program {
+        &self.program
+    }
+}
+
+struct Entry {
+    bytes: Vec<u8>,
+    analyzed: Arc<Analyzed>,
+}
+// Identity keys own their Arc: allocator address reuse cannot alias a live key.
+#[derive(Clone)]
+struct Identity(Arc<Analyzed>);
+impl PartialEq for Identity {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+impl Eq for Identity {}
+impl Hash for Identity {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        Arc::as_ptr(&self.0).hash(state);
+    }
+}
+#[derive(Hash, PartialEq, Eq)]
+struct PreparationKey {
+    main: Identity,
+    subs: Vec<(u64, Identity)>,
+}
+pub(super) struct Prepared {
+    pub main: Arc<Analyzed>,
+    pub subroutines: BTreeMap<u64, Program>,
+    pub subcodes: Vec<Arc<Code>>,
+}
+impl Prepared {
+    #[cfg(test)]
+    pub fn for_test(main: &Program, subs: &BTreeMap<u64, Program>) -> Self {
+        Self {
+            main: Arc::new(Analyzed::new(main.clone())),
+            subroutines: subs.clone(),
+            subcodes: subs.values().map(|p| Arc::new(Code::new(p))).collect(),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Programs {
+    entries: RefCell<HashMap<(u32, u64, Kind), Entry>>,
+    prepared: RefCell<HashMap<PreparationKey, Arc<Prepared>>>,
+}
+impl Programs {
+    pub fn read(
+        &self,
+        maps: &Mappings,
+        backing: &impl Backing,
+        ctx: u32,
+        va: u64,
+        kind: Kind,
+        limit: usize,
+    ) -> Result<Option<Arc<Analyzed>>, Fault> {
+        let key = (ctx, va, kind);
+        let mut entries = self.entries.borrow_mut();
+        if let Some(entry) = entries.get(&key) {
+            // Re-read through current MAP permissions/backing, including for
+            // untracked/volatile guests and remaps. Never cross a pending span.
+            if entry.bytes.len() / 4 <= limit {
+                let mut bytes = vec![0; entry.bytes.len()];
+                if maps.read(backing, ctx, va, &mut bytes).is_ok() && bytes == entry.bytes {
+                    return Ok(Some(entry.analyzed.clone()));
+                }
+            }
+        }
+        // A shorter program or MAP can replace the old extent. Preserve the
+        // incremental reader's boundary/fault behavior after any failed check.
+        let Some((program, words)) =
+            read_program_prefix_words(maps, backing, ctx, va, kind, limit)?
+        else {
+            return Ok(None);
+        };
+        let analyzed = Arc::new(Analyzed::new(program));
+        if entries.len() >= CAPACITY {
+            entries.clear();
+        }
+        entries.insert(
+            key,
+            Entry {
+                bytes: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+                analyzed: analyzed.clone(),
+            },
+        );
+        Ok(Some(analyzed))
+    }
+
+    pub fn prepare(
+        &self,
+        main: Arc<Analyzed>,
+        subs: BTreeMap<u64, Arc<Analyzed>>,
+    ) -> Arc<Prepared> {
+        let key = PreparationKey {
+            main: Identity(main.clone()),
+            subs: subs
+                .iter()
+                .map(|(&va, p)| (va, Identity(p.clone())))
+                .collect(),
+        };
+        let mut prepared = self.prepared.borrow_mut();
+        if let Some(p) = prepared.get(&key) {
+            return p.clone();
+        }
+        let result = Arc::new(Prepared {
+            main,
+            subroutines: subs
+                .iter()
+                .map(|(&va, p)| (va, p.program.clone()))
+                .collect(),
+            subcodes: subs.values().map(|p| p.code.clone()).collect(),
+        });
+        if prepared.len() >= CAPACITY {
+            prepared.clear();
+        }
+        prepared.insert(key, result.clone());
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Map, PageImages, GPU_READ, GPU_WRITE};
+
+    // Deliberately expose no revisions/generations, like volatile guest RAM.
+    struct Memory {
+        pages: PageImages,
+        reads: RefCell<Vec<(u64, usize)>>,
+    }
+    impl Backing for Memory {
+        fn check(&self, id: u32, at: u64, n: usize, write: bool) -> Result<(), String> {
+            self.pages.check(id, at, n, write)
+        }
+        fn read(&self, id: u32, at: u64, bytes: &mut [u8]) -> Result<(), String> {
+            self.reads.borrow_mut().push((at, bytes.len()));
+            self.pages.read(id, at, bytes)
+        }
+        fn write(&mut self, id: u32, at: u64, bytes: &[u8]) -> Result<(), String> {
+            self.pages.write(id, at, bytes)
+        }
+    }
+    fn memory(code: &[u32]) -> (Mappings, Memory) {
+        let mut maps = Mappings::default();
+        maps.create(7).unwrap();
+        maps.map(
+            7,
+            Map {
+                va: 0x4000,
+                size: 4096,
+                attr: GPU_READ | GPU_WRITE,
+                backing: 1,
+                backing_offset: 0,
+            },
+        )
+        .unwrap();
+        let mut pages = PageImages::default();
+        pages.insert(1, 0, vec![0; 4096]).unwrap();
+        let mut mem = Memory {
+            pages,
+            reads: RefCell::new(Vec::new()),
+        };
+        mem.write(
+            1,
+            0,
+            &code
+                .iter()
+                .flat_map(|w| w.to_le_bytes())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        (maps, mem)
+    }
+    fn read(cache: &Programs, maps: &Mappings, mem: &Memory, va: u64, kind: Kind) -> Arc<Analyzed> {
+        cache.read(maps, mem, 7, va, kind, 4096).unwrap().unwrap()
+    }
+
+    #[test]
+    fn dependency_probe_warms_the_execution_cache() {
+        let (maps, mem) = memory(&[0x7e0002f0, 0xbf810000]);
+        let engine = super::super::DrawEngine::default();
+        let shader = opgpu_drawstate::state::Shader {
+            stage: opgpu_drawstate::state::Stage::Ps,
+            addr: 0x4000,
+            rsrc1: 0,
+            rsrc2: 0,
+            user_data: vec![],
+        };
+        assert!(!engine.needs_shader_host_read(&maps, &mem, 7, &shader));
+        mem.reads.borrow_mut().clear();
+        let execution = engine
+            .read_current_program(&maps, &mem, 7, shader.addr, Kind::Shader)
+            .unwrap();
+        assert_eq!(*mem.reads.borrow(), [(0, 8)]);
+        assert!(Arc::ptr_eq(
+            &execution,
+            &read(&engine.programs, &maps, &mem, shader.addr, Kind::Shader)
+        ));
+    }
+
+    #[test]
+    fn changed_guest_shader_byte_cannot_reuse_the_old_translation() {
+        use opgpu_drawstate::{
+            launch,
+            state::{Shader, Stage},
+        };
+        let (maps, mut mem) = memory(&[
+            0x7e0002f0, 0x7e0202f2, 0x7e040280, 0x7e0602f2, 0xf800180f, 0x03020100, 0xbf810000,
+        ]);
+        let shader = Shader {
+            stage: Stage::Ps,
+            addr: 0x4000,
+            rsrc1: 0x002c0000,
+            rsrc2: 0,
+            user_data: vec![],
+        };
+        let abi = || {
+            crate::shader::GraphicsAbi::new(
+                shader.clone(),
+                launch::pixel(shader.rsrc1, 0, 0, 0).unwrap(),
+                9,
+                true,
+            )
+        };
+        let cache = Programs::default();
+        let mut translations = super::super::cache::Translations::default();
+        let profile = opgpu_vulkan::PreparationProfile::default();
+        let prepare = |mem: &Memory| {
+            cache.prepare(
+                read(&cache, &maps, mem, shader.addr, Kind::Shader),
+                BTreeMap::new(),
+            )
+        };
+        let first = translations
+            .compile_profiled(&prepare(&mem), &mut abi(), &profile)
+            .unwrap();
+        let same = translations
+            .compile_profiled(&prepare(&mem), &mut abi(), &profile)
+            .unwrap();
+        assert!(Arc::ptr_eq(&first, &same));
+        mem.write(1, 0, &[0xf2]).unwrap();
+        let changed = translations
+            .compile_profiled(&prepare(&mem), &mut abi(), &profile)
+            .unwrap();
+        assert_ne!(first, changed);
+        assert_eq!(translations.stats.compiled, 2);
+        assert_eq!(translations.stats.hits, 1);
+    }
+
+    #[test]
+    fn same_bytes_share_analysis_and_preparation_but_one_changed_byte_revalidates() {
+        let (maps, mut mem) = memory(&[0x7e0002f0, 0xbf810000]);
+        let cache = Programs::default();
+        let first = read(&cache, &maps, &mem, 0x4000, Kind::Shader);
+        assert_eq!(first.validation, Ok(()));
+        let prepared = cache.prepare(first.clone(), BTreeMap::new());
+        mem.reads.borrow_mut().clear();
+        let same = read(&cache, &maps, &mem, 0x4000, Kind::Shader);
+        assert!(Arc::ptr_eq(&first, &same));
+        assert_eq!(*mem.reads.borrow(), [(0, 8)]);
+        assert!(Arc::ptr_eq(
+            &prepared,
+            &cache.prepare(same, BTreeMap::new())
+        ));
+
+        // Change just the source byte: inline float -> EXEC read.
+        mem.write(1, 0, &[0x7e]).unwrap();
+        let changed = read(&cache, &maps, &mem, 0x4000, Kind::Shader);
+        assert!(!Arc::ptr_eq(&first, &changed));
+        assert_ne!(first.insts, changed.insts);
+        assert_eq!(changed.validation, Err("skipped_graphics_exec_read"));
+        assert!(!Arc::ptr_eq(
+            &prepared,
+            &cache.prepare(changed, BTreeMap::new())
+        ));
+    }
+
+    #[test]
+    fn changed_subroutine_byte_and_target_address_invalidate_preparation() {
+        let (maps, mut mem) = memory(&[0xbe862104, 0xbf810000]);
+        mem.write(1, 256, &0xbe802006u32.to_le_bytes()).unwrap();
+        let cache = Programs::default();
+        let main = read(&cache, &maps, &mem, 0x4000, Kind::Shader);
+        assert_eq!(main.calls, [4]);
+        let sub = read(&cache, &maps, &mem, 0x4100, Kind::Subroutine);
+        let first = cache.prepare(main.clone(), BTreeMap::from([(0x4100, sub.clone())]));
+        assert!(Arc::ptr_eq(
+            &first,
+            &cache.prepare(main.clone(), BTreeMap::from([(0x4100, sub.clone())]))
+        ));
+        // Same body at another address still needs a fresh runtime target map.
+        let moved = cache.prepare(main.clone(), BTreeMap::from([(0x4200, sub)]));
+        assert!(!Arc::ptr_eq(&first, &moved));
+        assert!(moved.subroutines.contains_key(&0x4200));
+        mem.write(1, 256, &[8]).unwrap(); // setpc s[8:9], one changed byte.
+        let changed = read(&cache, &maps, &mem, 0x4100, Kind::Subroutine);
+        let next = cache.prepare(main, BTreeMap::from([(0x4100, changed)]));
+        assert!(!Arc::ptr_eq(&first, &next));
+        assert_ne!(
+            first.subroutines[&0x4100].insts,
+            next.subroutines[&0x4100].insts
+        );
+    }
+
+    #[test]
+    fn cached_extent_respects_pending_limit_and_program_growth_and_shrinkage() {
+        let (mut maps, mut mem) = memory(&[0xbf800000, 0xbf810000, 0xbf810000]);
+        let cache = Programs::default();
+        let first = read(&cache, &maps, &mem, 0x4000, Kind::Shader);
+        mem.reads.borrow_mut().clear();
+        // Only the first word is current. The cached end cannot bypass the cut.
+        assert!(cache
+            .read(&maps, &mem, 7, 0x4000, Kind::Shader, 1)
+            .unwrap()
+            .is_none());
+        assert_eq!(*mem.reads.borrow(), [(0, 4)]);
+        // Replacing endpgm with nop grows the reachable extent.
+        mem.write(1, 6, &[0x80]).unwrap();
+        let grown = read(&cache, &maps, &mem, 0x4000, Kind::Shader);
+        assert_eq!(grown.extent(), 3);
+        assert!(!Arc::ptr_eq(&first, &grown));
+        // A shorter program must work even when its old tail is now unmapped.
+        mem.write(1, 2, &[0x81]).unwrap();
+        maps.unmap(7, 0x4004, 4092).unwrap();
+        let short = read(&cache, &maps, &mem, 0x4000, Kind::Shader);
+        assert_eq!(short.extent(), 1);
+        assert!(!Arc::ptr_eq(&grown, &short));
+    }
+
+    #[test]
+    fn cache_does_not_bypass_remaps_permissions_or_bad_current_code() {
+        let (mut maps, mut mem) = memory(&[0x7e0002f0, 0xbf810000]);
+        let cache = Programs::default();
+        let first = read(&cache, &maps, &mem, 0x4000, Kind::Shader);
+        mem.pages.insert(2, 0, vec![0; 4096]).unwrap();
+        mem.write(2, 0, &0xbf810000u32.to_le_bytes()).unwrap();
+        maps.unmap(7, 0x4000, 4096).unwrap();
+        maps.map(
+            7,
+            Map {
+                va: 0x4000,
+                size: 4096,
+                attr: GPU_READ,
+                backing: 2,
+                backing_offset: 0,
+            },
+        )
+        .unwrap();
+        let remapped = read(&cache, &maps, &mem, 0x4000, Kind::Shader);
+        assert!(!Arc::ptr_eq(&first, &remapped));
+        assert_eq!(remapped.extent(), 1);
+        mem.write(2, 0, &0xffffffffu32.to_le_bytes()).unwrap();
+        assert!(cache
+            .read(&maps, &mem, 7, 0x4000, Kind::Shader, 4096)
+            .is_err());
+        maps.unmap(7, 0x4000, 4096).unwrap();
+        maps.map(
+            7,
+            Map {
+                va: 0x4000,
+                size: 4096,
+                attr: GPU_WRITE,
+                backing: 1,
+                backing_offset: 0,
+            },
+        )
+        .unwrap();
+        assert!(cache
+            .read(&maps, &mem, 7, 0x4000, Kind::Shader, 4096)
+            .is_err());
+    }
+}

@@ -2118,8 +2118,16 @@ mod tests {
                             .collect()
                     })
                     .collect();
-                let (reads, _, _) = read_set(maps, &backing, 2, &d, &programs, &subs, &[])
-                    .unwrap_or_else(|_| panic!("read set"));
+                let (reads, _, _) = read_set(
+                    maps,
+                    &backing,
+                    2,
+                    &d,
+                    &programs.iter().collect::<Vec<_>>(),
+                    &subs.iter().collect::<Vec<_>>(),
+                    &[],
+                )
+                .unwrap_or_else(|_| panic!("read set"));
                 for &why in &reads.wide_reasons {
                     *reasons.entry(why).or_insert(0u64) += 1;
                 }
