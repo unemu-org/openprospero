@@ -121,15 +121,16 @@ static int sce_event_post_table(struct sce_proc *p,int f,uint64_t i,int64_t d) {
 }
 
 struct opgpu_transfer {bool present;uint64_t epoch;};
-static bool attached=true;
-static int opgpu_transfer(struct opgpu_transfer *x) {x->present=attached;x->epoch=9;return attached?0:ENXIO;}
+static bool attached=true,graphics_held=true;
+static uint64_t transport_epoch=9;
+static int opgpu_transfer(struct opgpu_transfer *x) {x->present=attached;x->epoch=transport_epoch;return attached?0:ENXIO;}
 static uint64_t next_context=15;
 static int create_error,creates;
 static int execute_error,publish_error;static uint32_t execute_fault;
 static void (*during_execute)(void);
 static int gc_send(uint64_t epoch,uint32_t ctx,uint16_t type,const void *body,size_t size,
  uint64_t submit,void *target) {
- (void)body;assert(epoch==9&&ctx);
+ (void)body;assert(epoch==transport_epoch&&ctx);
  if(type==0x30) {
   assert(size==48&&submit&&target);
   if(during_execute)during_execute();
@@ -141,13 +142,19 @@ static int gc_send(uint64_t epoch,uint32_t ctx,uint16_t type,const void *body,si
 /* CONTEXT */
 static int ticks=1;static unsigned int hz=1000;
 typedef unsigned int u_int;
-#define ppsratecheck eventratecheck
 /* LIMITER */
-static void getmicrouptime(struct timeval *tv) {microuptime(tv);}
+static unsigned policy_ratechecks,policy_clock_reads;
+static int ppsratecheck(struct timeval *last,int *pps,int maxpps) {
+ policy_ratechecks++;return eventratecheck(last,pps,maxpps);
+}
+static void getmicrouptime(struct timeval *tv) {policy_clock_reads++;microuptime(tv);}
 static char last_policy_log[512];static unsigned policy_logs;
+static void (*during_policy_log)(void);
 static int policy_printf(const char *fmt, ...) {
+ if(!strstr(fmt,"videoout-policy"))return 0;
+ assert(!graphics_held); /* Console output must never hold graphics sx. */
  va_list ap;va_start(ap,fmt);int n=vsnprintf(last_policy_log,sizeof(last_policy_log),fmt,ap);va_end(ap);
- policy_logs++;return n;
+ policy_logs++;if(during_policy_log)during_policy_log();return n;
 }
 #define printf policy_printf
 int orbis_codec_scanin(struct thread *td,struct orbis_codec_scanin *p) {(void)td;(void)p;return ENOTTY;}
@@ -177,8 +184,8 @@ static void drain_flips(void) {
   assert(!orbis_dce_finish_image(queued_images[i],queued_tokens[i],0,true));
  }
 }
-void orbis_graphics_enter(void) {}
-void orbis_graphics_leave(void) {}
+void orbis_graphics_enter(void) {assert(!graphics_held);graphics_held=true;}
+void orbis_graphics_leave(void) {assert(graphics_held);graphics_held=false;}
 void orbis_gpu_control_begin(struct sce_proc *sp) {assert(!sp->gpu_controls);sp->gpu_controls=1;drain_flips();}
 void orbis_gpu_control_end(struct sce_proc *sp) {assert(sp->gpu_controls==1);sp->gpu_controls=0;}
 int orbis_gpu_flip(struct thread *td,uint64_t token) {
@@ -191,11 +198,18 @@ int orbis_gpu_flip(struct thread *td,uint64_t token) {
  return error;
 }
 static uint32_t policy[5];
-static bool reply=true,duplicate,wrong;static int sends,transport_error=EIO,policy_error;
+static bool reply=true,duplicate,wrong;static int sends,policy_sends,transport_error=EIO,policy_error;
+static void (*before_policy)(void),(*during_policy)(void);
 int orbis_gpu_send(uint64_t epoch,uint32_t ctx,uint16_t type,const void *body,size_t size,
  uint64_t submit,void (*receive)(void *,const void *,size_t),void *arg) {
- (void)epoch;(void)submit;sends++;
- if(type==0x42) {assert(size==20);memcpy(policy,body,20);return policy_error;}
+ (void)submit;assert(!graphics_held);sends++;
+ if(epoch!=transport_epoch||!attached)return ENXIO;
+ if(type==0x42) {
+  if(before_policy)before_policy();
+  assert(size==20);memcpy(policy,body,20);policy_sends++;
+  if(during_policy)during_policy();
+  return policy_error;
+ }
  if(type==0x41) {assert(size==12);return 0;}
  if(type==0x40) {
   assert(size==40);uint32_t value;uint64_t va;
@@ -322,6 +336,37 @@ static void poisoned_tokens(void) {
  execute_error=publish_error=0;execute_fault=0;
  puts("GC poisoning cancels real unclaimed DCE tokens across ports; claimed and foreign ownership PASS");
 }
+static struct orbis_dce_live *overlap_live;
+static void overlapping_policy(void) {
+ during_policy=NULL;orbis_graphics_enter();
+ jail_focus.focus[1][3].count=0;
+ assert(!dce_policy(overlap_live));
+ orbis_graphics_leave();
+}
+static unsigned outstanding_log_checks;
+static bool retry_before_old_send;
+static void policy_while_old_logging(void) {
+ during_policy_log=NULL;orbis_graphics_enter();
+ /* The older X send has now landed after Y. Before it returns from its
+  * unlocked printf, B must repair Y rather than trust its previous send. */
+ assert(policy[3]==17&&policy[4]==0);
+ int before=policy_sends;
+ assert(!dce_policy(overlap_live)&&policy_sends==before+1&&policy[3]==18);
+ assert(!dce_policy(overlap_live)&&policy_sends==before+2&&policy[3]==18);
+ outstanding_log_checks++;orbis_graphics_leave();
+}
+static void policy_before_old_send(void) {
+ before_policy=NULL;orbis_graphics_enter();
+ /* A has snapshotted X and dropped sx but has not written to the host.
+  * B sends Y; even another unchanged B evaluation cannot hit the cache
+  * while A can still land. This also covers completion in reverse order. */
+ jail_focus.focus[1][3]=(struct sce_hid_focus){1,{200}};
+ int before=policy_sends;
+ assert(!dce_policy(overlap_live)&&policy_sends==before+1&&policy[3]==18);
+ if(retry_before_old_send)
+  assert(!dce_policy(overlap_live)&&policy_sends==before+2&&policy[3]==18);
+ orbis_graphics_leave();during_policy_log=policy_while_old_logging;
+}
 int main(void) {
  struct sce_proc a={.refs=1},b={.refs=1};struct proc pa={&a,100},pb={&b,200};struct thread ta={&pa,&cred},tb={&pb,&cred};
 
@@ -362,6 +407,7 @@ int main(void) {
  uint64_t result[2],token;
  struct orbis_dce_flip f={.handle=2,.index=0,.mode=1,.argument=UINT64_MAX,.token_out=(uint64_t)&token,.status_out=(uint64_t)result};
  duplicate=true;assert(!orbis_dce_flip(p,&ta,&f)&&posts==1&&filter==-13&&posted==&a&&ident==((6ULL<<48)|(1ULL<<40)));
+ assert(policy_sends==1); /* Initial policy precedes the first ordinary flip. */
  assert(payload==(UINT64_MAX<<16|0x1000)&&p->pending==0);
  uint8_t status[72]={0};uint64_t count,arg;orbis_dce_status(p,status);memcpy(&arg,status,8);memcpy(&count,status+16,8);
  assert(arg==UINT64_MAX&&count==1);
@@ -459,16 +505,50 @@ int main(void) {
  assert(!dce_policy(shell.port[1].live)&&policy[2]==0&&policy[3]==18&&policy[4]==0);
  assert(strstr(last_policy_log,"caller_pid=100 jail=7 ctx=17 port=1 title=0") &&
   strstr(last_policy_log,"count=1 ids=[200,0,0,0]") && strstr(last_policy_log,"selected=(18,0) error=0"));
- for(unsigned i=0;i<20;i++) assert(!dce_policy(shell.port[1].live)&&policy[3]==18);
- unsigned logged=policy_logs;assert(shell.port[1].live->policy_suppressed>=17);
- ticks+=1000;assert(!dce_policy(shell.port[1].live)&&policy_logs==logged+1);
- assert(strstr(last_policy_log,"suppressed_total=17"));
- ticks+=1000;policy_error=EIO;
+ unsigned logged=policy_logs,ratechecks=policy_ratechecks,clock_reads=policy_clock_reads;
+ int policy_before=policy_sends;
+ for(unsigned i=0;i<200;i++) {
+  ticks+=1000;assert(!dce_policy(shell.port[1].live)&&policy[3]==18);
+ }
+ assert(policy_logs==logged&&policy_sends==policy_before);
+ assert(policy_ratechecks==ratechecks&&policy_clock_reads==clock_reads);
+ /* Failed changes never commit a cache entry; retry the identical tuple. */
+ a.title=true;ticks+=1000;policy_error=EIO;
  assert(dce_policy(shell.port[1].live)==EIO&&strstr(last_policy_log,"error=5"));
- policy_error=0;
+ assert(policy_sends==policy_before+1);
+ policy_error=0;assert(!dce_policy(shell.port[1].live)&&policy_sends==policy_before+2);
+ a.title=false;
  assert(!dce_policy(game.port[0].live)&&policy[2]==1&&policy[3]==18);
  assert(!dce_policy(foreign.port[0].live)&&policy[2]==1&&policy[3]==0);
+ assert(!dce_policy(shell.port[1].live)&&policy[3]==18);
+ /* Another context can switch selection away and back to our cached tuple. */
  jail_focus.focus[1][3].count=0;assert(!dce_policy(game.port[0].live)&&policy[3]==17&&policy[4]==1);
+ jail_focus.focus[1][3]=(struct sce_hid_focus){1,{200}};policy_before=policy_sends;
+ assert(!dce_policy(shell.port[1].live)&&policy[3]==18&&policy_sends==policy_before+1);
+ /* A policy change can run while our send/logging has dropped graphics sx.
+  * Neither overlapping snapshot may leave a trusted stale cache behind. */
+ a.title=true;overlap_live=game.port[0].live;during_policy=overlapping_policy;
+ assert(!dce_policy(shell.port[1].live));
+ assert(shell.port[1].live->policy_generation!=policy_generation);
+ assert(game.port[0].live->policy_generation!=policy_generation);
+ a.title=false;jail_focus.focus[1][3]=(struct sce_hid_focus){1,{200}};
+ policy_before=policy_sends;
+ assert(!dce_policy(shell.port[1].live)&&policy[3]==18&&policy_sends==policy_before+1);
+ assert(!dce_policy(shell.port[1].live)&&policy_sends==policy_before+1);
+ /* Review 1: the newer caller must not hit its cache while an older send
+  * is pending, including after that older send lands and stalls in logging.
+  * After both return, one uncontended repair restores the steady fast path. */
+ for(unsigned schedule=0;schedule<2;schedule++) {
+  retry_before_old_send=schedule;
+  a.title=true;jail_focus.focus[1][3]=(struct sce_hid_focus){1,{100}};
+  overlap_live=game.port[0].live;before_policy=policy_before_old_send;ticks+=1000;
+  assert(!dce_policy(shell.port[1].live));
+  assert(outstanding_log_checks==schedule+1&&!before_policy&&!during_policy_log);
+  policy_before=policy_sends;
+  assert(!dce_policy(overlap_live)&&policy_sends==policy_before+1&&policy[3]==18);
+  assert(!dce_policy(overlap_live)&&policy_sends==policy_before+1);
+ }
+ puts("DCE outstanding policy send and unlocked logging cache regression PASS");
  a.title=true;jail_focus.focus[1][3]=(struct sce_hid_focus){2,{100,200}};
  assert(!dce_policy(game.port[0].live)&&policy[3]==17&&policy[4]==0);
  jail_focus.focus[1][3]=(struct sce_hid_focus){2,{200,100}};
@@ -493,11 +573,13 @@ int main(void) {
  assert(!orbis_dce_flip(sg,&tb,&f)&&policy[3]==17&&policy[4]==1); /* registration alone */
  assert(!focus_ioctl(&ta,3,1,&title_focus));
  ticks+=1000;
+ policy_before=policy_sends;
  for(unsigned i=0;i<20;i++) {
   assert(!orbis_dce_flip(ss,&ta,&f)&&policy[3]==18&&policy[4]==0);
   if(i==0) assert(strstr(last_policy_log,"owner_pid=2290 selected_pid=24106 source=focused-title"));
   assert(!orbis_dce_flip(sg,&tb,&f)&&policy[3]==18&&policy[4]==0);
  }
+ assert(policy_sends==policy_before+2); /* One update per port, not per flip. */
  /* Process focus loss, selectors 1/0 and repeated ShellUI process updates
   * do not overwrite application selector 3 or reselect the compositor. */
  for(unsigned selector=0;selector<4;selector++) {
@@ -512,7 +594,9 @@ int main(void) {
  assert(!orbis_dce_flip(ss,&ta,&f)&&policy[3]==18);
  /* A registration on the system port also cannot steal presentation. */
  assert(!orbis_dce_register(ss,&ta,&buffer));ss->buffers=1;
+ policy_before=policy_sends;
  assert(!orbis_dce_flip(ss,&ta,&f)&&policy[3]==18);
+ assert(policy_sends==policy_before+1); /* Last-buffer unregister lost host role. */
  assert(!focus_ioctl(&ta,3,1,&shell_focus));
  ticks+=1000;
  for(unsigned i=0;i<20;i++) {
@@ -576,6 +660,24 @@ int main(void) {
  assert(!orbis_dce_flip(&bounded[4].port[0],&callers[4],&f)); /* quota reclaimed before inherited fd close */
  for(unsigned i=0;i<5;i++){orbis_dce_destroy(&bounded[i]);assert(owners[i].refs==1&&!owners[i].gpu_flips);}
  assert(!dce_pending_count);
+ /* Disconnect/reset discards host contexts. Old epochs still fail closed;
+  * a replacement image/context sends policy before its first flip. */
+ struct orbis_graphics_file restart={0};
+ f=(struct orbis_dce_flip){.index=UINT32_MAX,.mode=1,.status_out=(uint64_t)result};
+ assert(!orbis_dce_live_open(&restart,&ta,0));policy_before=policy_sends;
+ assert(!orbis_dce_flip(&restart.port[0],&ta,&f)&&policy_sends==policy_before+1);
+ assert(!orbis_dce_flip(&restart.port[0],&ta,&f)&&policy_sends==policy_before+1);
+ attached=false;
+ assert(orbis_dce_flip(&restart.port[0],&ta,&f)==ENXIO);
+ orbis_dce_destroy(&restart);attached=true;transport_epoch++;
+ assert(orbis_gpu_context(&ta)==ENXIO); /* Never revive a context behind the guest. */
+ struct sce_proc recovered={.refs=1};struct proc recovered_proc={&recovered,400};
+ struct thread recovered_td={&recovered_proc,&cred};
+ assert(!orbis_dce_live_open(&restart,&recovered_td,0));policy_before=policy_sends;
+ assert(recovered.gpu_epoch==transport_epoch&&recovered.gpu_context!=a.gpu_context);
+ assert(!orbis_dce_flip(&restart.port[0],&recovered_td,&f)&&policy_sends==policy_before+1);
+ assert(!orbis_dce_flip(&restart.port[0],&recovered_td,&f)&&policy_sends==policy_before+1);
+ orbis_dce_destroy(&restart);assert(recovered.refs==1);
  assert(jail.refs==0&&other_jail.refs==0);
  puts("DCE completion duplicate FIFO failure timer detach isolation PASS");return 0;
 }
@@ -603,4 +705,5 @@ class DisplayExecution(unittest.TestCase):
             result=subprocess.run([str(exe)],text=True,capture_output=True,timeout=20)
             self.assertEqual(result.returncode,0,result.stdout+result.stderr)
             self.assertIn('GC poisoning cancels real unclaimed DCE tokens across ports; claimed and foreign ownership PASS',result.stdout)
+            self.assertIn('DCE outstanding policy send and unlocked logging cache regression PASS',result.stdout)
             self.assertIn('DCE completion duplicate FIFO failure timer detach isolation PASS',result.stdout)

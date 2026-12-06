@@ -37,6 +37,9 @@ struct dce_pending {
 	uint32_t index, mode;
 	bool claimed, sent, done, labels, ordinary;
 };
+struct dce_policy {
+	uint32_t ctx, port, title, selected, selected_port;
+};
 struct orbis_dce_live {
 	TAILQ_ENTRY(orbis_dce_live) link;
 	struct prison *prison; /* owning reference, exact-jail policy */
@@ -53,6 +56,8 @@ struct orbis_dce_live {
 	uint64_t epoch, generation;
 	bool active;
 	bool context_retired; /* image detach owns UNMAP/CTX_DESTROY */
+	struct dce_policy policy;
+	uint64_t policy_generation;
 	struct timeval policy_last;
 	int policy_pps;
 	uint64_t policy_requests, policy_suppressed;
@@ -60,6 +65,13 @@ struct orbis_dce_live {
 };
 static TAILQ_HEAD(, orbis_dce_live) displays = TAILQ_HEAD_INITIALIZER(displays);
 static uint64_t next_token;
+/* Graphics sx. Selection is shared by all host ports. Zeroed live caches
+ * never match the initial generation. Old transport epochs cannot be reused. */
+static uint64_t policy_generation = 1;
+static uint32_t policy_selected, policy_selected_port;
+/* No cache is trusted while a host policy write can still land. This also
+ * covers UNREGISTER, which can clear the host's shared selection. */
+static unsigned policy_pending;
 
 static void
 dce_vblank(void *arg)
@@ -144,6 +156,7 @@ void
 orbis_dce_detach(struct sce_proc *sp)
 {
 	struct orbis_dce_live *live;
+	if (sp->gpu_context != 0) policy_generation++;
 	/* Excludes timer delivery before exec/exit can reuse process authority.
 	 * Old-image knlists remain referenced until the corresponding fd closes. */
 	mtx_lock(&display_mtx);
@@ -179,9 +192,13 @@ orbis_dce_live_close(struct orbis_graphics_port *port)
 		 * context, even if an inherited fd outlives the image. */
 		if (live->context_retired) break;
 		if (!(live->registered & (1U << i))) continue;
+		policy_generation++;
+		policy_pending++;
 		orbis_graphics_leave();
 		(void)orbis_gpu_send(live->epoch, live->ctx, 0x41, &u, sizeof(u), 0, NULL, NULL);
 		orbis_graphics_enter();
+		policy_pending--;
+		policy_generation++;
 		if (live->scanout_size[i] != 0)
 			(void)orbis_gpu_scanout_revoke(live->image, live->scanout_va[i], live->scanout_size[i]);
 	}
@@ -293,9 +310,15 @@ dce_unregister(struct orbis_graphics_port *port, unsigned index)
 	int error;
 	if (live == NULL) return (0);
 	u.ctx = live->ctx; u.port = live->number; u.index = index;
+	/* Last-buffer UNREGISTER clears host role/selection, even if the same
+	 * tuple is registered again. Invalidate across the unlocked send too. */
+	policy_generation++;
+	policy_pending++;
 	orbis_graphics_leave();
 	error = orbis_gpu_send(live->epoch, live->ctx, 0x41, &u, sizeof(u), 0, NULL, NULL);
 	orbis_graphics_enter();
+	policy_pending--;
+	policy_generation++;
 	if (error != 0) return (error);
 	va = live->scanout_va[index]; size = live->scanout_size[index];
 	live->generation++;
@@ -330,10 +353,11 @@ dce_policy(struct orbis_dce_live *live)
 {
 	struct sce_hid_focus focus;
 	struct orbis_dce_live *candidate;
-	struct { uint32_t ctx, port, title, selected, selected_port; } policy = {
+	struct dce_policy policy = {
 	    .ctx = live->ctx, .port = live->number };
-	bool active, title;
+	bool active, title, log;
 	struct timeval tv;
+	uint64_t generation, request, suppressed;
 	int rank = 4, error;
 	unsigned title_ports = 0;
 	uint32_t system_ctx = 0, system_port = 0;
@@ -373,14 +397,23 @@ dce_policy(struct orbis_dce_live *live)
 		policy.selected = system_ctx; policy.selected_port = system_port;
 		selected_pid = system_pid;
 	}
+	/* Selection describes a completed, uncontended send, not a snapshot.
+	 * An older unlocked write must not land after a cache hit. */
+	if (policy_pending == 0 && policy_selected == policy.selected &&
+	    policy_selected_port == policy.selected_port &&
+	    live->policy_generation == policy_generation &&
+	    memcmp(&live->policy, &policy, sizeof(policy)) == 0) return (0);
+	generation = policy_generation;
+	policy_pending++;
+	/* Snapshot diagnostics under sx; emit only attempted policy updates,
+	 * outside sx. Accepted FIFO ownership retains live through this gap. */
+	request = ++live->policy_requests;
+	suppressed = live->policy_suppressed;
+	log = ppsratecheck(&live->policy_last, &live->policy_pps, 4);
+	if (!log) live->policy_suppressed++;
 	orbis_graphics_leave();
 	error = orbis_gpu_send_owned(live->image, live->epoch, live->ctx, 0x42, &policy, sizeof(policy), 0, NULL, NULL);
-	orbis_graphics_enter();
-	/* Per-port rate limit, no lifetime cap. Graphics sx serializes these
-	 * counters. Log the exact snapshot and payload actually sent, including
-	 * failed forwarding; registration never confers application focus. */
-	live->policy_requests++;
-	if (ppsratecheck(&live->policy_last, &live->policy_pps, 4)) {
+	if (log) {
 		getmicrouptime(&tv);
 		printf("opgpu: videoout-policy time_us=%ju caller_pid=%d jail=%d "
 		    "ctx=%u port=%u title=%u selector=3 application=1 count=%d "
@@ -393,8 +426,24 @@ dce_policy(struct orbis_dce_live *live)
 		    focus.pids[2], focus.pids[3], title_ports,
 		    policy.selected, policy.selected_port, error,
 		    live->pid, selected_pid, rank < 4 ? "focused-title" : "system-fallback",
-		    (uintmax_t)live->policy_requests, (uintmax_t)live->policy_suppressed);
-	} else live->policy_suppressed++;
+		    (uintmax_t)request, (uintmax_t)suppressed);
+	}
+	orbis_graphics_enter();
+	policy_pending--;
+	if (error == 0 && policy_pending == 0 && generation == policy_generation) {
+		/* Publish only after the send. Any overlapping completion invalidates
+		 * this generation, regardless of transport or logging return order. */
+		if (policy_selected != policy.selected ||
+		    policy_selected_port != policy.selected_port) policy_generation++;
+		policy_selected = policy.selected;
+		policy_selected_port = policy.selected_port;
+		live->policy = policy;
+		live->policy_generation = policy_generation;
+	} else {
+		/* An overlapping update/revocation or an unconfirmed reply can have
+		 * replaced host state. No caller may rely on a cached tuple then. */
+		policy_generation++;
+	}
 	return (error);
 }
 

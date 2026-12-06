@@ -2332,11 +2332,12 @@ mod tests {
         assert_eq!(s.runtime.scanout_policy_revision(), revision);
         // Compositor policies/flips and re-registration continue while the
         // title has focus. Every caller forwards the same global selection.
+        assert!(send(&mut s, &ram, &mut seq, 0x42, &policy(7, 0, 8)).is_empty());
         for _ in 0..3 {
-            assert!(send(&mut s, &ram, &mut seq, 0x42, &policy(7, 0, 8)).is_empty());
             flip(&mut s, &ram, &mut seq, 7, 0);
             assert_eq!(s.runtime.scanout_selection(), Some((8, 0)));
         }
+        assert_eq!(s.runtime.scanout_policy_revision(), revision + 1);
         assert!(send(&mut s, &ram, &mut seq, 0x40, &registrations[0]).is_empty());
         assert_eq!(s.runtime.scanout_selection(), Some((8, 0)));
         flip(&mut s, &ram, &mut seq, 7, 0);
@@ -2395,6 +2396,23 @@ mod tests {
         assert_eq!(s.diagnostics.submits, 0);
         assert_eq!(s.diagnostics.errors, 1); // only the intentionally malformed policy
         s.presenter.take().unwrap().invalidate();
+        // Reset/reconnect drops contexts and policy together. The guest must
+        // recreate the context and send its initial policy again before FLIP.
+        for restart in 0..2 {
+            if restart == 0 {
+                s.reset();
+            } else {
+                s = Session::new(Time);
+            }
+            assert!(s.runtime.state(8).is_none());
+            assert_eq!(s.runtime.scanout_selection(), None);
+            assert!(send(&mut s, &ram, &mut seq, 0x10, &words(&[8, 108, 0])).is_empty());
+            assert!(send(&mut s, &ram, &mut seq, 0x42, &policy(8, 1, 8)).is_empty());
+            flip(&mut s, &ram, &mut seq, 8, u32::MAX);
+            flip(&mut s, &ram, &mut seq, 8, u32::MAX);
+            assert_eq!(s.runtime.scanout_selection(), Some((8, 0)));
+            assert_eq!(s.runtime.scanout_policy_revision(), 1);
+        }
     }
     #[test]
     fn diagnostics_have_bounded_output_and_keep_execution_distribution() {
