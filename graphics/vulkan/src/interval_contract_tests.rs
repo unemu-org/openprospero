@@ -1285,7 +1285,8 @@ fn celeste_like_retained_depth_frame_has_zero_resource_budget_drains() {
         let gpu = crate::lifetime_tests::gpu_with_native_images();
         *gpu.recording_heap_bytes.lock().unwrap() = 16 * 1024 * 1024 * 1024;
         let heap = Buffer::scratch(&gpu, 16, vk::BufferUsageFlags::TRANSFER_DST).unwrap();
-        let textures = crate::texture::tests::budget_descriptors(&gpu, 480 * 1024 * 1024);
+        let res5_texture_bytes = 915_776_112;
+        let textures = crate::texture::tests::warmed_budget_descriptors(&gpu, res5_texture_bytes);
         gpu.set_deferred(true);
         let layout = |element_bytes| {
             opgpu_tiling::Layout::new(
@@ -1386,12 +1387,16 @@ fn celeste_like_retained_depth_frame_has_zero_resource_budget_drains() {
         }
         let credits = gpu.recording_credit_bytes();
         assert_eq!(credits.iter().sum::<usize>(), gpu.recorded_bytes());
-        assert_eq!(credits[0], 480 * 1024 * 1024);
         assert_eq!(
             resource_drains,
             0,
             "bytes={}, credits={credits:?}",
             gpu.recorded_bytes()
+        );
+        assert_eq!(credits[0], res5_texture_bytes / 2);
+        assert_eq!(
+            gpu.texture_stats().image_released_conversion_bytes,
+            (res5_texture_bytes / 2) as u64
         );
         eprintln!("celeste_like recording_bytes={} recording_credits={credits:?} native_bytes={} reserved_bytes={} resource_drains={resource_drains}", gpu.recorded_bytes(), gpu.native_surface_bytes(), gpu.residency_reserved_bytes());
         assert_eq!(gpu.phase_stats().fence_waits, 0);
@@ -1410,6 +1415,6 @@ fn celeste_like_retained_depth_frame_has_zero_resource_budget_drains() {
         }
         assert_eq!(gpu.native_surface_bytes(), 0);
         drop((textures, heap));
-        gpu.destroy_resource_pools();
+        crate::texture::tests::drain_descriptors(&gpu);
     }
 }

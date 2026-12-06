@@ -149,6 +149,8 @@ pub struct TextureStats {
     pub image_retained_bytes: u64,
     pub image_idle_retained_bytes: u64,
     pub image_evicted_retained_bytes: u64,
+    /// Completed, exclusively cached conversion work returned to the buffer pool.
+    pub image_released_conversion_bytes: u64,
     pub image_full_overwrites: u64,
     pub image_trims: u64,
     pub descriptor_sets: u64,
@@ -249,6 +251,19 @@ impl Textures {
     /// no reference drops between the idle sum and candidate selection below.
     pub(super) fn evict_idle(&mut self, limit: usize) {
         self.stats.image_trims += 1;
+        for image in self.images.values_mut() {
+            // Completion alone is insufficient: a queued draw or recovery
+            // prefix may still own this immutable version. Only the cache's
+            // exclusive, fence-confirmed owner can retire conversion resources.
+            if let Some(image) = Arc::get_mut(image) {
+                if image.ready.load(Ordering::Acquire) {
+                    let before = image.retained_bytes();
+                    image.gpu.take();
+                    self.stats.image_released_conversion_bytes +=
+                        (before - image.retained_bytes()) as u64;
+                }
+            }
+        }
         let total = self.images.values().map(|i| i.bytes).sum::<usize>();
         let retained = self
             .images
@@ -300,6 +315,8 @@ struct Image {
     descriptor_identity: Arc<()>,
     objects: Objects,
     staging: CachedBuffer,
+    // Source kind survives retirement of the one-shot conversion resources.
+    tiled: bool,
     gpu: Option<GpuImage>,
     uploaded_raw: usize,
     width: u32,
@@ -677,7 +694,7 @@ impl Vk {
                         || image.width != data.width
                         || image.height != data.height
                         || image.format != data.format
-                        || image.gpu.is_some() != data.tiled.is_some()
+                        || image.tiled != data.tiled.is_some()
                         || image.staging.size < data.pixels.len()
                     {
                         continue;
@@ -731,6 +748,7 @@ impl Vk {
                         descriptor_identity: Arc::new(()),
                         objects,
                         staging,
+                        tiled: data.tiled.is_some(),
                         gpu: None,
                         uploaded_raw: 0,
                         width: data.width,
@@ -1116,6 +1134,7 @@ pub(super) mod tests {
                 generation: 0,
                 allocation: None,
             },
+            tiled: false,
             gpu: None,
             uploaded_raw: 0,
             width: 1,
@@ -1149,6 +1168,7 @@ pub(super) mod tests {
         .unwrap();
         let plan = TransferPlan::new(layout, 1, 1, 1).unwrap();
         let mut i = image(gpu, 1, bytes / 2);
+        i.tiled = true;
         i.gpu = Some(GpuImage {
             retained: None,
             device: gpu.device.clone(),
@@ -1172,6 +1192,54 @@ pub(super) mod tests {
             }),
             images: vec![Arc::new(i)],
         }
+    }
+    // Reproduce res5's retained texture capacity before warming the next frame.
+    // Each image stays within normal per-texture admission; only capacities are
+    // enlarged, so no hundreds-of-MiB payload is allocated by the host driver.
+    pub(crate) fn warmed_budget_descriptors(gpu: &Vk, bytes: usize) -> Descriptors {
+        let mut remaining = bytes;
+        let mut id = 0;
+        let mut descriptors = budget_descriptors(gpu, 0);
+        descriptors.images.clear();
+        while remaining != 0 {
+            let size = remaining.min(2 * MAX_NATIVE_TEXTURE_BYTES);
+            let mut d = budget_descriptors(gpu, size);
+            let image = Arc::get_mut(&mut d.images[0]).unwrap();
+            image.id = id;
+            image.allocation = id;
+            let mut cache = gpu.textures.lock().unwrap();
+            cache.budget.touch(id, image.retained_bytes());
+            cache.used.insert(id, id);
+            cache.images.insert(id, d.images.pop().unwrap());
+            remaining -= size;
+            id += 1;
+        }
+        {
+            let cache = gpu.textures.lock().unwrap();
+            assert_eq!(
+                cache
+                    .images
+                    .values()
+                    .map(|i| i.retained_bytes())
+                    .sum::<usize>(),
+                bytes
+            );
+        }
+        gpu.end_submit();
+        descriptors.images = gpu
+            .textures
+            .lock()
+            .unwrap()
+            .images
+            .values()
+            .cloned()
+            .collect();
+        assert_eq!(
+            descriptors.images.len(),
+            id as usize,
+            "texels must remain cached"
+        );
+        descriptors
     }
     fn binding(id: u64, allocation: u64) -> TextureBinding {
         TextureBinding {
@@ -1234,6 +1302,7 @@ pub(super) mod tests {
         // Supply an idle sampled image, so this exercises the production reuse
         // and retained-source branch without asking the host double to rasterize.
         let mut idle = image(&gpu, 1, plan.output_bytes());
+        idle.tiled = true;
         let take = |mut b: Buffer<'_>| CachedBuffer {
             buffer: std::mem::replace(&mut b.buffer, vk::Buffer::null()),
             memory: std::mem::replace(&mut b.memory, vk::DeviceMemory::null()),
@@ -1278,7 +1347,7 @@ pub(super) mod tests {
         push[8..16].copy_from_slice(&heap.address().to_le_bytes());
         gpu.load_target(1, 1, &[17; 4]).unwrap();
         let textures = [binding];
-        let draw = Draw {
+        let mut draw = Draw {
             profile_key: 0,
             guest_key: 0,
             raster_discard: false,
@@ -1305,6 +1374,11 @@ pub(super) mod tests {
         // This public entry holds submission while prepare resolves the source.
         // The old surface_address() call deadlocked here.
         gpu.draw_resident(&draw).unwrap();
+        let recovery = gpu.textures.lock().unwrap().images[&2].clone();
+        let conversion = recovery.gpu.as_ref().unwrap().linear.buffer;
+        gpu.textures.lock().unwrap().evict_idle(usize::MAX);
+        assert_eq!(gpu.texture_stats().image_released_conversion_bytes, 0);
+        assert!(!recovery.ready.load(Ordering::Acquire));
         assert_eq!(
             gpu.phase_stats().fence_waits,
             0,
@@ -1319,6 +1393,51 @@ pub(super) mod tests {
         assert_eq!(finished.flags, [0]);
         assert!(events().contains(&Event::Object("draw", 1)));
         assert!(events().contains(&Event::FenceComplete));
+        // A completed prefix can still be held for recovery. It must keep its
+        // conversion storage until the last draw/recovery owner releases it.
+        gpu.end_submit();
+        assert_eq!(gpu.texture_stats().image_released_conversion_bytes, 0);
+        assert_eq!(recovery.gpu.as_ref().unwrap().linear.buffer, conversion);
+        assert!(recovery.ready.load(Ordering::Acquire));
+        drop(recovery);
+        gpu.end_submit();
+        let released = gpu.texture_stats().image_released_conversion_bytes;
+        assert!(released >= 8);
+        assert!(gpu.textures.lock().unwrap().images[&2].gpu.is_none());
+
+        // The warm ID needs just cached texels. A new content version must
+        // preserve tiled reuse eligibility and reacquire a working conversion.
+        let warm = gpu
+            .texture_descriptors([&textures, &[]], [vk::DescriptorSetLayout::null(); 2])
+            .unwrap()
+            .unwrap();
+        assert!(warm.images[0].gpu.is_none());
+        drop(warm);
+        let mut next = textures[0].clone();
+        Arc::make_mut(&mut next.data).id = 3;
+        let next_textures = [next];
+        let cancelled = gpu
+            .texture_descriptors([&next_textures, &[]], [vk::DescriptorSetLayout::null(); 2])
+            .unwrap()
+            .unwrap();
+        assert_eq!(gpu.texture_stats().images_created, 0);
+        assert_eq!(gpu.texture_stats().images_updated, 2);
+        assert!(cancelled.images[0].gpu.is_some());
+        assert!(!cancelled.images[0].ready.load(Ordering::Acquire));
+        drop(cancelled);
+        gpu.end_submit();
+        assert_eq!(
+            gpu.texture_stats().image_released_conversion_bytes,
+            released
+        );
+        assert!(gpu.textures.lock().unwrap().images[&3].gpu.is_some());
+        gpu.load_target(1, 1, &[17; 4]).unwrap();
+        draw.textures = [&next_textures, &[]];
+        gpu.draw_resident(&draw).unwrap();
+        assert_eq!(gpu.finish_batch(&mut [0; 4]).unwrap().flags, [0]);
+        gpu.end_submit();
+        assert!(gpu.texture_stats().image_released_conversion_bytes > released);
+        assert!(gpu.textures.lock().unwrap().images[&3].gpu.is_none());
         assert_eq!(
             gpu.read_surface_baseline(result).unwrap(),
             vec![17; plan.tiled_bytes()]
@@ -1714,6 +1833,7 @@ pub(super) mod tests {
         let images: Vec<_> = (0..64)
             .map(|id| {
                 let mut i = image(&gpu, id, atlas);
+                i.tiled = true;
                 // Capacity-only host-driver fixture: no multi-GiB allocation. An
                 // imported version uploads zero raw bytes but owns both resources.
                 i.gpu = Some(GpuImage {
@@ -1936,6 +2056,7 @@ pub(super) mod tests {
                         generation: 0,
                         allocation: None,
                     },
+                    tiled: false,
                     gpu: None,
                     uploaded_raw: 0,
                     width: 4096,

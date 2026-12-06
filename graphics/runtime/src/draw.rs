@@ -623,10 +623,11 @@ impl DrawEngine {
             let now = self.texture_stats();
             let old = self.textures_before;
             profile_eprintln!(
-                "opgpu: phase=texture_cache_storage image_retained_bytes={} image_idle_retained_bytes={} image_evicted_retained_bytes={} image_full_overwrites={} image_trims={} trim_us={}",
+                "opgpu: phase=texture_cache_storage image_retained_bytes={} image_idle_retained_bytes={} image_evicted_retained_bytes={} image_released_conversion_bytes={} image_full_overwrites={} image_trims={} trim_us={}",
                 now.image_retained_bytes,
                 now.image_idle_retained_bytes,
                 now.image_evicted_retained_bytes - old.image_evicted_retained_bytes,
+                now.image_released_conversion_bytes - old.image_released_conversion_bytes,
                 now.image_full_overwrites - old.image_full_overwrites,
                 now.image_trims - old.image_trims,
                 trim_us
