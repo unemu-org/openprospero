@@ -812,7 +812,7 @@ impl DrawEngine {
             && self.eager_submit != opgpu_vulkan::EagerSubmit::Off
     }
     fn try_submit_sealed(&mut self) {
-        if !self.eager_submission_allowed() {
+        if !self.eager_submission_allowed() || self.intervals.last().is_none_or(|i| i.submitted) {
             return;
         }
         let Some(gpu) = &self.gpu else { return };
@@ -2751,6 +2751,11 @@ impl DrawEngine {
         loop {
             let prep = self.prep_mark();
             let mark = self.other_mark();
+            // A seal refused by the in-flight cap stays pending. Retry before
+            // preparing each draw so a signalled slot feeds the sealed prefix
+            // without waiting for another seal or the final consumer join.
+            // Build the read guard afterwards: submission protects baselines.
+            self.try_submit_sealed();
             let pending = self.pending_physical(maps)?;
             let epoch = self.preparation_epoch.begin();
             let pin_base = self.planning_sources.len();

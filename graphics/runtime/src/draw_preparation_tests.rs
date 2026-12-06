@@ -3,6 +3,71 @@ use super::*;
 #[path = "../tests/support/shared_ram.rs"]
 mod shared_ram;
 
+#[test]
+#[ignore = "requires headless Vulkan; draw preparation retries a pending seal before another seal or join"]
+fn draw_preparation_submits_pending_sealed_work_without_publishing_it() {
+    let mut engine = DrawEngine {
+        mode: GpuMode::Faithful,
+        batching: true,
+        eager_submit: opgpu_vulkan::EagerSubmit::Bounded,
+        ..Default::default()
+    };
+    let gpu = opgpu_vulkan::Vk::new().unwrap();
+    gpu.set_deferred(true);
+    gpu.load_target(1, 1, &[19, 23, 29, 255]).unwrap();
+    gpu.seal_interval(4, [None, None], None, false).unwrap();
+    engine.gpu = Some(gpu);
+    engine.intervals.push(DrawInterval {
+        target: host_tests::resident_fixture(0),
+        depth: None,
+        pending: Vec::new(),
+        reason: "acquire_mem",
+        keep_native: false,
+        outputs: [None, None],
+        spans: vec![(3, 0, 4)],
+        submitted: false,
+        gpu_writes: None,
+    });
+    let regs = opgpu_pm4::ShadowRegs::new();
+    let d = state::derive(
+        &regs,
+        &PacketState::default(),
+        DrawPacket {
+            kind: DrawKind::Auto,
+            count: 0,
+            initiator: 2,
+            predicate: false,
+        },
+    );
+    // Even an empty draw offers the pending seal before any input reads. It
+    // cannot itself produce a seal or force a host-consumer boundary.
+    assert!(matches!(
+        engine.run(
+            &Mappings::default(),
+            &mut crate::PageImages::default(),
+            1,
+            &regs,
+            &d
+        ),
+        Err(DrawError::Skip("skipped_empty_draw"))
+    ));
+    assert!(engine.intervals[0].submitted);
+    assert_eq!(engine.in_flight_physical(), [(3, 0, 4)]);
+    assert_eq!(engine.phase_stats().queue_submissions, 1);
+    assert_eq!(engine.phase_stats().fence_waits, 0);
+    assert_eq!(engine.phase_stats().resolved_intervals, 0);
+    assert!(engine.eager_pins.is_empty());
+    let completed = engine
+        .gpu
+        .as_ref()
+        .unwrap()
+        .complete_for_host_consumer()
+        .unwrap();
+    assert_eq!(completed.len(), 1);
+    assert_eq!(completed[0].pixels, [19, 23, 29, 255]);
+    engine.intervals.clear();
+}
+
 // Directly exercises the production MAP/capability/view path. Pixel, label and
 // fault-prefix equivalence is additionally covered by the interval goldens and
 // public host-import differentials, which run through the complete executor.

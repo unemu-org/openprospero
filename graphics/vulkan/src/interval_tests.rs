@@ -9,22 +9,31 @@ fn fixture(gpu: &Vk, bad: Option<usize>) -> Buffer<'_> {
     fixture_with_tiling(gpu, bad, None)
 }
 fn fixture_with_tiling(gpu: &Vk, bad: Option<usize>, tiling: Option<TransferPlan>) -> Buffer<'_> {
+    fixture_intervals(gpu, bad, tiling, 3)
+}
+fn fixture_intervals(
+    gpu: &Vk,
+    bad: Option<usize>,
+    tiling: Option<TransferPlan>,
+    count: usize,
+) -> Buffer<'_> {
     defer_commands();
     let pixels = tiling.as_ref().map_or(4, |p| p.tiled_bytes());
+    let output = count * 4;
     let mut heap = Buffer::scratch(
         gpu,
-        16,
+        output + 4,
         vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
     )
     .unwrap();
-    let mut bytes = vec![0; 16];
+    let mut bytes = vec![0; output + 4];
     if let Some(bad) = bad {
         bytes[bad * 4..bad * 4 + 4].copy_from_slice(&1u32.to_le_bytes());
     }
-    bytes[12..].copy_from_slice(&99u32.to_le_bytes());
+    bytes[output..].copy_from_slice(&99u32.to_le_bytes());
     heap.write(0, &bytes).unwrap();
     gpu.set_deferred(true);
-    for i in 0..3 {
+    for i in 0..count {
         let mut draw = super::tests::draw();
         if let Command::Draw {
             status,
@@ -33,7 +42,7 @@ fn fixture_with_tiling(gpu: &Vk, bad: Option<usize>, tiling: Option<TransferPlan
             ..
         } = &mut draw
         {
-            *status = (heap.buffer, i * 4);
+            *status = (heap.buffer, (i * 4) as u64);
             *source = vk::Image::from_raw(10);
             *image = *source;
         }
@@ -50,13 +59,13 @@ fn fixture_with_tiling(gpu: &Vk, bad: Option<usize>, tiling: Option<TransferPlan
             },
             Command::Upload {
                 buffer: heap.buffer,
-                offset: 12,
+                offset: output as u64,
                 bytes: (10 + i as u32).to_le_bytes().to_vec(),
             },
             draw,
             Command::Upload {
                 buffer: heap.buffer,
-                offset: 12,
+                offset: output as u64,
                 bytes: (20 + i as u32).to_le_bytes().to_vec(),
             },
         ];
@@ -1604,6 +1613,78 @@ fn bounded_eager_admits_two_busy_submissions_and_polls_without_observing_results
     drop(intervals);
     drop(heap);
     gpu.destroy_resource_pools();
+}
+
+#[test]
+fn completion_poll_submits_a_coalesced_tail_without_another_seal_or_guest_observation() {
+    use crate::lifetime_tests::{complete_oldest_fence, fence_tracking, track_fences};
+    // Include faults on either side of the cap and inside the coalesced tail.
+    for bad in [None, Some(0), Some(1), Some(2), Some(5), Some(8)] {
+        let gpu = gpu();
+        assert!(!gpu.eager_submission_ready(EagerSubmit::Bounded));
+        let mut heap = fixture_intervals(&gpu, bad, None, 9);
+        track_fences();
+        eager_fixture(&gpu, EagerSubmit::Bounded);
+        assert_eq!(gpu.submitted_interval_count(), 2);
+        assert_eq!(gpu.phase_stats().queue_submissions, 2);
+        let (intervals, status) = {
+            let batch = gpu.lane.batch.lock().unwrap();
+            (
+                batch.sealed.clone(),
+                batch.join.as_ref().unwrap().status.memory,
+            )
+        };
+        watch_status(status);
+        let joins = gpu.join_origin_summary();
+        // Repeated busy polls neither record the tail nor add submissions.
+        for _ in 0..4 {
+            assert!(!gpu.eager_submission_ready(EagerSubmit::Bounded));
+            assert_eq!(gpu.submit_sealed(EagerSubmit::Bounded), 2);
+        }
+        assert!(intervals[2..]
+            .iter()
+            .all(|i| matches!(*i.state.lock().unwrap(), IntervalState::Sealed)));
+        complete_oldest_fence();
+        // This is a draw-preparation poll: no seal, wait or consumer join.
+        assert!(gpu.eager_submission_ready(EagerSubmit::Bounded));
+        assert_eq!(gpu.submit_sealed(EagerSubmit::Bounded), 9);
+        assert_eq!(gpu.phase_stats().queue_submissions, 3);
+        assert_eq!(gpu.outstanding_intervals(), 8);
+        assert_eq!(fence_tracking().2, 2, "keep one executing and one queued");
+        assert!(!gpu.eager_submission_ready(EagerSubmit::Bounded));
+        assert_eq!(gpu.submit_sealed(EagerSubmit::Bounded), 9);
+        assert_eq!(
+            gpu.phase_stats().queue_submissions,
+            3,
+            "no empty submission"
+        );
+        assert_eq!(gpu.phase_stats().fence_waits, 0);
+        assert_eq!(gpu.phase_stats().resolved_intervals, 0);
+        assert_eq!(gpu.join_origin_summary(), joins);
+        assert!(!events().contains(&Event::StatusRead));
+        assert!(intervals
+            .iter()
+            .all(|i| matches!(*i.state.lock().unwrap(), IntervalState::Submitted(..))));
+        // More eager offers must not bypass live-recording admission.
+        let excess = gpu.recording_budget_bytes() - gpu.recorded_bytes() + 1;
+        assert!(!gpu.recording_budget_accepts(excess));
+        assert_eq!(gpu.phase_stats().fence_waits, 0);
+        let completed = gpu.complete_for_host_consumer().unwrap();
+        assert_eq!(completed.len(), 9);
+        for (i, result) in completed.iter().enumerate() {
+            assert_eq!(result.cancelled, bad.is_some_and(|b| i > b));
+            assert_eq!(result.result.first_bad, (bad == Some(i)).then_some(0));
+        }
+        let mut output = [0; 4];
+        heap.read(9 * 4, &mut output).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(output),
+            bad.map_or(28, |i| 10 + i as u32)
+        );
+        drop(intervals);
+        drop(heap);
+        gpu.destroy_resource_pools();
+    }
 }
 
 #[test]

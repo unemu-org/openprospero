@@ -1071,7 +1071,7 @@ fn eager_arms_match_publication_fault_alias_metadata_and_preparation_observables
             copied,
             EagerSubmit::Off,
         );
-        for policy in [EagerSubmit::Idle, EagerSubmit::All] {
+        for policy in [EagerSubmit::Idle, EagerSubmit::Bounded, EagerSubmit::All] {
             let (actual, output, observed, error) =
                 execute_mode_eager(&dump, false, GpuMode::Faithful, u64::MAX, copied, policy);
             assert_eq!(error, fault, "{policy:?}: fault and committed prefix");

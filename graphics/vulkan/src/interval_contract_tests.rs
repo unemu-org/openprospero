@@ -1166,7 +1166,14 @@ fn eager_depth_snapshots_keep_raw_baseline_ownership_through_readonly_and_cancel
         }
         assert_eq!(gpu.native_surface_bytes(), 0);
         drop(heap);
-        drop(gpu.lane.target_cache.lock().unwrap().drain().collect::<Vec<_>>());
+        drop(
+            gpu.lane
+                .target_cache
+                .lock()
+                .unwrap()
+                .drain()
+                .collect::<Vec<_>>(),
+        );
         gpu.destroy_resource_pools();
     }
 }

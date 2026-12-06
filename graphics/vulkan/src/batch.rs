@@ -322,7 +322,9 @@ struct JoinGroup {
 }
 
 /// Selected once per draw engine. The default admits two outstanding queue
-/// submissions per join group; `idle` and unbounded `all` remain A/B arms.
+/// submissions per join group (one executing, one queued). Pending intervals
+/// coalesce until a slot frees; `idle` and unbounded `all` remain A/B arms.
+/// All policies remain subject to the separate live-recording budget.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EagerSubmit {
     Off,
@@ -1146,10 +1148,18 @@ impl Vk {
         self.lane.batch.lock().unwrap().sealed[ordinal].native
     }
 
-    /// Poll completion only. Results and publication bookkeeping belong to a join.
+    /// Poll admission for a sealed tail, including between seals. Results and
+    /// publication bookkeeping belong to a join; a poll never observes status.
     pub fn eager_submission_ready(&self, policy: EagerSubmit) -> bool {
         let batch = self.lane.batch.lock().unwrap();
         if policy == EagerSubmit::Off || !batch.enabled || batch.executing_intervals {
+            return false;
+        }
+        if !batch
+            .sealed
+            .last()
+            .is_some_and(|i| matches!(*i.state.lock().unwrap(), IntervalState::Sealed))
+        {
             return false;
         }
         let Some(group) = &batch.join else {
@@ -1162,7 +1172,16 @@ impl Vk {
             EagerSubmit::Off => false,
             EagerSubmit::Idle => self.group_idle(group),
             EagerSubmit::Bounded => {
-                self.outstanding_submissions(group) < policy.in_flight_limit().unwrap()
+                // Queue order makes one fence sufficient: if the Nth newest
+                // unobserved owner signalled, fewer than N can still be busy.
+                // Pressure reclamation may already have completed some owners.
+                group
+                    .submissions
+                    .iter()
+                    .rev()
+                    .filter(|s| s.objects.in_flight)
+                    .nth(policy.in_flight_limit().unwrap() - 1)
+                    .is_none_or(|s| !self.submission_outstanding(s))
             }
             EagerSubmit::All => true,
         }
@@ -1178,7 +1197,7 @@ impl Vk {
         }
     }
 
-    /// Seal-time recording is best effort. A failure stops this group until its
+    /// Eager recording is best effort. A failure stops this group until its
     /// ordinary join retries, so allocation pressure keeps the S1 error path.
     /// The runtime calls this only in faithful mode, after pinning its tokens.
     pub fn submit_sealed(&self, policy: EagerSubmit) -> usize {
