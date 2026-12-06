@@ -105,6 +105,9 @@ class NoDrawS24(unittest.TestCase):
                             self.assertEqual((d/'opgpu-ram').exists(), not capable)
                             if capable:
                                 self.assertIn('share=on,seal=on', backend.args[1])
+                                self.assertIn('prealloc=on', backend.args[1])
+                            else:
+                                self.assertIn('prealloc=off', backend.args[1])
                 with patch.object(s24.subprocess, 'check_output', side_effect=OSError):
                     self.assertFalse(s24.NoDrawBackend(d, '/old/opgpu', '8G').supports_dma_buf_ram())
                 with patch.dict(os.environ, OP_OPGPU_RAM='file'):

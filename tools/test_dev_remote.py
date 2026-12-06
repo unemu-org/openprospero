@@ -33,6 +33,139 @@ def prepared_image(build, key=None, *, board=False):
         (build/'image-key').write_text(key + '\n')
 
 
+class RunValidity(unittest.TestCase):
+    @staticmethod
+    def flip(ctx, timestamp):
+        return f'opgpu: phase=flip ctx={ctx} port=0 t_us={timestamp} result=ok\n'
+
+    def classify(self, results, flips):
+        return dev.run_invalid_reasons(results.splitlines(), flips, 100, 200)
+
+    def test_mode_a_heartbeat_kill_after_launch(self):
+        reasons = self.classify('dev-launched CUSA11302\nKilling Shell UI since HP3D has timed out.\n',
+                                [self.flip(3, 150)])
+        self.assertEqual(len(reasons), 1)
+        self.assertIn('Killing Shell UI after dev-launched', reasons[0])
+
+    def test_mode_a_ctx2_flips_after_title_started(self):
+        # Also catch mode A that began before the steady-state window.
+        for first_title in (90, 100, 150):
+            with self.subTest(first_title=first_title):
+                reasons = self.classify('dev-launched CUSA11302',
+                    [self.flip(2, 80), self.flip(3, first_title), self.flip(2, 200)])
+                self.assertEqual(len(reasons), 1)
+                self.assertIn('phase=flip ctx=2', reasons[0])
+
+    def test_mode_b_clean_ignores_boot_kill_home_flips_and_other_contexts(self):
+        self.assertEqual(self.classify('Killing Shell UI\ndev-launched CUSA11302\n'
+                                       'No heart beat of Shell UI has been observed for 1013 msec.',
+            [self.flip(2, 100), self.flip(3, 110), self.flip(20, 120),
+             self.flip(30, 130), self.flip(3, 180)]), [])
+
+    def test_ctx2_outside_window_or_without_title_flips_is_ignored(self):
+        self.assertEqual(self.classify('dev-launched CUSA11302',
+            [self.flip(3, 50), self.flip(2, 99), self.flip(3, 150), self.flip(2, 201)]), [])
+        self.assertEqual(self.classify('dev-launched CUSA11302', [self.flip(2, 150)]), [])
+
+    def test_both_failure_reasons_are_retained(self):
+        self.assertEqual(len(self.classify('dev-launched CUSA11302\nKilling Shell UI',
+            [self.flip(3, 100), self.flip(2, 101)])), 2)
+
+    def test_missing_launch_marker_cannot_validate(self):
+        self.assertIn('missing dev-launched', self.classify('', [self.flip(3, 100)])[0])
+
+    def test_board_fps_rejects_invalid_and_persists_reason_without_reporting_fps(self):
+        for cause in ('heartbeat', 'ctx2', 'missing-results'):
+            with self.subTest(cause=cause), tempfile.TemporaryDirectory() as tmp:
+                run = Path(tmp)/'dev-test'
+                run.mkdir()
+                lock = run.parent/'vm.lock'
+                lock.mkdir()
+                (lock/'owner').write_text(run.name)
+                (lock/'kind').write_text('dev test')
+                if cause != 'missing-results':
+                    (run/'results.log').write_text('dev-launched CUSA11302\n' +
+                        ('Killing Shell UI\n' if cause == 'heartbeat' else ''))
+                log = run/'opgpu-backend.log'
+                log.write_text(self.flip(3, 100) + (self.flip(2, 150) if cause == 'ctx2' else ''))
+                output = io.StringIO()
+                with patch.object(dev, 'paths', return_value=(run, dev.REPO, run/'session')), \
+                     patch.object(dev, 'environment', return_value={}), \
+                     patch.object(dev, 'wait_draws', return_value=(log, 100, 200)), \
+                     patch.object(dev.subprocess, 'run') as command, contextlib.redirect_stdout(output):
+                    self.assertEqual(dev.board(SimpleNamespace(run=run, board='fps', seconds=1)), 1)
+                command.assert_not_called()
+                self.assertIn('*** RUN INVALID ***', output.getvalue())
+                status = json.loads((run/'fps-validity.json').read_text())
+                self.assertEqual(status['validity'], 'INVALID')
+                self.assertTrue(status['reasons'])
+                self.assertEqual((status['from_us'], status['to_us']), (100, 200))
+
+
+class MemoryPreflight(unittest.TestCase):
+    GIB = 1024**3
+
+    def test_decision_requires_guest_plus_backend_in_free_and_available(self):
+        for free, available, reclaimed, expected in (
+                (11, 12, False, 'ready'), (11, 11, True, 'ready'),
+                (10, 14, False, 'reclaim'), (10, 14, True, 'refuse'),
+                (1, 2, False, 'reclaim'), (1, 2, True, 'refuse'),
+                (12, 10, True, 'refuse')):
+            with self.subTest(free=free, available=available, reclaimed=reclaimed):
+                self.assertEqual(dev.memory_preflight_decision(free*self.GIB, available*self.GIB,
+                                 8*self.GIB, reclaimed=reclaimed), expected)
+        self.assertEqual(dev.memory_preflight_decision(11*self.GIB-1, 12*self.GIB,
+                         8*self.GIB), 'reclaim')
+        self.assertEqual(dev.memory_preflight_decision(14*self.GIB, 16*self.GIB,
+                         12*self.GIB), 'reclaim')
+
+    def test_meminfo_units_and_conservative_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)/'meminfo'
+            path.write_text('MemTotal: 16000000 kB\nMemFree:   12000000 kB\nMemAvailable: 14000000 kB\n')
+            self.assertEqual(dev.read_memory(path), (12000000*1024, 14000000*1024))
+            path.write_text('MemFree: 42 kB\n')
+            self.assertEqual(dev.read_memory(path), (42*1024, 42*1024))
+            path.write_text('MemAvailable: 12000000 kB\n')
+            with self.assertRaisesRegex(RuntimeError, 'refusing VM start'):
+                dev.read_memory(path)
+
+    def test_preflight_has_no_privileged_commands_when_ram_is_sufficient(self):
+        with patch.object(dev, 'read_memory', return_value=(16*self.GIB, 16*self.GIB)), \
+             patch.object(dev.subprocess, 'run') as command, contextlib.redirect_stdout(io.StringIO()):
+            dev.memory_preflight(dev.REPO, {'MEM': '12G'})
+        command.assert_not_called()
+
+    def test_preflight_drops_only_page_cache_once_and_rechecks(self):
+        for after, succeeds in ((12, True), (10, False)):
+            with self.subTest(after=after), \
+                 patch.object(dev, 'read_memory', side_effect=[(2*self.GIB, 14*self.GIB),
+                                                              (after*self.GIB, 14*self.GIB)]) as read, \
+                 patch.object(dev.subprocess, 'run') as command, contextlib.redirect_stdout(io.StringIO()):
+                if succeeds:
+                    dev.memory_preflight(dev.REPO, {})  # Same 8G default as the dev VM.
+                else:
+                    with self.assertRaisesRegex(RuntimeError, 'refusing VM start after page-cache reclaim'):
+                        dev.memory_preflight(dev.REPO, {})
+                self.assertEqual(read.call_count, 2)
+                self.assertEqual([call.args[0] for call in command.call_args_list], [
+                    ['sudo', '-n', 'sync'], ['sudo', '-n', 'sh', '-c',
+                                           'echo 1 > /proc/sys/vm/drop_caches']])
+                self.assertTrue(all(call.kwargs == {'check': True, 'timeout': 30}
+                                    for call in command.call_args_list))
+
+    def test_reclaim_failure_refuses_without_fallback(self):
+        for error in (OSError('no sudo'), subprocess.CalledProcessError(1, 'sudo'),
+                      subprocess.TimeoutExpired('sync', 30)):
+            with self.subTest(error=error), \
+                 patch.object(dev, 'read_memory', return_value=(2*self.GIB, 14*self.GIB)), \
+                 patch.object(dev.subprocess, 'run', side_effect=error) as command, \
+                 contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaisesRegex(RuntimeError, 'non-interactive page-cache reclaim'):
+                    dev.memory_preflight(dev.REPO, {})
+                command.assert_called_once()
+
+
 class ImageKey(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -514,6 +647,7 @@ if mode in ('successor', 'replacement'):
 
     def check_board_launch_and_reload(self, enabled):
         with self.subTest(profile_sync=enabled), \
+             patch.object(dev, 'memory_preflight'), \
              tempfile.TemporaryDirectory() as tmp, patch.object(Path, 'home', return_value=Path(tmp)), \
              patch.dict(os.environ), patch.object(gate, 'check_board'), patch.object(dev, 'environment', return_value={'ACCEL':'kvm','CARGO':'/usr/bin/cargo','OP_PS4_FW':'/synthetic/fw','CARGO_TARGET_DIR':'/synthetic/target'}), patch.object(dev, 'prepare_image'), patch.object(dev, 'image_key', return_value='a'*64):
             run = Path(tmp).resolve()/'op-gate/dev-test'
@@ -552,6 +686,18 @@ if mode in ('successor', 'replacement'):
         with patch.object(dev, 'execute') as execute:
             self.assertEqual(dev.client(a), 0)
         self.assertEqual(execute.call_count, 3)
+
+    def test_invalid_fps_releases_reservation_without_stopping_session(self):
+        a = dev.parser().parse_args(['fps', '--seconds', '1'])
+        with patch.object(dev, 'execute', side_effect=[None,
+                subprocess.CalledProcessError(1, 'fps'), None]) as execute:
+            with self.assertRaises(subprocess.CalledProcessError):
+                dev.client(a)
+        self.assertEqual(execute.call_count, 3)
+        scripts = [shlex.split(call.args[0][-1])[2] for call in execute.call_args_list]
+        self.assertIn('--board fps', scripts[1])
+        self.assertIn('rmdir "$lock/command"', scripts[2])
+        self.assertFalse(any('systemctl' in script or '--board down' in script for script in scripts))
 
     def test_failed_service_status_survives_archival(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(Path, 'home', return_value=Path(tmp)):
@@ -666,6 +812,7 @@ class ProfileSync(unittest.TestCase):
                 (lock/'kind').write_text('dev test')
                 (run/'options.json').write_text(json.dumps({'profile_sync': enabled}))
                 log = run/'opgpu-backend.log'
+                (run/'results.log').write_text('dev-launched CUSA11302\n')
                 # Both runtime modes emit this format. No GPU wait timings or
                 # per-draw timestamps are needed for readiness or measurement.
                 log.write_text('opgpu: phase=draw_batch ctx=3\n' * 3000 +
@@ -738,6 +885,30 @@ class ProfileSync(unittest.TestCase):
 
 
 class BoardBuilds(unittest.TestCase):
+    def test_preflight_refusal_prevents_vm_launch_and_publishes_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp)/'dev-test'
+            run.mkdir()
+            lock = run.parent/'vm.lock'
+            lock.mkdir()
+            (lock/'owner').write_text(run.name)
+            (lock/'kind').write_text('dev test')
+            (run/'inputs.ready').touch()
+            (run/'options.json').write_text(json.dumps(dict(label='test', window=False,
+                celeste=True, image_key='a'*64)))
+            with patch.object(dev, 'paths', return_value=(run, dev.REPO, run/'session')), \
+                 patch.object(dev, 'environment', return_value={'CARGO': '/board/cargo'}), \
+                 patch.object(gate, 'check_board'), \
+                 patch.object(dev, 'memory_preflight', side_effect=RuntimeError('insufficient free RAM')), \
+                 patch.object(dev.subprocess, 'run') as command:
+                with self.assertRaisesRegex(RuntimeError, 'insufficient free RAM'):
+                    dev.board(SimpleNamespace(run=run, board='up'))
+            command.assert_called_once()
+            self.assertEqual(command.call_args.args[0], ['/board/cargo', 'build', '--release'])
+            status = json.loads((run/'session.status').read_text())
+            self.assertEqual(status['state'], 'failed')
+            self.assertEqual(status['error'], 'insufficient free RAM')
+
     def test_normal_client_only_transfers_source_and_polls(self):
         with tempfile.TemporaryDirectory() as tmp:
             a = dev.parser().parse_args(['up', '--out', str(Path(tmp)/'transport')])
@@ -793,6 +964,7 @@ class BoardBuilds(unittest.TestCase):
                 env = {'ACCEL':'kvm', 'CARGO':'/board/cargo', 'OP_PS4_FW':'/board/obj/ps4fw-11.00/11.00',
                        'MAKEOBJDIRPREFIX':'/board/obj','CARGO_TARGET_DIR':'/board/target'}
                 with patch.object(dev, 'environment', return_value=env), \
+                     patch.object(dev, 'memory_preflight') as preflight, \
                      patch.object(gate, 'check_board'), \
                      patch.object(dev, 'image_key', return_value='a'*64) as key, \
                      patch.object(dev, 'cached_image', return_value=warm), \
@@ -801,6 +973,7 @@ class BoardBuilds(unittest.TestCase):
                      patch.object(dev, 'current', return_value={'run_dir':'board-run'}):
                     self.assertEqual(dev.board(SimpleNamespace(run=run, board='up')), 0)
                 self.assertEqual(key.call_args.args, (gate.board_repo(), Path(env['OP_PS4_FW'])))
+                preflight.assert_called_once_with(gate.board_repo(), env)
                 self.assertEqual(prepare.call_args.args[4], warm and not force)
                 self.assertEqual(prepare.call_args.kwargs['repo'], gate.board_repo())
                 self.assertEqual(command.call_args_list[0].args[0], ['/board/cargo', 'build', '--release'])

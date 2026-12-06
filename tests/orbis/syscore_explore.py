@@ -923,7 +923,9 @@ class NoDrawBackend:
             self.pair[0].close()
             if self.process.poll() is not None:
                 raise RuntimeError("opgpu backend exited before QEMU startup; see opgpu-backend.log")
-            backend = (f"memory-backend-memfd,id=opgpu_ram,size={memory_bytes(self.memory)},share=on,seal=on,prealloc=off" if mode == "memfd" else
+            # All syscore GPU launches share this backend: fault Linux memfd RAM
+            # in at VM start, before a title submit can trigger direct reclaim.
+            backend = (f"memory-backend-memfd,id=opgpu_ram,size={memory_bytes(self.memory)},share=on,seal=on,prealloc=on" if mode == "memfd" else
                        f"memory-backend-shm,id=opgpu_ram,size={memory_bytes(self.memory)},share=on,prealloc=off" if shm else
                        f"memory-backend-file,id=opgpu_ram,size={memory_bytes(self.memory)},mem-path={ram},share=on,prealloc=off")
             self.args = ["-object", backend,

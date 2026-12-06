@@ -35,6 +35,10 @@ IMAGE_INPUTS = ('kernel', 'runtime', 'tests/orbis/images', 'tests/orbis/build.py
                 'tests/orbis/syscore_explore.py', 'tests/orbis/title_guest.py', 'config', 'contracts',
                 'tools/build', 'tools/contracts', 'tools/pins')
 IMAGE_ARTIFACTS = ('openprospero.qcow2', *(name + '.ko' for name in MODULES.split()))
+# Board policy (op-1y2.42): reserve guest RAM plus 3 GiB for the backend's
+# scene-load peak. Require MemFree, not just reclaimable MemAvailable, so
+# reclaim occurs before the guest watchdog and FPS measurement can run.
+BACKEND_MEMORY_HEADROOM = 3 * 1024**3
 
 
 def positive(value):
@@ -565,6 +569,8 @@ def board_plan(a, *, key=None):
     if a.command == 'fps':
         return ('wait for 3000 ctx3 batches, take latest profile timestamp as from_us, '
                 f'then wait for the next {a.seconds} seconds of backend time; '
+                'validate results.log after dev-launched and ctx2 flips in the window; '
+                'print RUN INVALID with reasons and exit 1 on failure; '
                 '/usr/bin/python3 "$repo/tests/orbis/flip_cadence.py" --ctx 3 '
                 '--from-us "$from_us" --to-us "$to_us" "$run_dir/opgpu-backend.log"')
     if a.command == 'down':
@@ -592,6 +598,8 @@ def board_plan(a, *, key=None):
     return (('wait inputs.ready (30 min); ' if a.command == 'up' else 'read saved window/Celeste/module options; ')
             + 'source "$HOME/op-gate/env.sh"; cd "$repo/graphics/runtime"; '
             '"$CARGO" build --release; '
+            'require MemFree/MemAvailable >= guest RAM + 3 GiB; if low, sudo -n sync, '
+            'sudo -n sh -c \'echo 1 > /proc/sys/vm/drop_caches\', recheck or refuse; '
             'with the sourced build, display and pipeline-cache environment: ' + launch
             + ('; ' + base + 'dev deploy "$HOME/op-private/games/CUSA11302"; wait ctx3 draw_batch'
                if getattr(a, 'celeste', False) else '; saved Celeste option applies on backend restart'))
@@ -661,6 +669,101 @@ def up_args(run, options, label, *, private=None, env=None):
 def current(repo, out):
     h, dev = harness(repo)
     return dev.read_state(out/'dev', h)
+
+
+def read_memory(path=Path('/proc/meminfo')):
+    fields = {}
+    for line in path.read_text().splitlines():
+        match = re.fullmatch(r'(MemFree|MemAvailable):\s+(\d+) kB', line)
+        if match:
+            fields[match[1]] = int(match[2]) * 1024
+    if 'MemFree' not in fields:
+        raise RuntimeError('dev: cannot read MemFree from /proc/meminfo; refusing VM start')
+    # Older Linux kernels lack MemAvailable; MemFree is a conservative fallback.
+    return fields['MemFree'], fields.get('MemAvailable', fields['MemFree'])
+
+
+def memory_preflight_decision(free, available, guest, *, reclaimed=False):
+    required = guest + BACKEND_MEMORY_HEADROOM
+    if min(free, available) >= required:
+        return 'ready'
+    return 'refuse' if reclaimed else 'reclaim'
+
+
+def memory_preflight(repo, env):
+    harness_module, _ = harness(repo)
+    guest = harness_module.memory_bytes(env.get('MEM', '8G'))
+    required = guest + BACKEND_MEMORY_HEADROOM
+    for reclaimed in (False, True):
+        free, available = read_memory()
+        detail = (f'MemFree={free / 1024**3:.2f} GiB '
+                  f'MemAvailable={available / 1024**3:.2f} GiB; '
+                  f'need {required / 1024**3:.2f} GiB '
+                  f'(guest {guest / 1024**3:.2f} GiB + backend 3 GiB)')
+        print('dev memory preflight: ' + detail, flush=True)
+        decision = memory_preflight_decision(free, available, guest, reclaimed=reclaimed)
+        if decision == 'ready':
+            return
+        if decision == 'refuse':
+            raise RuntimeError('dev: refusing VM start after page-cache reclaim: ' + detail +
+                               '; wait for more free RAM and retry dev up')
+        print('dev: low free RAM; syncing and dropping clean page cache only', flush=True)
+        try:
+            subprocess.run(['sudo', '-n', 'sync'], check=True, timeout=30)
+            subprocess.run(['sudo', '-n', 'sh', '-c', 'echo 1 > /proc/sys/vm/drop_caches'],
+                           check=True, timeout=30)
+        except (OSError, subprocess.SubprocessError) as error:
+            raise RuntimeError('dev: refusing VM start: non-interactive page-cache reclaim '
+                               'unavailable or failed; ' + detail +
+                               '; wait for more free RAM and retry dev up') from error
+
+
+def run_invalid_reasons(results, backend, start, end):
+    """Heartbeat evidence is session-wide; ctx2 flips use the cadence window.
+
+    Remember title flips before the window too: mode A can already be present
+    when steady-state measurement starts. Boot/home ctx2 flips are harmless.
+    """
+    reasons = []
+    launched = False
+    for line in results:
+        if re.search(r'\bdev-launched\b', line):
+            launched = True
+        if launched and 'Killing Shell UI' in line:
+            reasons.append('results.log: Killing Shell UI after dev-launched (heartbeat timeout)')
+            break
+    if not launched:
+        reasons.append('results.log: missing dev-launched marker; cannot validate session')
+    title_flipped = False
+    for line in backend:
+        flip = re.search(r'\bphase=flip ctx=([23])\b', line)
+        if not flip:
+            continue
+        if flip[1] == '3':
+            title_flipped = True
+        elif title_flipped:
+            timestamp = re.search(r'\bt_us=(\d+)\b', line)
+            if timestamp and start <= int(timestamp[1]) <= end:
+                reasons.append('opgpu-backend.log: phase=flip ctx=2 after first phase=flip ctx=3 '
+                               f'in measured window at t_us={timestamp[1]} (Shell UI stalled)')
+                break
+    return reasons
+
+
+def report_validity(log, start, end):
+    try:
+        with log.with_name('results.log').open(errors='replace') as results, \
+             log.open(errors='replace') as backend:
+            reasons = run_invalid_reasons(results, backend, start, end)
+    except OSError as error:
+        reasons = [f'cannot read validity evidence: {error}']
+    status = 'INVALID' if reasons else 'VALID'
+    log.with_name('fps-validity.json').write_text(json.dumps(dict(
+        validity=status, reasons=reasons, from_us=start, to_us=end)) + '\n')
+    print(f'*** RUN {status} ***', flush=True)
+    for reason in reasons:
+        print('INVALID: ' + reason, flush=True)
+    return not reasons
 
 
 def log_progress(path, offset=0, batches=0, latest=None):
@@ -775,6 +878,8 @@ def board(a):
         return 0
     if a.board == 'fps':
         log, start, end = wait_draws(repo, out, steady=True, seconds=a.seconds)
+        if not report_validity(log, start, end):
+            return 1
         subprocess.run(['/usr/bin/python3', str(repo/'tests/orbis/flip_cadence.py'),
                         '--ctx', '3', '--from-us', str(start), '--to-us', str(end), str(log)], check=True)
         return 0
@@ -800,6 +905,7 @@ def board(a):
                 (run/'options.json').write_text(json.dumps(options) + '\n')
             subprocess.run([env['CARGO'], 'build', '--release'], cwd=repo/'graphics/runtime', env=env, check=True)
             label = options['label'] if a.board == 'up' else options['label'] + '-backend-' + secrets.token_hex(4)
+            memory_preflight(repo, env)
             subprocess.run(syscore(repo, out, *up_args(run, options, label)), cwd=repo, env=env, check=True)
         else:
             subprocess.run(syscore(repo, out, 'dev', 'reload-kernel', run/'inputs/reload.ko'),
