@@ -156,7 +156,7 @@ unsafe extern "system" fn wait(
     FENCES.with(|f| {
         if let Some(f) = f.borrow_mut().as_mut() {
             let fence = unsafe { (*fences).as_raw() };
-            let owner = f.submitted.iter().position(|v| *v == fence).unwrap();
+            let owner = f.submitted.iter().rposition(|v| *v == fence).unwrap();
             f.completed = f.completed.max(owner + 1);
             f.waits.push(fence);
         }
@@ -466,6 +466,8 @@ pub(super) fn gpu() -> ManuallyDrop<Vk> {
                 b"vkCreateGraphicsPipelines" => create_graphics as *const () as *const _,
                 b"vkCmdFillBuffer" => fill_buffer as *const () as *const _,
                 b"vkCreateCommandPool" => create_command_pool as *const () as *const _,
+                b"vkResetCommandPool" => reset_command_pool as *const () as *const _,
+                b"vkResetFences" => reset_fences as *const () as *const _,
                 b"vkAllocateCommandBuffers" => allocate_commands as *const () as *const _,
                 b"vkBeginCommandBuffer" => begin_command as *const () as *const _,
                 b"vkEndCommandBuffer" => end_command as *const () as *const _,
@@ -1407,6 +1409,32 @@ unsafe extern "system" fn create_command_pool(
     }
     vk::Result::SUCCESS
 }
+unsafe extern "system" fn reset_command_pool(
+    _: vk::Device,
+    pool: vk::CommandPool,
+    _: vk::CommandPoolResetFlags,
+) -> vk::Result {
+    record(Event::Object("command_pool_reset", pool.as_raw()));
+    // These scripts target the logical recording acquisition point, whether
+    // it creates storage or resets a completed checkout.
+    if take_failure("command_pool") {
+        vk::Result::ERROR_OUT_OF_DEVICE_MEMORY
+    } else {
+        vk::Result::SUCCESS
+    }
+}
+unsafe extern "system" fn reset_fences(
+    _: vk::Device,
+    _: u32,
+    fences: *const vk::Fence,
+) -> vk::Result {
+    record(Event::Object("fence_reset", unsafe { (*fences).as_raw() }));
+    if take_failure("fence") {
+        vk::Result::ERROR_OUT_OF_DEVICE_MEMORY
+    } else {
+        vk::Result::SUCCESS
+    }
+}
 unsafe extern "system" fn allocate_commands(
     _: vk::Device,
     _: *const vk::CommandBufferAllocateInfo<'_>,
@@ -1421,12 +1449,16 @@ unsafe extern "system" fn allocate_commands(
     vk::Result::SUCCESS
 }
 unsafe extern "system" fn begin_command(
-    _: vk::CommandBuffer,
+    command: vk::CommandBuffer,
     _: *const vk::CommandBufferBeginInfo<'_>,
 ) -> vk::Result {
     if take_failure("begin") {
         return vk::Result::ERROR_OUT_OF_DEVICE_MEMORY;
     }
+    // A reused buffer was reset with its pool, which discards any recording
+    // that was never submitted. Do not replay stale deferred commands whose
+    // buffers may already be freed.
+    PENDING_COMMANDS.with(|p| p.borrow_mut().remove(&command.as_raw()));
     vk::Result::SUCCESS
 }
 unsafe extern "system" fn fence_status(_: vk::Device, fence: vk::Fence) -> vk::Result {
@@ -1440,7 +1472,7 @@ unsafe extern "system" fn fence_status(_: vk::Device, fence: vk::Fence) -> vk::R
         f.borrow().as_ref().map(|f| {
             f.submitted
                 .iter()
-                .position(|v| *v == fence.as_raw())
+                .rposition(|v| *v == fence.as_raw())
                 .unwrap()
                 < f.completed
         })
@@ -2016,7 +2048,7 @@ fn depth_allocations_reuse_only_idle_compatible_images_across_submits() {
         // Every checkout still requires the caller's ordinary LOAD; no content
         // or framebuffer/command owner can escape from the preceding interval.
         assert_eq!(reused.framebuffer, vk::Framebuffer::null());
-        assert_eq!(reused.pool, vk::CommandPool::null());
+        assert!(reused.commands.is_none());
         drop(reused);
         gpu.end_submit();
     }
@@ -2302,4 +2334,33 @@ fn replay_staging_failures_and_pool_hits_release_admission_reservations() {
     drain_buffers(&gpu);
     assert_eq!(allocated_bytes(), 0);
     assert_eq!(gpu.buffer_storage.lock().unwrap().mapped_bos, 0);
+}
+
+#[test]
+fn idle_command_pools_and_fences_drain_before_device_destruction() {
+    let mut gpu = gpu();
+    gpu.commands(|_, _| {}).unwrap();
+    assert_eq!(gpu.phase_stats().command_lifecycle.commands_returned, 1);
+    assert_eq!(gpu.phase_stats().command_lifecycle.fences_returned, 1);
+    assert!(!events()
+        .iter()
+        .any(|e| matches!(e, Event::Object("command_pool" | "fence", _))));
+    unsafe {
+        ManuallyDrop::drop(&mut gpu);
+    }
+    let events = events();
+    let device = events
+        .iter()
+        .position(|e| *e == Event::Object("device", 1))
+        .unwrap();
+    for kind in ["command_pool", "fence"] {
+        let destroyed = events
+            .iter()
+            .position(|e| {
+                matches!(e,
+            Event::Object(label, _) if *label == kind)
+            })
+            .unwrap();
+        assert!(destroyed < device);
+    }
 }

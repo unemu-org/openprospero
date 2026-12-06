@@ -4,6 +4,8 @@
 use std::{ffi::CStr, sync::Mutex};
 
 mod batch;
+mod command_reuse;
+pub use command_reuse::CommandLifecycleStats;
 mod wait_attribution;
 pub use wait_attribution::WaitScope;
 mod context_heaps;
@@ -82,6 +84,7 @@ pub struct Device {
     buffer_storage: std::sync::Arc<Mutex<reuse::BufferStorage>>,
     depth_image_pool: std::sync::Arc<Mutex<depth_image_pool::Pool>>,
     descriptor_pool: std::sync::Arc<Mutex<reuse::Pool<u32, vk::DescriptorPool>>>,
+    command_cache: command_reuse::Shared,
     pipelines: Mutex<PipelineStore>,
     depth_renderpasses:
         Mutex<preparation::Cache<vk::Format, std::sync::Arc<preparation::RenderPass>, 8>>,
@@ -117,6 +120,7 @@ struct Lane {
     target_cache: std::sync::Mutex<TargetCache>,
     batch: Mutex<Batch>,
     wait_attribution: std::sync::Arc<Mutex<wait_attribution::Attribution>>,
+    command_profile: std::sync::Arc<Mutex<CommandLifecycleStats>>,
     buffer_allocs: std::sync::atomic::AtomicU64,
     buffer_alloc_us: std::sync::atomic::AtomicU64,
     guest_surfaces: Mutex<guest_surface::GuestSurfaces>,
@@ -770,6 +774,7 @@ impl Vk {
                     buffer_storage: Default::default(),
                     descriptor_pool: std::sync::Arc::new(Mutex::new(reuse::Pool::new(0, 128))),
                     depth_image_pool: depth_image_pool::new(),
+                    command_cache: command_reuse::new(),
                     textures: Mutex::new(texture::Textures::default()),
                     compute: Default::default(),
                     sampled_formats,
@@ -1441,26 +1446,13 @@ impl Vk {
             let prepared = self.prepare(info, renderpass, shader_owners, prepass)?;
             let immediate_record = self.lane.preparation_profile.mark();
             self.lane.batch.lock().unwrap().stats.command_buffers += 1;
-            objects.pool = d
-                .create_command_pool(
-                    &vk::CommandPoolCreateInfo::default().queue_family_index(self.family),
-                    None,
-                )
-                .map_err(err("command pool"))?;
-            let cmd = d
-                .allocate_command_buffers(
-                    &vk::CommandBufferAllocateInfo::default()
-                        .command_pool(objects.pool)
-                        .level(vk::CommandBufferLevel::PRIMARY)
-                        .command_buffer_count(1),
-                )
-                .map_err(err("command buffer"))?[0];
-            d.begin_command_buffer(
-                cmd,
-                &vk::CommandBufferBeginInfo::default()
-                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
-            )
-            .map_err(err("begin draw"))?;
+            let cmd = objects.begin_commands(
+                self,
+                vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT,
+                "command pool",
+                "command buffer",
+                "begin draw",
+            )?;
             // Completed earlier draws can still have attachment writes in
             // caches. GENERAL keeps both images usable for transfers and LOAD.
             image_barrier(
@@ -1672,9 +1664,7 @@ impl Vk {
                 &[],
             );
             d.end_command_buffer(cmd).map_err(err("end draw"))?;
-            objects.fence = d
-                .create_fence(&vk::FenceCreateInfo::default(), None)
-                .map_err(err("draw fence"))?;
+            objects.acquire_fence(self, "draw fence")?;
             let cmds = [cmd];
             let submit = [vk::SubmitInfo::default().command_buffers(&cmds)];
             self.lane
@@ -1692,7 +1682,7 @@ impl Vk {
                     wait_attribution::Site::new(file!(), 1426),
                 )
             });
-            objects.in_flight = false;
+            objects.completed();
             let immediate_release = self.lane.preparation_profile.mark();
             if let Some(textures) = &prepared.textures {
                 textures.completed();
@@ -2079,22 +2069,13 @@ impl Vk {
         self.lane.batch.lock().unwrap().stats.command_buffers += 1;
         let mut objects = Objects::new(self);
         unsafe {
-            objects.pool = d
-                .create_command_pool(
-                    &vk::CommandPoolCreateInfo::default().queue_family_index(self.family),
-                    None,
-                )
-                .map_err(err("transfer pool"))?;
-            let cmd = d
-                .allocate_command_buffers(
-                    &vk::CommandBufferAllocateInfo::default()
-                        .command_pool(objects.pool)
-                        .level(vk::CommandBufferLevel::PRIMARY)
-                        .command_buffer_count(1),
-                )
-                .map_err(err("transfer command"))?[0];
-            d.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default())
-                .map_err(err("begin transfer"))?;
+            let cmd = objects.begin_commands(
+                self,
+                vk::CommandBufferUsageFlags::empty(),
+                "transfer pool",
+                "transfer command",
+                "begin transfer",
+            )?;
             let started = std::time::Instant::now();
             record(d, cmd);
             d.end_command_buffer(cmd).map_err(err("end transfer"))?;
@@ -2111,11 +2092,7 @@ impl Vk {
             return Ok(());
         }
         let mut objects = Objects::new(self);
-        objects.fence = unsafe {
-            self.device
-                .create_fence(&vk::FenceCreateInfo::default(), None)
-        }
-        .map_err(err("transfer fence"))?;
+        objects.acquire_fence(self, "transfer fence")?;
         let submit = [vk::SubmitInfo::default().command_buffers(commands)];
         objects.in_flight = true;
         // Every enclosing chain frame remains on the stack. An unconfirmed
@@ -2123,7 +2100,7 @@ impl Vk {
         let mut objects = finish_submission(objects, |objects| {
             self.submit_and_wait_at(&submit, objects.fence, site)
         });
-        objects.in_flight = false;
+        objects.completed();
         Ok(())
     }
     fn image_objects(
@@ -2956,6 +2933,7 @@ impl Drop for Device {
             }
             self.depth_renderpasses.get_mut().unwrap().clear();
             self.destroy_resource_pools();
+            self.command_cache.lock().unwrap().destroy(&self.device);
             self.device.destroy_device(None);
             self.instance.destroy_instance(None);
         }
@@ -2970,12 +2948,41 @@ struct Objects {
     renderpass: vk::RenderPass,
     shared_renderpass: Option<std::sync::Arc<preparation::RenderPass>>,
     framebuffer: vk::Framebuffer,
-    pool: vk::CommandPool,
+    commands: Option<command_reuse::Commands>,
     fence: vk::Fence,
+    fence_allocation: Option<command_reuse::Fence>,
     in_flight: bool,
     depth_allocation: Option<depth_image_pool::Allocation>,
 }
 impl Objects {
+    // Completion is established by the caller's successful wait/status query.
+    fn completed(&mut self) {
+        self.in_flight = false;
+        if let Some(fence) = &mut self.fence_allocation {
+            fence.completed();
+        }
+    }
+    fn begin_commands(
+        &mut self,
+        gpu: &Vk,
+        flags: vk::CommandBufferUsageFlags,
+        pool_error: &str,
+        buffer_error: &str,
+        begin_error: &str,
+    ) -> Result<vk::CommandBuffer, String> {
+        self.commands = Some(command_reuse::Commands::acquire(
+            gpu,
+            pool_error,
+            buffer_error,
+        )?);
+        self.commands.as_ref().unwrap().begin(flags, begin_error)
+    }
+    fn acquire_fence(&mut self, gpu: &Vk, what: &str) -> Result<(), String> {
+        let allocation = command_reuse::Fence::acquire(gpu, what)?;
+        self.fence = allocation.handle;
+        self.fence_allocation = Some(allocation);
+        Ok(())
+    }
     fn new(gpu: &Vk) -> Self {
         Self {
             device: gpu.device.clone(),
@@ -2986,8 +2993,9 @@ impl Objects {
             renderpass: vk::RenderPass::null(),
             shared_renderpass: None,
             framebuffer: vk::Framebuffer::null(),
-            pool: vk::CommandPool::null(),
+            commands: None,
             fence: vk::Fence::null(),
+            fence_allocation: None,
             in_flight: false,
             depth_allocation: None,
         }
@@ -3001,8 +3009,8 @@ impl Drop for Objects {
                 // Also fail-stop if an unexpected unwind reaches this guard.
                 fatal_in_flight(vk::Result::NOT_READY);
             }
-            d.destroy_fence(self.fence, None);
-            d.destroy_command_pool(self.pool, None);
+            drop(self.fence_allocation.take());
+            drop(self.commands.take());
             d.destroy_framebuffer(self.framebuffer, None);
             d.destroy_render_pass(self.renderpass, None);
             if let Some(allocation) = self.depth_allocation.take() {
@@ -3459,6 +3467,7 @@ mod tests {
                     buffer_storage: Default::default(),
                     descriptor_pool: std::sync::Arc::new(Mutex::new(reuse::Pool::new(0, 128))),
                     depth_image_pool: depth_image_pool::new(),
+                    command_cache: command_reuse::new(),
                     textures: Default::default(),
                     compute: Default::default(),
                     sampled_formats: Default::default(),

@@ -159,7 +159,7 @@ fn owned_states_keep_commands_and_all_scratch_until_release() {
         let IntervalState::Recorded(r) = &*state else {
             panic!("not recorded")
         };
-        assert!(r._objects.pool != vk::CommandPool::null());
+        assert!(r._objects.commands.is_some());
         for b in r.scratch.iter().chain([&r.staging, &r.backup, &r.readback]) {
             protected.push(b.buffer);
             let key = b.allocation.as_ref().unwrap().key;
@@ -184,7 +184,10 @@ fn owned_states_keep_commands_and_all_scratch_until_release() {
         let other = Buffer::scratch(&gpu, size, usage).unwrap();
         assert!(!protected.contains(&other.buffer));
     }
+    assert_eq!(gpu.phase_stats().command_lifecycle.commands_returned, 0);
     gpu.observe_intervals(&intervals, &mut group);
+    assert_eq!(gpu.phase_stats().command_lifecycle.commands_returned, 0);
+    assert_eq!(gpu.phase_stats().command_lifecycle.fences_returned, 0);
     assert!(intervals
         .iter()
         .all(|i| matches!(*i.state.lock().unwrap(), IntervalState::Observed(_))));
@@ -211,6 +214,9 @@ fn owned_states_keep_commands_and_all_scratch_until_release() {
         assert_eq!(gpu.lane.batch.lock().unwrap().sealed.len(), 3);
     }
     finish(&gpu, intervals, group);
+    let lifecycle = gpu.phase_stats().command_lifecycle;
+    assert_eq!(lifecycle.commands_returned, 3);
+    assert_eq!(lifecycle.fences_returned, 1);
     drop(heap);
     gpu.destroy_resource_pools();
 }
@@ -249,7 +255,7 @@ fn fallback_recycles_each_recording_under_sustained_allocation_pressure() {
     for pair in submits.windows(2) {
         assert!(ev[pair[0]..pair[1]]
             .iter()
-            .any(|e| matches!(e, Event::Object("command_pool", _))));
+            .any(|e| matches!(e, Event::Object("command_pool" | "command_pool_reset", _))));
     }
     crate::lifetime_tests::memory_limit(usize::MAX);
     drop(intervals);
@@ -739,7 +745,7 @@ fn eager_fixture(gpu: &Vk, policy: EagerSubmit) {
 }
 
 #[test]
-fn budget_pressure_releases_only_signalled_gpu_scratch_without_joining() {
+fn budget_pressure_releases_only_signalled_gpu_scratch_and_preserves_fence_reuse() {
     use crate::lifetime_tests::{complete_oldest_fence, track_fences};
     for (bad, already_observed) in [
         (None, false),
@@ -763,7 +769,7 @@ fn budget_pressure_releases_only_signalled_gpu_scratch_without_joining() {
         let mut heap = fixture_with_tiling(&gpu, bad, Some(plan));
         track_fences();
         eager_fixture(&gpu, EagerSubmit::All);
-        let (intervals, status_memory, owners, scratch_bytes) = {
+        let (intervals, status_memory, owners, scratch_bytes, fence) = {
             let batch = gpu.lane.batch.lock().unwrap();
             let state = batch.sealed[0].state.lock().unwrap();
             let IntervalState::Submitted(r, _) = &*state else {
@@ -774,6 +780,7 @@ fn budget_pressure_releases_only_signalled_gpu_scratch_without_joining() {
                 batch.join.as_ref().unwrap().status.memory,
                 (r.backup.buffer, r.staging.buffer, r.readback.buffer),
                 r.fence_scratch.iter().map(|b| b.size).sum::<usize>(),
+                batch.join.as_ref().unwrap().submissions[0].objects.fence,
             )
         };
         assert_eq!(
@@ -802,6 +809,19 @@ fn budget_pressure_releases_only_signalled_gpu_scratch_without_joining() {
         );
         assert_eq!(gpu.phase_stats().fence_waits, 0);
         assert_eq!(gpu.phase_stats().resolved_intervals, 0);
+        assert_eq!(gpu.phase_stats().command_lifecycle.fences_returned, 0);
+        assert!(
+            !gpu.lane
+                .batch
+                .lock()
+                .unwrap()
+                .join
+                .as_ref()
+                .unwrap()
+                .submissions[0]
+                .objects
+                .in_flight
+        );
         assert!(!events().contains(&Event::StatusRead));
         assert_eq!(gpu.join_origin_summary(), joins);
         {
@@ -837,6 +857,33 @@ fn budget_pressure_releases_only_signalled_gpu_scratch_without_joining() {
         for (i, result) in completed.iter().enumerate() {
             assert_eq!(result.cancelled, bad.is_some_and(|b| i > b));
             assert_eq!(result.result.first_bad, (bad == Some(i)).then_some(0));
+        }
+        // The join released the group's owners. The pressure poll completed the
+        // signalled owner, so the join neither waited on its fence again nor
+        // destroyed it as an unobserved checkout.
+        assert!(gpu.lane.batch.lock().unwrap().join.is_none());
+        assert!(!crate::lifetime_tests::fence_tracking()
+            .1
+            .contains(&fence.as_raw()));
+        assert!(!events().contains(&Event::Object("fence", fence.as_raw())));
+        if bad.is_none() {
+            // Repeated pressure polls and the later join retain each fence
+            // until owner release, then return it once for exclusive reuse.
+            let before = gpu.phase_stats().command_lifecycle;
+            assert_eq!(before.fences_returned, 3);
+            let checkouts: Vec<_> = (0..3)
+                .map(|_| crate::command_reuse::Fence::acquire(&gpu, "regression fence").unwrap())
+                .collect();
+            assert!(checkouts.iter().any(|f| f.handle == fence));
+            let mut handles: Vec<_> = checkouts.iter().map(|f| f.handle.as_raw()).collect();
+            handles.sort_unstable();
+            handles.dedup();
+            assert_eq!(handles.len(), 3, "each fence is cached exactly once");
+            let after = gpu.phase_stats().command_lifecycle;
+            assert_eq!(after.fences_created, before.fences_created);
+            assert_eq!(after.fences_reset, before.fences_reset + 3);
+            assert_eq!(after.fences_reused, before.fences_reused + 3);
+            assert_eq!(after.fences_returned, before.fences_returned);
         }
         drop(intervals);
         drop(heap);
@@ -1449,12 +1496,14 @@ fn partial_unsubmitted_tail_is_released_before_observed_prefix_replay_under_pres
         .position(|e| *e == Event::StatusRead)
         .unwrap()
         + pressure;
-    assert!(
-        ev[pressure..status]
-            .iter()
-            .any(|e| matches!(e, Event::Object("command_pool", _))),
-        "release the unsubmitted command pool before reading observed prefix status"
-    );
+    // The unsubmitted tail now returns its command storage to idle rather
+    // than destroying it. Scratch release still precedes this status read and
+    // is required for the successful bounded-memory prefix replay below.
+    assert!(status > pressure);
+    assert!(intervals[1..]
+        .iter()
+        .all(|i| matches!(*i.state.lock().unwrap(), IntervalState::Sealed)));
+    assert!(gpu.phase_stats().command_lifecycle.commands_returned > 0);
     assert_eq!(gpu.phase_stats().queue_submissions, 2);
     assert_eq!(gpu.phase_stats().recovery_waits, 1);
     assert_eq!(gpu.submitted_interval_count(), 0);
@@ -1639,6 +1688,37 @@ fn overlap_ab_arms_keep_their_admission_behavior_with_busy_fences() {
         gpu.complete_for_host_consumer().unwrap();
         assert_eq!(gpu.phase_stats().resolved_intervals, 3);
         drop(heap);
+        gpu.destroy_resource_pools();
+    }
+}
+
+#[test]
+fn warm_command_objects_preserve_every_fault_prefix_without_new_allocations() {
+    for bad in [None, Some(0), Some(1), Some(2)] {
+        let gpu = gpu();
+        let mut cold = None;
+        for _ in 0..2 {
+            let mut heap = fixture(&gpu, bad);
+            let completed = gpu.complete_for_host_consumer().unwrap();
+            assert_eq!(completed.len(), 3);
+            for (i, c) in completed.iter().enumerate() {
+                assert_eq!(c.cancelled, bad.is_some_and(|bad| i > bad));
+                assert_eq!(c.result.first_bad, (bad == Some(i)).then_some(0));
+            }
+            assert_eq!(word(&mut heap), bad.map_or(22, |k| 10 + k as u32));
+            let stats = gpu.phase_stats().command_lifecycle;
+            if let Some(before) = cold {
+                let before: super::super::CommandLifecycleStats = before;
+                assert_eq!(stats.pools_created, before.pools_created);
+                assert_eq!(stats.buffers_allocated, before.buffers_allocated);
+                assert_eq!(stats.fences_created, before.fences_created);
+                assert!(stats.commands_reused > before.commands_reused);
+                assert!(stats.fences_reset > before.fences_reset);
+            }
+            cold = Some(stats);
+            drop(heap);
+            gpu.discard_batch();
+        }
         gpu.destroy_resource_pools();
     }
 }

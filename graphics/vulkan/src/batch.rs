@@ -22,6 +22,7 @@ impl Drop for Timestamps {
 
 #[derive(Clone, Copy, Default, Debug)]
 pub struct PhaseStats {
+    pub command_lifecycle: super::CommandLifecycleStats,
     pub queued_draws: u64,
     pub vertex_prepasses: u64,
     pub render_passes: u64,
@@ -1264,7 +1265,12 @@ impl Vk {
             if self.submission_outstanding(submission) {
                 continue;
             }
-            submission.objects.in_flight = false;
+            // The status poll above observed success. Complete the owner here,
+            // once, so its fence returns to the reuse cache; the later join
+            // skips owners that are no longer in flight.
+            if submission.objects.in_flight {
+                submission.objects.completed();
+            }
             for interval in &sealed[submission.first..=submission.last] {
                 let mut state = interval.state.lock().unwrap();
                 if matches!(*state, IntervalState::Submitted(..)) {
@@ -1513,6 +1519,7 @@ impl Vk {
             .lane
             .buffer_alloc_us
             .load(std::sync::atomic::Ordering::Relaxed);
+        stats.command_lifecycle = *self.lane.command_profile.lock().unwrap();
         stats
     }
     // Submit end and device teardown must not strand an interval. The runtime
@@ -1895,11 +1902,7 @@ impl Vk {
             }
         }
         let mut objects = Objects::new(self);
-        objects.fence = unsafe {
-            self.device
-                .create_fence(&vk::FenceCreateInfo::default(), None)
-        }
-        .map_err(err("transfer fence"))?;
+        objects.acquire_fence(self, "transfer fence")?;
         let n = group.submissions.len();
         let first = selected[0].0;
         let last = selected.last().unwrap().0;
@@ -1969,7 +1972,7 @@ impl Vk {
         if let Err(error) = result {
             fatal_in_flight(error);
         }
-        submission.objects.in_flight = false;
+        submission.objects.completed();
         for interval in &intervals[submission.first..=submission.last] {
             let mut state = interval.state.lock().unwrap();
             if matches!(&*state, IntervalState::Submitted(_, owner) if *owner == n) {
