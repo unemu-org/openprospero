@@ -720,6 +720,7 @@ impl Vk {
                     let staging = CachedBuffer {
                         buffer: std::mem::replace(&mut upload.buffer, vk::Buffer::null()),
                         memory: std::mem::replace(&mut upload.memory, vk::DeviceMemory::null()),
+                        mapped: std::mem::take(&mut upload.mapped),
                         size: upload.size,
                         address: upload.address,
                         generation: 0,
@@ -794,6 +795,7 @@ impl Vk {
                         let take = |b: &mut Buffer<'_>| CachedBuffer {
                             buffer: std::mem::replace(&mut b.buffer, vk::Buffer::null()),
                             memory: std::mem::replace(&mut b.memory, vk::DeviceMemory::null()),
+                            mapped: std::mem::take(&mut b.mapped),
                             size: b.size,
                             address: b.address,
                             generation: 0,
@@ -859,15 +861,7 @@ impl Vk {
                             "CPU texture staging write with submitted users"
                         );
                         unsafe {
-                            let ptr = self
-                                .device
-                                .map_memory(
-                                    unique.staging.memory,
-                                    0,
-                                    vk::WHOLE_SIZE,
-                                    vk::MemoryMapFlags::empty(),
-                                )
-                                .map_err(err("tiled texture staging map"))?;
+                            let ptr = unique.staging.mapped as *mut u8;
                             for (block, bytes) in data.pixels.chunks(256).enumerate() {
                                 let at = block * 256;
                                 if unique.initialized
@@ -882,7 +876,6 @@ impl Vk {
                                 );
                                 unique.uploaded_raw += bytes.len();
                             }
-                            self.device.unmap_memory(unique.staging.memory);
                         }
                     }
                     unique.ready.store(false, Ordering::Release);
@@ -905,15 +898,7 @@ impl Vk {
                             "CPU texture staging write with submitted users"
                         );
                         unsafe {
-                            let ptr = self
-                                .device
-                                .map_memory(
-                                    unique.staging.memory,
-                                    0,
-                                    vk::WHOLE_SIZE,
-                                    vk::MemoryMapFlags::empty(),
-                                )
-                                .map_err(err("texture staging map"))?;
+                            let ptr = unique.staging.mapped as *mut u8;
                             let row = data.pixels.len() / data.height as usize;
                             for region in &unique.regions {
                                 let at = region.buffer_offset as usize;
@@ -924,7 +909,6 @@ impl Vk {
                                     n,
                                 );
                             }
-                            self.device.unmap_memory(unique.staging.memory);
                         }
                     }
                 }
@@ -1126,6 +1110,7 @@ pub(super) mod tests {
             staging: CachedBuffer {
                 buffer: vk::Buffer::null(),
                 memory: vk::DeviceMemory::null(),
+                mapped: 0,
                 size: 0,
                 address: 0,
                 generation: 0,
@@ -1208,6 +1193,7 @@ pub(super) mod tests {
         let take = |mut b: Buffer<'_>| CachedBuffer {
             buffer: std::mem::replace(&mut b.buffer, vk::Buffer::null()),
             memory: std::mem::replace(&mut b.memory, vk::DeviceMemory::null()),
+            mapped: std::mem::take(&mut b.mapped),
             size: b.size,
             address: b.address,
             generation: b.generation,
@@ -1561,6 +1547,7 @@ pub(super) mod tests {
         i.staging = CachedBuffer {
             buffer: std::mem::replace(&mut scratch.buffer, vk::Buffer::null()),
             memory: std::mem::replace(&mut scratch.memory, vk::DeviceMemory::null()),
+            mapped: std::mem::take(&mut scratch.mapped),
             size: scratch.size,
             address: scratch.address,
             generation: scratch.generation,
@@ -1900,6 +1887,7 @@ pub(super) mod tests {
                     staging: CachedBuffer {
                         buffer: vk::Buffer::null(),
                         memory: vk::DeviceMemory::null(),
+                        mapped: 0,
                         size: 0,
                         address: 0,
                         generation: 0,

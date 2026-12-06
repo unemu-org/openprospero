@@ -75,6 +75,8 @@ pub struct Device {
     recording_heap_bytes: Mutex<u64>,
     submission: std::sync::Mutex<()>,
     buffer_pool: std::sync::Arc<Mutex<reuse::Pool<reuse::BufferKey, CachedBuffer>>>,
+    staging_pool: std::sync::Arc<Mutex<reuse::Pool<reuse::BufferKey, CachedBuffer>>>,
+    buffer_storage: std::sync::Arc<Mutex<reuse::BufferStorage>>,
     depth_image_pool: std::sync::Arc<Mutex<depth_image_pool::Pool>>,
     descriptor_pool: std::sync::Arc<Mutex<reuse::Pool<u32, vk::DescriptorPool>>>,
     pipelines: Mutex<PipelineStore>,
@@ -196,7 +198,8 @@ impl Device {
     fn destroy_resource_pools(&self) {
         // All queued/image/surface owners must be released before this drain.
         // Use the same teardown in host lifetime tests and whole-device Drop.
-        let buffers: Vec<_> = self.buffer_pool.lock().unwrap().drain().collect();
+        let mut buffers: Vec<_> = self.buffer_pool.lock().unwrap().drain().collect();
+        buffers.extend(self.staging_pool.lock().unwrap().drain());
         let pools: Vec<_> = self.descriptor_pool.lock().unwrap().drain().collect();
         let images: Vec<_> = self.depth_image_pool.lock().unwrap().drain().collect();
         unsafe {
@@ -328,6 +331,15 @@ impl Vk {
                 after.bytes, after.trim_bytes, after.trim_count, after.trim_age,
                 after.reject_bytes, after.reject_count);
         }
+        let (staging, staging_before, staging_after, staging_idle_count) = {
+            let mut pool = self.staging_pool.lock().unwrap();
+            let before = pool.stats;
+            let staging = pool.end_submit();
+            (staging, before, pool.stats, pool.len())
+        };
+        self.lane
+            .preparation_profile
+            .count_buffer_pool_trims(staging_before, staging_after);
         let descriptors = self.descriptor_pool.lock().unwrap().end_submit();
         let images = {
             let mut pool = self.depth_image_pool.lock().unwrap();
@@ -339,7 +351,7 @@ impl Vk {
             images
         };
         unsafe {
-            for buffer in buffers {
+            for buffer in buffers.into_iter().chain(staging) {
                 buffer.trace_pool(&self.lane.preparation_profile, "age");
                 buffer.destroy(&self.device);
             }
@@ -349,6 +361,25 @@ impl Vk {
             for image in images {
                 image.destroy(&self.device);
             }
+        }
+        if self.lane.preparation_profile.enabled() {
+            let live = self.buffer_storage.lock().unwrap();
+            // Gauges, not per-submit deltas. Counts owned vkMapMemory BOs;
+            // externally mapped host/DMA-BUF imports are excluded.
+            eprintln!("opgpu: phase=staging_storage live_staging_bytes={} staging_bo_count={} mapped_bo_count={} mapped_buffer_bytes={} staging_byte_limit={} staging_bo_limit={} idle_staging_bytes={} idle_staging_bo_count={} trim_bytes_total={} trim_count_total={} trim_age_total={} reject_bytes_total={} reject_count_total={} replay_reserved_bytes={} replay_reserved_bos={}",
+                live.staging_bytes, live.staging_bos, live.mapped_bos, live.mapped_bytes,
+                reuse::MAX_STAGING_BYTES, reuse::MAX_STAGING_BUFFERS,
+                staging_after.bytes, staging_idle_count, staging_after.trim_bytes,
+                staging_after.trim_count, staging_after.trim_age,
+                staging_after.reject_bytes, staging_after.reject_count,
+                live.replay_bytes, live.replay_bos);
+        }
+    }
+
+    fn trim_idle_staging(&self) {
+        let idle: Vec<_> = self.staging_pool.lock().unwrap().drain().collect();
+        for raw in idle {
+            unsafe { raw.destroy(&self.device) };
         }
     }
 
@@ -724,6 +755,11 @@ impl Vk {
                         reuse::MAX_IDLE_BUFFER_BYTES,
                         reuse::MAX_IDLE_BUFFERS,
                     ))),
+                    staging_pool: std::sync::Arc::new(Mutex::new(reuse::Pool::new(
+                        reuse::MAX_IDLE_STAGING_BYTES,
+                        reuse::MAX_IDLE_STAGING_BUFFERS,
+                    ))),
+                    buffer_storage: Default::default(),
                     descriptor_pool: std::sync::Arc::new(Mutex::new(reuse::Pool::new(0, 128))),
                     depth_image_pool: depth_image_pool::new(),
                     textures: Mutex::new(texture::Textures::default()),
@@ -900,6 +936,7 @@ impl Vk {
                     output: CachedBuffer {
                         buffer: std::mem::replace(&mut output.buffer, vk::Buffer::null()),
                         memory: std::mem::replace(&mut output.memory, vk::DeviceMemory::null()),
+                        mapped: std::mem::take(&mut output.mapped),
                         size,
                         address: output.address,
                         generation: 0,
@@ -1051,6 +1088,7 @@ impl Vk {
                     vk: self,
                     buffer: raw.buffer,
                     memory: raw.memory,
+                    mapped: raw.mapped,
                     size: raw.size,
                     address: raw.address,
                     generation: raw.generation,
@@ -2242,6 +2280,9 @@ pub struct Buffer<'a> {
     vk: &'a Vk,
     buffer: vk::Buffer,
     memory: vk::DeviceMemory,
+    // Host address travels with allocation ownership, including idle pool entries.
+    // Access is externally synchronized exactly like the Vulkan buffer handles.
+    mapped: usize,
     size: usize,
     address: u64,
     generation: u64,
@@ -2278,6 +2319,7 @@ impl<'a> Buffer<'a> {
         CachedBuffer {
             buffer: std::mem::replace(&mut self.buffer, vk::Buffer::null()),
             memory: std::mem::replace(&mut self.memory, vk::DeviceMemory::null()),
+            mapped: std::mem::take(&mut self.mapped),
             size: self.size,
             address: self.address,
             generation: self.generation,
@@ -2289,6 +2331,7 @@ impl<'a> Buffer<'a> {
             vk: gpu,
             buffer: raw.buffer,
             memory: raw.memory,
+            mapped: raw.mapped,
             size: raw.size,
             address: raw.address,
             generation: raw.generation,
@@ -2353,13 +2396,78 @@ impl<'a> Buffer<'a> {
     /// memory: callers must establish every consumed byte before its first read.
     /// No CPU clearing, no queue operation and no implicit freshness assertion.
     fn scratch(gpu: &'a Vk, size: usize, usage: vk::BufferUsageFlags) -> Result<Self, String> {
-        let capacity = reuse::buffer_capacity(size);
+        Self::scratch_pool(gpu, size, usage, false, None)
+    }
+
+    fn staging(gpu: &'a Vk, size: usize, usage: vk::BufferUsageFlags) -> Result<Self, String> {
+        Self::scratch_pool(gpu, size, usage, true, None)
+    }
+
+    // Transient copy staging is allocated without a pool. Once assembled,
+    // only its Vulkan handles remain owned until completion/recovery; it must
+    // neither retain a host mapping nor enter a persistent staging size class.
+    fn finish_copy_staging(&mut self) {
+        assert!(self.mapped != 0);
+        assert!(self.allocation.as_ref().unwrap().pool.upgrade().is_none());
+        // SAFETY: the unsubmitted buffer owns this mapping exclusively. Memory
+        // is coherent, so all host writes are available to later submission.
+        unsafe { self.vk.device.unmap_memory(self.memory) };
+        self.mapped = 0;
+        // Unpooled metadata owns only mapping accounting, not Vulkan handles.
+        self.allocation.take();
+    }
+
+    fn staging_replay(
+        gpu: &'a Vk,
+        size: usize,
+        usage: vk::BufferUsageFlags,
+        replay: reuse::ReplayReservation,
+    ) -> Result<Self, String> {
+        if size > replay.capacity {
+            return Err("replay staging exceeds original capacity".into());
+        }
+        Self::scratch_pool(gpu, size, usage, true, Some(replay))
+    }
+
+    fn reserve_replay(&self) -> Result<reuse::ReplayReservation, String> {
+        let allocation = self
+            .allocation
+            .as_ref()
+            .ok_or("staging allocation missing")?;
+        let reserve = || {
+            reuse::ReplayReservation::reserve(
+                &self.vk.buffer_storage,
+                allocation.bytes,
+                allocation.key.capacity,
+            )
+        };
+        reserve().or_else(|_| {
+            self.vk.trim_idle_staging();
+            reserve()
+        })
+    }
+
+    fn scratch_pool(
+        gpu: &'a Vk,
+        size: usize,
+        usage: vk::BufferUsageFlags,
+        staging: bool,
+        replay: Option<reuse::ReplayReservation>,
+    ) -> Result<Self, String> {
+        let pool = if staging {
+            &gpu.staging_pool
+        } else {
+            &gpu.buffer_pool
+        };
+        let capacity = replay
+            .as_ref()
+            .map(|r| r.capacity)
+            .or_else(|| reuse::buffer_capacity(size));
         let raw = capacity.and_then(|capacity| {
             // Whole native buffers are reused without rebinding memory. Every
             // entry already owns a compatible HOST_VISIBLE|HOST_COHERENT type
             // selected from this buffer's requirements; no new type is needed.
-            gpu.buffer_pool
-                .lock()
+            pool.lock()
                 .unwrap()
                 .take_matching(|key| key.usage == usage.as_raw() && key.capacity == capacity)
         });
@@ -2371,6 +2479,7 @@ impl<'a> Buffer<'a> {
                 vk: gpu,
                 buffer: raw.buffer,
                 memory: raw.memory,
+                mapped: raw.mapped,
                 size,
                 address: raw.address,
                 generation: NEXT_BUFFER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
@@ -2391,22 +2500,24 @@ impl<'a> Buffer<'a> {
             1,
         );
         if gpu.lane.preparation_profile.enabled() && trace_buffer_pool() {
-            let pool = gpu.buffer_pool.lock().unwrap();
+            let pool = pool.lock().unwrap();
             eprintln!("opgpu: phase=buffer_pool_miss reason={} request_bytes={size} capacity={} usage={:#x} idle_bytes={} idle_count={}",
                 if capacity.is_some() { "no_key" } else { "oversize" },
                 capacity.unwrap_or(0), usage.as_raw(), pool.stats.bytes, pool.len());
         }
-        Self::allocate(gpu, size, usage, capacity)
+        Self::allocate(gpu, size, usage, capacity, staging, replay)
     }
 
     fn new(gpu: &'a Vk, size: usize, usage: vk::BufferUsageFlags) -> Result<Self, String> {
-        Self::allocate(gpu, size, usage, None)
+        Self::allocate(gpu, size, usage, None, false, None)
     }
     fn allocate(
         gpu: &'a Vk,
         size: usize,
         usage: vk::BufferUsageFlags,
         capacity: Option<usize>,
+        staging: bool,
+        mut replay: Option<reuse::ReplayReservation>,
     ) -> Result<Self, String> {
         let started = std::time::Instant::now();
         let d = &gpu.device;
@@ -2442,6 +2553,29 @@ impl<'a> Buffer<'a> {
                 d.destroy_buffer(buffer, None);
                 return Err("coherent buffer memory unavailable".into());
             };
+            // Evict only idle staging before reserving actual driver bytes.
+            // Live ticket/recovery owners are never recycled to satisfy pressure.
+            let mut reserve = || match replay.as_mut() {
+                Some(replay) => replay.consume(req.size),
+                None => reuse::BufferCharge::reserve(&gpu.buffer_storage, req.size, staging),
+            };
+            let charge = match reserve() {
+                Ok(charge) => charge,
+                Err(_) if staging => {
+                    gpu.trim_idle_staging();
+                    match reserve() {
+                        Ok(charge) => charge,
+                        Err(error) => {
+                            d.destroy_buffer(buffer, None);
+                            return Err(error);
+                        }
+                    }
+                }
+                Err(error) => {
+                    d.destroy_buffer(buffer, None);
+                    return Err(error);
+                }
+            };
             let mut flags = vk::MemoryAllocateFlagsInfo::default()
                 .flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
             let mut alloc = vk::MemoryAllocateInfo::default()
@@ -2462,6 +2596,20 @@ impl<'a> Buffer<'a> {
                 d.free_memory(memory, None);
                 return Err(format!("bind buffer: {e:?}"));
             }
+            // Keep coherent allocations mapped through recording, completion,
+            // recovery and idle pooling. Only final destruction unmaps them.
+            let mapped = match d.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())
+            {
+                Ok(p) => p as usize,
+                Err(e) => {
+                    d.destroy_buffer(buffer, None);
+                    d.free_memory(memory, None);
+                    return Err(format!("map buffer: {e:?}"));
+                }
+            };
+            gpu.lane
+                .preparation_profile
+                .count(PrepCounter::BufferMaps, 1);
             let address = if usage.contains(vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS) {
                 gpu.bda.get_buffer_device_address(
                     &vk::BufferDeviceAddressInfo::default().buffer(buffer),
@@ -2490,19 +2638,29 @@ impl<'a> Buffer<'a> {
                 vk: gpu,
                 buffer,
                 memory,
+                mapped,
                 size,
                 address,
                 generation: NEXT_BUFFER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
                 recycle: false,
                 context_slot: None,
-                allocation: capacity.map(|capacity| BufferAllocation {
+                allocation: Some(BufferAllocation {
                     key: reuse::BufferKey {
                         usage: usage.as_raw(),
                         memory_type: ty,
-                        capacity,
+                        capacity: capacity.unwrap_or(size),
                     },
                     bytes: req.size,
-                    pool: std::sync::Arc::downgrade(&gpu.buffer_pool),
+                    _charge: charge,
+                    pool: if capacity.is_some() {
+                        std::sync::Arc::downgrade(if staging {
+                            &gpu.staging_pool
+                        } else {
+                            &gpu.buffer_pool
+                        })
+                    } else {
+                        std::sync::Weak::new()
+                    },
                     profile: std::sync::Arc::downgrade(&gpu.lane.preparation_profile),
                 }),
             })
@@ -2541,7 +2699,7 @@ impl<'a> Buffer<'a> {
         }
         Ok(())
     }
-    /// Upload explicit dirty ranges, mapping once and never scanning an old heap.
+    /// Upload explicit dirty ranges through the persistent coherent mapping.
     /// Only reusable heaps stage ordered writes. Private buffers (lookup tables,
     /// imports and synchronous transfer scratch) are initialized immediately:
     /// their owner can be dropped on preparation failure before the next batch.
@@ -2589,13 +2747,12 @@ impl<'a> Buffer<'a> {
         {
             return Err("host write with queued heap users".into());
         }
+        if self.mapped == 0 {
+            return Err("buffer not host mapped".into());
+        }
         // SAFETY: all ranges checked; caller has completed any prior GPU use.
         unsafe {
-            let p = self
-                .vk
-                .device
-                .map_memory(self.memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())
-                .map_err(err("map ranges"))?;
+            let p = self.mapped as *mut u8;
             for &(offset, bytes) in ranges {
                 std::ptr::copy_nonoverlapping(
                     bytes.as_ptr(),
@@ -2603,15 +2760,34 @@ impl<'a> Buffer<'a> {
                     bytes.len(),
                 );
             }
-            self.vk.device.unmap_memory(self.memory);
         }
         Ok(())
+    }
+    fn initialize_scratch<T>(
+        &mut self,
+        initialize: impl FnOnce(&mut [u8]) -> Result<T, String>,
+    ) -> Result<T, String> {
+        if self.mapped == 0
+            || self.recycle
+            || self
+                .vk
+                .lane
+                .batch
+                .lock()
+                .map_err(|_| "batch poisoned")?
+                .references_buffer(self.buffer)
+        {
+            return Err("host initialization with queued buffer users".into());
+        }
+        // SAFETY: this checkout exclusively owns the mapped allocation. Its
+        // previous ticket released it only after completion and recovery. The
+        // closure must initialize every byte its new GPU commands consume.
+        initialize(unsafe { std::slice::from_raw_parts_mut(self.mapped as *mut u8, self.size) })
     }
     pub fn write(&mut self, offset: usize, bytes: &[u8]) -> Result<(), String> {
         self.write_ranges(&[(offset, bytes)])
     }
-    /// Compare exact page bytes, then map once and upload only changed pages.
-    /// No hash collision or unreported guest write can make a page look clean.
+    /// Read checked coherent bytes after the caller synchronizes GPU completion.
     pub fn read(&mut self, offset: usize, bytes: &mut [u8]) -> Result<(), String> {
         if offset
             .checked_add(bytes.len())
@@ -2619,19 +2795,19 @@ impl<'a> Buffer<'a> {
         {
             return Err("buffer read extent".into());
         }
+        if self.mapped == 0 {
+            return Err("buffer not host mapped".into());
+        }
+        #[cfg(test)]
+        crate::lifetime_tests::observe_read(self.memory);
         // SAFETY: caller synchronizes GPU completion; mapped range is checked and copied.
         unsafe {
-            let p = self
-                .vk
-                .device
-                .map_memory(self.memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())
-                .map_err(err("map read"))?;
+            let p = self.mapped as *mut u8;
             std::ptr::copy_nonoverlapping(
                 p.cast::<u8>().add(offset),
                 bytes.as_mut_ptr(),
                 bytes.len(),
             );
-            self.vk.device.unmap_memory(self.memory);
         }
         Ok(())
     }
@@ -2645,6 +2821,7 @@ impl Drop for Buffer<'_> {
         let raw = CachedBuffer {
             buffer: self.buffer,
             memory: self.memory,
+            mapped: self.mapped,
             size: self.size,
             address: self.address,
             generation: self.generation,
@@ -2809,6 +2986,7 @@ fn trace_buffer_pool() -> bool {
 struct BufferAllocation {
     key: reuse::BufferKey,
     bytes: u64,
+    _charge: std::sync::Arc<reuse::BufferCharge>,
     // Weak avoids a cycle from idle allocations back to their own pool.
     pool: std::sync::Weak<Mutex<reuse::Pool<reuse::BufferKey, CachedBuffer>>>,
     profile: std::sync::Weak<PreparationProfile>,
@@ -2817,6 +2995,9 @@ struct BufferAllocation {
 struct CachedBuffer {
     buffer: vk::Buffer,
     memory: vk::DeviceMemory,
+    // Host address travels with allocation ownership, including idle pool entries.
+    // Access is externally synchronized exactly like the Vulkan buffer handles.
+    mapped: usize,
     size: usize,
     address: u64,
     generation: u64,
@@ -2829,6 +3010,7 @@ impl CachedBuffer {
             CachedBuffer {
                 buffer: self.buffer,
                 memory: self.memory,
+                mapped: self.mapped,
                 size: self.size,
                 address: self.address,
                 generation: self.generation,
@@ -2887,6 +3069,9 @@ impl CachedBuffer {
 
     unsafe fn destroy(self, d: &ash::Device) {
         unsafe {
+            if self.mapped != 0 {
+                d.unmap_memory(self.memory);
+            }
             d.destroy_buffer(self.buffer, None);
             d.free_memory(self.memory, None);
         }
@@ -3052,6 +3237,7 @@ mod tests {
                 vk: &gpu,
                 buffer: vk::Buffer::from_raw(1),
                 memory: vk::DeviceMemory::null(),
+                mapped: 0,
                 size: 16384,
                 address: 16384,
                 generation: 0,
@@ -3213,6 +3399,11 @@ mod tests {
                         reuse::MAX_IDLE_BUFFER_BYTES,
                         reuse::MAX_IDLE_BUFFERS,
                     ))),
+                    staging_pool: std::sync::Arc::new(Mutex::new(reuse::Pool::new(
+                        reuse::MAX_IDLE_STAGING_BYTES,
+                        reuse::MAX_IDLE_STAGING_BUFFERS,
+                    ))),
+                    buffer_storage: Default::default(),
                     descriptor_pool: std::sync::Arc::new(Mutex::new(reuse::Pool::new(0, 128))),
                     depth_image_pool: depth_image_pool::new(),
                     textures: Default::default(),

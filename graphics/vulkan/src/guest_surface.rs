@@ -171,6 +171,7 @@ impl Vk {
         let baseline = CachedBuffer {
             buffer: std::mem::replace(&mut baseline.buffer, vk::Buffer::null()),
             memory: std::mem::replace(&mut baseline.memory, vk::DeviceMemory::null()),
+            mapped: std::mem::take(&mut baseline.mapped),
             size: baseline.size,
             address: baseline.address,
             generation: 0,
@@ -258,6 +259,7 @@ impl Vk {
             vk: self,
             buffer: b.buffer,
             memory: b.memory,
+            mapped: b.mapped,
             size: b.size,
             address: b.address,
             generation: 0,
@@ -345,6 +347,7 @@ impl Vk {
                 .output = CachedBuffer {
                 buffer: std::mem::replace(&mut output.buffer, vk::Buffer::null()),
                 memory: std::mem::replace(&mut output.memory, vk::DeviceMemory::null()),
+                mapped: std::mem::take(&mut output.mapped),
                 size: output.size,
                 address: output.address,
                 generation: 0,
@@ -659,6 +662,7 @@ impl Vk {
         let take = |b: &mut Buffer<'_>| CachedBuffer {
             buffer: std::mem::replace(&mut b.buffer, vk::Buffer::null()),
             memory: std::mem::replace(&mut b.memory, vk::DeviceMemory::null()),
+            mapped: std::mem::take(&mut b.mapped),
             size: b.size,
             address: b.address,
             generation: 0,
@@ -802,6 +806,7 @@ impl Vk {
             vk: self,
             buffer: buffer.buffer,
             memory: buffer.memory,
+            mapped: buffer.mapped,
             size,
             address: buffer.address,
             generation: 0,
@@ -1223,6 +1228,7 @@ impl Conversion {
         let raw = CachedBuffer {
             buffer: std::mem::replace(&mut linear.buffer, vk::Buffer::null()),
             memory: std::mem::replace(&mut linear.memory, vk::DeviceMemory::null()),
+            mapped: std::mem::take(&mut linear.mapped),
             size: linear.size,
             address: linear.address,
             generation: 0,

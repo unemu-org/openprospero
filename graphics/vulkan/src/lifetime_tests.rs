@@ -88,14 +88,27 @@ unsafe extern "system" fn map(
     if take_failure("map") {
         return vk::Result::ERROR_MEMORY_MAP_FAILED;
     }
-    if STATUS_MEMORY.with(|m| m.get() == memory.as_raw()) {
-        record(Event::StatusRead);
-    }
+    MAP_COUNTS.with(|c| {
+        let (maps, unmaps) = c.get();
+        c.set((maps + 1, unmaps));
+    });
     // Test memory handles name live, exclusively borrowed byte arrays.
     unsafe { *out = memory.as_raw() as *mut _ };
     vk::Result::SUCCESS
 }
-unsafe extern "system" fn unmap(_: vk::Device, _: vk::DeviceMemory) {}
+unsafe extern "system" fn unmap(_: vk::Device, _: vk::DeviceMemory) {
+    MAP_COUNTS.with(|c| {
+        let (maps, unmaps) = c.get();
+        c.set((maps, unmaps + 1));
+    });
+}
+// Mapping is now allocation-time; observe the actual CPU read rather than
+// using vkMapMemory as a proxy for status consumption.
+pub(super) fn observe_read(memory: vk::DeviceMemory) {
+    if STATUS_MEMORY.with(|m| m.get() == memory.as_raw()) {
+        record(Event::StatusRead);
+    }
+}
 unsafe extern "system" fn submit(
     _: vk::Queue,
     count: u32,
@@ -430,6 +443,7 @@ pub(super) fn gpu() -> ManuallyDrop<Vk> {
     DEFER_COMMANDS.with(|d| d.set(false));
     PENDING_COMMANDS.with(|p| p.borrow_mut().clear());
     STATUS_MEMORY.with(|m| m.set(0));
+    MAP_COUNTS.with(|c| c.set((0, 0)));
     FAILURE_SCRIPT.with(|s| s.borrow_mut().clear());
     MEMORY_LIMIT.with(|limit| limit.set(usize::MAX));
     ALLOW_NATIVE_IMAGES.with(|allowed| allowed.set(false));
@@ -551,6 +565,7 @@ fn buffer<'a>(gpu: &'a Vk, bytes: &mut [u8], id: u64, recycle: bool) -> Buffer<'
         vk: gpu,
         buffer: vk::Buffer::from_raw(id),
         memory: vk::DeviceMemory::from_raw(bytes.as_mut_ptr() as u64),
+        mapped: bytes.as_mut_ptr() as usize,
         size: bytes.len(),
         address: 16384,
         generation: id,
@@ -1015,6 +1030,7 @@ thread_local! {
     static FAILURE_SCRIPT: RefCell<std::collections::VecDeque<(&'static str, usize)>> = const { RefCell::new(std::collections::VecDeque::new()) };
     static DEFER_COMMANDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static PENDING_COMMANDS: RefCell<std::collections::BTreeMap<u64, Vec<MockCommand>>> = RefCell::new(Default::default());
+    static MAP_COUNTS: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
     static STATUS_MEMORY: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static MEMORY_LIMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
 }
@@ -1164,6 +1180,7 @@ fn raw(mut buffer: Buffer<'_>) -> CachedBuffer {
     CachedBuffer {
         buffer: std::mem::replace(&mut buffer.buffer, vk::Buffer::null()),
         memory: std::mem::replace(&mut buffer.memory, vk::DeviceMemory::null()),
+        mapped: std::mem::take(&mut buffer.mapped),
         size: buffer.size,
         address: buffer.address,
         generation: buffer.generation,
@@ -1279,7 +1296,7 @@ fn scratch_cancellation_and_allocation_failures_do_not_poison_idle_pool() {
     let gpu = gpu();
     gpu.set_deferred(true);
     let usage = vk::BufferUsageFlags::TRANSFER_DST;
-    for stage in ["buffer", "memory", "bind"] {
+    for stage in ["buffer", "memory", "bind", "map"] {
         fail_next(stage);
         assert!(Buffer::scratch(&gpu, 16, usage).is_err());
         assert_eq!(gpu.buffer_pool.lock().unwrap().len(), 0);
@@ -1594,6 +1611,7 @@ fn recovery_ownership(context_eviction: bool) {
     // Zero idle budgets force every attempted return to destroy immediately.
     // Thus an early return cannot hide in idle storage or be checked out again.
     *gpu.buffer_pool.lock().unwrap() = reuse::Pool::new(0, 0);
+    *gpu.staging_pool.lock().unwrap() = reuse::Pool::new(0, 0);
     *gpu.descriptor_pool.lock().unwrap() = reuse::Pool::new(0, 0);
     let usage = vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
     let mut heap = Buffer::scratch(&gpu, 8, usage).unwrap();
@@ -2124,4 +2142,161 @@ fn depth_pool_bounds_allocation_bytes_count_and_idle_age() {
     assert_eq!(gpu.depth_image_pool.lock().unwrap().stats.trim_count, 1);
     unsafe { ManuallyDrop::drop(&mut gpu) };
     assert_eq!(allocated_bytes(), 0);
+}
+
+#[test]
+fn persistent_mapping_survives_pool_checkouts_and_checked_copies() {
+    let gpu = gpu();
+    gpu.preparation_profile().set_enabled(true);
+    let usage = vk::BufferUsageFlags::TRANSFER_SRC;
+    let mut buffer = Buffer::scratch(&gpu, 16, usage).unwrap();
+    let id = buffer.buffer;
+    let mapped = buffer.mapped;
+    assert_ne!(mapped, 0);
+    buffer
+        .write_ranges(&[(0, &[1, 2, 3, 4]), (12, &[5, 6, 7, 8])])
+        .unwrap();
+    // Validate all ranges before writing any prefix.
+    assert!(buffer.write_ranges(&[(0, &[99]), (16, &[1])]).is_err());
+    assert!(buffer.write(usize::MAX, &[1]).is_err());
+    let mut first = [0; 4];
+    buffer.read(0, &mut first).unwrap();
+    assert_eq!(first, [1, 2, 3, 4]);
+    assert!(buffer.read(15, &mut first).is_err());
+    drop(buffer);
+    assert_eq!(MAP_COUNTS.with(|c| c.get()), (1, 0));
+    let mut reused = Buffer::scratch(&gpu, 13, usage).unwrap();
+    assert_eq!(reused.buffer, id);
+    assert_eq!(reused.mapped, mapped);
+    reused
+        .initialize_scratch(|bytes| {
+            bytes.fill(37);
+            Ok(())
+        })
+        .unwrap();
+    reused.read(9, &mut first).unwrap();
+    assert_eq!(first, [37; 4]);
+    drop(reused);
+    assert_eq!(MAP_COUNTS.with(|c| c.get()), (1, 0));
+    drain_buffers(&gpu);
+    assert_eq!(MAP_COUNTS.with(|c| c.get()), (1, 1));
+    assert_eq!(allocated_bytes(), 0);
+}
+
+#[test]
+fn staging_live_count_is_bounded_and_completed_checkouts_recycle_without_remapping() {
+    let gpu = gpu();
+    let usage = vk::BufferUsageFlags::TRANSFER_SRC;
+    let mut held = Vec::new();
+    for _ in 0..reuse::MAX_STAGING_BUFFERS {
+        held.push(Buffer::staging(&gpu, 8, usage).unwrap());
+    }
+    let before = allocated_bytes();
+    assert!(Buffer::staging(&gpu, 8, usage)
+        .err()
+        .unwrap()
+        .contains("staging budget requires completion"));
+    assert_eq!(allocated_bytes(), before);
+    assert_eq!(
+        gpu.buffer_storage.lock().unwrap().mapped_bos,
+        reuse::MAX_STAGING_BUFFERS
+    );
+    // Returning only completed owners immediately trims to the smaller idle cap.
+    drop(held);
+    let idle = reuse::MAX_IDLE_STAGING_BUFFERS;
+    assert_eq!(gpu.buffer_storage.lock().unwrap().staging_bos, idle);
+    let maps = MAP_COUNTS.with(|c| c.get());
+    for _ in 0..1000 {
+        let mut b = Buffer::staging(&gpu, 7, usage).unwrap();
+        b.write(0, &[17; 7]).unwrap();
+        let view = b.into_cached();
+        let borrowed = view.view(&gpu);
+        assert_eq!(gpu.buffer_storage.lock().unwrap().mapped_bos, idle);
+        drop(borrowed);
+        unsafe { view.release(&gpu.device) };
+    }
+    assert_eq!(MAP_COUNTS.with(|c| c.get()), maps);
+    drain_buffers(&gpu);
+    assert_eq!(gpu.buffer_storage.lock().unwrap().mapped_bos, 0);
+    assert_eq!(gpu.buffer_storage.lock().unwrap().staging_bytes, 0);
+    assert_eq!(allocated_bytes(), 0);
+}
+
+#[test]
+fn staging_byte_pressure_evicts_only_idle_and_failures_return_reservations() {
+    let gpu = gpu();
+    let usage = vk::BufferUsageFlags::TRANSFER_SRC;
+    // Model other lanes occupying the rest of the real device-wide budget,
+    // without requiring a 256 MiB allocation in a host regression test.
+    let other_lanes =
+        reuse::BufferCharge::reserve(&gpu.buffer_storage, reuse::MAX_STAGING_BYTES - 32, true)
+            .unwrap();
+    let live = Buffer::staging(&gpu, 16, usage).unwrap();
+    let live_id = live.buffer;
+    drop(Buffer::staging(&gpu, 16, usage).unwrap());
+    assert_eq!(
+        gpu.buffer_storage.lock().unwrap().staging_bytes,
+        reuse::MAX_STAGING_BYTES
+    );
+    assert!(Buffer::staging(&gpu, 32, usage).is_err());
+    assert_eq!(allocated_bytes(), 16); // only idle was freed
+    assert!(!events().contains(&Event::Destroy(live_id.as_raw())));
+    assert_eq!(
+        gpu.buffer_storage.lock().unwrap().staging_bytes,
+        reuse::MAX_STAGING_BYTES - 16
+    );
+    drop(live);
+    // The returned allocation is now safe to evict for a different class.
+    drop(Buffer::staging(&gpu, 32, usage).unwrap());
+    drain_buffers(&gpu);
+    for failure in ["memory", "bind", "map"] {
+        failures(&[(failure, 0)]);
+        assert!(Buffer::staging(&gpu, 8, usage).is_err(), "{failure}");
+        assert_eq!(allocated_bytes(), 0);
+        assert_eq!(
+            gpu.buffer_storage.lock().unwrap().staging_bytes,
+            reuse::MAX_STAGING_BYTES - 32
+        );
+    }
+    drop(other_lanes);
+    assert!(Buffer::staging(&gpu, reuse::MAX_STAGING_BYTES as usize + 1, usage).is_err());
+    assert_eq!(allocated_bytes(), 0);
+    assert_eq!(gpu.buffer_storage.lock().unwrap().mapped_bos, 0);
+}
+
+#[test]
+fn replay_staging_failures_and_pool_hits_release_admission_reservations() {
+    let gpu = gpu();
+    let usage = vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
+    let original = Buffer::staging(&gpu, 16, usage).unwrap();
+    for failure in ["buffer", "memory", "bind", "map"] {
+        let replay = original.reserve_replay().unwrap();
+        failures(&[(failure, 0)]);
+        assert!(
+            Buffer::staging_replay(&gpu, 8, usage, replay).is_err(),
+            "{failure}"
+        );
+        let live = gpu.buffer_storage.lock().unwrap();
+        assert_eq!(live.staging_bytes, 16);
+        assert_eq!(live.staging_bos, 1);
+        assert_eq!(live.replay_bytes, 0);
+        assert_eq!(live.replay_bos, 0);
+        assert_eq!(allocated_bytes(), 16);
+    }
+    // Replay checks out the original capacity class even for a shorter prefix.
+    // An idle hit already has an allocation charge, so only drop the reservation.
+    let idle = Buffer::staging(&gpu, 16, usage).unwrap();
+    let id = idle.buffer;
+    drop(idle);
+    let replay = original.reserve_replay().unwrap();
+    let before = gpu.phase_stats().buffer_allocs;
+    let recovered = Buffer::staging_replay(&gpu, 8, usage, replay).unwrap();
+    assert_eq!(recovered.buffer, id);
+    assert_eq!(gpu.phase_stats().buffer_allocs, before);
+    assert_eq!(gpu.buffer_storage.lock().unwrap().replay_bytes, 0);
+    assert_eq!(gpu.buffer_storage.lock().unwrap().replay_bos, 0);
+    drop((original, recovered));
+    drain_buffers(&gpu);
+    assert_eq!(allocated_bytes(), 0);
+    assert_eq!(gpu.buffer_storage.lock().unwrap().mapped_bos, 0);
 }

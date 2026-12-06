@@ -148,6 +148,10 @@ pub struct DrawEngine {
     programs: program_cache::Programs,
     geometry: geometry::Cache,
     feedback_cache: crate::feedback::Cache,
+    // CPU scratch only. Queued launches receive independent owned snapshots.
+    runtime_parameters: Vec<Vec<u32>>,
+    parameter_tables: Vec<std::sync::Arc<[u8]>>,
+    parameter_bytes: Vec<u8>,
     native_textures: crate::native_textures::Cache,
     pub texture_mode: crate::native_textures::TextureMode,
     #[cfg(test)]
@@ -2969,7 +2973,6 @@ impl DrawEngine {
         // Compile first; unsupported instructions never allocate a device or change pixels.
         let mut shaders = Vec::new();
         let mut shader_shapes = Vec::new();
-        let mut runtime_parameters = Vec::new();
         let mut has_images = false;
         if self.gpu.is_none() && backing.shared_regions().is_some() {
             self.gpu = Some(self.create_gpu()?);
@@ -3282,10 +3285,16 @@ impl DrawEngine {
             } else {
                 shader_shapes.push(abi.shape);
             }
-            runtime_parameters.push(abi.runtime_words());
+            if self.runtime_parameters.len() == shaders.len() {
+                self.runtime_parameters.push(Vec::new());
+                self.parameter_tables.push(std::sync::Arc::from([]));
+            }
+            abi.runtime_words_into(&mut self.runtime_parameters[shaders.len()]);
             shaders.push(words);
             self.prep_finish(translation_prep, PrepPhase::Translation);
         }
+        self.runtime_parameters.truncate(shaders.len());
+        self.parameter_tables.truncate(shaders.len());
         let htile_fallback = if htile_layout.is_some() && self.batching {
             htile::defer_fallback(
                 self.immediate_htile,
@@ -3747,7 +3756,11 @@ impl DrawEngine {
         if self.gpu.is_none() {
             self.gpu = Some(self.create_gpu()?);
         }
-        let parameters_bytes: usize = runtime_parameters.iter().map(|v| v.len() * 4).sum();
+        let import_gpu = self
+            .gpu
+            .as_ref()
+            .filter(|_| !self.cpu_tiling && !self.disable_host_import);
+        let parameters_bytes: usize = self.runtime_parameters.iter().map(|v| v.len() * 4).sum();
         let feedback_prep = self.prep_mark();
         let mut feedback = self.feedback_cache.get(&aliases, &self.preparation_profile);
         self.prep_finish(feedback_prep, PrepPhase::VertexFeedback);
@@ -4033,20 +4046,31 @@ impl DrawEngine {
         changed.extend(mirror.relocate(base));
         let buffer_started = std::time::Instant::now();
         for (index, bases) in discoveries.iter().enumerate() {
-            let mut table = mirror.buffer_table(bases, &aliases);
-            if self.page_walk_buffers {
-                table.fill(0);
-            }
+            let (table, cached) = mirror.cached_buffer_table(bases, &aliases);
+            self.preparation_profile.count(
+                if cached {
+                    opgpu_vulkan::PrepCounter::BufferTableHits
+                } else {
+                    opgpu_vulkan::PrepCounter::BufferTableMisses
+                },
+                1,
+            );
             let known = bases.iter().filter(|b| b.is_some()).count() as u64;
-            let resolved = table
-                .chunks_exact(6)
-                .filter(|w| w[2] != 0 || w[3] != 0)
-                .count() as u64;
+            let resolved = if self.page_walk_buffers {
+                0
+            } else {
+                table
+                    .words
+                    .chunks_exact(6)
+                    .filter(|w| w[2] != 0 || w[3] != 0)
+                    .count() as u64
+            };
             self.buffer_stats.catalogued += known;
             self.buffer_stats.resolved += resolved;
             self.buffer_stats.unresolved += known - resolved;
-            let at = runtime_parameters[index].len() - crate::buffer_ranges::TABLE_WORDS;
-            runtime_parameters[index][at..].copy_from_slice(&table);
+            // The immutable encoded table is reused verbatim in each owned
+            // launch. Only the small subroutine/image prefix is encoded anew.
+            self.parameter_tables[index] = table.bytes.clone();
         }
         self.buffer_stats.host_us += buffer_started.elapsed().as_micros() as u64;
 
@@ -4098,19 +4122,22 @@ impl DrawEngine {
         self.uploaded.insert(ctx, heap.generation());
         self.last_heap_context = Some(ctx);
         *self.mirrors.entry(ctx) = Some(mirror);
-        let mut launch = defer.then(|| opgpu_vulkan::LaunchSnapshot {
-            bytes: vec![0; heap_extent - fault_offset],
-            address: base + fault_offset as u64,
-            fixups: feedback
-                .fixups()
-                .iter()
-                .map(|&(at, target)| {
-                    (
-                        feedback_offset - fault_offset + at,
-                        feedback_offset - fault_offset + target,
-                    )
-                })
-                .collect(),
+        let mut launch = defer.then(|| {
+            opgpu_vulkan::LaunchSnapshot::new(
+                heap_extent - fault_offset,
+                base + fault_offset as u64,
+                feedback
+                    .fixups()
+                    .iter()
+                    .map(|&(at, target)| {
+                        (
+                            feedback_offset - fault_offset + at,
+                            feedback_offset - fault_offset + target,
+                        )
+                    })
+                    .collect(),
+                &self.preparation_profile,
+            )
         });
         let mut write_launch = |off: usize, bytes: &[u8]| -> Result<(), DrawError> {
             if let Some(launch) = &mut launch {
@@ -4125,14 +4152,7 @@ impl DrawEngine {
         // Reset status for this draw, independently of the cached mirror prefix.
         write_launch(fault_offset, &[0; 4])?;
 
-        let mut push = vec![0; 96];
-        let mut at = parameters_offset;
-        for (i, values) in runtime_parameters.iter().enumerate() {
-            let bytes: Vec<_> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
-            write_launch(at, &bytes)?;
-            push[80 + i * 8..88 + i * 8].copy_from_slice(&(base + at as u64).to_le_bytes());
-            at += bytes.len();
-        }
+        let mut push = [0; 96];
         for (i, stage) in [Stage::Vs, Stage::Ps].into_iter().enumerate() {
             push[64 + i * 8..72 + i * 8]
                 .copy_from_slice(&d.shader(stage).unwrap().addr.to_le_bytes());
@@ -4150,9 +4170,47 @@ impl DrawEngine {
         for (i, stage) in [Stage::Vs, Stage::Ps].into_iter().enumerate() {
             let s = d.shader(stage).unwrap();
             let off = fault_offset + 16 + i * 64;
-            let values: Vec<u8> = s.user_data.iter().flat_map(|v| v.to_le_bytes()).collect();
-            write_launch(off, &values)?;
+            let mut values = [0; 64];
+            for (dst, word) in values.chunks_exact_mut(4).zip(s.user_data.iter()) {
+                dst.copy_from_slice(&word.to_le_bytes());
+            }
+            write_launch(off, &values[..s.user_data.len() * 4])?;
             push[16 + i * 8..24 + i * 8].copy_from_slice(&(base + off as u64).to_le_bytes());
+        }
+        let mut at = parameters_offset;
+        for (i, values) in self.runtime_parameters.iter().enumerate() {
+            let len = values.len() * 4;
+            let prefix = &values[..values.len() - crate::buffer_ranges::TABLE_WORDS];
+            let prefix_bytes = prefix.len() * 4;
+            let table = self.parameter_tables[i].as_ref();
+            if let Some(launch) = &mut launch {
+                let offset = at - fault_offset;
+                for (dst, word) in launch.bytes[offset..offset + prefix_bytes]
+                    .chunks_exact_mut(4)
+                    .zip(prefix)
+                {
+                    dst.copy_from_slice(&word.to_le_bytes());
+                }
+                let tail = &mut launch.bytes[offset + prefix_bytes..offset + len];
+                if self.page_walk_buffers {
+                    tail.fill(0);
+                } else {
+                    tail.copy_from_slice(table);
+                }
+            } else {
+                self.parameter_bytes.clear();
+                self.parameter_bytes
+                    .extend(prefix.iter().flat_map(|v| v.to_le_bytes()));
+                if self.page_walk_buffers {
+                    self.parameter_bytes.resize(len, 0);
+                } else {
+                    self.parameter_bytes.extend_from_slice(table);
+                }
+                heap.write(aligned + at, &self.parameter_bytes)
+                    .map_err(gpu_fault)?;
+            }
+            push[80 + i * 8..88 + i * 8].copy_from_slice(&(base + at as u64).to_le_bytes());
+            at += len;
         }
         self.finish_other(mark, 4);
         self.prep_finish(prep, PrepPhase::Parameters);
@@ -4471,7 +4529,6 @@ impl DrawEngine {
             subroutines,
             native_bindings,
             geometry,
-            runtime_parameters,
             feedback,
             reads,
             discoveries,

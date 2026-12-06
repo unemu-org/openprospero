@@ -181,8 +181,15 @@ pub enum PrepCounter {
     FeedbackMisses,
     DescriptorCacheHits,
     DescriptorCacheMisses,
+    BufferMaps,
+    StagingCopyBytes,
+    LaunchCopyBytes,
+    LaunchStorageHits,
+    LaunchStorageMisses,
+    BufferTableHits,
+    BufferTableMisses,
 }
-const COUNTERS: [&str; 33] = [
+const COUNTERS: [&str; 40] = [
     "descriptor_pools",
     "descriptor_sets",
     "descriptor_writes",
@@ -216,6 +223,13 @@ const COUNTERS: [&str; 33] = [
     "feedback_misses",
     "descriptor_cache_hits",
     "descriptor_cache_misses",
+    "buffer_maps",
+    "staging_copy_bytes",
+    "launch_copy_bytes",
+    "launch_storage_hits",
+    "launch_storage_misses",
+    "buffer_table_hits",
+    "buffer_table_misses",
 ];
 #[derive(Clone, Copy)]
 pub struct PrepStats {

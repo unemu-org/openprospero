@@ -243,6 +243,13 @@ struct ResidencyPlan {
     wide: bool,
     certified: Option<ImportedSelection>,
 }
+pub(crate) struct BufferTable {
+    bases: [Option<u64>; crate::buffer_ranges::SLOTS],
+    aliases: Vec<(u64, u64)>,
+    pub words: Vec<u32>,
+    pub bytes: Arc<[u8]>,
+}
+
 pub(crate) struct Mirror {
     ctx: u32,
     maps: Arc<Vec<crate::Map>>,
@@ -257,6 +264,8 @@ pub(crate) struct Mirror {
     data_start: usize,
     copy_pieces: BTreeSet<(u64, usize)>,
     spans: BTreeMap<u64, Span>,
+    // Exact keys only; scoped to this mirror's MAP authority and span layout.
+    buffer_tables: Vec<BufferTable>,
     pub metadata_bytes: usize,
     pub copied_bytes: usize,
     by_backing: BTreeMap<(u32, u64), BTreeSet<(u64, usize)>>,
@@ -312,6 +321,32 @@ impl Mirror {
     /// Host offsets, with an exclusive limit for aligned four-byte accesses.
     /// A zero limit means unresolved. The actual GPU VA is always rechecked;
     /// hints derived from conditional/dynamic descriptors cannot grant access.
+    pub fn cached_buffer_table(
+        &mut self,
+        bases: &[Option<u64>; crate::buffer_ranges::SLOTS],
+        aliases: &[(u64, u64)],
+    ) -> (&BufferTable, bool) {
+        if let Some(at) = self
+            .buffer_tables
+            .iter()
+            .position(|t| t.bases == *bases && t.aliases == aliases)
+        {
+            return (&self.buffer_tables[at], true);
+        }
+        let words = self.buffer_table(bases, aliases);
+        // Bounded per mirror, independent of title or draw count.
+        if self.buffer_tables.len() == 8 {
+            self.buffer_tables.remove(0);
+        }
+        self.buffer_tables.push(BufferTable {
+            bases: *bases,
+            aliases: aliases.to_vec(),
+            bytes: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            words,
+        });
+        (self.buffer_tables.last().unwrap(), false)
+    }
+
     pub fn buffer_table(
         &self,
         bases: &[Option<u64>; crate::buffer_ranges::SLOTS],
@@ -949,6 +984,7 @@ impl Mirror {
             }
     }
     fn insert_span(&mut self, mut span: Span) {
+        self.buffer_tables.clear();
         if let Some((&lo, previous)) = self
             .spans
             .range(..span.0)
@@ -971,6 +1007,7 @@ impl Mirror {
         self.spans.insert(span.0, span);
     }
     fn remove_spans(&mut self, lo: u64, hi: u64) {
+        self.buffer_tables.clear();
         let first = self
             .spans
             .range(..=lo)
@@ -1207,6 +1244,7 @@ impl Mirror {
         if self.base == Some(base) {
             return Vec::new();
         }
+        self.buffer_tables.clear();
         let mut changed = Vec::new();
         for &(at, value) in &self.addresses {
             let bytes = (base + value as u64).to_le_bytes();
@@ -1357,6 +1395,7 @@ impl Mirror {
             data_start,
             copy_pieces: BTreeSet::new(),
             spans: BTreeMap::new(),
+            buffer_tables: Vec::new(),
             metadata_bytes,
             copied_bytes: 0,
             by_backing: BTreeMap::new(),
@@ -2206,6 +2245,70 @@ mod tests {
         }
         Some(m.bytes[frame + off..frame + off + 4].try_into().unwrap())
     }
+    #[test]
+    fn cached_buffer_tables_follow_descriptors_aliases_spans_and_heap_base() {
+        let mut maps = Mappings::default();
+        maps.create(1).unwrap();
+        maps.map(1, mapping(0x4000, PAGE as u64, GPU_READ, 1))
+            .unwrap();
+        let mut pages = PageImages::default();
+        pages.insert(1, 0, vec![31; PAGE]).unwrap();
+        let mut mirror = Mirror::build(&maps, &pages, 1).ok().unwrap();
+        let mut bases = [None; crate::buffer_ranges::SLOTS];
+        bases[0] = Some(0x4010);
+        let check = |m: &mut Mirror, bases: &_, aliases: &[(u64, u64)], hit| {
+            let expected = m.buffer_table(bases, aliases);
+            let (table, cached) = m.cached_buffer_table(bases, aliases);
+            assert_eq!(table.words, expected);
+            let encoded: Vec<_> = expected.iter().flat_map(|w| w.to_le_bytes()).collect();
+            assert_eq!(table.bytes.as_ref(), encoded);
+            assert_eq!(cached, hit);
+        };
+        check(&mut mirror, &bases, &[], false);
+        check(&mut mirror, &bases, &[], true);
+        // Exact alias changes cannot reuse an earlier writable span hint.
+        check(&mut mirror, &bases, &[(0x4000, 0x4020)], false);
+        assert_eq!(
+            &mirror
+                .cached_buffer_table(&bases, &[(0x4000, 0x4020)])
+                .0
+                .words[..6],
+            &[0; 6]
+        );
+        bases[1] = Some(0x4030);
+        check(&mut mirror, &bases, &[], false);
+        check(&mut mirror, &bases, &[], true);
+        mirror.relocate(0x100000);
+        check(&mut mirror, &bases, &[], false);
+        mirror.relocate(0x100000);
+        check(&mut mirror, &bases, &[], true);
+        mirror.remove_spans(0x4000, 0x5000);
+        check(&mut mirror, &bases, &[], false);
+        assert!(mirror
+            .cached_buffer_table(&bases, &[])
+            .0
+            .words
+            .iter()
+            .all(|&v| v == 0));
+        // Reused copy slots / changed import BDAs invalidate the same cache.
+        mirror.insert_span((0x4000, 0x5000, 0, Some(0x800000)));
+        check(&mut mirror, &bases, &[], false);
+        let old = mirror.cached_buffer_table(&bases, &[]).0.words.clone();
+        mirror.relocate(0x200000);
+        check(&mut mirror, &bases, &[], false);
+        assert_ne!(mirror.cached_buffer_table(&bases, &[]).0.words, old);
+        // New MAP authority constructs a new mirror with no inherited tables.
+        maps.unmap(1, 0x4000, PAGE as u64).unwrap();
+        let mut replacement = Mirror::build(&maps, &pages, 1).ok().unwrap();
+        check(&mut replacement, &bases, &[], false);
+        assert!(replacement
+            .cached_buffer_table(&bases, &[])
+            .0
+            .words
+            .iter()
+            .all(|&v| v == 0));
+    }
+
     #[test]
     fn resolved_spans_match_exact_walk_across_maps_holes_permissions_and_aliases() {
         let mut maps = Mappings::default();

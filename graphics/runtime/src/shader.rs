@@ -319,20 +319,27 @@ impl GraphicsAbi {
         self.subroutines = addresses.collect();
     }
     /// Per-stage private data, snapshotted with the draw's other heap uploads.
+    #[cfg(test)]
     pub(crate) fn runtime_words(&self) -> Vec<u32> {
-        let mut words: Vec<_> = self
-            .subroutines
-            .iter()
-            .flat_map(|&v| [v as u32, (v >> 32) as u32])
-            .chain(self.images.values().flat_map(|b| b.parameters()))
-            .collect();
-        // Each stage's root includes u64 subroutine targets. The following
-        // stage must retain eight-byte alignment regardless of record size.
+        let mut words = Vec::new();
+        self.runtime_words_into(&mut words);
+        words
+    }
+
+    pub(crate) fn runtime_words_into(&self, words: &mut Vec<u32>) {
+        words.clear();
+        words.extend(
+            self.subroutines
+                .iter()
+                .flat_map(|&v| [v as u32, (v >> 32) as u32])
+                .chain(self.images.values().flat_map(|b| b.parameters())),
+        );
+        // Each stage's root includes u64 subroutine targets. Retain alignment
+        // when image/subroutine counts change while reusing the allocation.
         if !words.len().is_multiple_of(2) {
             words.push(0);
         }
         words.resize(words.len() + crate::buffer_ranges::TABLE_WORDS, 0);
-        words
     }
     fn runtime_root(&self, s: &mut Spv) -> R<Word> {
         self.address(
@@ -1621,6 +1628,34 @@ impl GraphicsAbi {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+    #[test]
+    fn reused_runtime_words_discard_old_parameters_and_table_tail() {
+        let shader = Shader {
+            stage: Stage::Ps,
+            addr: 0x4000,
+            rsrc1: 0x002c0000,
+            rsrc2: 0,
+            user_data: vec![],
+        };
+        let launch = opgpu_drawstate::launch::pixel(shader.rsrc1, 0, 0, 0).unwrap();
+        let mut abi = GraphicsAbi::new(shader, launch, 9, true);
+        let mut words = Vec::with_capacity(4096);
+        let allocation = words.as_ptr();
+        abi.set_subroutines([0x123456789abcdef0, 0xabcdef0123456789].into_iter());
+        abi.runtime_words_into(&mut words);
+        assert_eq!(
+            &words[..4],
+            &[0x9abcdef0, 0x12345678, 0x23456789, 0xabcdef01]
+        );
+        words[4..].fill(u32::MAX);
+        abi.set_subroutines([0x55].into_iter());
+        abi.runtime_words_into(&mut words);
+        assert_eq!(words.as_ptr(), allocation);
+        assert_eq!(words.len(), 2 + crate::buffer_ranges::TABLE_WORDS);
+        assert_eq!(&words[..2], &[0x55, 0]);
+        assert!(words[2..].iter().all(|&v| v == 0));
+    }
+
     #[test]
     fn compilation_key_covers_abi_specialization_and_image_catalogues() {
         let shader = Shader {

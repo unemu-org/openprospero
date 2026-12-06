@@ -198,6 +198,11 @@ struct StoredSnapshot {
     raw: CachedBuffer,
     owned: bool,
 }
+enum StagingReplay {
+    Reserved(reuse::ReplayReservation),
+    // Large intervals use transient, unpooled copy buffers for both attempts.
+    Copy,
+}
 struct Recording {
     _objects: Objects,
     command: vk::CommandBuffer,
@@ -206,6 +211,10 @@ struct Recording {
     ranges: Vec<(vk::Buffer, u64, u64)>,
     snapshots: Vec<Option<StoredSnapshot>>,
     scratch: Vec<CachedBuffer>,
+    // Contains per-draw launch/status slices. Keep the entire checkout until
+    // this recording's recovery obligation ends, even after its fence signals.
+    staging: CachedBuffer,
+    replay: Option<StagingReplay>,
     readback: CachedBuffer,
     depth_readback: Option<CachedBuffer>,
     timing: Option<Timestamps>,
@@ -229,7 +238,8 @@ impl Drop for Recording {
 impl Recording {
     // Once process_batch has consumed these outputs, recovery needs only the
     // backup and LOAD snapshots. Return transient scratch before replay so a
-    // warm pool can satisfy the replay's checkouts, as before owned recordings.
+    // warm pool can satisfy checkouts. Launch staging remains ticket-owned
+    // until release, conservatively including the entire recovery obligation.
     fn release_transient(&mut self, gpu: &Vk) {
         assert!(!self.in_flight);
         for raw in self
@@ -254,9 +264,11 @@ impl Recording {
             fatal_in_flight(vk::Result::NOT_READY);
         }
         // Release only after all fences have been observed, including recovery.
+        self.replay.take();
         for raw in self
             .scratch
             .drain(..)
+            .chain(std::iter::once(std::mem::take(&mut self.staging)))
             .chain(std::iter::once(std::mem::take(&mut self.backup)))
             .chain(std::iter::once(std::mem::take(&mut self.readback)))
             .chain(self.depth_readback.take())
@@ -354,9 +366,62 @@ pub struct LaunchSnapshot {
     /// (pointer word offset, target byte offset), both relative to bytes.
     pub fixups: Vec<(usize, usize)>,
 }
+fn launch_storage() -> &'static Mutex<reuse::Pool<usize, Vec<u8>>> {
+    static POOL: std::sync::OnceLock<Mutex<reuse::Pool<usize, Vec<u8>>>> =
+        std::sync::OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(reuse::Pool::new(16 * 1024 * 1024, 64)))
+}
+impl Drop for LaunchSnapshot {
+    fn drop(&mut self) {
+        let bytes = std::mem::take(&mut self.bytes);
+        let capacity = bytes.capacity();
+        if capacity != 0 {
+            // Commands own these bytes through valid-prefix replay. Only their
+            // final drop returns CPU storage; pending snapshots never enter idle.
+            let mut pool = launch_storage().lock().unwrap();
+            drop(pool.put(capacity, bytes, capacity as u64));
+            drop(pool.end_submit());
+        }
+    }
+}
 impl LaunchSnapshot {
-    fn relocate(&self, address: u64, push: &mut [u8; 96]) -> Result<Vec<u8>, String> {
-        let mut bytes = self.bytes.clone();
+    pub fn new(
+        size: usize,
+        address: u64,
+        fixups: Vec<(usize, usize)>,
+        profile: &PreparationProfile,
+    ) -> Self {
+        let capacity = reuse::capacity(size).unwrap_or(size);
+        let reused = launch_storage().lock().unwrap().take(capacity);
+        profile.count(
+            if reused.is_some() {
+                PrepCounter::LaunchStorageHits
+            } else {
+                PrepCounter::LaunchStorageMisses
+            },
+            1,
+        );
+        let mut bytes = reused.unwrap_or_else(|| Vec::with_capacity(capacity));
+        bytes.resize(size, 0);
+        // Status words, padding and SGPR slots must never inherit prior data.
+        bytes.fill(0);
+        Self {
+            bytes,
+            address,
+            fixups,
+        }
+    }
+
+    fn relocate_into(
+        &self,
+        bytes: &mut [u8],
+        address: u64,
+        push: &mut [u8; 96],
+    ) -> Result<(), String> {
+        if bytes.len() != self.bytes.len() {
+            return Err("draw launch destination extent".into());
+        }
+        bytes.copy_from_slice(&self.bytes);
         for &(at, target) in &self.fixups {
             if at.checked_add(8).is_none_or(|n| n > bytes.len()) || target >= bytes.len() {
                 return Err("draw launch relocation extent".into());
@@ -374,7 +439,7 @@ impl LaunchSnapshot {
                 .ok_or("draw launch push outside snapshot")?;
             push[at..at + 8].copy_from_slice(&(address + offset).to_le_bytes());
         }
-        Ok(bytes)
+        Ok(())
     }
 }
 pub(super) struct Prepared {
@@ -1954,6 +2019,7 @@ impl Vk {
             interval.native,
             status,
             offset,
+            None,
         )?;
         recording.backup = backup.into_cached();
         recording.ranges = ranges;
@@ -2087,7 +2153,8 @@ impl Vk {
                 self.lane.batch.lock().unwrap().stats.recovery_waits += 1;
                 // Speculative outputs have been consumed and will be replaced
                 // by replay. No GPU user remains after observe-all; keep only
-                // the immutable backup/snapshots alive for that replay.
+                // the immutable backup/snapshots and ticket launch staging alive
+                // until replay completes.
                 recording.save_outputs(&mut executed);
                 recording.release_transient(self);
                 executed = self.execute_batch(
@@ -2102,6 +2169,7 @@ impl Vk {
                     retaining,
                     &[],
                     interval.native,
+                    recording.replay.take(),
                 )?;
                 let source = commands
                     .iter()
@@ -2221,6 +2289,7 @@ impl Vk {
         retaining: bool,
         depth_planes: &[(usize, ImportedRange, bool)],
         reserved_native: [Option<SurfaceResult>; 2],
+        replay: Option<StagingReplay>,
     ) -> Result<Execution<'a>, String> {
         let count = commands
             .iter()
@@ -2247,6 +2316,7 @@ impl Vk {
             reserved_native,
             &status,
             0,
+            replay,
         )?;
         let result = (|| {
             recording.in_flight = true;
@@ -2279,6 +2349,47 @@ impl Vk {
         recording.release(self);
         result
     }
+    fn batch_staging(
+        &self,
+        size: usize,
+        usage: vk::BufferUsageFlags,
+        needs_replay: bool,
+        replay: Option<StagingReplay>,
+    ) -> Result<(Buffer<'_>, Option<StagingReplay>, bool), String> {
+        match replay {
+            Some(StagingReplay::Reserved(replay)) => {
+                return Ok((
+                    Buffer::staging_replay(self, size, usage, replay)?,
+                    None,
+                    false,
+                ));
+            }
+            Some(StagingReplay::Copy) => return Ok((Buffer::new(self, size, usage)?, None, true)),
+            None => (),
+        }
+        let copies = if needs_replay { 2 } else { 1 };
+        let limit = reuse::MAX_STAGING_BYTES / copies;
+        // Do not allocate a rounded 256 MiB BO only to discover that its
+        // replay can never fit. Serial admission cannot fix this geometry.
+        if reuse::buffer_capacity(size).is_some_and(|n| n as u64 <= limit) {
+            let staging = Buffer::staging(self, size, usage)?;
+            // Driver memory requirements can exceed the requested capacity.
+            if staging.allocation.as_ref().unwrap().bytes <= limit {
+                let replay = needs_replay
+                    .then(|| staging.reserve_replay().map(StagingReplay::Reserved))
+                    .transpose()?;
+                return Ok((staging, replay, false));
+            }
+        }
+        // Preserve the copy path's admission for large, otherwise valid
+        // recordings. Exact-sized buffers are mapped only for assembly and
+        // never retained idle. Keep the original owned through prefix replay.
+        Ok((
+            Buffer::new(self, size, usage)?,
+            needs_replay.then_some(StagingReplay::Copy),
+            true,
+        ))
+    }
     fn record_batch(
         &self,
         commands: &[Command],
@@ -2294,6 +2405,7 @@ impl Vk {
         reserved_native: [Option<SurfaceResult>; 2],
         status: &Buffer<'_>,
         status_offset: usize,
+        replay: Option<StagingReplay>,
     ) -> Result<Recording, String> {
         let stage_started = std::time::Instant::now();
         let end = prefix
@@ -2384,44 +2496,54 @@ impl Vk {
         // Payload copies only read its prefix; shaders update disjoint status
         // words in the suffix. This needs no second allocation or mapping.
         let launch_start = size.next_multiple_of(8);
-        let mut staging = Buffer::scratch(
-            self,
-            (launch_start + launch_size).max(8),
-            vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST | compute_usage,
-        )?;
+        let staging_size = (launch_start + launch_size).max(8);
+        let usage =
+            vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST | compute_usage;
+        let (mut staging, replay, copy_staging) =
+            self.batch_staging(staging_size, usage, prefix.is_none() && count != 0, replay)?;
         let mut pushes = vec![[0; 96]; commands.len()];
-        let mut launch_bytes = Vec::with_capacity(launch_size);
-        for (i, c) in commands.iter().enumerate() {
-            if let Command::Draw { prepared, .. } = c {
-                pushes[i] = prepared.push;
-                if let Some(launch) = &prepared.launch {
-                    let bytes = launch.relocate(
-                        staging.address + launch_start as u64 + launch_bytes.len() as u64,
-                        &mut pushes[i],
-                    )?;
-                    launch_bytes.extend_from_slice(&bytes);
-                    launch_bytes.resize(launch_bytes.len().next_multiple_of(8), 0);
+        let staging_address = staging.address;
+        let mut offsets = Vec::with_capacity(commands.len());
+        staging.initialize_scratch(|mapped| {
+            let mut launch_at = launch_start;
+            let mut at = 0usize;
+            for (i, c) in commands.iter().enumerate() {
+                at = at.next_multiple_of(4);
+                offsets.push(at);
+                match c {
+                    Command::Draw { prepared, .. } => {
+                        pushes[i] = prepared.push;
+                        if let Some(launch) = &prepared.launch {
+                            let end = launch_at + launch.bytes.len();
+                            launch.relocate_into(
+                                &mut mapped[launch_at..end],
+                                staging_address + launch_at as u64,
+                                &mut pushes[i],
+                            )?;
+                            mapped[end..end.next_multiple_of(8)].fill(0);
+                            launch_at = end.next_multiple_of(8);
+                        }
+                    }
+                    Command::Upload { bytes, .. }
+                    | Command::Load { pixels: bytes, .. }
+                    | Command::DepthLoad { pixels: bytes, .. } => {
+                        mapped[at..at + bytes.len()].copy_from_slice(bytes);
+                        at += bytes.len();
+                    }
+                    _ => (),
                 }
             }
+            Ok(())
+        })?;
+        if copy_staging {
+            staging.finish_copy_staging();
         }
-        let mut offsets = Vec::with_capacity(commands.len());
-        let mut at = 0usize;
-        let mut uploads = Vec::new();
-        for c in commands {
-            at = at.next_multiple_of(4);
-            offsets.push(at);
-            let bytes = match c {
-                Command::Upload { bytes, .. } => bytes.as_slice(),
-                Command::Load { pixels, .. } | Command::DepthLoad { pixels, .. } => {
-                    pixels.as_slice()
-                }
-                _ => continue,
-            };
-            uploads.push((at, bytes));
-            at += bytes.len();
-        }
-        uploads.push((launch_start, &launch_bytes));
-        staging.write_ranges(&uploads)?;
+        self.lane
+            .preparation_profile
+            .count(PrepCounter::StagingCopyBytes, size as u64);
+        self.lane
+            .preparation_profile
+            .count(PrepCounter::LaunchCopyBytes, launch_size as u64);
         self.lane.batch.lock().unwrap().stats.staged_bytes += (launch_start + launch_size) as u64;
         self.lane.batch.lock().unwrap().stats.cleared_bytes += commands
             .iter()
@@ -3749,8 +3871,9 @@ impl Vk {
                     p.tiled_bytes()
                 })
             });
-        let scratch = std::iter::once(staging)
-            .chain(load_linear.into_iter().flatten())
+        let scratch = load_linear
+            .into_iter()
+            .flatten()
             .chain(logical_inputs.into_iter().flatten())
             .chain(colour_linear)
             .chain(depth_linear)
@@ -3765,6 +3888,8 @@ impl Vk {
             ranges: vec![],
             snapshots: vec![],
             scratch,
+            staging: staging.into_cached(),
+            replay,
             readback: readback.into_cached(),
             depth_readback: depth_readback.map(Buffer::into_cached),
             timing,
@@ -4029,6 +4154,7 @@ mod tests {
                     false,
                     &[],
                     [None, None],
+                    None,
                 )
                 .unwrap();
             assert_eq!(
@@ -4277,6 +4403,22 @@ mod tests {
     }
 
     #[test]
+    fn owned_launch_storage_is_disjoint_and_reset() {
+        let profile = PreparationProfile::default();
+        let mut a = LaunchSnapshot::new(12345, 1024, vec![], &profile);
+        let mut b = LaunchSnapshot::new(12345, 2048, vec![], &profile);
+        assert_ne!(a.bytes.as_ptr(), b.bytes.as_ptr());
+        a.bytes.fill(0xa5);
+        b.bytes.fill(0x59);
+        drop(a);
+        let c = LaunchSnapshot::new(12000, 4096, vec![(16, 24)], &profile);
+        assert!(c.bytes.iter().all(|&b| b == 0));
+        assert!(b.bytes.iter().all(|&b| b == 0x59));
+        assert_eq!(c.address, 4096);
+        assert_eq!(c.fixups, [(16, 24)]);
+    }
+
+    #[test]
     fn launch_relocation_only_changes_private_pointers() {
         let launch = LaunchSnapshot {
             bytes: vec![0; 160],
@@ -4290,7 +4432,10 @@ mod tests {
         for at in [0, 56, 64, 72] {
             push[at..at + 8].copy_from_slice(&777u64.to_le_bytes());
         }
-        let relocated = launch.relocate(8192, &mut push).unwrap();
+        let mut relocated = vec![0; launch.bytes.len()];
+        launch
+            .relocate_into(&mut relocated, 8192, &mut push)
+            .unwrap();
         for at in [8, 16, 24, 40, 48, 80, 88] {
             assert_eq!(
                 u64::from_le_bytes(push[at..at + 8].try_into().unwrap()),
@@ -4303,13 +4448,17 @@ mod tests {
         assert_eq!(&relocated[144..152], &8344u64.to_le_bytes());
         assert!(launch.bytes.iter().all(|v| *v == 0));
         push[8..16].copy_from_slice(&999u64.to_le_bytes());
-        assert!(launch.relocate(8192, &mut push).is_err());
+        assert!(launch
+            .relocate_into(&mut relocated, 8192, &mut push)
+            .is_err());
         let malformed = LaunchSnapshot {
             bytes: vec![0; 16],
             address: 1024,
             fixups: vec![(12, 0)],
         };
-        assert!(malformed.relocate(8192, &mut push).is_err());
+        assert!(malformed
+            .relocate_into(&mut [0; 16], 8192, &mut push)
+            .is_err());
     }
     fn upload(offset: u64, len: usize, value: u8) -> Command {
         Command::Upload {

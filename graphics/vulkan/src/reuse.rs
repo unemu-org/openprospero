@@ -12,7 +12,137 @@ use std::time::{Duration, Instant};
 pub(super) const MAX_IDLE_BUFFER_BYTES: u64 = 1024 * 1024 * 1024;
 pub(super) const MAX_IDLE_BUFFERS: usize = 256;
 pub(super) const MAX_BUFFER_BYTES: u64 = 256 * 1024 * 1024;
+// Persistent launch/upload staging has a separate budget, including checked-out,
+// submitted, observed/recovery and idle allocations on every device lane.
+// Oversized intervals use unpooled copy staging, unmapped before submission.
+pub(super) const MAX_STAGING_BYTES: u64 = 256 * 1024 * 1024;
+pub(super) const MAX_STAGING_BUFFERS: usize = 128;
+pub(super) const MAX_IDLE_STAGING_BYTES: u64 = 32 * 1024 * 1024;
+pub(super) const MAX_IDLE_STAGING_BUFFERS: usize = 16;
 const MAX_IDLE: Duration = Duration::from_secs(2);
+
+#[derive(Default)]
+pub(super) struct BufferStorage {
+    pub mapped_bytes: u64,
+    pub mapped_bos: usize,
+    pub staging_bytes: u64,
+    pub staging_bos: usize,
+    pub replay_bytes: u64,
+    pub replay_bos: usize,
+}
+impl BufferStorage {
+    fn admits_staging(&self, bytes: u64) -> bool {
+        self.staging_bytes
+            .saturating_add(self.replay_bytes)
+            .saturating_add(bytes)
+            <= MAX_STAGING_BYTES
+            && self.staging_bos + self.replay_bos < MAX_STAGING_BUFFERS
+    }
+}
+
+// Admission holds actual driver bytes and one BO for a second staging buffer.
+// No Vulkan allocation/map occurs until replay; other lanes and idle storage
+// cannot spend this headroom. Reuse the original capacity/usage on replay so
+// its memory requirements are identical, even for a shorter valid prefix.
+pub(super) struct ReplayReservation {
+    storage: std::sync::Arc<std::sync::Mutex<BufferStorage>>,
+    bytes: u64,
+    pub capacity: usize,
+}
+impl ReplayReservation {
+    pub fn reserve(
+        storage: &std::sync::Arc<std::sync::Mutex<BufferStorage>>,
+        bytes: u64,
+        capacity: usize,
+    ) -> Result<Self, String> {
+        let mut live = storage.lock().unwrap();
+        if !live.admits_staging(bytes) {
+            return Err("staging budget requires completion: replay headroom".into());
+        }
+        live.replay_bytes += bytes;
+        live.replay_bos += 1;
+        Ok(Self {
+            storage: storage.clone(),
+            bytes,
+            capacity,
+        })
+    }
+
+    pub fn consume(&mut self, bytes: u64) -> Result<std::sync::Arc<BufferCharge>, String> {
+        if bytes > self.bytes || self.bytes == 0 {
+            return Err("replay staging exceeds admission reservation".into());
+        }
+        let mut live = self.storage.lock().unwrap();
+        // Transfer under one lock: admission on another lane cannot steal the
+        // reservation between its release and the actual allocation charge.
+        live.replay_bytes -= self.bytes;
+        live.replay_bos -= 1;
+        self.bytes = 0;
+        live.staging_bytes += bytes;
+        live.staging_bos += 1;
+        live.mapped_bytes += bytes;
+        live.mapped_bos += 1;
+        Ok(std::sync::Arc::new(BufferCharge {
+            storage: self.storage.clone(),
+            bytes,
+            staging: true,
+        }))
+    }
+}
+impl Drop for ReplayReservation {
+    fn drop(&mut self) {
+        if self.bytes != 0 {
+            let mut live = self.storage.lock().unwrap();
+            live.replay_bytes -= self.bytes;
+            live.replay_bos -= 1;
+        }
+    }
+}
+
+// One charge per owned Vulkan allocation. Views clone the Arc, never the
+// charge. Failure paths drop the reservation before returning to the caller.
+pub(super) struct BufferCharge {
+    storage: std::sync::Arc<std::sync::Mutex<BufferStorage>>,
+    bytes: u64,
+    staging: bool,
+}
+impl BufferCharge {
+    pub fn reserve(
+        storage: &std::sync::Arc<std::sync::Mutex<BufferStorage>>,
+        bytes: u64,
+        staging: bool,
+    ) -> Result<std::sync::Arc<Self>, String> {
+        let mut live = storage.lock().unwrap();
+        if staging && !live.admits_staging(bytes) {
+            return Err(format!(
+                "staging budget requires completion: request_bytes={bytes} live_staging_bytes={} staging_bo_count={}",
+                live.staging_bytes, live.staging_bos
+            ));
+        }
+        live.mapped_bytes += bytes;
+        live.mapped_bos += 1;
+        if staging {
+            live.staging_bytes += bytes;
+            live.staging_bos += 1;
+        }
+        Ok(std::sync::Arc::new(Self {
+            storage: storage.clone(),
+            bytes,
+            staging,
+        }))
+    }
+}
+impl Drop for BufferCharge {
+    fn drop(&mut self) {
+        let mut live = self.storage.lock().unwrap();
+        live.mapped_bytes -= self.bytes;
+        live.mapped_bos -= 1;
+        if self.staging {
+            live.staging_bytes -= self.bytes;
+            live.staging_bos -= 1;
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct BufferKey {
@@ -163,6 +293,68 @@ impl<K: PartialEq, T> Pool<K, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replay_reservation_protects_actual_bytes_and_transfers_without_extra_headroom() {
+        let storage = std::sync::Arc::new(std::sync::Mutex::new(BufferStorage::default()));
+        let original = BufferCharge::reserve(&storage, MAX_STAGING_BYTES / 2, true).unwrap();
+        let mut replay = ReplayReservation::reserve(
+            &storage,
+            MAX_STAGING_BYTES / 2,
+            (MAX_STAGING_BYTES / 2) as usize,
+        )
+        .unwrap();
+        // A competing lane cannot spend even one byte of reserved headroom.
+        assert!(BufferCharge::reserve(&storage, 1, true).is_err());
+        assert!(replay.consume(MAX_STAGING_BYTES / 2 + 1).is_err());
+        assert_eq!(storage.lock().unwrap().replay_bytes, MAX_STAGING_BYTES / 2);
+        let recovered = replay.consume(MAX_STAGING_BYTES / 2).unwrap();
+        assert_eq!(storage.lock().unwrap().staging_bytes, MAX_STAGING_BYTES);
+        assert_eq!(storage.lock().unwrap().replay_bytes, 0);
+        assert_eq!(storage.lock().unwrap().replay_bos, 0);
+        drop((replay, recovered, original));
+        assert_eq!(storage.lock().unwrap().mapped_bos, 0);
+    }
+
+    #[test]
+    fn replay_reservation_protects_bo_slots_and_unused_reservations_release() {
+        let storage = std::sync::Arc::new(std::sync::Mutex::new(BufferStorage::default()));
+        let mut originals = Vec::new();
+        let mut reservations = Vec::new();
+        for _ in 0..MAX_STAGING_BUFFERS / 2 {
+            originals.push(BufferCharge::reserve(&storage, 8, true).unwrap());
+            reservations.push(ReplayReservation::reserve(&storage, 8, 8).unwrap());
+        }
+        assert!(BufferCharge::reserve(&storage, 8, true).is_err());
+        assert!(ReplayReservation::reserve(&storage, 8, 8).is_err());
+        let replay = reservations.last_mut().unwrap().consume(8).unwrap();
+        assert!(BufferCharge::reserve(&storage, 8, true).is_err());
+        assert_eq!(
+            storage.lock().unwrap().staging_bos,
+            MAX_STAGING_BUFFERS / 2 + 1
+        );
+        drop((originals, reservations, replay));
+        let live = storage.lock().unwrap();
+        assert_eq!(live.staging_bos, 0);
+        assert_eq!(live.replay_bytes, 0);
+        assert_eq!(live.replay_bos, 0);
+    }
+
+    #[test]
+    fn staging_charges_bound_actual_allocation_bytes_even_with_cloned_views() {
+        let storage = std::sync::Arc::new(std::sync::Mutex::new(BufferStorage::default()));
+        let charge = BufferCharge::reserve(&storage, MAX_STAGING_BYTES - 4096, true).unwrap();
+        let view = charge.clone();
+        // Include driver alignment rather than just the logical request/class.
+        assert!(BufferCharge::reserve(&storage, 4097, true).is_err());
+        let tail = BufferCharge::reserve(&storage, 4096, true).unwrap();
+        assert_eq!(storage.lock().unwrap().staging_bytes, MAX_STAGING_BYTES);
+        drop(charge);
+        assert_eq!(storage.lock().unwrap().staging_bos, 2);
+        drop((view, tail));
+        assert_eq!(storage.lock().unwrap().mapped_bos, 0);
+        assert_eq!(storage.lock().unwrap().staging_bytes, 0);
+    }
 
     #[test]
     fn classes_and_compatibility() {

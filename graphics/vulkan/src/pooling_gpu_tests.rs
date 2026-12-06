@@ -115,23 +115,19 @@ fn plan() -> TransferPlan {
     TransferPlan::new(layout, 13, 7, 1).unwrap()
 }
 
-fn seed(gpu: &Vk, request: usize, usage: vk::BufferUsageFlags, poison: u8) -> u64 {
-    let buffer = Buffer::scratch(gpu, request, usage).unwrap();
+fn seed(gpu: &Vk, request: usize, usage: vk::BufferUsageFlags, poison: u8, staging: bool) -> u64 {
+    let buffer = if staging {
+        Buffer::staging(gpu, request, usage)
+    } else {
+        Buffer::scratch(gpu, request, usage)
+    }
+    .unwrap();
     let capacity = buffer.allocation.as_ref().unwrap().key.capacity;
     // Poison the entire physical capacity, including the logical tail. Vulkan
     // allocated at least capacity bytes; this test owns the only buffer user.
     unsafe {
-        let ptr = gpu
-            .device
-            .map_memory(
-                buffer.memory,
-                0,
-                capacity as u64,
-                vk::MemoryMapFlags::empty(),
-            )
-            .unwrap();
+        let ptr = buffer.mapped as *mut u8;
         std::ptr::write_bytes(ptr as *mut u8, poison, capacity);
-        gpu.device.unmap_memory(buffer.memory);
     }
     let id = buffer.buffer.as_raw();
     drop(buffer);
@@ -182,7 +178,17 @@ fn run(recovery: bool, poison: Option<u8>, large: bool) -> (Vec<u8>, Vec<u32>, O
             reuse::MAX_IDLE_BUFFERS,
             move || now,
         );
+        *gpu.staging_pool.lock().unwrap() = reuse::Pool::with_clock(
+            reuse::MAX_IDLE_STAGING_BYTES,
+            reuse::MAX_IDLE_STAGING_BUFFERS,
+            move || now,
+        );
         for (index, &(consumer, previous, usage)) in requests.iter().enumerate() {
+            // Large launch staging exceeds the dedicated idle budget and must
+            // be destroyed on return; ordinary consumers still reuse their seeds.
+            if index == 0 && large {
+                continue;
+            }
             assert_ne!(consumer, previous);
             assert_eq!(reuse::capacity(consumer), reuse::capacity(previous));
             seeded.push(seed(
@@ -190,11 +196,13 @@ fn run(recovery: bool, poison: Option<u8>, large: bool) -> (Vec<u8>, Vec<u32>, O
                 previous,
                 usage,
                 poison.wrapping_add(index as u8),
+                index == 0,
             ));
         }
     } else {
         // Every checkout, including recovery, is a fresh Vulkan allocation.
         *gpu.buffer_pool.lock().unwrap() = reuse::Pool::new(0, 0);
+        *gpu.staging_pool.lock().unwrap() = reuse::Pool::new(0, 0);
     }
     let heap = gpu.heap(16).unwrap();
     gpu.set_deferred(true);
@@ -265,22 +273,23 @@ fn run(recovery: bool, poison: Option<u8>, large: bool) -> (Vec<u8>, Vec<u32>, O
         .parse()
         .unwrap();
     if poison.is_some() {
-        // The full batch consumes all five seeds. Prefix recovery reuses four
-        // of them: staging shrinks but stays in the same class (2048 bytes or
-        // 128 MiB); only status moves from the 256 KiB to 4-byte class.
-        let expected_hits = requests.len() as u64 + 4 * u64::from(recovery);
+        // The full batch consumes all five seeds. Recovery reuses three:
+        // original launch staging stays ticket-owned until recovery ends;
+        // status moves from the 256 KiB to 4-byte class.
+        let expected_hits = seeded.len() as u64 + 3 * u64::from(recovery);
         assert_eq!(
             hits, expected_hits,
-            "consumers must hit all five seeded classes, then reuse them in recovery: {fields}"
+            "consumers must hit all five seeded classes, retaining launch staging during recovery: {fields}"
         );
-        // Only backup (and the smaller prefix's status class) may be new. This
+        // Only backup (plus recovery's staging and status) may be new. This
         // rules out incidental hits masking failure to consume seeded buffers.
         assert_eq!(
             gpu.phase_stats().buffer_allocs - allocations,
-            1 + u64::from(recovery)
+            1 + u64::from(large) + 2 * u64::from(recovery)
         );
         let mut pool = gpu.buffer_pool.lock().unwrap();
-        let returned: Vec<_> = pool.drain().collect();
+        let mut returned: Vec<_> = pool.drain().collect();
+        returned.extend(gpu.staging_pool.lock().unwrap().drain());
         for id in seeded {
             assert!(returned.iter().any(|b| b.buffer.as_raw() == id));
         }

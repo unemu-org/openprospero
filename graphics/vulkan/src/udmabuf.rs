@@ -155,6 +155,8 @@ impl Vk {
             vk: self,
             buffer,
             memory: vk::DeviceMemory::null(),
+            // DMA-BUF imports have no Vulkan CPU mapping to own or unmap.
+            mapped: 0,
             size: len,
             address: 0,
             generation: 0,
@@ -218,6 +220,7 @@ impl Vk {
         let cached = CachedBuffer {
             buffer,
             memory: imported.memory,
+            mapped: 0,
             size: len,
             address: imported.address,
             generation: 0,

@@ -156,7 +156,7 @@ fn owned_states_keep_commands_and_all_scratch_until_release() {
             panic!("not recorded")
         };
         assert!(r._objects.pool != vk::CommandPool::null());
-        for b in r.scratch.iter().chain([&r.backup, &r.readback]) {
+        for b in r.scratch.iter().chain([&r.staging, &r.backup, &r.readback]) {
             protected.push(b.buffer);
             let key = b.allocation.as_ref().unwrap().key;
             requests.push((b.size, vk::BufferUsageFlags::from_raw(key.usage)));
@@ -218,6 +218,7 @@ fn fallback_recycles_each_recording_under_sustained_allocation_pressure() {
     // Establish a persistent budget that admits exactly one live recording.
     // Disable idle retention so returned scratch actually frees that budget.
     *gpu.buffer_pool.lock().unwrap() = reuse::Pool::new(0, 0);
+    *gpu.staging_pool.lock().unwrap() = reuse::Pool::new(0, 0);
     let (intervals, group) = group(&gpu);
     let mut probe = gpu
         .record_interval(&intervals[0], &group.status.view(&gpu), 0)
@@ -253,7 +254,7 @@ fn fallback_recycles_each_recording_under_sustained_allocation_pressure() {
 }
 
 #[test]
-fn prefix_replay_reuses_observed_transient_scratch_without_a_new_allocation() {
+fn prefix_replay_reuses_transients_but_keeps_ticket_staging_until_release() {
     let gpu = gpu();
     let mut heap = fixture(&gpu, Some(0));
     gpu.lane.batch.lock().unwrap().sealed.truncate(1);
@@ -286,21 +287,53 @@ fn prefix_replay_reuses_observed_transient_scratch_without_a_new_allocation() {
     gpu.observe_intervals(&intervals, &mut group);
     let flags = gpu.read_group_status(&mut group, 1).unwrap();
     let before = gpu.phase_stats().buffer_allocs;
-    let misses = gpu.buffer_pool.lock().unwrap().stats.misses;
+    let misses = gpu.staging_pool.lock().unwrap().stats.misses;
     let mut completed = vec![];
+    let staging;
     {
         let mut state = intervals[0].state.lock().unwrap();
         let IntervalState::Observed(r) = &mut *state else {
             unreachable!()
         };
+        staging = r.staging.buffer;
+        let mapping = r.staging.mapped;
         gpu.process_interval(&intervals[0], r, &flags, &mut completed)
             .unwrap();
+        assert_eq!(r.staging.buffer, staging);
+        assert_eq!(r.staging.mapped, mapping);
+        assert_ne!(mapping, 0);
+        let mut pool = gpu.staging_pool.lock().unwrap();
+        let idle = pool
+            .take_matching(|key| key == &r.staging.allocation.as_ref().unwrap().key)
+            .unwrap();
+        assert_ne!(
+            idle.buffer, staging,
+            "recovery cannot overwrite the original ticket's launch slice"
+        );
+        drop(pool);
+        unsafe { idle.release(&gpu.device) };
     }
-    assert_eq!(gpu.phase_stats().buffer_allocs, before);
-    assert_eq!(gpu.buffer_pool.lock().unwrap().stats.misses, misses);
+    assert_eq!(gpu.phase_stats().buffer_allocs, before + 1);
+    assert_eq!(gpu.staging_pool.lock().unwrap().stats.misses, misses + 1);
     assert_eq!(completed[0].result.first_bad, Some(0));
     assert_eq!(word(&mut heap), 10);
     finish(&gpu, intervals, group);
+    let returned = gpu
+        .staging_pool
+        .lock()
+        .unwrap()
+        .take_matching(|key| {
+            key.usage
+                == (vk::BufferUsageFlags::TRANSFER_SRC
+                    | vk::BufferUsageFlags::TRANSFER_DST
+                    | vk::BufferUsageFlags::STORAGE_BUFFER
+                    | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS)
+                    .as_raw()
+                && key.capacity == 8
+        })
+        .unwrap();
+    assert_eq!(returned.buffer, staging);
+    unsafe { returned.release(&gpu.device) };
     drop(heap);
     gpu.destroy_resource_pools();
 }
@@ -405,12 +438,13 @@ fn backward_restore_and_prefix_record_errors_release_observed_owners() {
 }
 
 #[test]
-fn fence_allocation_and_status_read_errors_use_the_common_cleanup() {
+fn fence_and_persistent_mapping_allocation_errors_use_the_common_cleanup() {
     for stage in ["fence", "map"] {
         let gpu = gpu();
         let heap = fixture(&gpu, None);
-        // Staging writes map three times, then the group status read maps once.
-        failures(&[(stage, if stage == "map" { 3 } else { 0 })]);
+        // Persistent mappings are established before recording/submission,
+        // never while observing status after GPU completion.
+        failures(&[(stage, 0)]);
         assert!(gpu.complete_for_host_consumer().is_err());
         assert!(gpu.lane.batch.lock().unwrap().sealed.is_empty());
         assert!(
@@ -481,6 +515,7 @@ fn discard_and_submit_boundaries_observe_without_status_or_recovery() {
             let heap_id = heap.buffer.as_raw();
             drop(heap);
             *gpu.buffer_pool.lock().unwrap() = reuse::Pool::new(0, 0);
+            *gpu.staging_pool.lock().unwrap() = reuse::Pool::new(0, 0);
             drop(intervals);
             match boundary {
                 "end" => gpu.end_submit(),
@@ -1001,6 +1036,224 @@ fn cpu_writes_to_submitted_inputs_are_rejected_but_ordered_heap_uploads_remain_l
 }
 
 #[test]
+fn copy_staging_replay_failures_release_mappings_and_never_enter_idle_pools() {
+    let gpu = gpu();
+    let usage = vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
+    for failure in ["buffer", "memory", "bind", "map"] {
+        failures(&[(failure, 0)]);
+        assert!(gpu
+            .batch_staging(8, usage, false, Some(StagingReplay::Copy))
+            .is_err());
+        assert_eq!(crate::lifetime_tests::allocated_bytes(), 0);
+        assert_eq!(gpu.buffer_storage.lock().unwrap().mapped_bos, 0);
+    }
+    let (mut copy, replay, transient) = gpu
+        .batch_staging(8, usage, false, Some(StagingReplay::Copy))
+        .unwrap();
+    assert!(replay.is_none());
+    assert!(transient);
+    assert_eq!(gpu.buffer_storage.lock().unwrap().mapped_bos, 1);
+    copy.write(0, &[7; 8]).unwrap();
+    copy.finish_copy_staging();
+    assert_eq!(gpu.buffer_storage.lock().unwrap().mapped_bos, 0);
+    assert_eq!(crate::lifetime_tests::allocated_bytes(), 8);
+    drop(copy);
+    assert_eq!(crate::lifetime_tests::allocated_bytes(), 0);
+    assert_eq!(gpu.buffer_pool.lock().unwrap().len(), 0);
+    assert_eq!(gpu.staging_pool.lock().unwrap().len(), 0);
+    assert_eq!(gpu.buffer_storage.lock().unwrap().replay_bos, 0);
+}
+
+#[test]
+fn over_128_mib_interval_uses_copy_staging_including_serial_retry_and_prefix_replay() {
+    for serial in [false, true] {
+        for bad in [None, Some(0), Some(1)] {
+            let gpu = gpu();
+            let mut heap = fixture(&gpu, bad);
+            let mut sealed = std::mem::take(&mut gpu.lane.batch.lock().unwrap().sealed);
+            sealed.truncate(2);
+            let mut second = std::sync::Arc::try_unwrap(sealed.pop().unwrap())
+                .ok()
+                .unwrap();
+            let mut interval = std::sync::Arc::try_unwrap(sealed.pop().unwrap())
+                .ok()
+                .unwrap();
+            interval.commands.extend(second.commands.drain(1..));
+            drop(second);
+            let Command::Load { pixels, .. } = &mut interval.commands[0] else {
+                unreachable!()
+            };
+            *pixels = vec![0; 128 * 1024 * 1024 + 4];
+            for (i, prepared) in interval
+                .commands
+                .iter_mut()
+                .filter_map(|c| match c {
+                    Command::Draw { prepared, .. } => Some(prepared),
+                    _ => None,
+                })
+                .enumerate()
+            {
+                let mut bytes = vec![0; 160];
+                bytes[..4].copy_from_slice(&u32::from(bad == Some(i)).to_le_bytes());
+                prepared.launch = Some(LaunchSnapshot {
+                    bytes,
+                    address: 1024,
+                    fixups: vec![(144, 152)],
+                });
+                for at in [8, 16, 24, 40, 48, 80, 88] {
+                    prepared.push[at..at + 8].copy_from_slice(&1024u64.to_le_bytes());
+                }
+            }
+            gpu.lane
+                .batch
+                .lock()
+                .unwrap()
+                .sealed
+                .push(std::sync::Arc::new(interval));
+            let (intervals, mut group) = group(&gpu);
+            let mut staging_id = None;
+            if serial {
+                // Force preparation to fail once. The existing serial retry
+                // must execute this same oversized interval successfully.
+                failures(&[("buffer", 0)]);
+            } else {
+                gpu.record_intervals(&intervals, &mut group).unwrap();
+                let state = intervals[0].state.lock().unwrap();
+                let IntervalState::Recorded(r) = &*state else {
+                    unreachable!()
+                };
+                assert!(matches!(r.replay, Some(StagingReplay::Copy)));
+                assert_eq!(r.staging.mapped, 0);
+                assert!(r.staging.allocation.is_none());
+                assert!(r.staging.size > 128 * 1024 * 1024);
+                assert!(r.staging.size < 129 * 1024 * 1024);
+                staging_id = Some(r.staging.buffer.as_raw());
+                let live = gpu.buffer_storage.lock().unwrap();
+                assert_eq!(live.staging_bytes, 0);
+                assert_eq!(live.replay_bytes, 0);
+                drop(live);
+                drop(state);
+                gpu.submit_recorded(&intervals, &mut group).unwrap();
+            }
+            gpu.lane.batch.lock().unwrap().join = Some(group);
+            let completed = gpu.complete_for_host_consumer().unwrap();
+            assert_eq!(completed.len(), 1);
+            assert!(!completed[0].cancelled);
+            assert_eq!(completed[0].result.first_bad, bad);
+            assert_eq!(word(&mut heap), bad.map_or(21, |i| 10 + i as u32));
+            assert_eq!(gpu.phase_stats().recovery_waits, u64::from(bad.is_some()));
+            if let Some(id) = staging_id {
+                let ev = events();
+                let released = ev.iter().position(|e| *e == Event::Destroy(id)).unwrap();
+                let last_fence = ev.iter().rposition(|e| *e == Event::FenceComplete).unwrap();
+                assert!(released > last_fence, "retain the original through replay");
+            }
+            drop(intervals);
+            drop(heap);
+            gpu.destroy_resource_pools();
+            let live = gpu.buffer_storage.lock().unwrap();
+            assert_eq!(live.mapped_bos, 0);
+            assert_eq!(live.replay_bos, 0);
+            assert_eq!(live.staging_bos, 0);
+            assert_eq!(crate::lifetime_tests::allocated_bytes(), 0);
+        }
+    }
+}
+
+#[test]
+fn two_128_mib_recordings_leave_headroom_for_second_shader_refusal_replay() {
+    let gpu = gpu();
+    let mut heap = fixture(&gpu, Some(1));
+    gpu.lane.batch.lock().unwrap().sealed.truncate(2);
+    // Both the speculative recording and its valid prefix round up to the
+    // 128 MiB class. The second draw refuses after its preceding upload.
+    let sealed = std::mem::take(&mut gpu.lane.batch.lock().unwrap().sealed);
+    for interval in sealed {
+        let mut interval = std::sync::Arc::try_unwrap(interval).ok().unwrap();
+        let Command::Load { pixels, .. } = &mut interval.commands[0] else {
+            unreachable!()
+        };
+        *pixels = vec![0; 64 * 1024 * 1024 + 4];
+        gpu.lane
+            .batch
+            .lock()
+            .unwrap()
+            .sealed
+            .push(std::sync::Arc::new(interval));
+    }
+    let (intervals, mut group) = group(&gpu);
+    // Eagerly submit the first recording. Admission must leave its replay
+    // capacity intact, then join before admitting the second large recording.
+    gpu.record_intervals(&intervals[..1], &mut group).unwrap();
+    {
+        let state = intervals[0].state.lock().unwrap();
+        let IntervalState::Recorded(r) = &*state else {
+            unreachable!()
+        };
+        assert_eq!(
+            r.staging.allocation.as_ref().unwrap().bytes,
+            128 * 1024 * 1024
+        );
+    }
+    {
+        let live = gpu.buffer_storage.lock().unwrap();
+        assert_eq!(live.staging_bytes, 128 * 1024 * 1024);
+        assert_eq!(live.replay_bytes, 128 * 1024 * 1024);
+        assert_eq!(live.replay_bos, 1);
+    }
+    gpu.submit_recorded(&intervals, &mut group).unwrap();
+    gpu.lane.batch.lock().unwrap().join = Some(group);
+    let completed = gpu.complete_for_host_consumer().unwrap();
+    assert_eq!(completed.len(), 2);
+    assert!(!completed[0].cancelled);
+    assert_eq!(completed[0].result.first_bad, None);
+    assert!(!completed[1].cancelled);
+    assert_eq!(completed[1].result.flags, vec![1]);
+    assert_eq!(completed[1].result.first_bad, Some(0));
+    assert_eq!(word(&mut heap), 11);
+    assert_eq!(gpu.phase_stats().recovery_waits, 1);
+    assert_eq!(gpu.submitted_interval_count(), 0);
+    assert!(gpu.buffer_storage.lock().unwrap().staging_bytes <= reuse::MAX_STAGING_BYTES);
+    drop(intervals);
+    drop(heap);
+    gpu.destroy_resource_pools();
+    assert_eq!(gpu.buffer_storage.lock().unwrap().mapped_bos, 0);
+    assert_eq!(gpu.buffer_storage.lock().unwrap().replay_bytes, 0);
+    assert_eq!(gpu.buffer_storage.lock().unwrap().replay_bos, 0);
+    assert_eq!(crate::lifetime_tests::allocated_bytes(), 0);
+}
+
+#[test]
+fn staging_cap_joins_submitted_prefix_and_recycles_tail_through_fault_recovery() {
+    for bad in [None, Some(0)] {
+        let gpu = gpu();
+        let mut heap = fixture(&gpu, bad);
+        let (intervals, mut group) = group(&gpu);
+        // Every fixture recording needs sixteen staging bytes. Leave room for
+        // two recordings, including the original ticket plus prefix replay.
+        let other_lanes =
+            reuse::BufferCharge::reserve(&gpu.buffer_storage, reuse::MAX_STAGING_BYTES - 32, true)
+                .unwrap();
+        gpu.record_intervals(&intervals[..1], &mut group).unwrap();
+        gpu.submit_recorded(&intervals, &mut group).unwrap();
+        assert!(gpu.record_intervals(&intervals, &mut group).is_err());
+        gpu.lane.batch.lock().unwrap().join = Some(group);
+        let completed = gpu.complete_for_host_consumer().unwrap();
+        assert_eq!(completed.len(), 3);
+        assert_eq!(completed[0].result.first_bad, bad.map(|_| 0));
+        assert_eq!(word(&mut heap), if bad.is_some() { 10 } else { 22 });
+        assert!(completed[1..].iter().all(|r| r.cancelled == bad.is_some()));
+        assert!(gpu.buffer_storage.lock().unwrap().staging_bytes <= reuse::MAX_STAGING_BYTES);
+        drop(other_lanes);
+        drop(intervals);
+        drop(heap);
+        gpu.destroy_resource_pools();
+        assert_eq!(gpu.buffer_storage.lock().unwrap().mapped_bos, 0);
+        assert_eq!(crate::lifetime_tests::allocated_bytes(), 0);
+    }
+}
+
+#[test]
 fn partial_unsubmitted_tail_is_released_before_observed_prefix_replay_under_pressure() {
     let gpu = gpu();
     let mut heap = fixture(&gpu, Some(0));
@@ -1018,6 +1271,7 @@ fn partial_unsubmitted_tail_is_released_before_observed_prefix_replay_under_pres
             .push(std::sync::Arc::new(interval));
     }
     *gpu.buffer_pool.lock().unwrap() = reuse::Pool::new(0, 0);
+    *gpu.staging_pool.lock().unwrap() = reuse::Pool::new(0, 0);
     let (intervals, mut group) = group(&gpu);
     gpu.record_intervals(&intervals[..1], &mut group).unwrap();
     gpu.submit_recorded(&intervals, &mut group).unwrap();

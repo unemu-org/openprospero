@@ -1073,10 +1073,11 @@ impl Vk {
             let cached = CachedBuffer {
                 buffer: std::mem::replace(&mut table.buffer, vk::Buffer::null()),
                 memory: std::mem::replace(&mut table.memory, vk::DeviceMemory::null()),
+                mapped: std::mem::take(&mut table.mapped),
                 size: table.size,
                 address: table.address,
                 generation: 0,
-                allocation: None,
+                allocation: table.allocation.take(),
             };
             let index = imports.views.len();
             imports.views.push(View {
@@ -1322,6 +1323,7 @@ impl Vk {
             vk: self,
             buffer,
             memory: vk::DeviceMemory::null(),
+            mapped: 0,
             size: len,
             address: 0,
             generation: 0,
@@ -1374,6 +1376,7 @@ impl Vk {
         let cached = CachedBuffer {
             buffer: imported.buffer,
             memory: imported.memory,
+            mapped: 0,
             size: len,
             address: imported.address,
             generation: 0,
