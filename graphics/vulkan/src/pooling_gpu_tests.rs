@@ -153,20 +153,17 @@ fn run(recovery: bool, poison: Option<u8>, large: bool) -> (Vec<u8>, Vec<u32>, O
     let linear_size = plan.linear_bytes().next_multiple_of(4);
     let requests = [
         // Production consumers: launch/payload, group status, tiled output,
-        // LOAD detile output, final linear image readback. Distinct logical
-        // requests share the same capacity, usage and memory type as consumers.
+        // LOAD detile output, final linear image readback. Seeded private
+        // scratch uses the same exact extent as consumers; launch
+        // staging keeps its rounded capacity class.
         // Shared staging also receives GPU depth clears, even though this
         // colour-only batch does not issue one (execute_batch in batch.rs).
         (staging_size, staging_size + 8, src | dst | compute),
         // The interval group reserves 64 * 1024 status words (256 KiB).
-        (256 * 1024, 256 * 1024 - 4, dst | compute),
-        (
-            plan.tiled_bytes(),
-            plan.tiled_bytes() - 4,
-            src | dst | compute,
-        ),
-        (linear_size, linear_size + 8, src | dst | compute),
-        (linear_size, linear_size + 8, dst | compute),
+        (256 * 1024, 256 * 1024, dst | compute),
+        (plan.tiled_bytes(), plan.tiled_bytes(), src | dst | compute),
+        (linear_size, linear_size, src | dst | compute),
+        (linear_size, linear_size, dst | compute),
     ];
     let mut seeded = Vec::new();
     if let Some(poison) = poison {
@@ -189,8 +186,16 @@ fn run(recovery: bool, poison: Option<u8>, large: bool) -> (Vec<u8>, Vec<u32>, O
             if index == 0 && large {
                 continue;
             }
-            assert_ne!(consumer, previous);
-            assert_eq!(reuse::capacity(consumer), reuse::capacity(previous));
+            if index == 0 {
+                assert_ne!(consumer, previous);
+                assert_eq!(
+                    reuse::buffer_capacity(consumer),
+                    reuse::buffer_capacity(previous)
+                );
+            } else {
+                assert_eq!(consumer, previous);
+                assert_eq!(reuse::scratch_capacity(consumer), Some(previous));
+            }
             seeded.push(seed(
                 &gpu,
                 previous,
@@ -344,17 +349,11 @@ fn dirty_large_pool_consumers_match_fresh_allocations() {
 }
 
 #[test]
-fn dirty_pool_consumer_fixture_has_padding_and_same_capacity_requests() {
+fn dirty_pool_consumer_fixture_has_padding_and_exact_scratch_requests() {
     let p = plan();
     assert_eq!((p.tiled_bytes(), p.linear_bytes()), (1024, 364));
-    for (a, b) in [
-        (1072, 1080),
-        (256 * 1024, 256 * 1024 - 4),
-        (1024, 1020),
-        (364, 372),
-    ] {
-        assert_ne!(a, b);
-        assert_eq!(reuse::capacity(a), reuse::capacity(b));
+    for bytes in [256 * 1024, p.tiled_bytes(), p.linear_bytes()] {
+        assert_eq!(reuse::scratch_capacity(bytes), Some(bytes));
     }
     let full = p.tiled_bytes() + 64 * 1024 * 1024 + 32;
     let prefix = p.tiled_bytes() + 64 * 1024 * 1024;

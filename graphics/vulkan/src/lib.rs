@@ -2464,10 +2464,13 @@ impl<'a> Buffer<'a> {
         } else {
             &gpu.buffer_pool
         };
-        let capacity = replay
-            .as_ref()
-            .map(|r| r.capacity)
-            .or_else(|| reuse::buffer_capacity(size));
+        let capacity = replay.as_ref().map(|r| r.capacity).or_else(|| {
+            if staging {
+                reuse::buffer_capacity(size)
+            } else {
+                reuse::scratch_capacity(size)
+            }
+        });
         let raw = capacity.and_then(|capacity| {
             // Whole native buffers are reused without rebinding memory. Every
             // entry already owns a compatible HOST_VISIBLE|HOST_COHERENT type

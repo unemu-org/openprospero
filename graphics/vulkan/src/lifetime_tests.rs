@@ -1229,7 +1229,7 @@ fn scratch_checks_out_exclusively_without_clearing_and_preserves_logical_extent(
     let mut a = Buffer::scratch(&gpu, 17, usage).unwrap();
     let id = a.buffer;
     let generation = a.generation;
-    assert_eq!(a.allocation.as_ref().unwrap().key.capacity, 32);
+    assert_eq!(a.allocation.as_ref().unwrap().key.capacity, 17);
     let mut bytes = [0; 17];
     a.read(0, &mut bytes).unwrap();
     assert_eq!(bytes, [0xa5; 17]);
@@ -1237,13 +1237,15 @@ fn scratch_checks_out_exclusively_without_clearing_and_preserves_logical_extent(
     let b = Buffer::scratch(&gpu, 17, usage).unwrap();
     assert_ne!(id, b.buffer);
     drop(a);
-    let mut c = Buffer::scratch(&gpu, 18, usage).unwrap();
+    let other_extent = Buffer::scratch(&gpu, 18, usage).unwrap();
+    assert_ne!(other_extent.buffer, id);
+    let mut c = Buffer::scratch(&gpu, 17, usage).unwrap();
     assert_eq!(c.buffer, id);
     assert_ne!(c.generation, generation);
     c.read(0, &mut bytes).unwrap();
     assert_eq!(bytes, [9; 17]);
-    assert!(c.write(18, &[1]).is_err());
-    drop((b, c));
+    assert!(c.write(17, &[1]).is_err());
+    drop((b, c, other_extent));
     drain_buffers(&gpu);
     assert!(ALLOCATIONS.with(|a| a.borrow().is_empty()));
 }
@@ -2165,7 +2167,7 @@ fn persistent_mapping_survives_pool_checkouts_and_checked_copies() {
     assert!(buffer.read(15, &mut first).is_err());
     drop(buffer);
     assert_eq!(MAP_COUNTS.with(|c| c.get()), (1, 0));
-    let mut reused = Buffer::scratch(&gpu, 13, usage).unwrap();
+    let mut reused = Buffer::scratch(&gpu, 16, usage).unwrap();
     assert_eq!(reused.buffer, id);
     assert_eq!(reused.mapped, mapped);
     reused

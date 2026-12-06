@@ -2752,6 +2752,19 @@ impl DrawEngine {
         }
         Ok(())
     }
+    fn note_resource_drain(&mut self, reason: &'static str, additional: usize) {
+        self.resource_drains += 1;
+        if self.profile_sync {
+            let (bytes, limit) = self
+                .gpu
+                .as_ref()
+                .map_or((0, 0), |g| (g.recorded_bytes(), g.recording_budget_bytes()));
+            eprintln!(
+                "opgpu: phase=resource_drain reason={reason} recording_bytes={bytes} additional_bytes={additional} budget_bytes={limit} pending={} resource_drains={}",
+                self.pending.len(), self.resource_drains
+            );
+        }
+    }
     fn run_inner(
         &mut self,
         maps: &Mappings,
@@ -2767,13 +2780,21 @@ impl DrawEngine {
         let mut mark = self.other_mark();
         self.native_textures.gpu_tiling = !self.cpu_tiling && self.batching;
         let started = std::time::Instant::now();
-        if self.pending.len() >= 1024
+        let pending_limit = self.pending.len() >= 1024;
+        if pending_limit
             || self
                 .gpu
                 .as_ref()
                 .is_some_and(|g| !g.recording_budget_accepts(0))
         {
-            self.resource_drains += 1;
+            self.note_resource_drain(
+                if pending_limit {
+                    "pending_limit"
+                } else {
+                    "recording_bytes"
+                },
+                0,
+            );
             self.flush_draw("resource_budget", maps, backing, false)?;
         }
         if d.draw.count == 0 || d.draw.instances == 0 {
@@ -3370,7 +3391,7 @@ impl DrawEngine {
                 .as_ref()
                 .is_some_and(|g| !g.recording_budget_accepts(allocation))
         {
-            self.resource_drains += 1;
+            self.note_resource_drain("attachment_admission", allocation);
             self.flush_draw("resource_budget", maps, backing, false)?;
             return skip("retry_preparation");
         }

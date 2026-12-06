@@ -6,7 +6,11 @@ use crate::lifetime_tests::{defer_commands, events, failures, gpu, watch_status,
 use ash::vk::Handle;
 
 fn fixture(gpu: &Vk, bad: Option<usize>) -> Buffer<'_> {
+    fixture_with_tiling(gpu, bad, None)
+}
+fn fixture_with_tiling(gpu: &Vk, bad: Option<usize>, tiling: Option<TransferPlan>) -> Buffer<'_> {
     defer_commands();
+    let pixels = tiling.as_ref().map_or(4, |p| p.tiled_bytes());
     let mut heap = Buffer::scratch(
         gpu,
         16,
@@ -41,8 +45,8 @@ fn fixture(gpu: &Vk, bad: Option<usize>) -> Buffer<'_> {
                 clear: false,
                 width: 1,
                 height: 1,
-                pixels: vec![0; 4],
-                tiling: None,
+                pixels: vec![0; pixels],
+                tiling: tiling.clone(),
             },
             Command::Upload {
                 buffer: heap.buffer,
@@ -56,7 +60,8 @@ fn fixture(gpu: &Vk, bad: Option<usize>) -> Buffer<'_> {
                 bytes: (20 + i as u32).to_le_bytes().to_vec(),
             },
         ];
-        gpu.seal_interval(4, [None, None], None, false).unwrap();
+        gpu.seal_interval(pixels, [None, None], None, false)
+            .unwrap();
     }
     *gpu.lane.target_cache.lock().unwrap() = Some(CachedTarget {
         front: CachedImage::take(&mut Objects::new(gpu)),
@@ -729,6 +734,132 @@ fn eager_fixture(gpu: &Vk, policy: EagerSubmit) {
         gpu.lane.batch.lock().unwrap().sealed.push(interval);
         gpu.submit_sealed(policy);
     }
+}
+
+#[test]
+fn budget_pressure_releases_only_signalled_gpu_scratch_without_joining() {
+    use crate::lifetime_tests::{complete_oldest_fence, track_fences};
+    for (bad, already_observed) in [
+        (None, false),
+        (Some(0), false),
+        (Some(1), false),
+        (Some(2), false),
+        (None, true),
+    ] {
+        let gpu = gpu();
+        let layout = opgpu_tiling::Layout::new(
+            &opgpu_tiling::Tables::liverpool(opgpu_tiling::RowSize::Kib2),
+            opgpu_tiling::Surface {
+                tile_index: 5,
+                element_bytes: 4,
+                pitch: 64,
+                height: 64,
+            },
+        )
+        .unwrap();
+        let plan = TransferPlan::new(layout, 1, 1, 1).unwrap();
+        let mut heap = fixture_with_tiling(&gpu, bad, Some(plan));
+        track_fences();
+        eager_fixture(&gpu, EagerSubmit::All);
+        let (intervals, status_memory, owners, scratch_bytes) = {
+            let batch = gpu.lane.batch.lock().unwrap();
+            let state = batch.sealed[0].state.lock().unwrap();
+            let IntervalState::Submitted(r, _) = &*state else {
+                panic!()
+            };
+            (
+                batch.sealed.clone(),
+                batch.join.as_ref().unwrap().status.memory,
+                (r.backup.buffer, r.staging.buffer, r.readback.buffer),
+                r.fence_scratch.iter().map(|b| b.size).sum::<usize>(),
+            )
+        };
+        assert_eq!(
+            scratch_bytes, 8,
+            "LOAD and output linear conversion scratch"
+        );
+        watch_status(status_memory);
+        let joins = gpu.join_origin_summary();
+        let limit = gpu.recording_budget_bytes();
+        // Model the remaining live resources at the cap, without allocating GiB
+        // in a host-only test. Unsignalled work cannot satisfy admission.
+        gpu.lane.batch.lock().unwrap().recording.sealed_bytes = limit;
+        assert!(!gpu.recording_budget_accepts(scratch_bytes));
+        assert_eq!(gpu.phase_stats().signalled_scratch_bytes, 0);
+        complete_oldest_fence();
+        if already_observed {
+            let mut batch = gpu.lane.batch.lock().unwrap();
+            let Batch { sealed, join, .. } = &mut *batch;
+            gpu.observe_submission(sealed, join.as_mut().unwrap(), 0);
+        }
+        assert!(gpu.recording_budget_accepts(scratch_bytes));
+        assert_eq!(gpu.recorded_bytes(), limit - scratch_bytes);
+        assert_eq!(
+            gpu.phase_stats().signalled_scratch_bytes,
+            scratch_bytes as u64
+        );
+        assert_eq!(gpu.phase_stats().fence_waits, 0);
+        assert_eq!(gpu.phase_stats().resolved_intervals, 0);
+        assert!(!events().contains(&Event::StatusRead));
+        assert_eq!(gpu.join_origin_summary(), joins);
+        {
+            let state = intervals[0].state.lock().unwrap();
+            let IntervalState::Observed(r) = &*state else {
+                panic!()
+            };
+            assert!(r.fence_scratch.is_empty());
+            assert_eq!(
+                (r.backup.buffer, r.staging.buffer, r.readback.buffer),
+                owners
+            );
+            assert!(r.replay.is_some());
+            assert!(!intervals[0].commands.is_empty());
+        }
+        for interval in &intervals[1..] {
+            let state = interval.state.lock().unwrap();
+            let IntervalState::Submitted(r, _) = &*state else {
+                panic!()
+            };
+            assert!(!r.fence_scratch.is_empty());
+        }
+        // Rechecking cannot release anything twice or wait for younger work.
+        assert!(!gpu.recording_budget_accepts(scratch_bytes + 1));
+        assert_eq!(
+            gpu.phase_stats().signalled_scratch_bytes,
+            scratch_bytes as u64
+        );
+        assert_eq!(gpu.phase_stats().fence_waits, 0);
+        let completed = gpu.complete_for_host_consumer().unwrap();
+        assert_eq!(completed.len(), 3);
+        assert_eq!(word(&mut heap), bad.map_or(22, |i| 10 + i as u32));
+        for (i, result) in completed.iter().enumerate() {
+            assert_eq!(result.cancelled, bad.is_some_and(|b| i > b));
+            assert_eq!(result.result.first_bad, (bad == Some(i)).then_some(0));
+        }
+        drop(intervals);
+        drop(heap);
+        gpu.destroy_resource_pools();
+    }
+}
+
+#[test]
+fn genuinely_over_budget_work_still_requires_the_resource_drain() {
+    use crate::lifetime_tests::track_fences;
+    let gpu = gpu();
+    let heap = fixture(&gpu, None);
+    track_fences();
+    eager_fixture(&gpu, EagerSubmit::All);
+    let additional = gpu.recording_budget_bytes() - gpu.recorded_bytes() + 1;
+    assert!(!gpu.recording_budget_accepts(additional));
+    assert_eq!(gpu.phase_stats().fence_waits, 0, "admission never waits");
+    let _scope = gpu.wait_scope("resource_budget", "status_and_publication", "none", 9);
+    let completed = gpu.complete_for_host_consumer().unwrap();
+    assert_eq!(completed.len(), 3);
+    assert_eq!(gpu.phase_stats().fence_waits, 1);
+    assert!(gpu.join_origin_summary().contains("resource_budget"));
+    assert!(gpu.recording_budget_accepts(additional));
+    drop(heap);
+    gpu.destroy_resource_pools();
 }
 
 #[test]

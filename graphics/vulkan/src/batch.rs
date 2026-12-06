@@ -50,6 +50,8 @@ pub struct PhaseStats {
     pub queue_submissions: u64,
     /// Intervals resolved by joins, including already-signalled submissions.
     pub resolved_intervals: u64,
+    /// GPU-only scratch returned after a signalled fence, without joining.
+    pub signalled_scratch_bytes: u64,
     /// CPU gap from a completed fence to the next queue submission in a submit.
     /// Our queue has no work in flight in these intervals; overlaps CPU phases.
     pub queue_idle_us: u64,
@@ -210,6 +212,9 @@ struct Recording {
     backup: CachedBuffer,
     ranges: Vec<(vk::Buffer, u64, u64)>,
     snapshots: Vec<Option<StoredSnapshot>>,
+    // Detile/retile temporaries have no host reader or recovery obligation.
+    // The join keeps outputs, snapshots, staging and all command/texture owners.
+    fence_scratch: Vec<CachedBuffer>,
     scratch: Vec<CachedBuffer>,
     // Contains per-draw launch/status slices. Keep the entire checkout until
     // this recording's recovery obligation ends, even after its fence signals.
@@ -236,12 +241,22 @@ impl Drop for Recording {
     }
 }
 impl Recording {
+    fn release_fence_scratch(&mut self, gpu: &Vk) -> usize {
+        assert!(!self.in_flight);
+        let mut bytes = 0;
+        for raw in self.fence_scratch.drain(..) {
+            bytes += scratch_bytes(raw.size);
+            unsafe { raw.release(&gpu.device) };
+        }
+        bytes
+    }
     // Once process_batch has consumed these outputs, recovery needs only the
     // backup and LOAD snapshots. Return transient scratch before replay so a
     // warm pool can satisfy checkouts. Launch staging remains ticket-owned
     // until release, conservatively including the entire recovery obligation.
     fn release_transient(&mut self, gpu: &Vk) {
         assert!(!self.in_flight);
+        self.release_fence_scratch(gpu);
         for raw in self
             .scratch
             .drain(..)
@@ -263,6 +278,7 @@ impl Recording {
         if self.in_flight {
             fatal_in_flight(vk::Result::NOT_READY);
         }
+        self.release_fence_scratch(gpu);
         // Release only after all fences have been observed, including recovery.
         self.replay.take();
         for raw in self
@@ -859,7 +875,7 @@ fn interval_backup_ranges(commands: &[Command]) -> Vec<(vk::Buffer, u64, u64)> {
 // The interval budget bounds simultaneously live work, independent of whether
 // a scratch allocation is supplied by the idle pool or newly created.
 fn scratch_bytes(bytes: usize) -> usize {
-    reuse::buffer_capacity(bytes).unwrap_or(bytes.max(4))
+    bytes.max(4)
 }
 fn recording_limit(heap: u64) -> usize {
     (heap / 4).clamp(768 * 1024 * 1024, 1024 * 1024 * 1024) as usize
@@ -943,14 +959,16 @@ impl ActiveCharge {
         if self.scanned == 0 {
             return 0;
         }
+        // Launch staging retains its existing size classes and replay reserve.
+        let staging = self
+            .staging
+            .next_multiple_of(8)
+            .saturating_add(self.launches)
+            .max(8);
         self.bytes
             .saturating_add(self.loads[usize::from(retaining)])
             .saturating_add(scratch_bytes(self.rollback.bytes))
-            .saturating_add(scratch_bytes(
-                self.staging
-                    .next_multiple_of(8)
-                    .saturating_add(self.launches),
-            ))
+            .saturating_add(reuse::buffer_capacity(staging).unwrap_or(staging))
     }
 }
 #[derive(Default)]
@@ -1217,8 +1235,7 @@ impl Vk {
 
     /// Imported faithful LOAD: one raw baseline, one raw readback and two
     /// linear conversion buffers. Empty CPU pixels allocate no upload snapshot.
-    /// Scratch uses power-of-two pool classes; a reused buffer is charged once
-    /// for its live capacity, never again for each reference or pool checkout.
+    /// Scratch uses exact-sized pool entries, charged once for its live extent.
     pub fn attachment_recording_bytes(tiled: usize, linear: usize) -> usize {
         scratch_bytes(tiled)
             .saturating_mul(2)
@@ -1228,7 +1245,44 @@ impl Vk {
         recording_limit(*self.recording_heap_bytes.lock().unwrap())
     }
     pub fn recording_budget_accepts(&self, additional: usize) -> bool {
-        self.recorded_bytes().saturating_add(additional) <= self.recording_budget_bytes()
+        let limit = self.recording_budget_bytes();
+        if self.recorded_bytes().saturating_add(additional) <= limit {
+            return true;
+        }
+        // Poll only under pressure. No waits, status reads, publication or
+        // texture completion: those remain exclusively the ordinary join's job.
+        self.release_signalled_scratch();
+        self.recorded_bytes().saturating_add(additional) <= limit
+    }
+    fn release_signalled_scratch(&self) {
+        let _queue = self.submission.lock().unwrap();
+        let mut batch = self.lane.batch.lock().unwrap();
+        let Batch { sealed, join, .. } = &mut *batch;
+        let Some(group) = join else { return };
+        let mut released = 0;
+        for submission in &mut group.submissions {
+            if self.submission_outstanding(submission) {
+                continue;
+            }
+            submission.objects.in_flight = false;
+            for interval in &sealed[submission.first..=submission.last] {
+                let mut state = interval.state.lock().unwrap();
+                if matches!(*state, IntervalState::Submitted(..)) {
+                    let IntervalState::Submitted(mut r, _) =
+                        std::mem::replace(&mut *state, IntervalState::Sealed)
+                    else {
+                        unreachable!()
+                    };
+                    r.in_flight = false;
+                    *state = IntervalState::Observed(r);
+                }
+                if let IntervalState::Observed(r) = &mut *state {
+                    released += r.release_fence_scratch(self);
+                }
+            }
+        }
+        batch.recording.sealed_bytes = batch.recording.sealed_bytes.saturating_sub(released);
+        batch.stats.signalled_scratch_bytes += released as u64;
     }
     pub fn recorded_bytes(&self) -> usize {
         let mut batch = self.lane.batch.lock().expect("batch poisoned");
@@ -3871,14 +3925,18 @@ impl Vk {
                     p.tiled_bytes()
                 })
             });
-        let scratch = load_linear
+        let fence_scratch = load_linear
             .into_iter()
             .flatten()
             .chain(logical_inputs.into_iter().flatten())
             .chain(colour_linear)
             .chain(depth_linear)
-            .chain(publications.into_iter().flatten().map(|p| p.into_scratch()))
             .map(Buffer::into_cached)
+            .collect();
+        let scratch = publications
+            .into_iter()
+            .flatten()
+            .map(|p| p.into_scratch().into_cached())
             .collect();
         Ok(Recording {
             _objects: objects,
@@ -3887,6 +3945,7 @@ impl Vk {
             backup: CachedBuffer::default(),
             ranges: vec![],
             snapshots: vec![],
+            fence_scratch,
             scratch,
             staging: staging.into_cached(),
             replay,
@@ -4746,6 +4805,23 @@ mod interval_contract_tests;
 #[cfg(test)]
 mod recording_budget_tests {
     use super::*;
+    #[test]
+    fn attachment_charge_matches_exact_scratch_allocations() {
+        let tiled = 2048 * 1088 * 4;
+        let linear = 1920 * 1088 * 4;
+        assert_eq!(
+            Vk::attachment_recording_bytes(tiled, linear),
+            2 * tiled + 2 * linear
+        );
+        assert_eq!(scratch_bytes(0), 4);
+        for bytes in [17, tiled, linear] {
+            assert_eq!(reuse::scratch_capacity(bytes), Some(bytes));
+            assert_eq!(scratch_bytes(bytes), bytes);
+        }
+        // Nine colour+depth intervals no longer reserve power-of-two slack.
+        let interval = Vk::attachment_recording_bytes(tiled, linear) * 2;
+        assert!(9 * interval < recording_limit(16 * 1024 * 1024 * 1024));
+    }
     #[test]
     fn indexed_rollback_spans_match_a_bytewise_oracle_for_fragmented_overwrites() {
         use ash::vk::Handle;

@@ -428,6 +428,52 @@ fn twenty_two_draws_with_eleven_eight_mib_imported_loads_fit_the_smallest_device
     }
 }
 #[test]
+fn nine_1080p_colour_depth_intervals_fit_without_signalled_release_or_a_larger_cap() {
+    use ash::vk::Handle;
+    let gpu = gpu();
+    let heap = Buffer::scratch(
+        &gpu,
+        16,
+        vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
+    )
+    .unwrap();
+    let bytes = 2048 * 1088 * 4;
+    for draws in [1, 2, 1, 1, 1, 1, 7, 2, 6] {
+        // Conservatively use 1080p colour AND depth for every interval, including
+        // those that were smaller or colour-only in the diagnosis. No GPU work
+        // is submitted here, so no signalled scratch can help admission.
+        assert!(gpu.recording_budget_accepts(2 * Vk::attachment_recording_bytes(bytes, bytes)));
+        let Command::Load { tiling, .. } = budget_load(2048, 1088, 10) else {
+            unreachable!()
+        };
+        {
+            let mut batch = gpu.lane.batch.lock().unwrap();
+            batch.commands.push(budget_load(2048, 1088, 10));
+            batch.commands.push(Command::DepthLoad {
+                image: vk::Image::from_raw(20),
+                width: 2048,
+                height: 1088,
+                format: DepthFormat::D32,
+                pixels: vec![],
+                tiling,
+            });
+        }
+        for _ in 0..draws {
+            let start = gpu.lane.batch.lock().unwrap().commands.len();
+            interval(&gpu, &heap, 0, 0);
+            gpu.lane.batch.lock().unwrap().commands.remove(start);
+        }
+        gpu.seal_interval(0, [None, None], None, false).unwrap();
+        assert!(gpu.recording_budget_accepts(0));
+    }
+    assert!(gpu.recorded_bytes() < 768 * 1024 * 1024);
+    assert_eq!(gpu.phase_stats().signalled_scratch_bytes, 0);
+    assert_eq!(gpu.phase_stats().fence_waits, 0);
+    gpu.discard_batch();
+    drop(heap);
+    gpu.destroy_resource_pools();
+}
+#[test]
 fn huge_targets_hit_the_memory_budget_long_before_sixty_four_intervals() {
     let gpu = gpu();
     let mut admitted = 0;
@@ -617,7 +663,7 @@ fn active_surface_snapshots_charge_all_token_buffers_once() {
             .unwrap();
         assert_eq!(
             gpu.recorded_bytes() - before,
-            3 * plan.tiled_bytes() + 8,
+            3 * plan.tiled_bytes() + 12,
             "each snapshot owns baseline, output and linear buffers; interval scratch is shared"
         );
         assert_eq!(
@@ -854,7 +900,7 @@ fn native_load_and_later_conversion_share_one_baseline_charge() {
     let after = gpu.recorded_bytes();
     assert_eq!(
         after - before,
-        2 * plan.tiled_bytes() + 8,
+        2 * plan.tiled_bytes() + 12,
         "new output and linear buffers are charged; the reserved baseline is already charged"
     );
     gpu.surface_address(token).unwrap();

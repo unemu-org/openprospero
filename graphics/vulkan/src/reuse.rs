@@ -159,6 +159,12 @@ pub(super) fn buffer_capacity(size: usize) -> Option<usize> {
     capacity(size).filter(|&bytes| bytes as u64 <= MAX_BUFFER_BYTES)
 }
 
+// Attachment scratch repeats at stable surface extents. Exact keys preserve
+// reuse without nearly doubling each 1080p LOAD/conversion/readback buffer.
+pub(super) fn scratch_capacity(size: usize) -> Option<usize> {
+    Some(size.max(4)).filter(|&bytes| bytes as u64 <= MAX_BUFFER_BYTES)
+}
+
 #[derive(Clone, Copy, Default)]
 pub(super) struct Stats {
     pub hits: u64,
