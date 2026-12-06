@@ -1476,7 +1476,7 @@ impl Vk {
         }
         drop(batch);
         if uninitialized_load {
-            if let Some(target) = self.lane.target_cache.lock().unwrap().as_mut() {
+            if let Some(target) = self.lane.target_cache.lock().unwrap().active.as_mut() {
                 target.initialized = false;
             }
         }
@@ -1560,11 +1560,7 @@ impl Vk {
         b.framebuffers.clear();
         b.owners.clear();
         b.depth = None;
-        for target in b.retired_targets.drain(..) {
-            unsafe {
-                target.destroy(&self.device);
-            }
-        }
+        let targets = std::mem::take(&mut b.retired_targets);
         let retired = std::mem::take(&mut b.retired);
         for heap in retired {
             b.invalid_uploads.retain(|r| r.0 != heap.buffer);
@@ -1573,10 +1569,15 @@ impl Vk {
             }
         }
         drop(b);
-        if let Some(target) = self.lane.target_cache.lock().unwrap().as_mut() {
+        drop(intervals);
+        let mut cache = self.lane.target_cache.lock().unwrap();
+        if let Some(target) = cache.active.as_mut() {
             target.initialized = false;
         }
-        drop(intervals);
+        for target in targets {
+            self.recycle_target(&mut cache, target);
+        }
+        drop(cache);
         self.collect_published_surfaces();
     }
 
@@ -1790,7 +1791,7 @@ impl Vk {
             batch
                 .invalid_uploads
                 .extend(intervals.iter().flat_map(|i| upload_ranges(&i.commands)));
-            if let Some(target) = self.lane.target_cache.lock().unwrap().as_mut() {
+            if let Some(target) = self.lane.target_cache.lock().unwrap().active.as_mut() {
                 target.initialized = false;
             }
         }
@@ -1818,9 +1819,10 @@ impl Vk {
         drop(intervals);
         drop(owners);
         drop(depth);
-        for target in targets {
-            unsafe {
-                target.destroy(&self.device);
+        {
+            let mut cache = self.lane.target_cache.lock().unwrap();
+            for target in targets {
+                self.recycle_target(&mut cache, target);
             }
         }
         for heap in retired {
@@ -2238,7 +2240,7 @@ impl Vk {
                     .target_cache
                     .lock()
                     .map_err(|_| "target cache poisoned")?;
-                let t = target.as_mut().ok_or("batch target missing")?;
+                let t = target.active.as_mut().ok_or("batch target missing")?;
                 if t.front.image != source && t.scratch.image == source {
                     std::mem::swap(&mut t.front, &mut t.scratch);
                 } else if t.front.image != source {

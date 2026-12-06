@@ -418,6 +418,7 @@ impl Vk {
             .target_cache
             .lock()
             .unwrap()
+            .active
             .as_ref()
             .ok_or("snapshot target missing")?
             .front

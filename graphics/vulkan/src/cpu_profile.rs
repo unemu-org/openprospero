@@ -188,8 +188,15 @@ pub enum PrepCounter {
     LaunchStorageMisses,
     BufferTableHits,
     BufferTableMisses,
+    TargetCacheHits,
+    TargetCacheMisses,
+    TargetCacheEvictions,
+    /// Allocation bytes of evicted or rejected idle pairs.
+    TargetCacheEvictedBytes,
+    /// Overlaps DeviceLoad; kept as a counter to preserve its existing clock.
+    TargetCreateNs,
 }
-const COUNTERS: [&str; 40] = [
+const COUNTERS: [&str; 45] = [
     "descriptor_pools",
     "descriptor_sets",
     "descriptor_writes",
@@ -230,6 +237,11 @@ const COUNTERS: [&str; 40] = [
     "launch_storage_misses",
     "buffer_table_hits",
     "buffer_table_misses",
+    "target_cache_hits",
+    "target_cache_misses",
+    "target_cache_evictions",
+    "target_cache_evicted_bytes",
+    "target_create_ns",
 ];
 #[derive(Clone, Copy)]
 pub struct PrepStats {

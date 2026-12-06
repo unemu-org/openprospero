@@ -51,11 +51,10 @@ fn interval(gpu: &Vk, heap: &Buffer<'_>, flag: u32, payload: u32) {
     });
 }
 fn target(gpu: &Vk) {
-    *gpu.lane.target_cache.lock().unwrap() = Some(CachedTarget {
+    gpu.lane.target_cache.lock().unwrap().active = Some(CachedTarget {
         front: CachedImage::take(&mut Objects::new(gpu)),
         scratch: CachedImage::take(&mut Objects::new(gpu)),
-        width: 1,
-        height: 1,
+        key: target_cache::Key::colour(1, 1),
         initialized: true,
     });
 }
@@ -164,7 +163,7 @@ fn first_middle_and_last_interval_faults_undo_suffix_heap_writes_without_replayi
             gpu.lane.wait_attribution.lock().unwrap().count(),
             gpu.phase_stats().fence_waits
         );
-        gpu.lane.target_cache.lock().unwrap().take();
+        gpu.lane.target_cache.lock().unwrap().active.take();
         drop(heap);
         gpu.destroy_resource_pools();
     }
@@ -311,7 +310,7 @@ fn cancelled_active_native_snapshot_never_becomes_a_host_result() {
         .surface_source_len(SurfaceSource::Retained(token))
         .is_err());
     assert_eq!(gpu.phase_stats().fence_waits, 0);
-    gpu.lane.target_cache.lock().unwrap().take();
+    gpu.lane.target_cache.lock().unwrap().active.take();
     gpu.destroy_resource_pools();
 }
 
@@ -625,7 +624,7 @@ fn independent_imported_depth_planes_admit_empty_cpu_pixels_and_reject_invalid_c
             assert_eq!(gpu.phase_stats().queued_draws, 1);
             assert_eq!(gpu.phase_stats().fence_waits, 0);
             gpu.discard_batch();
-            gpu.lane.target_cache.lock().unwrap().take();
+            gpu.lane.target_cache.lock().unwrap().active.take();
             gpu.imports.lock().unwrap().destroy(&gpu.device);
             drop(heap);
             gpu.lane
@@ -679,7 +678,7 @@ fn active_surface_snapshots_charge_all_token_buffers_once() {
     for token in tokens {
         gpu.discard_surface(token);
     }
-    gpu.lane.target_cache.lock().unwrap().take();
+    gpu.lane.target_cache.lock().unwrap().active.take();
     gpu.destroy_resource_pools();
 }
 
@@ -854,7 +853,7 @@ fn skip_only_draws_preserve_active_budget_spans_and_owner_identities() {
     assert_eq!(gpu.recorded_bytes(), 0);
     gpu.discard_surface(sealed);
     gpu.discard_surface(active);
-    gpu.lane.target_cache.lock().unwrap().take();
+    gpu.lane.target_cache.lock().unwrap().active.take();
     drop(heap);
     gpu.destroy_resource_pools();
 }

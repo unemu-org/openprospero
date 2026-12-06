@@ -63,11 +63,10 @@ fn fixture_with_tiling(gpu: &Vk, bad: Option<usize>, tiling: Option<TransferPlan
         gpu.seal_interval(pixels, [None, None], None, false)
             .unwrap();
     }
-    *gpu.lane.target_cache.lock().unwrap() = Some(CachedTarget {
+    gpu.lane.target_cache.lock().unwrap().active = Some(CachedTarget {
         front: CachedImage::take(&mut Objects::new(gpu)),
         scratch: CachedImage::take(&mut Objects::new(gpu)),
-        width: 1,
-        height: 1,
+        key: target_cache::Key::colour(1, 1),
         initialized: true,
     });
     heap
@@ -405,6 +404,7 @@ fn second_record_failure_at_every_position_releases_and_invalidates_every_interv
                     .target_cache
                     .lock()
                     .unwrap()
+                    .active
                     .as_ref()
                     .unwrap()
                     .initialized
@@ -432,6 +432,7 @@ fn backward_restore_and_prefix_record_errors_release_observed_owners() {
                 .target_cache
                 .lock()
                 .unwrap()
+                .active
                 .as_ref()
                 .unwrap()
                 .initialized
@@ -457,6 +458,7 @@ fn fence_and_persistent_mapping_allocation_errors_use_the_common_cleanup() {
                 .target_cache
                 .lock()
                 .unwrap()
+                .active
                 .as_ref()
                 .unwrap()
                 .initialized

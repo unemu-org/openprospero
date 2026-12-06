@@ -1221,11 +1221,10 @@ pub(super) mod tests {
                 }),
             );
         }
-        *gpu.lane.target_cache.lock().unwrap() = Some(CachedTarget {
+        gpu.lane.target_cache.lock().unwrap().active = Some(CachedTarget {
             front: CachedImage::take(&mut Objects::new(&gpu)),
             scratch: CachedImage::take(&mut Objects::new(&gpu)),
-            width: 1,
-            height: 1,
+            key: target_cache::Key::colour(1, 1),
             initialized: true,
         });
         gpu.set_deferred(true);
@@ -1282,7 +1281,7 @@ pub(super) mod tests {
         );
         drop(heap);
         gpu.discard_surface(result);
-        gpu.lane.target_cache.lock().unwrap().take();
+        gpu.lane.target_cache.lock().unwrap().active.take();
         drain_descriptors(&gpu);
     }
 

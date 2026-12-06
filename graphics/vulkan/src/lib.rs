@@ -26,6 +26,8 @@ mod pipeline;
 mod preparation;
 mod reuse;
 pub use preparation::PreparationCacheStats;
+mod target_cache;
+use target_cache::TargetCache;
 mod texture;
 mod tiling;
 use batch::{Batch, Command, Prepared, VertexPrepass};
@@ -112,7 +114,7 @@ struct Lane {
     preparation_profile: std::sync::Arc<PreparationProfile>,
     heap_cache: std::sync::Mutex<Option<CachedBuffer>>,
     context_heaps: Mutex<context_heaps::ContextHeaps<CachedBuffer>>,
-    target_cache: std::sync::Mutex<Option<CachedTarget>>,
+    target_cache: std::sync::Mutex<TargetCache>,
     batch: Mutex<Batch>,
     wait_attribution: std::sync::Arc<Mutex<wait_attribution::Attribution>>,
     buffer_allocs: std::sync::atomic::AtomicU64,
@@ -364,6 +366,7 @@ impl Vk {
             }
         }
         if self.lane.preparation_profile.enabled() {
+            self.profile_target_cache_storage();
             let live = self.buffer_storage.lock().unwrap();
             // Gauges, not per-submit deltas. Counts owned vkMapMemory BOs;
             // externally mapped host/DMA-BUF imports are excluded.
@@ -1235,8 +1238,8 @@ impl Vk {
             .target_cache
             .lock()
             .map_err(|_| "target cache poisoned")?;
-        let target = target_guard.as_ref().ok_or("no resident target")?;
-        if (target.width, target.height) != (info.width, info.height) {
+        let target = target_guard.active.as_ref().ok_or("no resident target")?;
+        if (target.key.width, target.key.height) != (info.width, info.height) {
             return Err("resident target extent".into());
         }
         self.lane
@@ -1771,40 +1774,75 @@ impl Vk {
             .target_cache
             .lock()
             .map_err(|_| "target cache poisoned")?;
-        if cache
-            .as_ref()
-            .is_some_and(|t| (t.width, t.height) != (width, height))
-        {
-            if let Some(old) = cache.take() {
-                // The DrawEngine publishes the old resident before switching.
-                // Heap uploads alone do not reference its images. Retain any
-                // still-recorded image owners until completion instead of
-                // converting an allocation dependency into a guest fault.
-                let mut batch = self.lane.batch.lock().map_err(|_| "batch poisoned")?;
-                // A driver can recycle view handles after destruction. Remove
-                // lookups before retiring their color attachment owners.
+        let key = target_cache::Key::colour(width, height);
+        if cache.active.as_ref().is_some_and(|t| t.key == key) {
+            // Continuation of the current resident, with the same ordering and
+            // recovery rules as before. Inactive storage is checked out below.
+            self.lane
+                .preparation_profile
+                .count(PrepCounter::TargetCacheHits, 1);
+        } else {
+            // Take the requested idle pair before returning the old resident so
+            // inserting at the bound cannot evict the very pair we need next.
+            let mut batch = self.lane.batch.lock().map_err(|_| "batch poisoned")?;
+            let next = cache.take(key);
+            self.lane.preparation_profile.count(
+                if next.is_some() {
+                    PrepCounter::TargetCacheHits
+                } else {
+                    PrepCounter::TargetCacheMisses
+                },
+                1,
+            );
+            if let Some(old) = cache.active.take() {
+                // Clear view lookups before retiring attachment owners. The
+                // framebuffer Objects themselves remain owned through recovery.
                 batch.framebuffers.clear();
                 if batch.references_targets() {
                     batch.retired_targets.push(old);
                 } else {
-                    unsafe {
-                        old.destroy(&self.device);
-                    }
+                    self.recycle_target(&mut cache, old);
                 }
             }
-        }
-        if cache.is_none() {
-            let mut front = self.target_objects(width, height)?;
-            let mut scratch = self.target_objects(width, height)?;
-            *cache = Some(CachedTarget {
-                front: CachedImage::take(&mut front),
-                scratch: CachedImage::take(&mut scratch),
-                width,
-                height,
-                initialized: false,
+            drop(batch);
+            cache.active = Some(if let Some(target) = next {
+                target
+            } else {
+                let creation = self
+                    .lane
+                    .preparation_profile
+                    .enabled()
+                    .then(std::time::Instant::now);
+                let create = || {
+                    let mut front = self.target_objects(width, height)?;
+                    let mut scratch = self.target_objects(width, height)?;
+                    Ok::<_, String>(CachedTarget {
+                        front: CachedImage::take(&mut front),
+                        scratch: CachedImage::take(&mut scratch),
+                        key,
+                        initialized: false,
+                    })
+                };
+                let created = create().or_else(|error| {
+                    // Idle pairs are optional storage. Release them and retry
+                    // once before failing a LOAD under device memory pressure.
+                    // Active command/recovery owners never enter this trim.
+                    if self.trim_idle_targets(&mut cache) {
+                        create()
+                    } else {
+                        Err(error)
+                    }
+                });
+                if let Some(start) = creation {
+                    self.lane.preparation_profile.count(
+                        PrepCounter::TargetCreateNs,
+                        start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64,
+                    );
+                }
+                created?
             });
         }
-        let target = cache.as_mut().unwrap();
+        let target = cache.active.as_mut().unwrap();
         if self.deferred() {
             self.lane
                 .batch
@@ -1882,7 +1920,7 @@ impl Vk {
             .target_cache
             .lock()
             .map_err(|_| "target cache poisoned")?;
-        let target = guard.as_mut().ok_or("no resident target")?;
+        let target = guard.active.as_mut().ok_or("no resident target")?;
         let in_place = self.deferred()
             && matches!(self.lane.batch.lock().unwrap().commands.last(),
                 Some(Command::Draw { source, image, .. }) if source == image);
@@ -1898,8 +1936,8 @@ impl Vk {
             .target_cache
             .lock()
             .map_err(|_| "target cache poisoned")?;
-        let target = guard.as_ref().ok_or("no resident target")?;
-        if pixels.len() as u64 != u64::from(target.width) * u64::from(target.height) * 4 {
+        let target = guard.active.as_ref().ok_or("no resident target")?;
+        if pixels.len() as u64 != u64::from(target.key.width) * u64::from(target.key.height) * 4 {
             return Err("target readback extent".into());
         }
         let mut readback = Buffer::scratch(self, pixels.len(), vk::BufferUsageFlags::TRANSFER_DST)?;
@@ -1919,7 +1957,7 @@ impl Vk {
                     target.front.image,
                     vk::ImageLayout::GENERAL,
                     readback.buffer,
-                    &copy_region(target.width, target.height),
+                    &copy_region(target.key.width, target.key.height),
                 );
                 let host = [vk::MemoryBarrier::default()
                     .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
@@ -2191,18 +2229,19 @@ impl Vk {
     }
     fn target_objects(&self, width: u32, height: u32) -> Result<Objects, String> {
         let d = &self.device;
+        let key = target_cache::Key::colour(width, height);
         let mut objects = self.image_objects(
             width,
             height,
-            vk::Format::B8G8R8A8_UNORM,
+            key.format,
             vk::ImageAspectFlags::COLOR,
-            vk::ImageUsageFlags::COLOR_ATTACHMENT,
+            key.usage,
         )?;
         // SAFETY: local attachment descriptions and owned image view.
         unsafe {
             let att = [vk::AttachmentDescription::default()
-                .format(vk::Format::B8G8R8A8_UNORM)
-                .samples(vk::SampleCountFlags::TYPE_1)
+                .format(key.format)
+                .samples(key.samples)
                 .load_op(vk::AttachmentLoadOp::LOAD)
                 .store_op(vk::AttachmentStoreOp::STORE)
                 .initial_layout(vk::ImageLayout::GENERAL)
@@ -2892,8 +2931,10 @@ impl Drop for Vk {
             if let Some(heap) = self.lane.heap_cache.get_mut().ok().and_then(Option::take) {
                 heap.destroy(device);
             }
-            if let Some(target) = self.lane.target_cache.get_mut().ok().and_then(Option::take) {
-                target.destroy(device);
+            if let Ok(cache) = self.lane.target_cache.get_mut() {
+                for target in cache.drain() {
+                    target.destroy(device);
+                }
             }
         }
     }
@@ -3088,6 +3129,7 @@ impl CachedBuffer {
 struct CachedImage {
     image: vk::Image,
     memory: vk::DeviceMemory,
+    memory_bytes: usize,
     view: vk::ImageView,
     renderpass: vk::RenderPass,
     framebuffer: vk::Framebuffer,
@@ -3097,6 +3139,7 @@ impl CachedImage {
         Self {
             image: std::mem::replace(&mut o.image, vk::Image::null()),
             memory: std::mem::replace(&mut o.memory, vk::DeviceMemory::null()),
+            memory_bytes: std::mem::take(&mut o.memory_bytes),
             view: std::mem::replace(&mut o.view, vk::ImageView::null()),
             renderpass: std::mem::replace(&mut o.renderpass, vk::RenderPass::null()),
             framebuffer: std::mem::replace(&mut o.framebuffer, vk::Framebuffer::null()),
@@ -3115,11 +3158,13 @@ impl CachedImage {
 struct CachedTarget {
     front: CachedImage,
     scratch: CachedImage,
-    width: u32,
-    height: u32,
+    key: target_cache::Key,
     initialized: bool,
 }
 impl CachedTarget {
+    fn retained_bytes(&self) -> u64 {
+        (self.front.memory_bytes as u64).saturating_add(self.scratch.memory_bytes as u64)
+    }
     unsafe fn destroy(self, d: &ash::Device) {
         unsafe {
             self.front.destroy(d);

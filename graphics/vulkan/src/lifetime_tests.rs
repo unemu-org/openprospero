@@ -1681,11 +1681,10 @@ fn recovery_ownership(context_eviction: bool) {
         });
     }
     // Recovery uses the cached front to select the completed-prefix image.
-    *gpu.lane.target_cache.lock().unwrap() = Some(CachedTarget {
+    gpu.lane.target_cache.lock().unwrap().active = Some(CachedTarget {
         front: CachedImage::take(&mut Objects::new(&gpu)),
         scratch: CachedImage::take(&mut Objects::new(&gpu)),
-        width: 1,
-        height: 1,
+        key: target_cache::Key::colour(1, 1),
         initialized: true,
     });
     gpu.set_deferred(true);
@@ -1739,7 +1738,7 @@ fn recovery_ownership(context_eviction: bool) {
     assert!(gpu.buffer_pool.lock().unwrap().stats.trims > 0);
     assert_eq!(gpu.descriptor_pool.lock().unwrap().stats.trims, 2);
     assert!(ALLOCATIONS.with(|a| a.borrow().is_empty()));
-    gpu.lane.target_cache.lock().unwrap().take(); // synthetic images own no memory
+    gpu.lane.target_cache.lock().unwrap().active.take(); // synthetic images own no memory
     texture::tests::drain_descriptors(&gpu);
 }
 
@@ -1900,6 +1899,7 @@ fn deferred_in_place_requires_an_interval_load_and_keeps_immediate_rollback() {
                 .target_cache
                 .lock()
                 .unwrap()
+                .active
                 .as_ref()
                 .unwrap()
                 .front
@@ -1918,6 +1918,7 @@ fn deferred_in_place_requires_an_interval_load_and_keeps_immediate_rollback() {
                 .target_cache
                 .lock()
                 .unwrap()
+                .active
                 .as_ref()
                 .unwrap()
                 .front
