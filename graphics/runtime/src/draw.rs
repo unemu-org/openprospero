@@ -13,6 +13,7 @@ use opgpu_gcn::{
     decode::{Body, Format},
     operand::Operand,
 };
+use opgpu_vulkan::profile_eprintln;
 #[path = "draw_cache.rs"]
 mod cache;
 #[path = "draw_backing.rs"]
@@ -443,7 +444,7 @@ impl DrawEngine {
             ("wide/None", "full_map_fallback")
         };
         let number = |value: Option<u64>| value.map_or_else(|| "unknown".into(), |v| v.to_string());
-        eprintln!(
+        profile_eprintln!(
             "opgpu: phase=mirror_budget_refusal reason=skipped_shader_mirror_budget refusal={} ctx={ctx} page_bytes=4096 readable_map_bytes={} readable_pages={} read_set={read_set} read_bytes={} read_pages={} wide_reasons={:?} unprobed=eligible/unknown readable_imported_pages={} readable_eligible_unknown_pages={} readable_copy_pages={} selected_imported_pages={} selected_eligible_unknown_pages={} selected_copy_pages={} root_tables=1 l2_tables={} selected_l2_tables={} copy_basis={copy_basis} copy_bytes_min={copy_min} copy_bytes_max={copy_max} metadata_bytes={} launch_bytes={launch_bytes} copy_budget_bytes={}",
             self.mirror_budget_refusals,
             summary.readable_bytes,
@@ -607,16 +608,18 @@ impl DrawEngine {
                     .zip(self.preparation_before)
             {
                 let delta = now.delta(before);
-                eprintln!(
+                profile_eprintln!(
                     "opgpu: phase=prep_cache cache={name} hits={} misses={} evictions={}",
-                    delta.hits, delta.misses, delta.evictions
+                    delta.hits,
+                    delta.misses,
+                    delta.evictions
                 );
             }
         }
         if self.profile_sync {
             let now = self.texture_stats();
             let old = self.textures_before;
-            eprintln!(
+            profile_eprintln!(
                 "opgpu: phase=texture_cache_storage image_retained_bytes={} image_idle_retained_bytes={} image_evicted_retained_bytes={} image_full_overwrites={} image_trims={} trim_us={}",
                 now.image_retained_bytes,
                 now.image_idle_retained_bytes,
@@ -625,7 +628,7 @@ impl DrawEngine {
                 now.image_trims - old.image_trims,
                 trim_us
             );
-            eprintln!(
+            profile_eprintln!(
                 "opgpu: phase=texture_cache images_created={} images_updated={} images_reused_unchanged={} image_evictions={} uploaded_bytes={} descriptor_sets={} descriptor_updates={} image_misses={} image_version_misses={} image_reuse_blocked_referenced={} image_reuse_blocked_unready={} image_evicted_bytes={} image_cached_bytes={} image_referenced_bytes={} image_idle_budget_bytes={} image_working_set_bytes={}",
                 now.images_created - old.images_created,
                 now.images_updated - old.images_updated,
@@ -646,7 +649,7 @@ impl DrawEngine {
             );
             let native = &self.native_textures.stats;
             let [hits, tracked, untracked] = self.imported_textures_before;
-            eprintln!(
+            profile_eprintln!(
                 "opgpu: phase=texture_identity imported_generation_hits={} imported_tracked_versions={} imported_untracked_versions={}",
                 native.imported_generation_hits - hits,
                 native.imported_tracked_versions - tracked,
@@ -1205,7 +1208,7 @@ impl DrawEngine {
             }
         }
         if self.profile_sync && self.sync_points != sync {
-            eprintln!(
+            profile_eprintln!(
                 "opgpu: phase=attachment_publication reason={reason} colour={colour:?} depth={depth:?} tiling_us={} writeback_us={} written_bytes={} unchanged={}",
                 self.host.tiling_us - before.tiling_us,
                 self.host.writeback_us - before.writeback_us,
@@ -1243,7 +1246,7 @@ impl DrawEngine {
                     DrawError::Skip(e) => Fault::packet(0, e),
                 })?;
             if self.profile_sync {
-                eprintln!(
+                profile_eprintln!(
                     "opgpu: phase=depth_handoff_publication reason={reason} base={} width={} height={} tiling_us={} writeback_us={} written_bytes={}",
                     depth.read_base,
                     depth.frame.width,
@@ -1711,7 +1714,7 @@ impl DrawEngine {
                 if hold_depth && bad.is_none() {
                     self.depth_handoffs += 1;
                     if self.profile_sync {
-                        eprintln!(
+                        profile_eprintln!(
                             "opgpu: phase=depth_handoff_deferred base={} width={} height={} bytes={}",
                             depth.read_base,
                             depth.frame.width,
@@ -2457,9 +2460,9 @@ impl DrawEngine {
     }
     fn report_map(&mut self, detail: String) {
         if self.reported_maps.len() < 128 && self.reported_maps.insert(detail.clone()) {
-            eprintln!("opgpu: {detail}");
+            profile_eprintln!("opgpu: {detail}");
             if self.reported_maps.len() == 128 {
-                eprintln!("opgpu: subpage MAP detail catalogue full (128)");
+                profile_eprintln!("opgpu: subpage MAP detail catalogue full (128)");
             }
         }
     }
@@ -2467,9 +2470,11 @@ impl DrawEngine {
         // Separate from counts: changed offending values form a new diagnostic
         // class, even when earlier draws exhausted a reason's old eight-log limit.
         if self.reported.len() < 256 && self.reported.insert(class) {
-            eprintln!("opgpu: {detail}");
+            profile_eprintln!("opgpu: {detail}");
             if self.reported.len() == 256 {
-                eprintln!("opgpu: refusal/MAP detail catalogue full (256); counters continue");
+                profile_eprintln!(
+                    "opgpu: refusal/MAP detail catalogue full (256); counters continue"
+                );
             }
         }
     }
@@ -2510,7 +2515,7 @@ impl DrawEngine {
             self.uncatalogued += 1;
             return (false, false);
         }
-        eprintln!(
+        profile_eprintln!(
             "opgpu draw inventory {key} count={} instances={} viewport={:?} targets={:?} missing={:?}",
             d.draw.count,
             d.draw.instances,
@@ -2518,9 +2523,11 @@ impl DrawEngine {
             d.targets,
             d.missing.iter().map(|m| m.name()).collect::<Vec<_>>()
         );
-        eprintln!(
+        profile_eprintln!(
             "opgpu draw inventory state depth={:?} blend={:?} io={:?}",
-            d.depth, d.blend, d.io
+            d.depth,
+            d.blend,
+            d.io
         );
         let mut images = false;
         let mut lds = false;
@@ -2540,7 +2547,9 @@ impl DrawEngine {
                     for va in calls {
                         match self.read_current_program(maps, backing, ctx, va, Kind::Subroutine) {
                             Ok(p) => programs.push(("fetch", p)),
-                            Err(e) => eprintln!("opgpu draw inventory fetch unavailable {e}"),
+                            Err(e) => {
+                                profile_eprintln!("opgpu draw inventory fetch unavailable {e}")
+                            }
                         }
                     }
                     for (kind, p) in programs {
@@ -2560,7 +2569,9 @@ impl DrawEngine {
                             })
                             .collect();
                         if !images_slots.is_empty() {
-                            eprintln!("opgpu draw inventory T#/S# SGPR starts={images_slots:?}");
+                            profile_eprintln!(
+                                "opgpu draw inventory T#/S# SGPR starts={images_slots:?}"
+                            );
                         }
                         let exports: Vec<_> = p
                             .insts
@@ -2576,7 +2587,7 @@ impl DrawEngine {
                                 }
                             })
                             .collect();
-                        eprintln!(
+                        profile_eprintln!(
                             "opgpu draw inventory stage={:?} kind={kind} code_va={:#x} dwords={} ops={names:?} exports={exports:?} launch={:?}",
                             shader.stage,
                             shader.addr,
@@ -2585,7 +2596,7 @@ impl DrawEngine {
                         );
                     }
                 }
-                Err(e) => eprintln!(
+                Err(e) => profile_eprintln!(
                     "opgpu draw inventory stage={:?} unavailable {e}",
                     shader.stage
                 ),
@@ -4424,7 +4435,7 @@ impl DrawEngine {
                     for line in
                         crate::shader::pipeline_shape_lines(profile_key, compilation, &stages)
                     {
-                        eprintln!("{line}");
+                        profile_eprintln!("{line}");
                     }
                 }
             }
@@ -4506,7 +4517,7 @@ impl DrawEngine {
         }
         if self.verbose && self.executed < 4 {
             let log_started = std::time::Instant::now();
-            eprintln!(
+            profile_eprintln!(
                 "opgpu: draw phases ctx={ctx} cold_device={cold_device} translate_us={} mirror_us={} device_us={} upload_us={} target_read_detile_us={} vk_draw_us={} resident_commit_us={} pipelines={:?} translations={:?}",
                 (translated - started).as_micros(),
                 (mirrored - translated).as_micros(),
@@ -4565,9 +4576,11 @@ impl DrawEngine {
                     opgpu_vulkan::PrepCounter::DescriptorCacheMisses,
                 ],
             );
-            eprintln!(
+            profile_eprintln!(
                 "opgpu: phase=draw_preparation ctx={ctx} draw={} primitive={} count={} {fields}",
-                self.serial, d.primitive_type, d.draw.count
+                self.serial,
+                d.primitive_type,
+                d.draw.count
             );
             self.host.log_us += log.elapsed().as_micros() as u64;
         }

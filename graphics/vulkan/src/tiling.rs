@@ -446,7 +446,7 @@ impl SurfaceTimer {
             if detail {
                 total += ns;
             }
-            eprintln!(
+            crate::profile_eprintln!(
                 "opgpu: phase=gpu_surface operation={role} gpu_ns={ns} scope={} batch={batch} recovery={recovery} command={} event={event}",
                 if detail { "detail" } else { "operation" },
                 command.map_or_else(|| "end".into(), |i| i.to_string())
@@ -893,7 +893,7 @@ mod tests {
                 }
             }
         }
-        eprintln!("compute differential surfaces={count}");
+        crate::profile_eprintln!("compute differential surfaces={count}");
         assert!(count > 300);
     }
 }
@@ -990,7 +990,7 @@ mod conversion_tests {
                 }
             }
         }
-        eprintln!("compute exact expansion profiles={count}");
+        crate::profile_eprintln!("compute exact expansion profiles={count}");
         assert!(count > 100);
     }
 }
@@ -1131,7 +1131,7 @@ mod depth_tests {
                 }
             }
         }
-        eprintln!("depth/stencil differential surfaces={count}");
+        crate::profile_eprintln!("depth/stencil differential surfaces={count}");
         assert_eq!(count, 144);
         let stats = gpu.surface_stats();
         assert!(stats.depth_detile_bytes > 0 && stats.depth_tile_bytes > 0);

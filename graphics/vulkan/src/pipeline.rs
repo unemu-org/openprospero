@@ -474,7 +474,7 @@ impl PipelineStore {
                 .transpose()?
         } else {
             if requested.is_some() {
-                eprintln!("opgpu: ignoring OPGPU_PIPELINE_CACHE_DIR: persistence disabled on MoltenVK (eager library compilation); in-process caches remain enabled");
+                crate::profile_eprintln!("opgpu: ignoring OPGPU_PIPELINE_CACHE_DIR: persistence disabled on MoltenVK (eager library compilation); in-process caches remain enabled");
             }
             None
         };
@@ -658,7 +658,7 @@ impl PipelineStore {
                 compile_us,
                 success: result.is_ok(),
             };
-            eprintln!("opgpu: phase=pipeline_compile {measurement:?}");
+            crate::profile_eprintln!("opgpu: phase=pipeline_compile {measurement:?}");
             self.compilations.push(measurement);
             match result {
                 Ok(p) => {
@@ -831,7 +831,7 @@ impl PipelineStore {
             compile_us,
             success: result.is_ok(),
         };
-        eprintln!("opgpu: phase=pipeline_compile {measurement:?}");
+        crate::profile_eprintln!("opgpu: phase=pipeline_compile {measurement:?}");
         self.compilations.push(measurement);
         match result {
             Ok(pipelines) => {

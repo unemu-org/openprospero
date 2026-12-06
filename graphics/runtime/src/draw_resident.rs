@@ -13,7 +13,9 @@ impl Default for GpuMode {
             Ok("resident") => Self::Resident,
             Ok("faithful") | Err(_) => Self::Faithful,
             Ok(other) => {
-                eprintln!("opgpu: unsupported OPGPU_MODE={other:?}; using faithful");
+                opgpu_vulkan::profile_eprintln!(
+                    "opgpu: unsupported OPGPU_MODE={other:?}; using faithful"
+                );
                 Self::Faithful
             }
         }
@@ -536,7 +538,7 @@ impl DrawEngine {
             .entry(reason)
             .or_default() += 1;
         if self.profile_sync {
-            eprintln!(
+            opgpu_vulkan::profile_eprintln!(
                 "opgpu: phase=resident_materialization reason={reason} version={} ctx={}",
                 entry.version,
                 entry.ctx()

@@ -226,6 +226,174 @@ fn settle<C: Clock + Send>(s: &mut Session<C>, ram: &GuestRam, q: &mut Queue) {
     s.display.settle();
     s.process(ram, q);
 }
+fn tail_fixture() -> (
+    GuestRam,
+    Session<DisplayTime>,
+    crate::display_scheduler::TestClock,
+) {
+    let (ram, mut s, time, _) = timed();
+    s.runtime.create(8).unwrap();
+    for ctx in [1, 8] {
+        s.runtime
+            .device
+            .mappings
+            .map(
+                ctx,
+                crate::Map {
+                    va: 0x400000,
+                    size: 4,
+                    attr: crate::GPU_READ,
+                    backing: 0,
+                    backing_offset: 0x80000,
+                },
+            )
+            .unwrap();
+    }
+    ram.write(0x80000, &opgpu_pm4::header::PKT3_NOP_PAD.to_le_bytes())
+        .unwrap();
+    (ram, s, time)
+}
+fn tail_submit(ctx: u32, seq: u32, id: u64, token: u64) -> Vec<u8> {
+    dump::submit_message(
+        &crate::Submit {
+            ctx,
+            queue: 0,
+            submit_id: id,
+            flip_token: token,
+            flags: 0,
+            ibs: vec![crate::Ib {
+                va: 0x400000,
+                dwords: 1,
+                kind: 0,
+            }],
+        },
+        seq,
+    )
+}
+#[test]
+fn flip_grace_prefers_late_policy_and_flip_without_reordering_contexts() {
+    use std::time::Duration;
+    let (ram, mut s, time) = tail_fixture();
+    s.display.hold(true);
+    let mut q = queue(&ram);
+    command_on_ring(&ram, 0, &tail_submit(1, 1, 10, 7));
+    command_on_ring(&ram, 1, &tail_submit(8, 2, 20, 0));
+    // This destroy must stay behind context 8's deferred SUBMIT.
+    command_on_ring(&ram, 2, &dump::message(0x11, 3, &8u32.to_le_bytes()));
+    post(&ram, 3, 0x50000, 44, true);
+    s.process(&ram, &mut q);
+    assert_eq!(s.diagnostics.submits, 1);
+    assert_eq!(s.commands.len(), 2);
+    assert!(s.runtime.state(8).is_some());
+    assert_eq!(s.poll_deadline(), Some(time.now() + FLIP_GRACE));
+    // Ring re-entry with the same held head must not duplicate it.
+    command_on_ring(&ram, 1, &tail_submit(8, 2, 20, 0));
+    time.advance_to(Duration::from_micros(450));
+    let policy = [1u32, 1, 0, 1, 2]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect::<Vec<_>>();
+    command_on_ring(&ram, 4, &dump::message(0x42, 4, &policy));
+    command_on_ring(&ram, 5, &blank(1, 5, 1, 44, 10));
+    post(&ram, 6, 0x51000, 44, true);
+    s.process(&ram, &mut q);
+    assert!(s.flip_grace.is_none());
+    assert!(s.flips.contains_key(&1));
+    assert_eq!(s.diagnostics.other_ctx_exec_in_tail, 0);
+    // The independent submit executes during pacing; its destroy follows it.
+    assert_eq!(s.diagnostics.submits, 2);
+    assert!(s.runtime.state(8).is_none());
+    assert!(s.commands.is_empty());
+    assert_eq!(u16at(&ram, 0x51006), proto::SUBMIT_COMPLETE);
+    assert_eq!(u32at(&ram, 0x51010), 8);
+}
+#[test]
+fn missing_flip_expires_once_and_other_context_progresses_at_the_grace_bound() {
+    use std::time::Duration;
+    let (ram, mut s, time) = tail_fixture();
+    let mut q = queue(&ram);
+    command_on_ring(&ram, 0, &tail_submit(1, 1, 10, 7));
+    command_on_ring(&ram, 1, &tail_submit(8, 2, 20, 0));
+    post(&ram, 2, 0x50000, 44, true);
+    post(&ram, 3, 0x51000, 44, true);
+    s.process(&ram, &mut q);
+    assert_eq!(s.diagnostics.submits, 1);
+    let deadline = s.poll_deadline();
+    time.advance_to(Duration::from_nanos(999_999));
+    s.process(&ram, &mut q);
+    assert_eq!(s.diagnostics.submits, 1);
+    assert_eq!(s.poll_deadline(), deadline); // re-entry never extends grace
+    time.advance_to(FLIP_GRACE);
+    s.process(&ram, &mut q);
+    assert!(s.commands.is_empty());
+    assert_eq!(s.diagnostics.submits, 2);
+    assert_eq!(s.diagnostics.other_ctx_exec_in_tail, 0); // counted at the dependent FLIP
+    assert_eq!(s.submit_tails[&1], (10, 1));
+    assert!(s.poll_deadline().is_none());
+    assert_eq!(u32at(&ram, 0x51010), 8);
+    // A replay neither executes nor increments the tail counter or rearms grace.
+    command_on_ring(&ram, 0, &tail_submit(1, 1, 10, 7));
+    post(&ram, 2, 0x52000, 44, true);
+    s.process(&ram, &mut q);
+    assert_eq!(s.diagnostics.submits, 2);
+    assert_eq!(s.submit_tails[&1], (10, 1));
+    assert!(s.poll_deadline().is_none());
+    s.display.hold(true);
+    command_on_ring(&ram, 0, &blank(1, 3, 1, 44, 10));
+    s.process(&ram, &mut q);
+    assert_eq!(s.diagnostics.other_ctx_exec_in_tail, 1);
+    assert!(!s.submit_tails.contains_key(&1));
+    s.reset();
+    assert!(s.submit_tails.is_empty());
+}
+#[test]
+fn flip_preference_cannot_skip_a_same_context_submit_or_pending_delivery() {
+    let (ram, mut s, _) = tail_fixture();
+    s.display.hold(true);
+    let mut q = queue(&ram);
+    command_on_ring(&ram, 0, &tail_submit(1, 1, 10, 7));
+    command_on_ring(&ram, 1, &tail_submit(8, 2, 20, 0));
+    command_on_ring(&ram, 2, &tail_submit(1, 3, 11, 7));
+    command_on_ring(&ram, 3, &blank(1, 4, 1, 44, 11));
+    s.process(&ram, &mut q);
+    assert_eq!(s.diagnostics.submits, 1);
+    assert_eq!(s.commands.len(), 3); // no RX: no later command can pass events
+    assert!(s.flips.is_empty());
+    post(&ram, 4, 0x50000, 44, true);
+    post(&ram, 5, 0x51000, 44, true);
+    post(&ram, 6, 0x52000, 44, true);
+    s.process(&ram, &mut q);
+    assert_eq!(s.diagnostics.submits, 3);
+    assert!(s.flips.contains_key(&1));
+    assert_eq!(
+        u64::from_le_bytes({
+            let mut b = [0; 8];
+            ram.read(0x51014, &mut b).unwrap();
+            b
+        }),
+        11
+    );
+    assert_eq!(u32at(&ram, 0x51010), 1);
+    assert_eq!(u32at(&ram, 0x52010), 8);
+    assert_eq!(s.diagnostics.other_ctx_exec_in_tail, 0);
+}
+#[test]
+fn failed_or_untokened_submit_never_delays_another_context() {
+    for (token, queue_id) in [(0, 0u32), (7, 1)] {
+        let (ram, mut s, _) = tail_fixture();
+        let mut q = queue(&ram);
+        let mut submit = tail_submit(1, 1, 10, token);
+        submit[20..24].copy_from_slice(&queue_id.to_le_bytes());
+        command_on_ring(&ram, 0, &submit);
+        command_on_ring(&ram, 1, &tail_submit(8, 2, 20, 0));
+        post(&ram, 2, 0x50000, 256, true);
+        post(&ram, 3, 0x51000, 256, true);
+        s.process(&ram, &mut q);
+        assert!(s.commands.is_empty());
+        assert!(s.poll_deadline().is_none());
+        assert_eq!(u32at(&ram, 0x51010), 8);
+    }
+}
 #[test]
 fn all_live_timing_modes_complete_at_their_deadlines_without_worker_waits() {
     use std::time::Duration;

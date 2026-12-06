@@ -13,6 +13,7 @@ use opgpu_vhost::{
     Backend,
 };
 use opgpu_vulkan::trace::{self, Connection, Request, Scope};
+use opgpu_vulkan::{profile_eprintln, profile_println};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{
@@ -31,6 +32,7 @@ pub const MAX_COMMAND: usize = 16 + 32 + 128 * 16;
 /// (outside 16..=MAX_COMMAND bytes) are not logged. Diagnostics only: error
 /// counts are a lower bound in those cases.
 const PROFILED_IDENTITIES: usize = 256;
+const FLIP_GRACE: std::time::Duration = std::time::Duration::from_millis(1);
 
 fn submit_profile_line(bytes: &[u8], t_us: u128, execute_us: u128, ok: bool) -> Option<String> {
     let ctx = u32::from_le_bytes(bytes.get(16..20)?.try_into().ok()?);
@@ -212,6 +214,7 @@ struct Diagnostics {
     queue_high: usize,
     display_wait_us: u128,
     display_flips: u64,
+    other_ctx_exec_in_tail: u64,
 }
 impl Diagnostics {
     fn execution(&mut self, us: u128) {
@@ -263,7 +266,7 @@ impl Sink for Events {
             )
         {
             let started = std::time::Instant::now();
-            println!("opgpu: {log:?}");
+            profile_println!("opgpu: {log:?}");
             self.log_us += started.elapsed().as_micros() as u64;
         }
     }
@@ -297,6 +300,9 @@ pub struct Session<C = HostClock> {
     flips: BTreeMap<u32, PendingFlip>,
     display_completions: VecDeque<crate::display_scheduler::Completion>,
     pending_head: Option<u16>,
+    flip_grace: Option<(u32, std::time::Instant)>,
+    // One terminal successful submit per context, until its dependent FLIP.
+    submit_tails: BTreeMap<u32, (u64, u64)>,
     #[cfg(test)]
     policy_interleave: Option<Box<dyn FnOnce() + Send>>,
     lifecycle: Option<std::sync::Arc<Connection>>,
@@ -337,6 +343,8 @@ impl<C: Clock> Session<C> {
             lifecycle: Connection::new(std::env::var_os("OPGPU_PROFILE_LIFECYCLE").is_some()),
             pending_trace: None,
             pending_head: None,
+            flip_grace: None,
+            submit_tails: BTreeMap::new(),
             #[cfg(test)]
             policy_interleave: None,
         }
@@ -353,6 +361,7 @@ impl<C: Clock> Session<C> {
     /// Reserve/remember before execution. Synchronous core execution under the
     /// session lock is its in-flight state: duplicates cannot enter it twice.
     pub fn command(&mut self, ram: &GuestRam, bytes: &[u8]) -> Vec<Vec<u8>> {
+        let _logs = opgpu_vulkan::profile_log::Batch::new();
         let request = self.lifecycle.as_ref().and_then(|c| c.request(bytes));
         if let Some(r) = &request {
             r.emit("ingress", "");
@@ -404,10 +413,10 @@ impl<C: Clock> Session<C> {
                         // Distinguish time awaiting a guest submission from
                         // backend queueing and execution when diagnosing tails.
                         if let (Some(received_us), Some(dispatch_us)) = (received_us, dispatch_us) {
-                            println!("{line} received_us={received_us} dispatch_us={dispatch_us} queue_us={}",
+                            profile_println!("{line} received_us={received_us} dispatch_us={dispatch_us} queue_us={}",
                                 dispatch_us.saturating_sub(received_us));
                         } else {
-                            println!("{line}");
+                            profile_println!("{line}");
                         }
                     }
                 }
@@ -431,6 +440,18 @@ impl<C: Clock> Session<C> {
         trace::fields("request_end", || {
             format!("events={} replay={}", frames.len(), completion.is_none())
         });
+        // Start after summary formatting, just before publishing completion.
+        // Replays, failures and younger submits in an existing grace cannot
+        // renew it and keep independent contexts waiting indefinitely.
+        if async_head.is_some()
+            && matches!(completion, Some((_, true)))
+            && Header::parse(bytes).is_ok_and(|h| h.ty == proto::SUBMIT)
+            && self.flip_grace.is_none()
+            && u64::from_le_bytes(bytes[32..40].try_into().unwrap()) != 0
+        {
+            let ctx = u32::from_le_bytes(bytes[16..20].try_into().unwrap());
+            self.flip_grace = Some((ctx, self.display.now() + FLIP_GRACE));
+        }
         frames
     }
     /// Check fixed fields and variable-array framing before reserving identity.
@@ -595,8 +616,16 @@ impl<C: Clock> Session<C> {
             }
         }
         self.diagnostics.commands += 1;
+        if h.ty == proto::SUBMIT {
+            self.submit_tails.remove(&ctx);
+            for (&owner, (_, count)) in &mut self.submit_tails {
+                if owner != ctx {
+                    *count += 1;
+                }
+            }
+        }
         if self.verbose && matches!(h.ty, 0x31 | 0x40) {
-            println!(
+            profile_println!(
                 "opgpu: request_seq={} display_command={:#x} ctx={ctx} body={:02x?}",
                 h.seq,
                 h.ty,
@@ -627,7 +656,7 @@ impl<C: Clock> Session<C> {
         if let Some(capture) = &mut self.capture {
             if let Err(error) = capture.observe(&self.runtime, &RamBacking(ram), bytes) {
                 if self.diagnostics.error_detail(self.verbose) {
-                    eprintln!("opgpu: IB capture failed: {error}");
+                    profile_eprintln!("opgpu: IB capture failed: {error}");
                 }
             }
         }
@@ -702,6 +731,7 @@ impl<C: Clock> Session<C> {
             async_head.filter(|_| h.ty == proto::FLIP && capture_publication.is_ok())
         {
             if self.schedule_flip(ram, bytes, head).is_ok() {
+                self.finish_submit_tail(ctx, bytes);
                 if let (Some(mode), Some(engine)) = (captured_mode, &mut self.runtime.lane.draws) {
                     engine.mode = mode;
                 }
@@ -754,7 +784,7 @@ impl<C: Clock> Session<C> {
         *completion = Some((execute_start.elapsed().as_micros(), result.is_ok()));
         if self.verbose && h.ty == 0x31 {
             let labels = self.runtime.flip_label_stats();
-            println!(
+            profile_println!(
                 "opgpu: flip-label ctx={ctx} released={} skipped={} released_total={} skipped_total={}",
                 labels.released - labels_before.released,
                 labels.skipped - labels_before.skipped,
@@ -763,7 +793,7 @@ impl<C: Clock> Session<C> {
         }
         if let Some(previous) = previous_policy {
             if previous != self.runtime.scanout_policy_revision() {
-                println!(
+                profile_println!(
                     "opgpu: scanout selection {:?} (ASSUMED application-focus policy)",
                     self.runtime.scanout_selection()
                 );
@@ -782,6 +812,18 @@ impl<C: Clock> Session<C> {
             gate.policy(|ctx, port| self.runtime.scanout_allowed(ctx, port));
         }
         drop(policy_gate);
+        if result.is_ok() {
+            if h.ty == proto::SUBMIT {
+                self.submit_tails.insert(ctx, (submit_id, 0));
+            } else if h.ty == proto::FLIP {
+                self.finish_submit_tail(ctx, bytes);
+            } else if h.ty == 0x11 {
+                self.submit_tails.remove(&ctx);
+                if self.flip_grace.is_some_and(|(owner, _)| owner == ctx) {
+                    self.flip_grace = None;
+                }
+            }
+        }
         let execute_us = execute_start.elapsed().as_micros();
         if let Some(capture) = &mut self.capture {
             if h.ty == 0x30 {
@@ -791,13 +833,13 @@ impl<C: Clock> Session<C> {
                     self.runtime.last_summary.executed_draws,
                     result.is_ok(),
                 ) {
-                    eprintln!("opgpu: capture_window write failed: {error}");
+                    profile_eprintln!("opgpu: capture_window write failed: {error}");
                 }
             }
             capture.label_writes(events.label_writes);
             for fault in &events.ib_faults {
                 if let Err(error) = capture.fault(fault) {
-                    eprintln!("opgpu: consumed IB capture failed: {error}");
+                    profile_eprintln!("opgpu: consumed IB capture failed: {error}");
                 }
             }
         }
@@ -832,7 +874,7 @@ impl<C: Clock> Session<C> {
                 .events
                 .iter()
                 .any(|event| matches!(event, Event::SubmitComplete { .. }));
-            println!("opgpu: submit events ctx={ctx} submit={submit_id} us={execute_us} labels(va,value,width,int_sel)={labels:x?} submit_complete={complete} result={}", if result.is_ok() { "ok" } else { "error" });
+            profile_println!("opgpu: submit events ctx={ctx} submit={submit_id} us={execute_us} labels(va,value,width,int_sel)={labels:x?} submit_complete={complete} result={}", if result.is_ok() { "ok" } else { "error" });
         }
         if h.ty == 0x30 {
             if let (
@@ -859,20 +901,20 @@ impl<C: Clock> Session<C> {
             {
                 let phases = d.phase_stats();
                 let pipelines = d.pipeline_stats();
-                println!(
+                profile_println!(
                     "opgpu: phase=textures ctx={ctx} submit={submit_id} host={:?} cpu={:?} buffers={:?}",
                     d.texture_stats(),
                     d.native_texture_stats(), d.buffer_stats
                 );
                 let created = pipelines.pipelines_created - old_p.pipelines_created;
                 if created > PIPELINE_COMPILE_WARN_THRESHOLD {
-                    eprintln!("opgpu: warning: submit compiles many pipelines ctx={ctx} submit={submit_id} created={created} threshold={PIPELINE_COMPILE_WARN_THRESHOLD} compile_us={}", pipelines.compile_us-old_p.compile_us);
+                    profile_eprintln!("opgpu: warning: submit compiles many pipelines ctx={ctx} submit={submit_id} created={created} threshold={PIPELINE_COMPILE_WARN_THRESHOLD} compile_us={}", pipelines.compile_us-old_p.compile_us);
                 }
                 if created != 0 {
-                    println!("opgpu: phase=cache_key_fields ctx={ctx} submit={submit_id} pipelines={:?} translations={:?}", d.pipeline_key_histogram(), d.translation_key_histogram());
+                    profile_println!("opgpu: phase=cache_key_fields ctx={ctx} submit={submit_id} pipelines={:?} translations={:?}", d.pipeline_key_histogram(), d.translation_key_histogram());
                 }
                 if d.mirror_stats.wide_draws != old_m.wide_draws {
-                    println!(
+                    profile_println!(
                         "opgpu: phase=mirror ctx={ctx} submit={submit_id} wide_reasons_total={:?}",
                         d.mirror_wide_reasons
                     );
@@ -908,7 +950,7 @@ impl<C: Clock> Session<C> {
                 ];
                 let times = d.other_stats();
                 let imports = d.host_import_stats();
-                println!("opgpu: phase=draw_cpu ctx={ctx} submit={submit_id} {} import_view_hits={} import_view_misses={}",
+                profile_println!("opgpu: phase=draw_cpu ctx={ctx} submit={submit_id} {} import_view_hits={} import_view_misses={}",
                     names.iter().enumerate().map(|(i, name)| format!("{name}_us={}", times[i]-old_other[i])).collect::<Vec<_>>().join(" "),
                     imports.read_view_hits-old_import.read_view_hits, imports.read_view_misses-old_import.read_view_misses);
                 let sync_reasons = format!(
@@ -1033,7 +1075,7 @@ impl<C: Clock> Session<C> {
                 );
                 let tracker = opgpu_vhost::write_tracking::profile_fields();
                 let summary_log_us = summary_log_started.elapsed().as_micros();
-                println!(
+                profile_println!(
                     "opgpu: phase=draw_batch ctx={ctx} submit={submit_id} draws={} pipelines_created={} distinct_keys={} pipeline_hits={} compile_us={} fence_waits={} wait_origins={wait_origins} wait_origin_us={wait_origin_us} join_origins={join_origins} eager_submit={eager_submit:?} overlap_us={overlap_us} queue_submissions={} command_buffers={} vertex_prepasses={} render_passes={} merged_draws={} attachment_copies={} sync_points={} resource_drains={} recovery_waits={} mirror_refreshed_bytes={} mirror_uploaded_bytes={} mirror_reused_bytes={} mirror_checked_pieces={} mirror_layout_reused_pieces={layout_reused} mirror_changed_pieces={} mirror_bounded_draws={} mirror_wide_draws={} mirror_rebuilds={} mirror_metadata_bytes={} mirror_copied_payload_bytes={} mirror_launch_bytes={} mirror_residency_checked_pages={} mirror_residency_entered_pages={} mirror_residency_left_pages={} staging_us={} record_us={} wait_us={} queue_submit_us={} queue_idle_us={} gpu_draw_ns={} gpu_batch_ns={} readback_us={} tiling_us={tiling_us} refresh_us={refresh_us} log_us={log_us} writeback_us={writeback_us} other_us={other_us} execute_us={execute_us} phase_overlap_us={phase_overlap_us} summary_log_us={summary_log_us} target_written_bytes={} unchanged_publications={} mode={mode:?} {residency} {heaps} {diagnostics} {range_diagnostics} {preparation} {tracker}",
                     d.executed - old_draws,
                     pipelines.pipelines_created - old_p.pipelines_created,
@@ -1078,7 +1120,7 @@ impl<C: Clock> Session<C> {
             }
         }
         if self.verbose && h.ty == 0x30 {
-            println!(
+            profile_println!(
                 "opgpu: phase=execute ctx={ctx} submit={submit_id} us={} result={}",
                 execute_us,
                 if result.is_ok() { "ok" } else { "error" }
@@ -1127,16 +1169,17 @@ impl<C: Clock> Session<C> {
             self.diagnostics.events += 1;
             let error = matches!(e, Event::Error { .. });
             if (error && self.diagnostics.error_detail(self.verbose)) || self.verbose {
-                println!("opgpu: request_seq={} event_seq={seq} {e:?}", h.seq);
+                profile_println!("opgpu: request_seq={} event_seq={seq} {e:?}", h.seq);
             }
             frames.push(dump::event_message(&e, seq));
         }
         if let Err(fault) = result {
             if !has_error {
                 if self.diagnostics.error_detail(self.verbose) {
-                    eprintln!(
+                    profile_eprintln!(
                         "opgpu: request_seq={} request_type={:#x} ctx={ctx} error={fault}",
-                        h.seq, h.ty
+                        h.seq,
+                        h.ty
                     );
                 }
                 let code = if matches!(
@@ -1165,24 +1208,24 @@ impl<C: Clock> Session<C> {
             }
         }
         if self.diagnostics.summary_due() {
-            println!("opgpu: summary {:?}", self.diagnostics);
+            profile_println!("opgpu: summary {:?}", self.diagnostics);
             if let Some(draws) = &self.runtime.lane.draws {
-                println!(
+                profile_println!(
                     "opgpu: draws executed={} refusals={:?} shader_refusals={:?} textured_executed={}",
                     draws.executed, draws.refusals, draws.shader_refusals, draws.textured_executed
                 );
-                println!(
+                profile_println!(
                     "opgpu: draw cache pipelines={:?} translations={:?}",
                     draws.pipeline_stats(),
                     draws.translation_stats()
                 );
-                println!(
+                profile_println!(
                     "opgpu: draw phases batch={:?} mirror={:?} sync_points={}",
                     draws.phase_stats(),
                     draws.mirror_stats,
                     draws.sync_points
                 );
-                println!("opgpu: draw transfers target_loads={} target_readbacks={} mirror_uploaded_bytes={} feedback_retries={}", draws.target_loads, draws.target_readbacks, draws.mirror_uploaded_bytes, draws.feedback_retries);
+                profile_println!("opgpu: draw transfers target_loads={} target_readbacks={} mirror_uploaded_bytes={} feedback_retries={}", draws.target_loads, draws.target_readbacks, draws.mirror_uploaded_bytes, draws.feedback_retries);
             }
         }
         assert!(
@@ -1270,16 +1313,17 @@ impl<C: Clock> Session<C> {
         self.runtime.retire_flip(done.prepared, done.stats);
         if self.verbose {
             let labels = self.runtime.flip_label_stats();
-            println!("opgpu: flip-label ctx={ctx} released={} skipped={} released_total={} skipped_total={}",
+            profile_println!("opgpu: flip-label ctx={ctx} released={} skipped={} released_total={} skipped_total={}",
                 done.stats.released, done.stats.skipped, labels.released, labels.skipped);
         }
         self.event_seq = self.event_seq.wrapping_add(1);
         // --verbose is the complete diagnostic event stream, in the same form
         // as events published by the execution path (run_nodraw's order check).
         if self.verbose {
-            println!(
+            profile_println!(
                 "opgpu: request_seq={seq} event_seq={} {:?}",
-                self.event_seq, done.event
+                self.event_seq,
+                done.event
             );
         }
         let frames = vec![dump::event_message(&done.event, self.event_seq)];
@@ -1291,7 +1335,7 @@ impl<C: Clock> Session<C> {
         self.diagnostics.display_flips += 1;
         self.diagnostics.display_wait_us += done.wait_us;
         if self.profile_sync {
-            println!(
+            profile_println!(
                 "opgpu: phase=display ctx={ctx} request_seq={seq} display_wait_us={} result=ok",
                 done.wait_us
             );
@@ -1301,6 +1345,20 @@ impl<C: Clock> Session<C> {
         self.pending_head = Some(flip.head);
         self.pending_trace = done.request;
         true
+    }
+    fn finish_submit_tail(&mut self, ctx: u32, bytes: &[u8]) {
+        let dependency = u64::from_le_bytes(bytes[40..48].try_into().unwrap());
+        if self.flip_grace.is_some_and(|(owner, _)| owner == ctx) {
+            self.flip_grace = None;
+        }
+        if let Some((submit, count)) = self.submit_tails.remove(&ctx) {
+            if dependency == submit {
+                self.diagnostics.other_ctx_exec_in_tail += count;
+                if self.profile_sync {
+                    profile_println!("opgpu: phase=flip_tail ctx={ctx} submit={submit} other_ctx_exec_in_tail={count}");
+                }
+            }
+        }
     }
     fn deliver(&mut self, ram: &GuestRam, q: &mut Queue) -> u64 {
         let mut completed = 0;
@@ -1357,6 +1415,7 @@ impl<C: Clock + Send> Backend for Session<C> {
         self.pad.clone()
     }
     fn process(&mut self, ram: &GuestRam, q: &mut Queue) -> u64 {
+        let _logs = opgpu_vulkan::profile_log::Batch::new();
         self.display.resume(ram);
         self.display_completions.extend(self.display.completions());
         let mut completed = self.deliver(ram, q);
@@ -1376,7 +1435,7 @@ impl<C: Clock + Send> Backend for Session<C> {
                 Ok(v) => v,
                 Err(e) => {
                     if self.diagnostics.error_detail(self.verbose) {
-                        eprintln!("opgpu: bad chain {e}");
+                        profile_eprintln!("opgpu: bad chain {e}");
                     }
                     break;
                 }
@@ -1442,6 +1501,12 @@ impl<C: Clock + Send> Backend for Session<C> {
                 continue;
             }
             let mut blocked = BTreeSet::new();
+            if self
+                .flip_grace
+                .is_some_and(|(_, until)| self.display.now() >= until)
+            {
+                self.flip_grace = None;
+            }
             let next = self.commands.iter().position(|command| {
                 let ctx = command
                     .bytes
@@ -1450,6 +1515,11 @@ impl<C: Clock + Send> Backend for Session<C> {
                     .unwrap_or(0);
                 let blocked_here = self.flips.contains_key(&ctx)
                     || blocked.contains(&ctx)
+                    // Treat a deferred SUBMIT as a blocked context head: its
+                    // later controls/FLIPs must never pass it. Admission and
+                    // dedup reservations have already happened in ring order.
+                    || (self.flip_grace.is_some_and(|(owner, _)| owner != ctx)
+                        && Header::parse(&command.bytes).is_ok_and(|h| h.ty == proto::SUBMIT))
                     || matches!(&command.admission, Admission::Waiting(result)
                         if result.get().is_none())
                     || (Header::parse(&command.bytes).is_ok_and(|h| h.ty == proto::FLIP)
@@ -1489,6 +1559,14 @@ impl<C: Clock + Send> Backend for Session<C> {
         }
         completed
     }
+    fn poll_deadline(&self) -> Option<std::time::Instant> {
+        // Without RX the pending events must wait for a kick, not busy retry.
+        self.pending
+            .is_empty()
+            .then_some(self.flip_grace)
+            .flatten()
+            .map(|(_, t)| t)
+    }
     fn completion_wakeup(
         &self,
     ) -> Option<(
@@ -1500,8 +1578,10 @@ impl<C: Clock + Send> Backend for Session<C> {
     fn reset(&mut self) {
         self.display.reset();
         self.flips.clear();
+        self.flip_grace = None;
+        self.submit_tails.clear();
         self.display_completions.clear();
-        println!("opgpu: reset summary {:?}", self.diagnostics);
+        profile_println!("opgpu: reset summary {:?}", self.diagnostics);
         if let Some(presenter) = &mut self.presenter {
             presenter.invalidate();
         }
@@ -1533,31 +1613,34 @@ impl<C: Clock + Send> Backend for Session<C> {
         self.display.pause();
         if let Some(presenter) = &mut self.presenter {
             presenter.invalidate();
-            println!("opgpu: scanout dropped={}", presenter.dropped());
+            profile_println!("opgpu: scanout dropped={}", presenter.dropped());
         }
-        println!("opgpu: stopped summary {:?}", self.diagnostics);
+        profile_println!("opgpu: stopped summary {:?}", self.diagnostics);
         if let Some(draws) = &self.runtime.lane.draws {
             if let Err(error) = draws.save_pipeline_cache() {
-                eprintln!("opgpu: pipeline cache save failed: {error}");
+                profile_eprintln!("opgpu: pipeline cache save failed: {error}");
             }
-            println!(
+            profile_println!(
                 "opgpu: draws executed={} refusals={:?} shader_refusals={:?} textured_executed={}",
-                draws.executed, draws.refusals, draws.shader_refusals, draws.textured_executed
+                draws.executed,
+                draws.refusals,
+                draws.shader_refusals,
+                draws.textured_executed
             );
-            println!(
+            profile_println!(
                 "opgpu: draw cache pipelines={:?} translations={:?}",
                 draws.pipeline_stats(),
                 draws.translation_stats()
             );
-            println!(
+            profile_println!(
                 "opgpu: draw phases batch={:?} mirror={:?} sync_points={}",
                 draws.phase_stats(),
                 draws.mirror_stats,
                 draws.sync_points
             );
-            println!("opgpu: draw transfers target_loads={} target_readbacks={} mirror_uploaded_bytes={} feedback_retries={}", draws.target_loads, draws.target_readbacks, draws.mirror_uploaded_bytes, draws.feedback_retries);
-            println!("opgpu: draw packets {:?}", draws.draws_by_packet);
-            println!(
+            profile_println!("opgpu: draw transfers target_loads={} target_readbacks={} mirror_uploaded_bytes={} feedback_retries={}", draws.target_loads, draws.target_readbacks, draws.mirror_uploaded_bytes, draws.feedback_retries);
+            profile_println!("opgpu: draw packets {:?}", draws.draws_by_packet);
+            profile_println!(
                 "opgpu: packet counts {:?}",
                 draws
                     .packets
@@ -1570,9 +1653,9 @@ impl<C: Clock + Send> Backend for Session<C> {
                     .collect::<Vec<_>>()
             );
             for (class, count) in draws.inventory_counts() {
-                println!("opgpu: draw class count={count} {class}");
+                profile_println!("opgpu: draw class count={count} {class}");
             }
-            println!("opgpu: draw inventory uncatalogued={}", draws.uncatalogued);
+            profile_println!("opgpu: draw inventory uncatalogued={}", draws.uncatalogued);
         }
         // GPAs and heads remain valid on an ordinary stop/resume. Keep pending
         // events and their command head until delivery. Only reset
@@ -1632,7 +1715,7 @@ mod tests {
             assert_eq!(s.command(&ram, &flip).len(), 1);
             s.reset();
             assert!(s.command(&ram, &dump::create_message(ctx, 1, 1)).is_empty());
-            println!("lifecycle_fixture seq={seq} ctx={ctx} submit={id}");
+            profile_println!("lifecycle_fixture seq={seq} ctx={ctx} submit={id}");
             return;
         }
         for enabled in [false, true] {
@@ -1755,7 +1838,7 @@ mod tests {
         let bytes = dump::submit_message(&submit, 123);
         let line = submit_profile_line(&bytes, 20000, 345, true).unwrap();
         assert_eq!(line, "opgpu: phase=submit ctx=7 submit=4294967301 flip_token=0 t_us=20000 execute_us=345 result=ok");
-        println!("{line}");
+        profile_println!("{line}");
         for len in 0..40 {
             assert_eq!(submit_profile_line(&bytes[..len], 0, 0, true), None);
         }
@@ -1818,7 +1901,7 @@ mod tests {
             let line = flip_profile_line(&bytes, 36683, 16683, true).unwrap();
             assert_eq!(line, "opgpu: phase=flip ctx=7 port=2 index=4294967295 mode=1 submit=4294967301 t_us=36683 flip_us=16683 result=ok");
             if !labels {
-                println!("{line}");
+                profile_println!("{line}");
             }
             for len in 0..48 {
                 assert_eq!(flip_profile_line(&bytes[..len], 0, 0, true), None);

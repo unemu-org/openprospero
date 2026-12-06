@@ -184,7 +184,7 @@ impl Vk {
             SharedAliasContract::Radv,
         )
         .ok_or("no cached coherent dma-buf memory type")?;
-        eprintln!("opgpu: phase=dma_buf_memory memory_type={ty} flags={:?} buffer_type_bits={:#x} fd_type_bits={:#x} offset={offset} bytes={len}", self.memory.memory_types[ty as usize].property_flags, req.memory_type_bits, properties.memory_type_bits);
+        crate::profile_eprintln!("opgpu: phase=dma_buf_memory memory_type={ty} flags={:?} buffer_type_bits={:#x} fd_type_bits={:#x} offset={offset} bytes={len}", self.memory.memory_types[ty as usize].property_flags, req.memory_type_bits, properties.memory_type_bits);
         let mut import = vk::ImportMemoryFdInfoKHR::default()
             .handle_type(handle)
             .fd(fd.as_raw_fd());

@@ -72,7 +72,7 @@ impl Request {
             c.epoch, self.seq, self.ctx, self.submit, self.ty, c.start.elapsed().as_nanos())
     }
     pub fn emit(&self, phase: &str, fields: &str) {
-        println!("{}", self.line(phase, fields));
+        crate::profile_println!("{}", self.line(phase, fields));
     }
 }
 thread_local! { static CURRENT: RefCell<Option<Request>> = const { RefCell::new(None) }; }

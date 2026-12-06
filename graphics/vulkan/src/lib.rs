@@ -10,6 +10,7 @@ mod context_heaps;
 mod cpu_profile;
 pub use cpu_profile::{PrepCounter, PrepMark, PrepPhase, PrepStats, PreparationProfile};
 mod gfx7;
+pub mod profile_log;
 pub mod trace;
 pub use gfx7::{BlendState, DepthFormat, StencilState};
 mod guest_surface;
@@ -327,7 +328,7 @@ impl Vk {
         if self.lane.preparation_profile.enabled() {
             // Trimming happens after draw_batch's profile window. Report the
             // cumulative causes here too, so age losses cannot go unseen.
-            eprintln!("opgpu: phase=buffer_pool_storage idle_bytes={} idle_count={idle_count} trim_bytes_total={} trim_count_total={} trim_age_total={} reject_bytes_total={} reject_count_total={}",
+            crate::profile_eprintln!("opgpu: phase=buffer_pool_storage idle_bytes={} idle_count={idle_count} trim_bytes_total={} trim_count_total={} trim_age_total={} reject_bytes_total={} reject_count_total={}",
                 after.bytes, after.trim_bytes, after.trim_count, after.trim_age,
                 after.reject_bytes, after.reject_count);
         }
@@ -345,7 +346,7 @@ impl Vk {
             let mut pool = self.depth_image_pool.lock().unwrap();
             let images = pool.end_submit();
             if self.lane.preparation_profile.enabled() {
-                eprintln!("opgpu: phase=depth_image_pool idle_bytes={} idle_count={} hits_total={} misses_total={} trims_total={}",
+                crate::profile_eprintln!("opgpu: phase=depth_image_pool idle_bytes={} idle_count={} hits_total={} misses_total={} trims_total={}",
                     pool.stats.bytes, pool.len(), pool.stats.hits, pool.stats.misses, pool.stats.trims);
             }
             images
@@ -366,7 +367,7 @@ impl Vk {
             let live = self.buffer_storage.lock().unwrap();
             // Gauges, not per-submit deltas. Counts owned vkMapMemory BOs;
             // externally mapped host/DMA-BUF imports are excluded.
-            eprintln!("opgpu: phase=staging_storage live_staging_bytes={} staging_bo_count={} mapped_bo_count={} mapped_buffer_bytes={} staging_byte_limit={} staging_bo_limit={} idle_staging_bytes={} idle_staging_bo_count={} trim_bytes_total={} trim_count_total={} trim_age_total={} reject_bytes_total={} reject_count_total={} replay_reserved_bytes={} replay_reserved_bos={}",
+            crate::profile_eprintln!("opgpu: phase=staging_storage live_staging_bytes={} staging_bo_count={} mapped_bo_count={} mapped_buffer_bytes={} staging_byte_limit={} staging_bo_limit={} idle_staging_bytes={} idle_staging_bo_count={} trim_bytes_total={} trim_count_total={} trim_age_total={} reject_bytes_total={} reject_count_total={} replay_reserved_bytes={} replay_reserved_bos={}",
                 live.staging_bytes, live.staging_bos, live.mapped_bos, live.mapped_bytes,
                 reuse::MAX_STAGING_BYTES, reuse::MAX_STAGING_BUFFERS,
                 staging_after.bytes, staging_idle_count, staging_after.trim_bytes,
@@ -514,7 +515,7 @@ impl Vk {
                     vk::PhysicalDeviceFeatures2::default().push_next(&mut barycentric);
                 instance.get_physical_device_features2(pd, &mut features);
             }
-            eprintln!("opgpu: vertex_coefficients barycentric_extension={barycentric_extension} barycentric_feature={} path=compute_exports_existing_barycentric_basis", barycentric.fragment_shader_barycentric != 0);
+            crate::profile_eprintln!("opgpu: vertex_coefficients barycentric_extension={barycentric_extension} barycentric_feature={} path=compute_exports_existing_barycentric_basis", barycentric.fragment_shader_barycentric != 0);
             // Identify the driver through its supported Vulkan properties.
             // Apple hosts fail closed even if an older driver omits driverID:
             // this backend uses MoltenVK there, including Intel/AMD GPUs.
@@ -552,7 +553,9 @@ impl Vk {
                 match udmabuf::open() {
                     Ok(file) => Some(file),
                     Err(e) => {
-                        eprintln!("opgpu: phase=dma_buf_import result=unavailable reason={e:?}");
+                        crate::profile_eprintln!(
+                            "opgpu: phase=dma_buf_import result=unavailable reason={e:?}"
+                        );
                         None
                     }
                 }
@@ -595,7 +598,9 @@ impl Vk {
                         .contains(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT);
                 if !supported {
                     import_reason = "external_host_buffer_incompatible";
-                    eprintln!("opgpu: phase=host_import_external_buffer properties={p:?}");
+                    crate::profile_eprintln!(
+                        "opgpu: phase=host_import_external_buffer properties={p:?}"
+                    );
                 }
                 supported
             } else {
@@ -636,14 +641,14 @@ impl Vk {
                             import_reason = "dma_buf_probe_pending";
                         }
                         Err(reason) => {
-                            eprintln!(
+                            crate::profile_eprintln!(
                                 "opgpu: phase=dma_buf_import result=unavailable reason={reason:?}"
                             );
                             udmabuf_device = None;
                         }
                     }
                 } else {
-                    eprintln!("opgpu: phase=dma_buf_import result=unavailable reason=external_buffer_incompatible properties={p:?}");
+                    crate::profile_eprintln!("opgpu: phase=dma_buf_import result=unavailable reason=external_buffer_incompatible properties={p:?}");
                     udmabuf_device = None;
                 }
             }
@@ -654,7 +659,7 @@ impl Vk {
                 has_external_host,
                 dma_available,
             );
-            eprintln!("opgpu: phase=host_import_contract enabled=false eligible={eligible} backend={import_backend:?} reason={import_reason} contract={:?} driver={:?} vendor={:#x} device_type={:?} alignment={import_alignment}", import_contract.as_ref().ok(), driver_info.driver_id, props.vendor_id, props.device_type, eligible = import_backend.is_some());
+            crate::profile_eprintln!("opgpu: phase=host_import_contract enabled=false eligible={eligible} backend={import_backend:?} reason={import_reason} contract={:?} driver={:?} vendor={:#x} device_type={:?} alignment={import_alignment}", import_contract.as_ref().ok(), driver_info.driver_id, props.vendor_id, props.device_type, eligible = import_backend.is_some());
             let prio = [1.0f32];
             let qci = [vk::DeviceQueueCreateInfo::default()
                 .queue_family_index(family)
@@ -2501,7 +2506,7 @@ impl<'a> Buffer<'a> {
         );
         if gpu.lane.preparation_profile.enabled() && trace_buffer_pool() {
             let pool = pool.lock().unwrap();
-            eprintln!("opgpu: phase=buffer_pool_miss reason={} request_bytes={size} capacity={} usage={:#x} idle_bytes={} idle_count={}",
+            crate::profile_eprintln!("opgpu: phase=buffer_pool_miss reason={} request_bytes={size} capacity={} usage={:#x} idle_bytes={} idle_count={}",
                 if capacity.is_some() { "no_key" } else { "oversize" },
                 capacity.unwrap_or(0), usage.as_raw(), pool.stats.bytes, pool.len());
         }
@@ -2624,7 +2629,7 @@ impl<'a> Buffer<'a> {
                 .preparation_profile
                 .count(PrepCounter::BufferBytes, req.size);
             if gpu.lane.preparation_profile.enabled() && trace_buffer_pool() {
-                eprintln!("opgpu: phase=buffer_allocation request_bytes={size} capacity={} usage={:#x} memory_type={ty} allocation_bytes={} pool_eligible={}",
+                crate::profile_eprintln!("opgpu: phase=buffer_allocation request_bytes={size} capacity={} usage={:#x} memory_type={ty} allocation_bytes={} pool_eligible={}",
                     capacity.unwrap_or(0), usage.as_raw(), req.size, capacity.is_some());
             }
             gpu.lane
@@ -2901,7 +2906,7 @@ impl Drop for Device {
             }
             if let Ok(cache) = self.pipelines.get_mut() {
                 if let Err(error) = cache.save(&self.device) {
-                    eprintln!("opgpu: pipeline cache save failed: {error}");
+                    crate::profile_eprintln!("opgpu: pipeline cache save failed: {error}");
                 }
                 cache.destroy(&self.device);
             }
@@ -3022,7 +3027,7 @@ impl CachedBuffer {
     fn trace_pool(&self, profile: &PreparationProfile, reason: &str) {
         if profile.enabled() && trace_buffer_pool() {
             if let Some(a) = &self.allocation {
-                eprintln!("opgpu: phase=buffer_pool_trim reason={reason} capacity={} usage={:#x} memory_type={} allocation_bytes={}",
+                crate::profile_eprintln!("opgpu: phase=buffer_pool_trim reason={reason} capacity={} usage={:#x} memory_type={} allocation_bytes={}",
                     a.key.capacity, a.key.usage, a.key.memory_type, a.bytes);
             }
         }

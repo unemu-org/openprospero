@@ -122,8 +122,8 @@ impl Vk {
         self.lane.wait_attribution.lock().unwrap().begin_submit();
         match result {
             Ok(report) => {
-                eprintln!("opgpu: phase=host_import_probe {report}");
-                eprintln!("opgpu: phase=host_import_contract enabled=true reason=alias_probe_passed contract={:?}", self.import_contract);
+                crate::profile_eprintln!("opgpu: phase=host_import_probe {report}");
+                crate::profile_eprintln!("opgpu: phase=host_import_contract enabled=true reason=alias_probe_passed contract={:?}", self.import_contract);
             }
             Err(reason) => {
                 let device = std::sync::Arc::get_mut(&mut self.shared)
@@ -135,7 +135,7 @@ impl Vk {
                 }
                 device.import_alignment = 0;
                 device.import_contract = None;
-                eprintln!("opgpu: phase=host_import_contract enabled=false reason=alias_probe_failed detail={reason:?}");
+                crate::profile_eprintln!("opgpu: phase=host_import_contract enabled=false reason=alias_probe_failed detail={reason:?}");
             }
         }
         Ok(())
@@ -317,7 +317,7 @@ mod tests {
     fn fragmented_import_view_churn_is_bounded_and_retires_after_fences() {
         let gpu = Vk::new().unwrap();
         if !gpu.supports_host_import() {
-            eprintln!("SKIP unsupported host import platform");
+            crate::profile_eprintln!("SKIP unsupported host import platform");
             return;
         }
         let path = std::env::temp_dir().join(format!("opgpu-view-churn-{}", std::process::id()));
@@ -447,7 +447,7 @@ mod tests {
         assert!(report.contains("shared_mmap_read_write=true"));
         assert_eq!(gpu.host_import_stats().regions, 1);
         assert_eq!(gpu.phase_stats().command_buffers, 2);
-        eprintln!("dma_buf_memfd_round_trip {report}");
+        crate::profile_eprintln!("dma_buf_memfd_round_trip {report}");
     }
 
     #[cfg(target_os = "linux")]
@@ -537,7 +537,9 @@ mod tests {
         };
         let anonymous = attempt(false);
         let shared = attempt(true);
-        eprintln!("radv_host_pointer anonymous={anonymous:?} memfd_shared={shared:?} bytes={len}");
+        crate::profile_eprintln!(
+            "radv_host_pointer anonymous={anonymous:?} memfd_shared={shared:?} bytes={len}"
+        );
         assert!(
             anonymous.is_ok(),
             "anonymous host pointer should import: {anonymous:?}"
@@ -600,7 +602,7 @@ mod tests {
         let report = gpu
             .host_import_probe()
             .expect("required host import alias probe");
-        eprintln!("host_import device={:?} {report}", gpu.name);
+        crate::profile_eprintln!("host_import device={:?} {report}", gpu.name);
     }
 
     #[test]
@@ -619,7 +621,7 @@ mod tests {
         assert!(report.contains("shared_mmap_read_write=true"));
         assert_eq!(gpu.host_import_stats().regions, 1);
         assert_eq!(gpu.phase_stats().command_buffers, 2);
-        eprintln!("host_import_round_trip device={:?} {report}", gpu.name);
+        crate::profile_eprintln!("host_import_round_trip device={:?} {report}", gpu.name);
     }
 }
 /// Retained physical backing metadata. The caller obtains this only after MAP
@@ -806,7 +808,7 @@ impl Imports {
         count.requests += 1;
         count.bytes += bytes as u64;
         if count.requests == 1 {
-            eprintln!("opgpu: phase=host_import_fallback reason={reason} request_bytes={bytes} detail={detail:?}");
+            crate::profile_eprintln!("opgpu: phase=host_import_fallback reason={reason} request_bytes={bytes} detail={detail:?}");
         }
     }
     pub fn destroy(&mut self, device: &ash::Device) {
@@ -950,7 +952,7 @@ impl Vk {
                     Ok((b, m)) => {
                         imports.stats.regions += 1;
                         imports.stats.imported_bytes += stop - start;
-                        eprintln!("opgpu: phase=host_import_window result=imported window_offset={start} window_bytes={} request_offset={} request_bytes={} device_address_low_bits={}",stop-start,source.offset,source.len,b.address&16383);
+                        crate::profile_eprintln!("opgpu: phase=host_import_window result=imported window_offset={start} window_bytes={} request_offset={} request_bytes={} device_address_low_bits={}",stop-start,source.offset,source.len,b.address&16383);
                         (Some(b), m,None)
                     }
                     Err(reason) => {
@@ -968,7 +970,7 @@ impl Vk {
                         };
                         // Count each selection below, including negative cache hits.
                         if !imports.fallbacks.contains_key(category) {
-                            eprintln!("opgpu: phase=host_import_window result=fallback reason={category} window_offset={start} window_bytes={} detail={reason:?}",stop-start);
+                            crate::profile_eprintln!("opgpu: phase=host_import_window result=fallback reason={category} window_offset={start} window_bytes={} detail={reason:?}",stop-start);
                         }
                         (None, None,Some(category))
                     }
@@ -1347,7 +1349,7 @@ impl Vk {
         } else {
             "no coherent imported memory type"
         })?;
-        eprintln!("opgpu: phase=host_import_memory memory_type={ty} flags={:?} buffer_type_bits={:#x} pointer_type_bits={:#x}", self.memory.memory_types[ty as usize].property_flags, req.memory_type_bits, properties.memory_type_bits);
+        crate::profile_eprintln!("opgpu: phase=host_import_memory memory_type={ty} flags={:?} buffer_type_bits={:#x} pointer_type_bits={:#x}", self.memory.memory_types[ty as usize].property_flags, req.memory_type_bits, properties.memory_type_bits);
         let mut host = vk::ImportMemoryHostPointerInfoEXT::default()
             .handle_type(handle)
             .host_pointer(ptr);

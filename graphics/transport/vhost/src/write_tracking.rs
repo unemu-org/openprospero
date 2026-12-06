@@ -450,13 +450,18 @@ impl Client {
             s.set((n + 1, q + qemu_us, r + roundtrip_us));
         });
         if check_mode() || profile_enabled() {
-            eprintln!("opgpu: s34_harvest_us={} s34_roundtrip_us={} s34_dirty_granules={} s34_faults={} s34_missed_writes={} s34_racing_differences={} s34_rearmed_granules={} s34_vcpu_barrier={} s34_pending_gpu_granules={} s34_gpu_completion_granules={} s34_ledger_us={} s34_version_runs={} s34_pause_us={} s34_collect_us={} s34_bitmap_us={} s34_census_us={} s34_manual_dirty_granules={} s34_manual_rearmed_granules={}",
+            let line = format!("opgpu: s34_harvest_us={} s34_roundtrip_us={} s34_dirty_granules={} s34_faults={} s34_missed_writes={} s34_racing_differences={} s34_rearmed_granules={} s34_vcpu_barrier={} s34_pending_gpu_granules={} s34_gpu_completion_granules={} s34_ledger_us={} s34_version_runs={} s34_pause_us={} s34_collect_us={} s34_bitmap_us={} s34_census_us={} s34_manual_dirty_granules={} s34_manual_rearmed_granules={}\n",
             qemu_us, roundtrip_us, self.word(6).load(Ordering::Acquire),
             self.word(7).load(Ordering::Acquire), MISSES.load(Ordering::Relaxed), RACES.load(Ordering::Relaxed),
             self.word(8).load(Ordering::Acquire), self.word(9).load(Ordering::Acquire),
             self.ledger.pending_granules, GPU_COMPLETION_GRANULES.swap(0, Ordering::Relaxed), ledger_us, self.ledger.run_count(), self.word(12).load(Ordering::Acquire),
             self.word(13).load(Ordering::Acquire), self.word(14).load(Ordering::Acquire), self.word(15).load(Ordering::Acquire),
             self.word(17).load(Ordering::Acquire), self.word(18).load(Ordering::Acquire));
+            // Format once: this profiled submit-ingress line otherwise writes
+            // once per field on the vhost execution thread.
+            std::io::stderr()
+                .write_all(line.as_bytes())
+                .expect("write tracker profile");
         }
         Ok(())
     }

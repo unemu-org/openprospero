@@ -3944,18 +3944,18 @@ impl Vk {
             }
             for (i, c) in commands.iter().enumerate() {
                 match c {
-                    Command::Load { width, height, clear, tiling, .. } => eprintln!(
+                    Command::Load { width, height, clear, tiling, .. } => crate::profile_eprintln!(
                         "opgpu: phase=gpu_operation_plan batch={} recovery={} command={i} operation=target_load aspect=colour extent={width}x{height} clear={clear} tiled={} imported={}",
                         self.phase_stats().batches, prefix.is_some(), tiling.is_some(),
                         tiling.as_ref().is_some_and(|p| p.source.is_some())),
-                    Command::DepthLoad { width, height, format, tiling, .. } => eprintln!(
+                    Command::DepthLoad { width, height, format, tiling, .. } => crate::profile_eprintln!(
                         "opgpu: phase=gpu_operation_plan batch={} recovery={} command={i} operation=target_load aspect={format:?} extent={width}x{height} tiled={}",
                         self.phase_stats().batches, prefix.is_some(), tiling.is_some()),
                     Command::Draw { source, .. } => {
                         if let Some(g) = group_at[i] {
                             let indices = &groups[g];
                             let Command::Draw { image, width, height, .. } = &commands[*indices.last().unwrap()] else { unreachable!() };
-                            eprintln!("opgpu: phase=gpu_operation_plan batch={} recovery={} command={i} operation=render_group draws={} attachment_copy={} extent={width}x{height}",
+                            crate::profile_eprintln!("opgpu: phase=gpu_operation_plan batch={} recovery={} command={i} operation=render_group draws={} attachment_copy={} extent={width}x{height}",
                                 self.phase_stats().batches, prefix.is_some(), indices.len(), source != image);
                         }
                     }
@@ -4008,7 +4008,7 @@ impl Vk {
                     else {
                         unreachable!()
                     };
-                    eprintln!(
+                    crate::profile_eprintln!(
                         "opgpu: phase=gpu_draw batch={} draw={draw} command={command} pipeline={:?} profile_key={:016x} guest_key={:016x} vertices={} instances={} extent={}x{} recovery={} gpu_ns={ns} prepass_ns={prepass_ns} raster_ns={raster_ns}",
                         self.phase_stats().batches,
                         prepared.pipeline,
@@ -4024,7 +4024,7 @@ impl Vk {
                 let batch_ns = ((ticks[executed * 4 + 1].wrapping_sub(ticks[executed * 4]) & mask)
                     as f64
                     * self.limits.timestamp_period as f64) as u64;
-                eprintln!(
+                crate::profile_eprintln!(
                     "opgpu: phase=gpu_batch batch={} recovery={} draws={executed} gpu_ns={batch_ns}",
                     self.phase_stats().batches,
                     prefix.is_some()

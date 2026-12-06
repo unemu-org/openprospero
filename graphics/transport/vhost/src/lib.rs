@@ -167,6 +167,10 @@ pub trait Backend: Send {
         None
     }
     fn process(&mut self, ram: &GuestRam, queue: &mut Queue) -> u64;
+    /// Retry backend-owned commands at this deadline, even without a guest kick.
+    fn poll_deadline(&self) -> Option<std::time::Instant> {
+        None
+    }
     /// Optional nonblocking completion notification, valid for the backend lifetime.
     fn completion_wakeup(&self) -> Option<(RawFd, Arc<AtomicBool>)> {
         None
@@ -445,6 +449,7 @@ fn start_worker(i: usize, v: &mut Vring, kick: RawFd, cx: Ctx) -> Result<(), Str
         // Resume backend-owned commands/jobs even when every descriptor was
         // already consumed before a stop or memory-table replacement.
         let mut initial_poll = true;
+        let mut retry_at: Option<std::time::Instant> = None;
         loop {
             if stop.load(Ordering::Acquire) {
                 break;
@@ -458,7 +463,11 @@ fn start_worker(i: usize, v: &mut Vring, kick: RawFd, cx: Ctx) -> Result<(), Str
                 .as_ref()
                 .is_some_and(|(_, pending)| pending.load(Ordering::Acquire));
             if cx.poll {
-                if !q.has_avail() && !wake_ready && !initial_poll {
+                if !q.has_avail()
+                    && !wake_ready
+                    && !initial_poll
+                    && !retry_at.is_some_and(|t| std::time::Instant::now() >= t)
+                {
                     idle += 1;
                     if idle & 0xfff == 0 {
                         // Drain stray kicks so the pipe never fills.
@@ -492,7 +501,13 @@ fn start_worker(i: usize, v: &mut Vring, kick: RawFd, cx: Ctx) -> Result<(), Str
                             revents: 0,
                         },
                     ];
-                    let r = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, 200) };
+                    let timeout = retry_at.map_or(200, |t| {
+                        t.saturating_duration_since(std::time::Instant::now())
+                            .as_micros()
+                            .div_ceil(1000)
+                            .min(200) as i32
+                    });
+                    let r = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, timeout) };
                     if r > 0 && fds[0].revents & libc::POLLIN != 0 {
                         unsafe { libc::read(kick, buf.as_mut_ptr() as *mut _, buf.len()) };
                         cx.stats.kicks.fetch_add(1, Ordering::Relaxed);
@@ -510,6 +525,7 @@ fn start_worker(i: usize, v: &mut Vring, kick: RawFd, cx: Ctx) -> Result<(), Str
             let old = q.used_idx;
             let mut n = 0u64;
             if !*enabled {
+                retry_at = None;
                 while let Some(next) = q.pop() {
                     match next {
                         Ok((head, _)) => {
@@ -524,6 +540,9 @@ fn start_worker(i: usize, v: &mut Vring, kick: RawFd, cx: Ctx) -> Result<(), Str
                 }
             } else if let Device::Runtime(backend) = &cx.dev {
                 n = backend.process_queue(i, cx.acked.load(Ordering::Acquire), &ram, &mut q);
+                if i == 0 {
+                    retry_at = backend.lock().unwrap().poll_deadline();
+                }
             } else {
                 while let Some(next) = q.pop() {
                     match next {
@@ -1907,87 +1926,107 @@ mod tests {
         }
     }
     #[test]
-    fn backend_completion_wakes_an_empty_ring_in_both_worker_modes() {
+    fn backend_completion_and_deadline_wake_an_empty_ring_in_both_worker_modes() {
         use std::{fs::OpenOptions, os::fd::IntoRawFd, sync::mpsc, time::Duration};
         struct AsyncBackend {
             wake: UnixStream,
             pending: Arc<AtomicBool>,
             ready: mpsc::Sender<()>,
             done: mpsc::Sender<()>,
+            timed: bool,
+            deadline: Option<std::time::Instant>,
         }
         impl Backend for AsyncBackend {
             fn completion_wakeup(&self) -> Option<(RawFd, Arc<AtomicBool>)> {
                 Some((self.wake.as_raw_fd(), self.pending.clone()))
             }
             fn process(&mut self, _: &GuestRam, _: &mut Queue) -> u64 {
-                if self.pending.swap(false, Ordering::AcqRel) {
+                if self
+                    .deadline
+                    .is_some_and(|t| std::time::Instant::now() >= t)
+                {
+                    self.deadline = None;
+                    self.done.send(()).unwrap();
+                } else if self.pending.swap(false, Ordering::AcqRel) {
                     let mut byte = [0];
                     self.wake.read_exact(&mut byte).unwrap();
                     self.done.send(()).unwrap();
                 } else {
+                    if self.timed {
+                        self.deadline = Some(std::time::Instant::now() + Duration::from_millis(5));
+                    }
                     self.ready.send(()).unwrap();
                 }
                 0
+            }
+            fn poll_deadline(&self) -> Option<std::time::Instant> {
+                self.deadline
             }
             fn reset(&mut self) {}
             fn stopped(&mut self) {}
         }
         for poll in [false, true] {
-            let path =
-                std::env::temp_dir().join(format!("opgpu-wake-{}-{poll}", std::process::id()));
-            let file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create_new(true)
-                .open(&path)
-                .unwrap();
-            std::fs::remove_file(path).unwrap();
-            file.set_len(0x10000).unwrap();
-            let mut ram = GuestRam::default();
-            ram.add(file.into_raw_fd(), 0, 0x10000, 0x100000, 0)
-                .unwrap();
-            let (wake, mut signal) = UnixStream::pair().unwrap();
-            let (kick, _kick_sender) = UnixStream::pair().unwrap();
-            let pending = Arc::new(AtomicBool::new(false));
-            let (ready, started) = mpsc::channel();
-            let (done, completed) = mpsc::channel();
-            let cx = Ctx {
-                dev: Device::Runtime(Arc::new(RuntimeDevice::new(AsyncBackend {
-                    wake,
-                    pending: pending.clone(),
-                    ready,
-                    done,
-                }))),
-                ram: Arc::new(RwLock::new(ram)),
-                stats: Arc::new(Stats {
-                    requests: AtomicU64::new(0),
-                    kicks: AtomicU64::new(0),
-                    idle_kicks: AtomicU64::new(0),
-                    calls: AtomicU64::new(0),
-                }),
-                acked: Arc::new(AtomicU64::new(0)),
-                poll,
-                dedup: Arc::new(Mutex::new(proto::Dedup::default())),
-            };
-            let mut ring = Vring {
-                num: 8,
-                enabled: Arc::new(Mutex::new(true)),
-                addr: VringAddr {
-                    desc: 0x101000,
-                    avail: 0x102000,
-                    used: 0x103000,
-                },
-                ..Vring::default()
-            };
-            start_worker(0, &mut ring, kick.as_raw_fd(), cx).unwrap();
-            started.recv_timeout(Duration::from_secs(2)).unwrap();
-            pending.store(true, Ordering::Release);
-            signal.write_all(&[1]).unwrap();
-            // Below the 200 ms transport fallback poll: no guest descriptors or
-            // kicks exist, so only the completion wakeup can service this work.
-            let result = completed.recv_timeout(Duration::from_millis(150));
-            stop_worker(&mut ring);
-            result.unwrap();
+            for timed in [false, true] {
+                let path = std::env::temp_dir()
+                    .join(format!("opgpu-wake-{}-{poll}-{timed}", std::process::id()));
+                let file = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create_new(true)
+                    .open(&path)
+                    .unwrap();
+                std::fs::remove_file(path).unwrap();
+                file.set_len(0x10000).unwrap();
+                let mut ram = GuestRam::default();
+                ram.add(file.into_raw_fd(), 0, 0x10000, 0x100000, 0)
+                    .unwrap();
+                let (wake, mut signal) = UnixStream::pair().unwrap();
+                let (kick, _kick_sender) = UnixStream::pair().unwrap();
+                let pending = Arc::new(AtomicBool::new(false));
+                let (ready, started) = mpsc::channel();
+                let (done, completed) = mpsc::channel();
+                let cx = Ctx {
+                    dev: Device::Runtime(Arc::new(RuntimeDevice::new(AsyncBackend {
+                        wake,
+                        pending: pending.clone(),
+                        ready,
+                        done,
+                        timed,
+                        deadline: None,
+                    }))),
+                    ram: Arc::new(RwLock::new(ram)),
+                    stats: Arc::new(Stats {
+                        requests: AtomicU64::new(0),
+                        kicks: AtomicU64::new(0),
+                        idle_kicks: AtomicU64::new(0),
+                        calls: AtomicU64::new(0),
+                    }),
+                    acked: Arc::new(AtomicU64::new(0)),
+                    poll,
+                    dedup: Arc::new(Mutex::new(proto::Dedup::default())),
+                };
+                let mut ring = Vring {
+                    num: 8,
+                    enabled: Arc::new(Mutex::new(true)),
+                    addr: VringAddr {
+                        desc: 0x101000,
+                        avail: 0x102000,
+                        used: 0x103000,
+                    },
+                    ..Vring::default()
+                };
+                start_worker(0, &mut ring, kick.as_raw_fd(), cx).unwrap();
+                started.recv_timeout(Duration::from_secs(2)).unwrap();
+                if !timed {
+                    pending.store(true, Ordering::Release);
+                    signal.write_all(&[1]).unwrap();
+                }
+                // Below the 200 ms transport fallback poll: no guest descriptors or
+                // kicks exist, so only the completion/deadline can service this work.
+                let result = completed.recv_timeout(Duration::from_millis(150));
+                stop_worker(&mut ring);
+                result.unwrap();
+            }
         }
     }
 }
