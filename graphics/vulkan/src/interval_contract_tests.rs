@@ -343,7 +343,7 @@ fn imported_empty_pixel_loads_budget_snapshots_readbacks_and_conversions_before_
         tiling: Some(plan.clone()),
     });
     assert!(
-        gpu.recorded_bytes() >= 4 * plan.tiled_bytes(),
+        gpu.recorded_bytes() >= 3 * plan.tiled_bytes(),
         "an empty CPU snapshot does not imply empty GPU allocation requirements"
     );
     assert!(
@@ -414,7 +414,7 @@ fn twenty_two_draws_with_eleven_eight_mib_imported_loads_fit_the_smallest_device
             gpu.seal_interval(0, [None, None], None, false).unwrap();
         }
         let bytes = gpu.recorded_bytes();
-        assert!(bytes >= 11 * 32 * 1024 * 1024);
+        assert!(bytes >= 11 * 24 * 1024 * 1024);
         assert!(
             bytes < (if reused { 400 } else { 560 }) * 1024 * 1024,
             "{bytes}: CPU-empty imports must not get phantom pixel/recovery copies"
@@ -859,7 +859,7 @@ fn skip_only_draws_preserve_active_budget_spans_and_owner_identities() {
 }
 
 #[test]
-fn native_load_and_later_conversion_share_one_baseline_charge() {
+fn native_load_and_later_conversion_keep_retained_owners_in_residency() {
     let gpu = crate::lifetime_tests::gpu_with_native_images();
     gpu.set_deferred(true);
     let heap = Buffer::scratch(&gpu, 16, vk::BufferUsageFlags::TRANSFER_DST).unwrap();
@@ -895,12 +895,17 @@ fn native_load_and_later_conversion_share_one_baseline_charge() {
     let ordinal = gpu.seal_interval(0, [None, None], None, true).unwrap();
     let token = gpu.sealed_native_surfaces(ordinal)[0].unwrap();
     let before = gpu.recorded_bytes();
+    let resident_before = gpu.native_surface_bytes();
     gpu.surface_address(token).unwrap();
+    assert_eq!(
+        gpu.native_surface_bytes() - resident_before,
+        plan.tiled_bytes() as u64
+    );
     let after = gpu.recorded_bytes();
     assert_eq!(
         after - before,
-        2 * plan.tiled_bytes() + 12,
-        "new output and linear buffers are charged; the reserved baseline is already charged"
+        plan.linear_bytes() + 12,
+        "only conversion scratch is charged to recording; baseline/output/image belong to residency"
     );
     gpu.surface_address(token).unwrap();
     assert_eq!(
@@ -914,4 +919,497 @@ fn native_load_and_later_conversion_share_one_baseline_charge() {
     gpu.discard_surface(token);
     drop(heap);
     gpu.destroy_resource_pools();
+}
+
+// Exercise production sealing with driver-reported D32/D32S8 allocation sizes.
+// This models the board regression: native retention must not consume the last
+// recording bytes reserved for the next attachment.
+#[test]
+fn retained_depth_uses_shared_residency_instead_of_recording_headroom() {
+    for format in [DepthFormat::D32, DepthFormat::D32S8] {
+        let gpu = crate::lifetime_tests::gpu_with_native_images();
+        let other = std::mem::ManuallyDrop::new(Vk {
+            shared: gpu.shared.clone(),
+            lane: Lane::default(),
+        });
+        let heap = Buffer::scratch(&gpu, 16, vk::BufferUsageFlags::TRANSFER_DST).unwrap();
+        gpu.set_deferred(true);
+        let make_layout = |element_bytes| {
+            opgpu_tiling::Layout::new(
+                &opgpu_tiling::Tables::liverpool(opgpu_tiling::RowSize::Kib2),
+                opgpu_tiling::Surface {
+                    tile_index: 5,
+                    element_bytes,
+                    pitch: 16,
+                    height: 16,
+                },
+            )
+            .unwrap()
+        };
+        let plan = TransferPlan::depth_planes(
+            make_layout(4),
+            (format == DepthFormat::D32S8).then(|| make_layout(1)),
+            16,
+            16,
+        )
+        .unwrap();
+        let record = |gpu: &Vk| {
+            interval(gpu, &heap, 0, 0);
+            let mut load = plan.clone();
+            load.source = Some(SurfaceSource::Imported(host_import::recording_test_range(
+                plan.tiled_bytes(),
+            )));
+            gpu.lane.batch.lock().unwrap().commands.insert(
+                1,
+                Command::DepthLoad {
+                    image: vk::Image::null(),
+                    format,
+                    pixels: vec![],
+                    tiling: Some(load),
+                    width: 16,
+                    height: 16,
+                },
+            );
+        };
+        record(&gpu);
+        gpu.seal_interval_with_depth(4, [None, None], vec![], None, false, false)
+            .unwrap();
+        let ordinary = gpu.recorded_bytes();
+        gpu.discard_batch();
+        record(&gpu);
+        let ordinal = gpu
+            .seal_interval_with_depth(4, [None, None], vec![], None, false, true)
+            .unwrap();
+        let token = gpu.sealed_native_surfaces(ordinal)[1].unwrap();
+        assert_eq!(
+            gpu.recorded_bytes(),
+            ordinary - plan.tiled_bytes(),
+            "the baseline moved to residency; recording scratch is still bounded"
+        );
+        let actual = {
+            let baseline = gpu.borrow_surface_baseline(token).unwrap();
+            let image = gpu
+                .native_image(SurfaceSource::Native(token))
+                .unwrap()
+                .unwrap()
+                .0;
+            unsafe {
+                gpu.device
+                    .get_buffer_memory_requirements(baseline.buffer)
+                    .size
+                    + gpu.device.get_image_memory_requirements(image).size
+            }
+        };
+        assert!(
+            actual > plan.tiled_bytes() as u64 + plan.linear_bytes() as u64,
+            "host driver deliberately pads native allocations beyond pixel bytes"
+        );
+        assert_eq!(gpu.native_surface_bytes(), actual);
+        assert_eq!(
+            other.native_surface_bytes(),
+            actual,
+            "all contexts share the ceiling"
+        );
+        let charged = gpu.recorded_bytes();
+        let mut buffers = Default::default();
+        let mut images = Default::default();
+        assert_eq!(
+            gpu.surface_recording_bytes(token, &mut buffers, &mut images),
+            0
+        );
+        gpu.pin_surface(token).unwrap();
+        gpu.discard_surface(token);
+        assert_eq!(
+            other.native_surface_bytes(),
+            actual,
+            "pinned versions cannot escape the bound"
+        );
+        {
+            let mut batch = gpu.lane.batch.lock().unwrap();
+            batch.recording.sealed_bytes = gpu.recording_budget_bytes() - 1;
+        }
+        assert!(
+            gpu.recording_budget_accepts(1),
+            "native retention does not replace the HTILE join with a budget drain"
+        );
+        assert!(
+            !gpu.recording_budget_accepts(2),
+            "transient recording still has its original hard bound"
+        );
+        gpu.lane.batch.lock().unwrap().recording.sealed_bytes = charged;
+        assert_eq!(gpu.phase_stats().fence_waits, 0);
+        gpu.discard_batch();
+        assert_eq!(other.native_surface_bytes(), actual);
+        gpu.unpin_surface(token);
+        assert_eq!(other.native_surface_bytes(), 0);
+        drop(heap);
+        gpu.destroy_resource_pools();
+    }
+}
+
+#[test]
+fn eager_depth_snapshots_keep_raw_baseline_ownership_through_readonly_and_cancelled_restore() {
+    for (failing, cropped) in [(false, false), (true, false), (false, true), (true, true)] {
+        let gpu = crate::lifetime_tests::gpu_with_native_images();
+        let layout = opgpu_tiling::Layout::new(
+            &opgpu_tiling::Tables::liverpool(opgpu_tiling::RowSize::Kib2),
+            opgpu_tiling::Surface {
+                tile_index: 5,
+                element_bytes: 4,
+                pitch: 16,
+                height: 16,
+            },
+        )
+        .unwrap();
+        let mut heap = Buffer::scratch(
+            &gpu,
+            16,
+            vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
+        )
+        .unwrap();
+        heap.write(0, &[0; 16]).unwrap();
+        target(&gpu);
+        gpu.set_deferred(true);
+        let mut versions = Vec::new();
+        let mut raw_sources = Vec::new();
+        for (index, value) in [17u8, 29, 43].into_iter().enumerate() {
+            let bytes = layout.size_bytes(1) as usize;
+            let mut raw = Buffer::scratch(
+                &gpu,
+                bytes,
+                vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
+            )
+            .unwrap();
+            raw.write(0, &vec![value; bytes]).unwrap();
+            let mut baseline = Buffer::scratch(
+                &gpu,
+                bytes,
+                vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
+            )
+            .unwrap();
+            baseline.write(0, &vec![value; bytes]).unwrap();
+            let source = gpu.retain_surface(&mut baseline, &mut raw);
+            let (width, height) = if index == 2 && cropped {
+                (8, 12)
+            } else {
+                (16, 16)
+            };
+            let mut plan = TransferPlan::depth_planes(layout, None, width, height).unwrap();
+            plan.source = Some(SurfaceSource::Retained(source));
+            if index == 2 {
+                plan.attachment = Some(versions[0]);
+            }
+            plan.validate_depth(DepthFormat::D32, width, height)
+                .unwrap();
+            gpu.validate_native_plan(&plan, Some(DepthFormat::D32))
+                .unwrap();
+            interval(&gpu, &heap, u32::from(failing && index == 1), value as u32);
+            let objects = gpu
+                .image_objects(
+                    width,
+                    height,
+                    DepthFormat::D32.vk(),
+                    DepthFormat::D32.aspect(),
+                    vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
+                )
+                .unwrap();
+            let rendered = objects.image;
+            gpu.lane.batch.lock().unwrap().depth = Some(objects);
+            gpu.lane.batch.lock().unwrap().commands.insert(
+                1,
+                Command::DepthLoad {
+                    image: rendered,
+                    format: DepthFormat::D32,
+                    pixels: vec![],
+                    tiling: Some(plan),
+                    width,
+                    height,
+                },
+            );
+            // No depth destination models a read-only plane. It must still
+            // retain its logical input without acquiring publication authority.
+            let ordinal = gpu
+                .seal_interval_with_depth(4, [None, None], vec![], None, false, true)
+                .unwrap();
+            let output = gpu.sealed_native_surfaces(ordinal);
+            assert_eq!(output[0], None, "faithful colour publication is unchanged");
+            let token = output[1].unwrap();
+            assert_eq!(
+                gpu.native_image(SurfaceSource::Native(token))
+                    .unwrap()
+                    .unwrap()
+                    .0,
+                rendered
+            );
+            versions.push(token);
+            raw_sources.push(source);
+            assert_eq!(gpu.phase_stats().fence_waits, 0);
+        }
+        let completed = gpu.complete_for_host_consumer().unwrap();
+        assert_eq!(completed.len(), 3);
+        assert_eq!(completed[2].cancelled, failing);
+        assert_eq!(completed[1].result.first_bad.is_some(), failing);
+        for (index, (&token, result)) in versions.iter().zip(&completed).enumerate() {
+            if !result.cancelled {
+                assert_eq!(result.result.depth_gpu, Some(token));
+                assert!(!result.result.depth_published);
+                assert_eq!(
+                    gpu.read_surface_baseline(token).unwrap(),
+                    vec![[17, 29, 43][index]; layout.size_bytes(1) as usize]
+                );
+            }
+        }
+        // Independent source/result owners can all be retired. A duplicate
+        // borrowed baseline transfer would double-free or corrupt this check.
+        for token in versions.into_iter().chain(raw_sources) {
+            gpu.discard_surface(token);
+        }
+        assert_eq!(gpu.native_surface_bytes(), 0);
+        drop(heap);
+        drop(gpu.lane.target_cache.lock().unwrap().drain().collect::<Vec<_>>());
+        gpu.destroy_resource_pools();
+    }
+}
+
+#[test]
+fn failed_eager_depth_reservation_can_seal_the_unchanged_publication_interval() {
+    let gpu = gpu(); // Native image allocation is deliberately refused.
+    let mut heap = Buffer::scratch(
+        &gpu,
+        16,
+        vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
+    )
+    .unwrap();
+    heap.write(0, &[0; 16]).unwrap();
+    let layout = opgpu_tiling::Layout::new(
+        &opgpu_tiling::Tables::liverpool(opgpu_tiling::RowSize::Kib2),
+        opgpu_tiling::Surface {
+            tile_index: 5,
+            element_bytes: 4,
+            pitch: 16,
+            height: 16,
+        },
+    )
+    .unwrap();
+    let plan = TransferPlan::depth_planes(layout, None, 16, 16).unwrap();
+    gpu.set_deferred(true);
+    interval(&gpu, &heap, 0, 17);
+    gpu.lane.batch.lock().unwrap().commands.insert(
+        1,
+        Command::DepthLoad {
+            image: vk::Image::null(),
+            format: DepthFormat::D32,
+            width: 16,
+            height: 16,
+            pixels: vec![17; plan.tiled_bytes()],
+            tiling: Some(plan),
+        },
+    );
+    let charge = gpu.recorded_bytes();
+    assert!(gpu
+        .seal_interval_with_depth(4, [None, None], vec![], None, false, true)
+        .is_err());
+    assert_eq!(gpu.recorded_bytes(), charge);
+    assert_eq!(gpu.lane.batch.lock().unwrap().commands.len(), 4);
+    assert!(gpu.lane.batch.lock().unwrap().sealed.is_empty());
+    let ordinal = gpu
+        .seal_interval_with_depth(4, [None, None], vec![], None, false, false)
+        .unwrap();
+    assert_eq!(gpu.sealed_native_surfaces(ordinal), [None, None]);
+    assert_eq!(gpu.phase_stats().fence_waits, 0);
+    gpu.discard_batch();
+    drop(heap);
+    gpu.destroy_resource_pools();
+}
+
+#[test]
+fn synchronous_retention_refusal_preserves_the_ordinary_finish_and_valid_prefix() {
+    for bad in [false, true] {
+        let gpu = crate::lifetime_tests::gpu_with_native_images();
+        let mut heap = Buffer::scratch(&gpu, 16, vk::BufferUsageFlags::TRANSFER_DST).unwrap();
+        heap.write(0, &[0; 16]).unwrap();
+        target(&gpu);
+        gpu.set_deferred(true);
+        let layout = opgpu_tiling::Layout::new(
+            &opgpu_tiling::Tables::liverpool(opgpu_tiling::RowSize::Kib2),
+            opgpu_tiling::Surface {
+                tile_index: 5,
+                element_bytes: 4,
+                pitch: 16,
+                height: 16,
+            },
+        )
+        .unwrap();
+        let plan = TransferPlan::depth_planes(layout, None, 16, 16).unwrap();
+        interval(&gpu, &heap, 0, 17);
+        gpu.lane.batch.lock().unwrap().commands.insert(
+            1,
+            Command::DepthLoad {
+                image: vk::Image::null(),
+                format: DepthFormat::D32,
+                pixels: vec![17; plan.tiled_bytes()],
+                tiling: Some(plan),
+                width: 16,
+                height: 16,
+            },
+        );
+        if bad {
+            interval(&gpu, &heap, 1, 29);
+        }
+        // A different context can consume the entire shared hard budget.
+        let pressure = gpu.reserve_residency_bytes(NATIVE_RESIDENCY_LIMIT).unwrap();
+        let commands = gpu.lane.batch.lock().unwrap().commands.len();
+        let charge = gpu.recorded_bytes();
+        assert!(gpu.finish_batch_retaining().unwrap().is_none());
+        assert!(gpu.lane.batch.lock().unwrap().sealed.is_empty());
+        assert_eq!(gpu.lane.batch.lock().unwrap().commands.len(), commands);
+        assert_eq!(gpu.recorded_bytes(), charge);
+        assert_eq!(gpu.phase_stats().fence_waits, 0);
+        let mut pixels = [0; 4];
+        let result = gpu.finish_batch(&mut pixels).unwrap();
+        assert_eq!(result.first_bad, bad.then_some(1));
+        assert_eq!(result.flags[0], 0, "the valid prefix must still complete");
+        assert_eq!(result.depth_gpu, None);
+        drop(pressure);
+        drop(heap);
+        gpu.destroy_resource_pools();
+    }
+}
+
+// Capacity-only descriptors keep this a default host test. LOAD plans, native
+// allocation ownership and admission run through production code; no GiB of
+// texture payload and no raster driver are required.
+#[test]
+fn celeste_like_retained_depth_frame_has_zero_resource_budget_drains() {
+    {
+        let gpu = crate::lifetime_tests::gpu_with_native_images();
+        *gpu.recording_heap_bytes.lock().unwrap() = 16 * 1024 * 1024 * 1024;
+        let heap = Buffer::scratch(&gpu, 16, vk::BufferUsageFlags::TRANSFER_DST).unwrap();
+        let textures = crate::texture::tests::budget_descriptors(&gpu, 480 * 1024 * 1024);
+        gpu.set_deferred(true);
+        let layout = |element_bytes| {
+            opgpu_tiling::Layout::new(
+                &opgpu_tiling::Tables::liverpool(opgpu_tiling::RowSize::Kib2),
+                opgpu_tiling::Surface {
+                    tile_index: 0,
+                    element_bytes,
+                    pitch: 2048,
+                    height: 1152,
+                },
+            )
+            .unwrap()
+        };
+        let mut tokens = Vec::new();
+        let mut resource_drains = 0;
+        for (index, draws) in [1, 2, 1, 1, 1, 1, 7, 2, 6].into_iter().enumerate() {
+            let stencil = matches!(index, 1 | 4);
+            let format = if stencil {
+                DepthFormat::D32S8
+            } else {
+                DepthFormat::D32
+            };
+            let mut plan =
+                TransferPlan::depth_planes(layout(4), stencil.then(|| layout(1)), 1920, 1088)
+                    .unwrap();
+            plan.htile_bytes = if index >= 4 { 196608 } else { 0 };
+            // Returning D32 uses raw Z/HTILE LOAD, not the D32S8 image.
+            let z_bytes = plan.layout.size_bytes(1) as usize;
+            plan.plane_sources
+                .push((0, host_import::recording_test_range(z_bytes)));
+            let mut offset = z_bytes;
+            if let Some(s) = plan.stencil_layout {
+                let size = s.size_bytes(1) as usize;
+                plan.plane_sources
+                    .push((offset, host_import::recording_test_range(size)));
+                offset += size;
+            }
+            if plan.htile_bytes != 0 {
+                plan.plane_sources
+                    .push((offset, host_import::recording_test_range(plan.htile_bytes)));
+            }
+            let admission = Vk::attachment_recording_bytes(2048 * 1088 * 4, 2048 * 1088 * 4)
+                + Vk::attachment_recording_bytes(plan.tiled_bytes(), plan.linear_bytes());
+            resource_drains += u64::from(!gpu.recording_budget_accepts(admission));
+            let objects = gpu
+                .image_objects(
+                    1920,
+                    1088,
+                    format.vk(),
+                    format.aspect(),
+                    vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
+                )
+                .unwrap();
+            let rendered = objects.image;
+            {
+                let mut batch = gpu.lane.batch.lock().unwrap();
+                batch.commands.push(budget_load(2048, 1088, 100000));
+                batch.commands.push(Command::DepthLoad {
+                    image: rendered,
+                    width: 1920,
+                    height: 1088,
+                    format,
+                    pixels: vec![],
+                    tiling: Some(plan),
+                });
+                batch.depth = Some(objects);
+            }
+            for _ in 0..draws {
+                let start = gpu.lane.batch.lock().unwrap().commands.len();
+                interval(&gpu, &heap, 0, 0);
+                let mut batch = gpu.lane.batch.lock().unwrap();
+                batch.commands.remove(start);
+                let Command::Draw { prepared, .. } = batch.commands.last_mut().unwrap() else {
+                    unreachable!()
+                };
+                prepared.textures = Some(crate::texture::tests::share_descriptors(&textures));
+                // Check the same draw-start budget decision as the runtime.
+                drop(batch);
+                resource_drains += u64::from(!gpu.recording_budget_accepts(0));
+            }
+            let retaining = matches!(index, 1 | 2 | 4);
+            let ordinal = gpu
+                .seal_interval_with_depth(0, [None, None], vec![], None, false, retaining)
+                .unwrap();
+            if retaining {
+                let token = gpu.sealed_native_surfaces(ordinal)[1].unwrap();
+                assert_eq!(
+                    gpu.native_image(SurfaceSource::Native(token))
+                        .unwrap()
+                        .unwrap()
+                        .0,
+                    rendered,
+                    "retention owns the rendered image, without allocating a duplicate"
+                );
+                tokens.push(token);
+            }
+            resource_drains += u64::from(!gpu.recording_budget_accepts(0));
+        }
+        let credits = gpu.recording_credit_bytes();
+        assert_eq!(credits.iter().sum::<usize>(), gpu.recorded_bytes());
+        assert_eq!(credits[0], 480 * 1024 * 1024);
+        assert_eq!(
+            resource_drains,
+            0,
+            "bytes={}, credits={credits:?}",
+            gpu.recorded_bytes()
+        );
+        eprintln!("celeste_like recording_bytes={} recording_credits={credits:?} native_bytes={} reserved_bytes={} resource_drains={resource_drains}", gpu.recorded_bytes(), gpu.native_surface_bytes(), gpu.residency_reserved_bytes());
+        assert_eq!(gpu.phase_stats().fence_waits, 0);
+        assert_eq!(
+            gpu.phase_stats().signalled_scratch_bytes,
+            0,
+            "no fence polling or early completion may rescue this frame"
+        );
+        assert!(
+            gpu.native_surface_bytes() + gpu.residency_reserved_bytes()
+                <= crate::NATIVE_RESIDENCY_LIMIT
+        );
+        gpu.discard_batch();
+        for token in tokens {
+            gpu.discard_surface(token);
+        }
+        assert_eq!(gpu.native_surface_bytes(), 0);
+        drop((textures, heap));
+        gpu.destroy_resource_pools();
+    }
 }

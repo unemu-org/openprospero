@@ -69,6 +69,19 @@ pub trait Backing {
             .ok_or("backing_range_unavailable")
     }
 
+    /// Submit-local producer provenance, independent of pending GPU RAM writes.
+    /// Revalidation proves no CPU acquire or overlapping host mutation since LOAD.
+    /// Never certifies RAM contents; unknown/off/check sources return None.
+    fn gpu_input_epoch(&self, _spans: &[(u32, u64, usize)]) -> Option<(u64, u64)> {
+        None
+    }
+
+    /// Revalidate producer provenance against overlapping external mutations.
+    /// A backing may conservatively revoke on any mutation; None is unknown.
+    fn gpu_input_unchanged(&self, epoch: (u64, u64), spans: &[(u32, u64, usize)]) -> Option<bool> {
+        self.gpu_input_epoch(spans).map(|current| current == epoch)
+    }
+
     fn revision(&self) -> Option<u64> {
         None
     }

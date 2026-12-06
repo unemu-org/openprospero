@@ -9,6 +9,9 @@ pub struct TransferPlan {
     pub layout: Layout,
     /// Optional retained GPU source for attachment LOAD. No CPU pixel snapshot.
     pub source: Option<SurfaceSource>,
+    /// Immutable depth image for reattachment. Raw source/plane_sources still
+    /// snapshot current RAM on the queue for eager publication and recovery.
+    pub attachment: Option<SurfaceResult>,
     /// Complete independent imported planes, copied at the ordered LOAD point.
     /// Offsets concatenate Z, S8 and metadata in the private snapshot.
     pub plane_sources: Vec<(usize, ImportedRange)>,
@@ -72,6 +75,7 @@ impl TransferPlan {
         Ok(Self {
             layout,
             source: None,
+            attachment: None,
             plane_sources: Vec::new(),
             width,
             height,
@@ -119,6 +123,9 @@ impl TransferPlan {
         }
         Ok(())
     }
+    pub(super) fn native_source(&self) -> Option<SurfaceSource> {
+        self.attachment.map(SurfaceSource::Native).or(self.source)
+    }
     pub fn tiled_bytes(&self) -> usize {
         self.htile_bytes
             + self.layout.size_bytes(self.slices) as usize
@@ -147,6 +154,13 @@ impl TransferPlan {
     }
     pub(super) fn key(&self, direction: u32) -> Result<[u32; 19], String> {
         Self::new(self.layout, self.width, self.height, self.slices)?;
+        if self.attachment.is_some()
+            && (self.role != TransferRole::Depth
+                || self.depth_clear.is_some()
+                || (self.source.is_none() && self.plane_sources.is_empty()))
+        {
+            return Err("native depth attachment baseline profile".into());
+        }
         let s = self.layout.surface();
         if !self.plane_sources.is_empty() {
             let mut end = 0usize;

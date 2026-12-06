@@ -166,6 +166,13 @@ impl Ledger {
         }
         self.changes.clear();
     }
+    // Coverage only: pending GPU writers still make generation() unknown.
+    pub(crate) fn input_covered(&self, first: u64, end: u64) -> bool {
+        self.valid
+            && self
+                .states(first, end)
+                .all(|s| s.subscribed && s.version.is_some())
+    }
     fn states(&self, first: u64, end: u64) -> impl Iterator<Item = &State> {
         self.runs
             .range(..=first)

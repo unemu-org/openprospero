@@ -2206,12 +2206,15 @@ fn held_depth_flush_without_colour_publishes_full_extent_and_clears_aliases() {
     assert_eq!(surface.bytes, 16384);
     let pixels: Vec<u8> = (0..8192u16).flat_map(u16::to_le_bytes).collect();
     let depth = ResidentDepth {
+        input_epoch: None,
+        htile_provenance: None,
         aliases: maps
             .read_aliases(fixture::CTX, surface.base, surface.bytes as usize)
             .unwrap(),
         ctx: fixture::CTX,
         read_base: surface.base,
         frame: DepthFrame {
+            attachment: None,
             htile: None,
             stencil: None,
             write_depth: true,
@@ -2463,9 +2466,12 @@ fn host_fetch_guard_includes_held_depth_without_resident_colour() {
     // State left by a refused consumer after a deferred depth handoff.
     engine.held_depth = Some((
         ResidentDepth {
+            input_epoch: None,
+            htile_provenance: None,
             ctx: fixture::CTX,
             read_base: 0x800000,
             frame: DepthFrame {
+                attachment: None,
                 htile: None,
                 stencil: None,
                 write_depth: true,
@@ -2845,9 +2851,12 @@ fn shader_host_read_fixture(
         assert!(dirty, "held depth is pending publication");
         engine.held_depth = Some((
             ResidentDepth {
+                input_epoch: None,
+                htile_provenance: None,
                 ctx: fixture::CTX,
                 read_base: SHADER_TEST_VA + SHADER_TEST_DIRTY,
                 frame: DepthFrame {
+                    attachment: None,
                     htile: None,
                     stencil: None,
                     write_depth: true,
@@ -3493,7 +3502,7 @@ fn completed_depth_barrier_tracks_write_destinations_and_only_written_planes() {
             layout,
             clear: None,
             baseline: vec![0; layout.bytes],
-            expanded: true,
+            state: htile::State::Expanded,
         });
         depth.frame.write_depth = z_write;
         depth.frame.write_stencil = stencil_write;

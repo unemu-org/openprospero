@@ -24,6 +24,11 @@ impl Default for GpuMode {
 #[derive(Clone, Debug, Default)]
 pub struct ResidentStats {
     pub hits: u64,
+    pub htile_joins_avoided: u64,
+    pub htile_join_fallbacks: BTreeMap<&'static str, u64>,
+    pub depth_retained: u64,
+    pub depth_refused: BTreeMap<&'static str, u64>,
+    pub depth_released: BTreeMap<&'static str, u64>,
     pub publications_avoided: u64,
     pub materializations: BTreeMap<&'static str, u64>,
     pub bytes: u64,
@@ -41,12 +46,37 @@ impl ResidentStats {
                 (delta != 0).then_some((r, delta))
             })
             .collect();
-        format!("resident_hits={} publications_avoided={} materializations={reasons:?} resident_bytes={} resident_evictions={} resident_invalidations={} resident_versions={}", self.hits-before.hits, self.publications_avoided-before.publications_avoided, self.bytes, self.evictions-before.evictions, self.invalidations-before.invalidations, self.versions-before.versions)
+        let htile_fallbacks: BTreeMap<_, _> = self
+            .htile_join_fallbacks
+            .iter()
+            .filter_map(|(&reason, &count)| {
+                let delta = count
+                    - before
+                        .htile_join_fallbacks
+                        .get(reason)
+                        .copied()
+                        .unwrap_or(0);
+                (delta != 0).then_some((reason, delta))
+            })
+            .collect();
+        let delta = |now: &BTreeMap<&'static str, u64>,
+                     old: &BTreeMap<&'static str, u64>|
+         -> BTreeMap<_, _> {
+            now.iter()
+                .filter_map(|(&r, &n)| {
+                    let n = n - old.get(r).copied().unwrap_or(0);
+                    (n != 0).then_some((r, n))
+                })
+                .collect()
+        };
+        let refused = delta(&self.depth_refused, &before.depth_refused);
+        let released = delta(&self.depth_released, &before.depth_released);
+        format!("resident_hits={} htile_joins_avoided={} publications_avoided={} materializations={reasons:?} resident_bytes={} resident_evictions={} resident_invalidations={} resident_versions={} htile_join_fallbacks={htile_fallbacks:?} depth_retained={} depth_refused={refused:?} depth_released={released:?}", self.hits-before.hits, self.htile_joins_avoided-before.htile_joins_avoided, self.publications_avoided-before.publications_avoided, self.bytes, self.evictions-before.evictions, self.invalidations-before.invalidations, self.versions-before.versions, self.depth_retained-before.depth_retained)
     }
 }
 // Counts native allocation requirements, private LOAD baselines and any private
 // guest-layout conversions, across every context. Active draw scratch is separate.
-const RESIDENT_BUDGET: u64 = 256 * 1024 * 1024;
+const RESIDENT_BUDGET: u64 = opgpu_vulkan::NATIVE_RESIDENCY_LIMIT;
 type Spans = Vec<(u32, u64, usize)>;
 struct Check {
     ctx: u32,
@@ -161,8 +191,17 @@ struct Entry {
     version: u64,
     image: Image,
     checks: Vec<Check>,
+    host_charge: Option<opgpu_vulkan::ResidencyReservation>,
 }
 impl Entry {
+    fn private_bytes(&self) -> u64 {
+        let checks: usize = self.checks.iter().map(|c| c.bytes.capacity()).sum();
+        checks as u64
+            + match &self.image {
+                Image::Colour(r) => (r.baseline.capacity() + r.baseline_pixels.capacity()) as u64,
+                Image::Depth(r) => depth_private_bytes(&r.frame),
+            }
+    }
     fn ctx(&self) -> u32 {
         match &self.image {
             Image::Colour(r) => r.ctx,
@@ -204,6 +243,8 @@ impl Entry {
 pub(super) struct Store {
     // Oldest validated version first; successful reuse becomes the newest version.
     entries: Vec<Entry>,
+    depths: Vec<PlannedDepth>,
+    depth_rejections: Vec<(DepthKey, &'static str)>,
 }
 impl Store {
     // Publication destinations, not the LOAD addresses captured by Check.
@@ -252,6 +293,8 @@ impl Store {
         planes_overlap(&planes)
     }
     fn retire_context(&mut self, ctx: u32) -> Vec<Entry> {
+        self.depths.retain(|entry| entry.depth.ctx != ctx);
+        self.depth_rejections.retain(|(key, _)| key.ctx != ctx);
         let (retired, retained) = std::mem::take(&mut self.entries)
             .into_iter()
             .partition(|e| e.ctx() == ctx);
@@ -259,6 +302,675 @@ impl Store {
         retired
     }
 }
+// Submit-local native depth versions use the same physical namespace as the
+// completed content store. Their publication obligations remain in intervals;
+// this index never supersedes, delays, or owns a guest publication.
+#[derive(Clone)]
+struct DepthKey {
+    table: std::sync::Arc<Vec<crate::memory::Map>>,
+    ctx: u32,
+    planes: Vec<Spans>,
+    z: opgpu_surface::resolve::Resolved,
+    stencil: Option<opgpu_surface::resolve::Resolved>,
+    htile_bytes: usize,
+    width: u32,
+    height: u32,
+}
+impl std::fmt::Debug for DepthKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Table contents alone cannot distinguish replacement context epochs.
+        f.debug_struct("SurfaceKey")
+            .field("table_identity", &std::sync::Arc::as_ptr(&self.table))
+            .field("ctx", &self.ctx)
+            .field("planes", &self.planes)
+            .field("z", &self.z)
+            .field("stencil", &self.stencil)
+            .field("htile_bytes", &self.htile_bytes)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .finish()
+    }
+}
+impl PartialEq for DepthKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.same_surface(other) && (self.width, self.height) == (other.width, other.height)
+    }
+}
+impl DepthKey {
+    fn same_surface(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.table, &other.table)
+            && self.ctx == other.ctx
+            && self.planes == other.planes
+            && self.z == other.z
+            && self.stencil == other.stencil
+            && self.htile_bytes == other.htile_bytes
+    }
+    fn can_supply_htile_to(&self, requested: &Self) -> bool {
+        // S8 can be disabled between producer and consumer. Do not copy native
+        // D32S8 into D32: reuse only expanded metadata provenance, and LOAD raw
+        // Z in GPU order. Independent S8 bytes are neither read nor overwritten.
+        requested.stencil.is_none()
+            && self.stencil.is_some()
+            && std::sync::Arc::ptr_eq(&self.table, &requested.table)
+            && self.ctx == requested.ctx
+            && self.z == requested.z
+            && self.planes.first() == requested.planes.first()
+            && self.htile_bytes != 0
+            && self.htile_bytes == requested.htile_bytes
+            && self.planes.last() == requested.planes.last()
+            && self.width >= requested.width
+            && self.height >= requested.height
+    }
+    fn can_reattach_to(&self, requested: &Self) -> bool {
+        // A depth-only pass can cover the padded DB extent, followed by a
+        // smaller CB extent. Copy its top-left native region; the ordered raw
+        // LOAD still supplies the complete publication/recovery baseline.
+        self.same_surface(requested)
+            && self.width >= requested.width
+            && self.height >= requested.height
+    }
+}
+fn depth_private_bytes(f: &DepthFrame) -> u64 {
+    (f.tiled.capacity()
+        + f.pixels.capacity()
+        + f.stencil.as_ref().map_or(0, |s| s.tiled.capacity())
+        + f.htile.as_ref().map_or(0, |h| h.baseline.capacity())) as u64
+}
+struct PlannedDepth {
+    key: DepthKey,
+    depth: ResidentDepth,
+    freshness: DepthFreshness,
+    host_charge: Option<opgpu_vulkan::ResidencyReservation>,
+}
+// Anchor freshness before queued publication can run. Never rebase this proof
+// to a later raw LOAD snapshot: that snapshot may already contain a guest clear
+// which the retained native image has not interpreted.
+#[derive(Clone)]
+struct DepthFreshness {
+    input_epoch: Option<(u64, u64)>,
+    revision: Option<u64>,
+    generations: Vec<u64>,
+}
+// Keep the metadata proof on an active raw D32 LOAD as well as native
+// reattachments. A RAM baseline cannot validate speculative GPU publication.
+#[derive(Clone)]
+pub(super) struct DepthProvenance {
+    key: DepthKey,
+    freshness: DepthFreshness,
+}
+impl DepthProvenance {
+    pub(super) fn unchanged(
+        &self,
+        maps: &Mappings,
+        depth: &ResidentDepth,
+        backing: &impl Backing,
+    ) -> Result<bool, Fault> {
+        let Some(key) = depth_key(maps, depth)? else {
+            return Ok(false);
+        };
+        Ok(key == self.key && self.freshness.restore_refusal(&key, backing)?.is_none())
+    }
+}
+impl DepthFreshness {
+    fn capture(key: &DepthKey, backing: &impl Backing) -> Result<Option<Self>, Fault> {
+        let revision = backing.revision();
+        let mut generations = Vec::new();
+        for &(id, off, len) in key.planes.iter().flatten() {
+            let Some(generation) = backing
+                .generation(id, off, len)
+                .map_err(|e| Fault::address(off, len as u64, e))?
+            else {
+                // Includes off/check tracking and outstanding GPU write leases.
+                return Ok(None);
+            };
+            generations.push(generation);
+        }
+        Ok(Some(Self {
+            input_epoch: None,
+            revision,
+            generations,
+        }))
+    }
+    fn producer(
+        key: &DepthKey,
+        depth: &ResidentDepth,
+        backing: &impl Backing,
+    ) -> Result<Option<Self>, Fault> {
+        if let Some(epoch) = depth.input_epoch {
+            let spans: Vec<_> = key.planes.iter().flatten().copied().collect();
+            return Ok(
+                (backing.gpu_input_unchanged(epoch, &spans) == Some(true)).then_some(Self {
+                    input_epoch: Some(epoch),
+                    revision: None,
+                    generations: Vec::new(),
+                }),
+            );
+        }
+        Self::capture(key, backing)
+    }
+    fn restore_refusal(
+        &self,
+        key: &DepthKey,
+        backing: &impl Backing,
+    ) -> Result<Option<&'static str>, Fault> {
+        if let Some(epoch) = self.input_epoch {
+            let spans: Vec<_> = key.planes.iter().flatten().copied().collect();
+            return Ok(match backing.gpu_input_unchanged(epoch, &spans) {
+                Some(true) => None,
+                Some(false) => Some("generation_changed"),
+                None => Some("unknown_generation_at_restore"),
+            });
+        }
+        let Some(current) = Self::capture(key, backing)? else {
+            return Ok(Some("unknown_generation_at_restore"));
+        };
+        if self.generations == current.generations {
+            return Ok(None);
+        }
+        // Per-range generations may cover a larger granule. A complete change
+        // history can still prove that only disjoint physical bytes changed.
+        let clean = self
+            .revision
+            .and_then(|revision| backing.changes_since(revision))
+            .is_some_and(|changes| {
+                !changes.iter().any(|&(id, lo, hi)| {
+                    key.planes
+                        .iter()
+                        .flatten()
+                        .any(|&(p, off, len)| p == id && off < hi && lo < off + len as u64)
+                })
+            });
+        Ok((!clean).then_some("generation_changed"))
+    }
+    #[cfg(test)]
+    fn unchanged(&self, key: &DepthKey, backing: &impl Backing) -> Result<bool, Fault> {
+        Ok(self.restore_refusal(key, backing)?.is_none())
+    }
+}
+pub(super) fn retainable_depth(depth: &ResidentDepth) -> bool {
+    // A read-only fast clear expands only the native extent. Reattaching it
+    // with writes would mark all HTILE expanded without expanding uncovered Z
+    // and padding. Reload through the ordinary full-plane expansion instead.
+    depth.frame.write_depth || depth.frame.htile.is_none()
+}
+fn depth_key(maps: &Mappings, depth: &ResidentDepth) -> Result<Option<DepthKey>, Fault> {
+    let f = &depth.frame;
+    let mut planes = vec![canonical(maps.read_segments(
+        depth.ctx,
+        depth.read_base,
+        f.surface.bytes as usize,
+    )?)];
+    if let Some(s) = &f.stencil {
+        planes.push(canonical(maps.read_segments(
+            depth.ctx,
+            s.read_base,
+            s.surface.bytes as usize,
+        )?));
+    }
+    if let Some(h) = &f.htile {
+        planes.push(canonical(maps.read_segments(
+            depth.ctx,
+            h.layout.base,
+            h.layout.bytes,
+        )?));
+    }
+    if planes_overlap(&planes.iter().collect::<Vec<_>>()) {
+        return Ok(None);
+    }
+    // Distinct read/write bases are legal, but a produced image is not the next
+    // read image in that case. Preserve the ordinary ordered LOAD fallback.
+    if f.write_depth
+        && canonical(maps.write_segments(depth.ctx, f.surface.base, f.surface.bytes as usize)?)
+            != planes[0]
+    {
+        return Ok(None);
+    }
+    if let Some(s) = f.stencil.as_ref().filter(|_| f.write_stencil) {
+        if canonical(maps.write_segments(depth.ctx, s.surface.base, s.surface.bytes as usize)?)
+            != planes[1]
+        {
+            return Ok(None);
+        }
+    }
+    let mut z = f.surface.clone();
+    z.base = 0;
+    let stencil = f.stencil.as_ref().map(|s| {
+        let mut layout = s.surface.clone();
+        layout.base = 0;
+        layout
+    });
+    Ok(Some(DepthKey {
+        table: maps.shared_entries(depth.ctx)?,
+        ctx: depth.ctx,
+        planes,
+        z,
+        stencil,
+        htile_bytes: f.htile.as_ref().map_or(0, |h| h.layout.bytes),
+        width: f.width,
+        height: f.height,
+    }))
+}
+// Use exactly the live reattachment identity without importing or reading planes.
+fn incoming_depth(
+    ctx: u32,
+    d: &DrawState,
+    surface: &opgpu_surface::resolve::Resolved,
+    htile: Option<htile::Layout>,
+    width: u32,
+    height: u32,
+    revision: Option<u64>,
+) -> Result<ResidentDepth, DrawError> {
+    let stencil = if stencil_used(d) {
+        Some(StencilFrame {
+            surface: resolve_stencil(d)?,
+            read_base: u64::from(d.depth.target.unwrap().stencil_read_base) << 8,
+            tiled: Vec::new(),
+        })
+    } else {
+        None
+    };
+    // Construct identity and permissions from this use, never the saved VA.
+    Ok(ResidentDepth {
+        input_epoch: None,
+        htile_provenance: None,
+        frame: DepthFrame {
+            attachment: None,
+            htile: htile.map(|layout| htile::Frame {
+                layout,
+                clear: None,
+                baseline: Vec::new(),
+                state: htile::State::Unknown,
+            }),
+            stencil,
+            write_depth: z_test(d) && z_write(d),
+            write_stencil: stencil_writes(d),
+            source: None,
+            plane_sources: Vec::new(),
+            result: None,
+            gpu_tiled: true,
+            surface: surface.clone(),
+            tiled: Vec::new(),
+            pixels: Vec::new(),
+            width,
+            height,
+        },
+        ctx,
+        read_base: u64::from(d.depth.target.unwrap().z_read_base) << 8,
+        versions: Vec::new(),
+        revision,
+        aliases: Vec::new(),
+        dirty: false,
+    })
+}
+impl Store {
+    fn reject_depth(&mut self, key: DepthKey, reason: &'static str) {
+        self.depth_rejections.retain(|(old, _)| *old != key);
+        if self.depth_rejections.len() == 64 {
+            self.depth_rejections.remove(0);
+        }
+        self.depth_rejections.push((key, reason));
+    }
+    pub(super) fn planned_depth_bytes(&self) -> u64 {
+        self.depths
+            .iter()
+            .filter(|entry| entry.host_charge.is_none())
+            .map(|entry| depth_private_bytes(&entry.depth.frame))
+            .sum()
+    }
+}
+pub(super) fn active_depth_metadata_unchanged(
+    maps: &Mappings,
+    backing: &DrawBacking<'_, impl Backing>,
+    depth: &ResidentDepth,
+) -> Result<bool, DrawError> {
+    match depth.htile_provenance.as_ref() {
+        Some(proof) => Ok(proof.unchanged(maps, depth, backing)?),
+        None => depth
+            .frame
+            .htile
+            .as_ref()
+            .map_or(Ok(true), |h| h.unchanged(maps, backing, depth.ctx)),
+    }
+}
+fn trace_depth_retention() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("OPGPU_TRACE_DEPTH_RETENTION").as_deref() == Ok("1"))
+}
+impl DrawEngine {
+    pub(super) fn depth_input_epoch(
+        maps: &Mappings,
+        backing: &impl Backing,
+        ctx: u32,
+        d: &DrawState,
+        surface: &opgpu_surface::resolve::Resolved,
+        htile: Option<htile::Layout>,
+        width: u32,
+        height: u32,
+    ) -> Option<(u64, u64)> {
+        let incoming = incoming_depth(ctx, d, surface, htile, width, height, None).ok()?;
+        let key = depth_key(maps, &incoming).ok().flatten()?;
+        let spans: Vec<_> = key.planes.into_iter().flatten().collect();
+        backing.gpu_input_epoch(&spans)
+    }
+    pub(super) fn depth_retention_refused(&mut self, maps: &Mappings, reason: &'static str) {
+        if let Some(depth) = &self.depth_resident {
+            let key = depth_key(maps, depth).ok().flatten();
+            self.depth_outcome("refused", reason, key.as_ref());
+            if let Some(key) = key {
+                self.residency.reject_depth(key, reason);
+            }
+        }
+    }
+    fn depth_outcome(
+        &mut self,
+        outcome: &'static str,
+        reason: &'static str,
+        key: Option<&DepthKey>,
+    ) {
+        match outcome {
+            "retained" => self.resident_stats.depth_retained += 1,
+            "refused" => *self.resident_stats.depth_refused.entry(reason).or_default() += 1,
+            "released" => {
+                *self
+                    .resident_stats
+                    .depth_released
+                    .entry(reason)
+                    .or_default() += 1
+            }
+            _ => unreachable!(),
+        }
+        if self.profile_sync {
+            opgpu_vulkan::profile_eprintln!("opgpu: phase=depth_retention outcome={outcome} reason={reason} serial={} boundary={:?} surface={:?}", self.serial, self.intervals.last().map(|i| i.reason), key.map(|k| (k.ctx, k.width, k.height, k.stencil.is_some(), k.htile_bytes)));
+            if trace_depth_retention() {
+                opgpu_vulkan::profile_eprintln!(
+                    "opgpu: phase=depth_retention_key serial={} surface_key={key:?}",
+                    self.serial
+                );
+            }
+        }
+    }
+    fn retain_planned_depth(&mut self, entry: PlannedDepth) {
+        self.depth_outcome("retained", "producer", Some(&entry.key));
+        self.residency.depths.push(entry);
+    }
+    pub(super) fn clear_planned_depths(&mut self, reason: &'static str) {
+        for entry in std::mem::take(&mut self.residency.depths) {
+            self.depth_outcome("released", reason, Some(&entry.key));
+            self.residency.reject_depth(entry.key, reason);
+        }
+    }
+    pub(super) fn depth_key_diagnostic(
+        &self,
+        maps: &Mappings,
+        ctx: u32,
+        d: &DrawState,
+        surface: &opgpu_surface::resolve::Resolved,
+        htile: Option<htile::Layout>,
+        width: u32,
+        height: u32,
+    ) -> String {
+        // Diagnostics never introduce an extra LOAD permission fault.
+        let requested = incoming_depth(ctx, d, surface, htile, width, height, None)
+            .ok()
+            .and_then(|depth| depth_key(maps, &depth).ok().flatten());
+        let retained: Vec<_> = self.residency.depths.iter().map(|d| &d.key).collect();
+        format!("requested_surface_key={requested:?} retained_surface_keys={retained:?} rejected_surface_keys={:?}", self.residency.depth_rejections)
+    }
+    pub(super) fn index_depth_output(
+        &mut self,
+        mut depth: Option<ResidentDepth>,
+        output: Option<opgpu_vulkan::SurfaceResult>,
+        retention_refusal: Option<&'static str>,
+        writes: &Spans,
+        colour: &Spans,
+        maps: &Mappings,
+        backing: &impl Backing,
+    ) -> Result<(), Fault> {
+        // Every intervening physical write invalidates overlapping input views,
+        // including colour/HTILE aliases. Equal extents confer no identity.
+        let mut invalidated = Vec::new();
+        self.residency.depths.retain(|entry| {
+            let changed = entry.key.planes.iter().any(|p| overlap(p, writes));
+            if changed {
+                invalidated.push(entry.key.clone());
+            }
+            !changed
+        });
+        for key in invalidated {
+            self.depth_outcome("released", "overlapping_write", Some(&key));
+            self.residency.reject_depth(key, "overlapping_write");
+        }
+        let Some(depth) = depth.as_mut() else {
+            return Ok(());
+        };
+        let can_retain = output.is_some()
+            && retainable_depth(depth)
+            && self.residency.depths.len() + self.residency.entries.len() < 64;
+        let key = if can_retain {
+            depth_key(maps, depth)?
+        } else {
+            // Refusal diagnostics must not add a fault to ordinary sealing.
+            depth_key(maps, depth).ok().flatten()
+        };
+        if let Some(key) = key {
+            let rejection = if !retainable_depth(depth) {
+                Some("readonly_htile")
+            } else if output.is_none() {
+                Some(retention_refusal.unwrap_or("native_retention_unavailable"))
+            } else if self.residency.depths.len() + self.residency.entries.len() >= 64 {
+                Some("entry_limit")
+            } else if key.planes.iter().any(|plane| overlap(plane, colour)) {
+                Some("colour_alias")
+            } else {
+                None
+            };
+            if let Some(reason) = rejection {
+                self.depth_outcome("refused", reason, Some(&key));
+                self.residency.reject_depth(key, reason);
+                return Ok(());
+            }
+            let Some(freshness) = DepthFreshness::producer(&key, depth, backing)? else {
+                let spans: Vec<_> = key.planes.iter().flatten().copied().collect();
+                let reason = if depth
+                    .input_epoch
+                    .is_some_and(|epoch| backing.gpu_input_unchanged(epoch, &spans) == Some(false))
+                {
+                    "producer_input_changed"
+                } else {
+                    "unknown_generation_at_seal"
+                };
+                self.depth_outcome("refused", reason, Some(&key));
+                self.residency.reject_depth(key, reason);
+                return Ok(());
+            };
+            let output = output.unwrap();
+            self.residency
+                .depth_rejections
+                .retain(|(old, _)| *old != key);
+            depth.frame.attachment = Some(output);
+            depth.frame.result = None;
+            depth.frame.pixels = Vec::new();
+            // Retain distinct immutable versions in the intervals for recovery;
+            // the lookup points only to the most recent producer for this key.
+            if self.residency.depths.iter().any(|entry| entry.key == key) {
+                self.depth_outcome("released", "superseded", Some(&key));
+            }
+            self.residency.depths.retain(|entry| entry.key != key);
+            let private_bytes = depth_private_bytes(&depth.frame);
+            let host_charge = if let Some(gpu) = &self.gpu {
+                match gpu.reserve_residency_bytes(private_bytes) {
+                    Ok(charge) => Some(charge),
+                    Err(_) => {
+                        self.depth_outcome("refused", "host_residency_pressure", Some(&key));
+                        self.residency.reject_depth(key, "host_residency_pressure");
+                        return Ok(());
+                    }
+                }
+            } else {
+                None
+            };
+            if self.profile_sync && trace_depth_retention() {
+                opgpu_vulkan::profile_eprintln!(
+                    "opgpu: phase=retained_depth_version serial={} native={output:?} surface_key={key:?}",
+                    self.serial
+                );
+            }
+            self.retain_planned_depth(PlannedDepth {
+                host_charge,
+                key,
+                depth: depth.clone(),
+                freshness,
+            });
+        } else {
+            self.depth_outcome("refused", "incompatible_planes", None);
+        }
+        Ok(())
+    }
+    fn accept_depth_reattachment(&mut self, incoming: ResidentDepth) {
+        // Every successful HTILE reattachment skips Frame::load's CPU metadata
+        // interpretation, even after the producer left the sealed-write list.
+        self.resident_stats.htile_joins_avoided += u64::from(incoming.frame.htile.is_some());
+        self.resident_stats.hits += 1;
+        self.depth_resident = Some(incoming);
+    }
+    fn planned_depth_for(&self, key: &DepthKey) -> Option<&PlannedDepth> {
+        self.residency.depths.iter().find(|entry| {
+            entry.key.can_reattach_to(key)
+                || (entry.key.can_supply_htile_to(key)
+                    && entry
+                        .depth
+                        .frame
+                        .htile
+                        .as_ref()
+                        .is_some_and(|h| h.state == htile::State::Expanded))
+        })
+    }
+    /// Refusals explain a subsequent CPU metadata join; None means reattached.
+    pub(super) fn restore_planned_depth(
+        &mut self,
+        maps: &Mappings,
+        backing: &impl Backing,
+        ctx: u32,
+        d: &DrawState,
+        surface: &opgpu_surface::resolve::Resolved,
+        htile: Option<htile::Layout>,
+        width: u32,
+        height: u32,
+    ) -> Result<Option<&'static str>, DrawError> {
+        if self.depth_resident.is_some()
+            || self.mode != GpuMode::Faithful
+            || self.resolving_intervals
+        {
+            return Ok(Some("mode_or_active_depth"));
+        }
+        if self.residency.depths.is_empty() && self.residency.depth_rejections.is_empty() {
+            return Ok(Some("no_matching_version"));
+        }
+        let mut incoming =
+            incoming_depth(ctx, d, surface, htile, width, height, backing.revision())?;
+        let key = if self.residency.depths.is_empty() {
+            // Rejection history is diagnostic only; keep the original LOAD's
+            // permission/fault and publication order when no version exists.
+            depth_key(maps, &incoming).ok().flatten()
+        } else {
+            depth_key(maps, &incoming)?
+        };
+        let Some(key) = key else {
+            return Ok(Some("incompatible_planes"));
+        };
+        let Some(entry) = self.planned_depth_for(&key) else {
+            let reason = self
+                .residency
+                .depth_rejections
+                .iter()
+                .rev()
+                .find(|(old, _)| old.can_reattach_to(&key) || old.can_supply_htile_to(&key))
+                .map_or("no_matching_version", |(_, reason)| *reason);
+            return Ok(Some(reason));
+        };
+        if !retainable_depth(&entry.depth) {
+            return Ok(Some("readonly_htile"));
+        }
+        if entry
+            .depth
+            .frame
+            .htile
+            .as_ref()
+            .is_some_and(|h| !h.planned_reusable(htile))
+        {
+            return Ok(Some("htile_state_or_clear_changed"));
+        }
+        if let Some(reason) = entry.freshness.restore_refusal(&key, backing)? {
+            return Ok(Some(reason));
+        }
+        if let Some(target) = d.targets.first() {
+            let colour =
+                opgpu_surface::resolve::color_target(&Tables::liverpool(RowSize::Kib2), target)
+                    .map_err(|_| DrawError::Skip("skipped_target_layout"))?;
+            if attachment_loads_overlap(maps, ctx, Some(&colour), Some(surface), d, htile)? {
+                return Ok(Some("colour_alias"));
+            }
+        }
+        let gpu = self.gpu.as_ref().unwrap();
+        // Raw baselines are captured AFTER predecessor publication, on the GPU.
+        // They are independent of the logical native image and of ledger tokens
+        // made unknown by outstanding publication leases.
+        let mut ranges = vec![(0, incoming.read_base, surface.bytes as usize)];
+        let mut offset = surface.bytes as usize;
+        if let Some(s) = &incoming.frame.stencil {
+            ranges.push((offset, s.read_base, s.surface.bytes as usize));
+            offset += s.surface.bytes as usize;
+        }
+        if let Some(h) = htile {
+            ranges.push((offset, h.base, h.bytes));
+        }
+        for (offset, base, size) in ranges {
+            let Some(range) = import_range(maps, backing, gpu, ctx, base, size, false)? else {
+                return Ok(Some("import_unavailable"));
+            };
+            incoming.frame.plane_sources.push((offset, range));
+            incoming.aliases.extend(maps.read_aliases(ctx, base, size)?);
+        }
+        incoming.frame.attachment = entry
+            .key
+            .can_reattach_to(&key)
+            .then_some(entry.depth.frame.attachment)
+            .flatten();
+        incoming.input_epoch = entry.freshness.input_epoch;
+        incoming.htile_provenance = Some(DepthProvenance {
+            key: key.clone(),
+            freshness: entry.freshness.clone(),
+        });
+        if self.profile_sync && trace_depth_retention() {
+            opgpu_vulkan::profile_eprintln!(
+                "opgpu: phase=depth_reattachment serial={} native={:?} retained_surface_key={:?} requested_surface_key={key:?} route={}",
+                self.serial,
+                incoming.frame.attachment,
+                entry.key,
+                if incoming.frame.attachment.is_some() { "native" } else { "expanded_htile_raw_load" }
+            );
+        }
+        if self.profile_sync {
+            opgpu_vulkan::profile_eprintln!(
+                "opgpu: phase=depth_reattachment_route serial={} route={}",
+                self.serial,
+                if incoming.frame.attachment.is_some() {
+                    "native"
+                } else {
+                    "expanded_htile_raw_load"
+                }
+            );
+        }
+        incoming.frame.htile = entry.depth.frame.htile.clone();
+        if let (Some(h), Some(layout)) = (&mut incoming.frame.htile, htile) {
+            h.layout = layout;
+            h.clear = None;
+        }
+        self.accept_depth_reattachment(incoming);
+        Ok(None)
+    }
+}
+
 pub(super) fn lazy_boundary(reason: &str) -> bool {
     matches!(
         reason,
@@ -287,6 +999,38 @@ impl DrawEngine {
     }
 }
 impl DrawEngine {
+    pub(super) fn retry_native_admission(
+        &mut self,
+        reason: &'static str,
+        maps: &Mappings,
+        backing: &mut impl Backing,
+    ) -> Result<(), Fault> {
+        // Admission enforces the hard byte/owner ceilings, so post-admission
+        // enforcement can never discover excess usage. Reclaim a completed
+        // version on refusal, then retry with the untouched active commands.
+        // Pending intervals still own status/recovery obligations; use the
+        // existing ordinary completion path when there is no safe cache entry.
+        if self.reclaim_native_admission(maps, backing)? {
+            self.flush_inner(reason, maps, backing, false, true)
+        } else {
+            self.flush_inner("native_allocation_fallback", maps, backing, false, false)
+        }
+    }
+    fn reclaim_native_admission(
+        &mut self,
+        maps: &Mappings,
+        backing: &mut impl Backing,
+    ) -> Result<bool, Fault> {
+        if !self.intervals.is_empty() || self.residency.entries.is_empty() {
+            return Ok(false);
+        }
+        self.invalidate_cpu_residents(maps, backing)?;
+        if !self.residency.entries.is_empty() {
+            self.materialize_entry(0, "admission_eviction", maps, backing, false)?;
+            self.resident_stats.evictions += 1;
+        }
+        Ok(true)
+    }
     pub(super) fn restore_cancelled_inputs(
         &mut self,
         interval: &DrawInterval,
@@ -328,7 +1072,7 @@ impl DrawEngine {
     }
     fn park_entry(
         &mut self,
-        entry: Entry,
+        mut entry: Entry,
         maps: &Mappings,
         backing: &mut impl Backing,
     ) -> Result<(), Fault> {
@@ -339,6 +1083,42 @@ impl DrawEngine {
             // Publish older versions before this one, without treating those
             // publications as CPU writes that invalidate the new version.
             self.materialize_residents("attachment_overlap", maps, backing)?;
+        }
+        if self.gpu.is_some() && entry.private_bytes() != 0 {
+            loop {
+                match self
+                    .gpu
+                    .as_ref()
+                    .unwrap()
+                    .reserve_residency_bytes(entry.private_bytes())
+                {
+                    Ok(charge) => {
+                        entry.host_charge = Some(charge);
+                        break;
+                    }
+                    Err(_) if !self.residency.entries.is_empty() => {
+                        // Prefer the oldest safe materialization before a drain.
+                        // Its conversion capacity was reserved with its native owner.
+                        self.invalidate_cpu_residents(maps, backing)?;
+                        if !self.residency.entries.is_empty() {
+                            self.materialize_entry(0, "residency_pressure", maps, backing, false)?;
+                            self.resident_stats.evictions += 1;
+                        }
+                    }
+                    Err(_) => {
+                        // Do not retain an uncharged host preimage. Its ordinary
+                        // publication/recovery path still owns the original data.
+                        self.residency.entries.push(entry);
+                        return self.materialize_entry(
+                            0,
+                            "residency_pressure",
+                            maps,
+                            backing,
+                            false,
+                        );
+                    }
+                }
+            }
         }
         self.residency.entries.push(entry);
         if conflict {
@@ -355,7 +1135,7 @@ impl DrawEngine {
     ) -> Result<(), Fault> {
         // Native versions own their GPU baseline, not an imported guest view.
         target.imported = None;
-        target.baseline_pixels.clear();
+        target.baseline_pixels = Vec::new();
         let checks = vec![Check::new(
             maps,
             target.ctx,
@@ -365,6 +1145,7 @@ impl DrawEngine {
         self.resident_stats.versions += 1;
         self.park_entry(
             Entry {
+                host_charge: None,
                 version: self.resident_stats.versions,
                 image: Image::Colour(target),
                 checks,
@@ -380,7 +1161,7 @@ impl DrawEngine {
         backing: &mut impl Backing,
     ) -> Result<(), Fault> {
         depth.frame.source = depth.frame.result.map(opgpu_vulkan::SurfaceSource::Native);
-        depth.frame.pixels.clear();
+        depth.frame.pixels = Vec::new();
         let mut checks = vec![Check::new(
             maps,
             depth.ctx,
@@ -396,6 +1177,7 @@ impl DrawEngine {
         self.resident_stats.versions += 1;
         self.park_entry(
             Entry {
+                host_charge: None,
                 version: self.resident_stats.versions,
                 image: Image::Depth(depth),
                 checks,
@@ -406,23 +1188,13 @@ impl DrawEngine {
     }
     pub(super) fn update_resident_bytes(&mut self) {
         self.resident_stats.bytes = self.gpu.as_ref().map_or(0, |g| g.native_surface_bytes())
+            + self.residency.planned_depth_bytes()
             + self
                 .residency
                 .entries
                 .iter()
-                .map(|e| {
-                    let checks: usize = e.checks.iter().map(|c| c.bytes.len()).sum();
-                    let host = match &e.image {
-                        Image::Colour(r) => r.baseline.len() + r.baseline_pixels.len(),
-                        Image::Depth(r) => {
-                            r.frame.tiled.len()
-                                + r.frame.pixels.len()
-                                + r.frame.stencil.as_ref().map_or(0, |s| s.tiled.len())
-                                + r.frame.htile.as_ref().map_or(0, |h| h.baseline.len())
-                        }
-                    };
-                    (checks + host) as u64
-                })
+                .filter(|e| e.host_charge.is_none())
+                .map(Entry::private_bytes)
                 .sum::<u64>();
     }
     pub(super) fn invalidate_cpu_residents(
@@ -640,13 +1412,32 @@ impl DrawEngine {
         if self.resident_stats.bytes > budget {
             self.invalidate_cpu_residents(maps, backing)?;
         }
-        while self.resident_stats.bytes > budget && !self.residency.entries.is_empty() {
+        while (self.resident_stats.bytes > budget || self.residency.entries.len() > 64)
+            && !self.residency.entries.is_empty()
+        {
             self.materialize_entry(0, "eviction", maps, backing, false)?;
             self.resident_stats.evictions += 1;
+        }
+        if self.resident_stats.bytes > budget
+            && !self.intervals.is_empty()
+            && !self.resolving_intervals
+        {
+            self.complete_intervals("residency_budget", maps, backing)?;
+            self.update_resident_bytes();
         }
         Ok(())
     }
     pub(super) fn forget_resident_context(&mut self, ctx: u32) {
+        let keys: Vec<_> = self
+            .residency
+            .depths
+            .iter()
+            .filter(|e| e.key.ctx == ctx)
+            .map(|e| e.key.clone())
+            .collect();
+        for key in keys {
+            self.depth_outcome("released", "context_retired", Some(&key));
+        }
         for entry in self.residency.retire_context(ctx) {
             if let Some(gpu) = &self.gpu {
                 gpu.discard_surface(entry.token());
@@ -858,8 +1649,7 @@ impl DrawEngine {
             if let Some(h) = &mut r.frame.htile {
                 h.clear = None;
             }
-            self.depth_resident = Some(r);
-            self.resident_stats.hits += 1;
+            self.accept_depth_reattachment(r);
         } else {
             let spans = depth_attachment_spans(
                 maps,
@@ -1140,6 +1930,1156 @@ mod tests {
     use super::*;
     use crate::{Map, PageImages, GPU_READ, GPU_WRITE};
     #[test]
+    fn completed_cache_reclaims_before_admission_at_the_hard_entry_limit() {
+        let mut maps = Mappings::default();
+        maps.create(1).unwrap();
+        maps.map(
+            1,
+            Map {
+                va: 0x4000,
+                size: 64 * 4096,
+                backing: 3,
+                backing_offset: 0,
+                attr: GPU_READ | GPU_WRITE,
+            },
+        )
+        .unwrap();
+        let mut pages = PageImages::default();
+        pages.insert(3, 0, vec![17; 64 * 4096]).unwrap();
+        let mut engine = DrawEngine::default();
+        for version in 1..=64 {
+            let mut target = super::super::host_tests::resident_fixture(1);
+            target.ctx = 1;
+            target.surface.base = 0x4000 + (version - 1) * 4096;
+            target.baseline = vec![17; 4096];
+            target.baseline_pixels.clear();
+            engine.residency.entries.push(Entry {
+                checks: vec![Check::new(&maps, 1, target.surface.base, &target.baseline).unwrap()],
+                version,
+                image: Image::Colour(target),
+                host_charge: None,
+            });
+        }
+        engine.enforce_resident_budget(&maps, &mut pages).unwrap();
+        assert_eq!(
+            engine.residency.entries.len(),
+            64,
+            "usage never exceeds the hard limit"
+        );
+        for oldest in 1..=3 {
+            assert!(engine.reclaim_native_admission(&maps, &mut pages).unwrap());
+            assert_eq!(engine.residency.entries[0].version, oldest + 1);
+            assert_eq!(engine.resident_stats.evictions, oldest);
+            assert_eq!(
+                engine.resident_stats.materializations["admission_eviction"],
+                oldest
+            );
+        }
+        assert_eq!(engine.sync_points, 0, "no active draw completion fallback");
+    }
+    fn keyed_depth(base: u64) -> ResidentDepth {
+        let mut surface = super::super::host_tests::resident_fixture(1).surface;
+        surface.source = opgpu_surface::resolve::Source::Depth;
+        surface.base = base;
+        surface.bytes = 4096;
+        ResidentDepth {
+            input_epoch: None,
+            htile_provenance: None,
+            ctx: 1,
+            read_base: base,
+            versions: vec![],
+            revision: None,
+            aliases: vec![],
+            dirty: false,
+            frame: DepthFrame {
+                attachment: None,
+                htile: None,
+                stencil: None,
+                write_depth: true,
+                write_stencil: false,
+                source: None,
+                plane_sources: vec![],
+                result: None,
+                gpu_tiled: true,
+                surface,
+                tiled: vec![],
+                pixels: vec![],
+                width: 8,
+                height: 8,
+            },
+        }
+    }
+    // Authored register/layout statements and physical spans from res3, not
+    // guest shader code or a captured binary. The producer's S8 is enabled;
+    // the returning request disables it while leaving its base programmed.
+    fn res3_depth_sequence() -> (
+        Mappings,
+        PageImages,
+        DrawState,
+        ResidentDepth,
+        htile::Layout,
+    ) {
+        let (_, _, mut draw, _, _) = planned_htile_depth();
+        let tables = Tables::liverpool(RowSize::Kib2);
+        let layout = opgpu_tiling::Layout::new(
+            &tables,
+            opgpu_tiling::Surface {
+                tile_index: 0,
+                element_bytes: 4,
+                pitch: 2048,
+                height: 1152,
+            },
+        )
+        .unwrap();
+        let banks = layout.macro_geometry().unwrap().banks;
+        draw.depth.depth_control |= 1;
+        draw.depth.target = Some(state::DepthTarget {
+            z_info: 0xa0000003,
+            stencil_info: 0x20000001,
+            depth_info: 0xc40
+                | banks.bank_width.trailing_zeros() << 13
+                | banks.bank_height.trailing_zeros() << 15
+                | banks.macro_aspect.trailing_zeros() << 17
+                | (banks.banks.trailing_zeros() - 1) << 19,
+            z_read_base: 0x8056b00,
+            z_write_base: 0x8056b00,
+            stencil_read_base: 0x8054700,
+            stencil_write_base: 0x8054700,
+            htile_base: 0x8054400,
+            size: 0x478ff,
+            slice: 0x8fff,
+            view: 0,
+        });
+        let mut regs = opgpu_pm4::ShadowRegs::new();
+        regs.write(reg::DB_HTILE_SURFACE, [8]).unwrap();
+        regs.write(reg::DB_DEPTH_CLEAR, [0.75f32.to_bits()])
+            .unwrap();
+        let h = htile::Layout::resolve(&regs, &draw).ok().flatten().unwrap();
+        let z = resolve_depth(&draw).ok().flatten().unwrap();
+        let stencil = resolve_stencil(&draw).ok().unwrap();
+        assert_eq!(
+            (z.bytes, stencil.bytes, h.bytes),
+            (9_437_184, 2_359_296, 196_608)
+        );
+        let mut maps = Mappings::default();
+        maps.create(3).unwrap();
+        let mut pages = PageImages::default();
+        for (va, physical, size, metadata) in [
+            (z.base, 4_350_214_144, 7_667_712, false),
+            (z.base + 7_667_712, 1_071_644_672, 1_769_472, false),
+            (stencil.base, 4_465_295_360, 1_638_400, false),
+            (stencil.base + 1_638_400, 4_349_493_248, 720_896, false),
+            (h.base, 4_465_098_752, 196_608, true),
+        ] {
+            maps.map(
+                3,
+                Map {
+                    va,
+                    size: size as u64,
+                    backing: 0,
+                    backing_offset: physical,
+                    attr: GPU_READ | GPU_WRITE,
+                },
+            )
+            .unwrap();
+            pages
+                .insert(
+                    0,
+                    physical,
+                    if metadata {
+                        htile::EXPANDED.to_le_bytes().repeat(size / 4)
+                    } else {
+                        vec![0; size]
+                    },
+                )
+                .unwrap();
+        }
+        let frame = DepthFrame::load(
+            &maps,
+            &pages,
+            3,
+            &draw,
+            z.clone(),
+            Some(h),
+            1920,
+            1088,
+            &mut HostStats::default(),
+            true,
+            None,
+        )
+        .ok()
+        .unwrap();
+        let producer = ResidentDepth {
+            input_epoch: None,
+            htile_provenance: None,
+            frame,
+            ctx: 3,
+            read_base: z.base,
+            versions: Vec::new(),
+            revision: pages.revision(),
+            aliases: Vec::new(),
+            dirty: true,
+        };
+        draw.depth.depth_control &= !1;
+        assert_eq!(depth_format(&draw), opgpu_vulkan::DepthFormat::D32);
+        (maps, pages, draw, producer, h)
+    }
+    struct PendingEpoch {
+        pages: PageImages,
+        epoch: std::cell::Cell<Option<(u64, u64)>>,
+        leased: std::cell::Cell<bool>,
+    }
+    impl Backing for PendingEpoch {
+        fn gpu_input_epoch(&self, spans: &[(u32, u64, usize)]) -> Option<(u64, u64)> {
+            for &(id, off, len) in spans {
+                self.pages.check(id, off, len, false).ok()?;
+            }
+            self.epoch.get()
+        }
+        fn generation(&self, id: u32, off: u64, len: usize) -> Result<Option<u64>, String> {
+            if self.leased.get() {
+                Ok(None)
+            } else {
+                self.pages.generation(id, off, len)
+            }
+        }
+        fn check(&self, id: u32, off: u64, len: usize, write: bool) -> Result<(), String> {
+            self.pages.check(id, off, len, write)
+        }
+        fn read(&self, id: u32, off: u64, out: &mut [u8]) -> Result<(), String> {
+            assert!(
+                !self.leased.get(),
+                "pending producer must never supply host RAM input"
+            );
+            self.pages.read(id, off, out)
+        }
+        fn write(&mut self, id: u32, off: u64, bytes: &[u8]) -> Result<(), String> {
+            if let Some((sync, host)) = self.epoch.get() {
+                self.epoch.set(Some((sync, host + 1)));
+            }
+            self.pages.write(id, off, bytes)
+        }
+    }
+    #[test]
+    fn raw_d32_following_draws_validate_metadata_provenance_without_host_alias_join() {
+        let (maps, pages, draw, mut producer, h) = res3_depth_sequence();
+        let mut backing = PendingEpoch {
+            pages,
+            epoch: std::cell::Cell::new(Some((7, 0))),
+            leased: std::cell::Cell::new(false),
+        };
+        let key = depth_key(&maps, &producer).unwrap().unwrap();
+        producer.input_epoch = Some((7, 0));
+        let freshness = DepthFreshness::producer(&key, &producer, &backing)
+            .unwrap()
+            .unwrap();
+        backing.leased.set(true); // eager GPU publication; no RAM snapshot is readable
+        let mut active =
+            incoming_depth(3, &draw, &producer.frame.surface, Some(h), 1920, 1088, None)
+                .ok()
+                .unwrap();
+        active.frame.htile = producer.frame.htile.clone();
+        active.input_epoch = producer.input_epoch;
+        let requested = depth_key(&maps, &active).unwrap().unwrap();
+        active.htile_provenance = Some(DepthProvenance {
+            key: requested.clone(),
+            freshness,
+        });
+        assert!(active.frame.attachment.is_none());
+        let in_flight = requested
+            .planes
+            .iter()
+            .flatten()
+            .map(|&(id, off, len)| (id, off, off + len as u64))
+            .collect();
+        let guarded = DrawBacking::new(&mut backing, vec![], in_flight);
+        for _ in 0..6 {
+            // returning Celeste D32 pass keeps all following draws batched
+            assert!(active_depth_metadata_unchanged(&maps, &guarded, &active)
+                .ok()
+                .unwrap());
+            assert!(!guarded.blocked());
+        }
+        // The old RAM comparison turns the avoided HTILE join into host_read_alias.
+        assert!(active
+            .frame
+            .htile
+            .as_ref()
+            .unwrap()
+            .unchanged(&maps, &guarded, 3)
+            .is_err());
+        assert!(guarded.blocked());
+        drop(guarded);
+        for epoch in [None, Some((8, 0)), Some((7, 1))] {
+            backing.epoch.set(epoch);
+            let guarded = DrawBacking::new(&mut backing, vec![], vec![]);
+            assert!(!active_depth_metadata_unchanged(&maps, &guarded, &active)
+                .ok()
+                .unwrap());
+            assert!(!guarded.blocked());
+        }
+        backing.epoch.set(Some((7, 0)));
+        let mut remapped = Mappings::default();
+        remapped.create(3).unwrap();
+        for m in maps.entries(3).unwrap().iter() {
+            remapped.map(3, m.clone()).unwrap();
+        }
+        let guarded = DrawBacking::new(&mut backing, vec![], vec![]);
+        assert!(
+            !active_depth_metadata_unchanged(&remapped, &guarded, &active)
+                .ok()
+                .unwrap()
+        );
+        assert!(!guarded.blocked());
+    }
+    #[test]
+    fn res3_acquire_switches_preserve_producer_provenance_and_s8_disabled_htile() {
+        let (maps, pages, draw, mut producer, h) = res3_depth_sequence();
+        let mut backing = PendingEpoch {
+            pages,
+            epoch: std::cell::Cell::new(Some((7, 0))),
+            leased: std::cell::Cell::new(false),
+        };
+        let key = depth_key(&maps, &producer).unwrap().unwrap();
+        let spans: Vec<_> = key.planes.iter().flatten().copied().collect();
+        producer.input_epoch = backing.gpu_input_epoch(&spans);
+        backing.leased.set(true); // begin_gpu_write happens BEFORE index_depth_output.
+        assert!(
+            DepthFreshness::capture(&key, &backing).unwrap().is_none(),
+            "res3 seal-time RAM generation refusal reproduced"
+        );
+        let freshness = DepthFreshness::producer(&key, &producer, &backing)
+            .unwrap()
+            .unwrap();
+        let incoming = incoming_depth(3, &draw, &producer.frame.surface, Some(h), 1920, 1088, None)
+            .ok()
+            .unwrap();
+        let requested = depth_key(&maps, &incoming).unwrap().unwrap();
+        assert_ne!(key, requested);
+        assert!(key.stencil.is_some());
+        assert!(requested.stencil.is_none());
+        assert!(!key.can_reattach_to(&requested));
+        assert!(key.can_supply_htile_to(&requested));
+        for (index, mut incompatible) in [
+            requested.clone(),
+            requested.clone(),
+            requested.clone(),
+            requested.clone(),
+            requested.clone(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            match index {
+                0 => incompatible.ctx += 1,
+                1 => incompatible.table = std::sync::Arc::new((*requested.table).clone()),
+                2 => incompatible.planes[0][0].1 += 4,
+                3 => incompatible.planes.last_mut().unwrap()[0].1 += 4,
+                _ => incompatible.width += 1,
+            }
+            assert!(!key.can_supply_htile_to(&incompatible));
+        }
+        let mut engine = DrawEngine::default();
+        engine.retain_planned_depth(PlannedDepth {
+            key: key.clone(),
+            depth: producer,
+            freshness,
+            host_charge: None,
+        });
+        engine.residency.depths[0]
+            .depth
+            .frame
+            .htile
+            .as_mut()
+            .unwrap()
+            .state = htile::State::UniformClear(0.75f32.to_bits());
+        assert!(
+            engine.planned_depth_for(&requested).is_none(),
+            "S8 projection requires Expanded state"
+        );
+        engine.residency.depths[0]
+            .depth
+            .frame
+            .htile
+            .as_mut()
+            .unwrap()
+            .state = htile::State::Expanded;
+        assert_eq!(engine.resident_stats.depth_retained, 1);
+        assert!(engine
+            .resident_stats
+            .fields_since(&ResidentStats::default())
+            .contains("depth_retained=1"));
+        // res3's four acquire_mem / three attachment_switch boundaries precede
+        // the D32 reattachment; none is a CPU acquire or a completion cut.
+        for reason in [
+            "acquire_mem",
+            "attachment_switch",
+            "acquire_mem",
+            "attachment_switch",
+            "acquire_mem",
+            "attachment_switch",
+            "acquire_mem",
+        ] {
+            assert!(lazy_boundary(reason));
+            engine
+                .index_depth_output(None, None, None, &vec![(0, 1, 4)], &vec![], &maps, &backing)
+                .unwrap();
+            let saved = engine
+                .planned_depth_for(&requested)
+                .expect("producer survives GPU-only boundaries");
+            assert!(saved.freshness.unchanged(&requested, &backing).unwrap());
+        }
+        // Read barriers remain armed independently of native provenance.
+        let guarded = DrawBacking::new(
+            &mut backing,
+            spans
+                .iter()
+                .map(|&(id, off, len)| (id, off, off + len as u64))
+                .collect(),
+            vec![],
+        );
+        assert!(guarded.generation(0, spans[0].1, 4).unwrap().is_none());
+        assert!(guarded.guard(0, spans[0].1, 4).is_err());
+        assert_eq!(guarded.gpu_input_epoch(&spans), Some((7, 0)));
+        drop(guarded);
+        let saved = engine.planned_depth_for(&requested).unwrap();
+        backing.epoch.set(None); // unknown, off/check or revoked tracker
+        assert_eq!(
+            saved
+                .freshness
+                .restore_refusal(&requested, &backing)
+                .unwrap(),
+            Some("unknown_generation_at_restore")
+        );
+        backing.epoch.set(Some((8, 0))); // real CPU memory acquire, even with no byte difference
+        assert_eq!(
+            saved
+                .freshness
+                .restore_refusal(&requested, &backing)
+                .unwrap(),
+            Some("generation_changed")
+        );
+        backing.epoch.set(Some((7, 0)));
+        backing.write(0, spans[0].1, &[0; 4]).unwrap(); // equal-value physical alias write
+        assert_eq!(
+            saved
+                .freshness
+                .restore_refusal(&requested, &backing)
+                .unwrap(),
+            Some("generation_changed")
+        );
+        // A refused candidate reports its reason without losing another
+        // disjoint producer. This goes through the actual admission path.
+        let refused = engine.residency.depths[0].depth.clone();
+        engine
+            .index_depth_output(
+                Some(refused),
+                None,
+                Some("native_residency_pressure"),
+                &vec![],
+                &vec![],
+                &maps,
+                &backing,
+            )
+            .unwrap();
+        assert_eq!(
+            engine
+                .resident_stats
+                .depth_refused
+                .get("native_residency_pressure"),
+            Some(&1)
+        );
+        assert_eq!(engine.residency.depths.len(), 1);
+        engine.clear_planned_depths("eop_label"); // EOP publication/recovery cut
+        assert!(engine.planned_depth_for(&requested).is_none());
+        assert_eq!(
+            engine.resident_stats.depth_released.get("eop_label"),
+            Some(&1)
+        );
+        let fields = engine
+            .resident_stats
+            .fields_since(&ResidentStats::default());
+        assert!(fields.contains("depth_released={\"eop_label\": 1}"));
+        assert!(engine
+            .resident_stats
+            .fields_since(&engine.resident_stats)
+            .contains("depth_released={}"));
+    }
+    #[test]
+    fn depth_lifecycle_counts_overlap_cancellation_and_context_retirement() {
+        let (maps, pages, _, depth, _) = planned_htile_depth();
+        let mut engine = DrawEngine::default();
+        engine.retain_planned_depth(saved_depth(&maps, &pages, depth.clone()));
+        let write = vec![engine.residency.depths[0].key.planes[0][0]];
+        engine
+            .index_depth_output(None, None, None, &write, &vec![], &maps, &pages)
+            .unwrap();
+        assert!(engine.residency.depths.is_empty());
+        engine.retain_planned_depth(saved_depth(&maps, &pages, depth.clone()));
+        engine.discard_pending();
+        assert!(engine.residency.depths.is_empty());
+        engine.retain_planned_depth(saved_depth(&maps, &pages, depth.clone()));
+        engine.forget_resident_context(depth.ctx);
+        assert!(engine.residency.depths.is_empty());
+        assert_eq!(engine.resident_stats.depth_retained, 3);
+        for reason in ["overlapping_write", "cancelled", "context_retired"] {
+            assert_eq!(engine.resident_stats.depth_released.get(reason), Some(&1));
+        }
+    }
+
+    #[test]
+    fn live_celeste_d32_htile_d32s8_d32_reattaches_a_smaller_colour_extent() {
+        let (_, _, mut a, _, _) = planned_htile_depth();
+        let tables = Tables::liverpool(RowSize::Kib2);
+        let layout = opgpu_tiling::Layout::new(
+            &tables,
+            opgpu_tiling::Surface {
+                tile_index: 0,
+                element_bytes: 4,
+                pitch: 2048,
+                height: 1152,
+            },
+        )
+        .unwrap();
+        let banks = layout.macro_geometry().unwrap().banks;
+        a.depth.target = Some(state::DepthTarget {
+            z_info: 0xa0000003,
+            stencil_info: 0x20000001, // Declared S8 is inactive for D32.
+            depth_info: 0xc40
+                | banks.bank_width.trailing_zeros() << 13
+                | banks.bank_height.trailing_zeros() << 15
+                | banks.macro_aspect.trailing_zeros() << 17
+                | (banks.banks.trailing_zeros() - 1) << 19,
+            z_read_base: 0x8056b00,
+            z_write_base: 0x8056b00,
+            stencil_read_base: 0xdead0001,
+            stencil_write_base: 0xbeef0001,
+            size: 0x478ff,
+            slice: 0x8fff,
+            view: 0,
+            htile_base: 0x8054400,
+        });
+        let mut b = a.clone();
+        b.depth.depth_control |= 1;
+        b.depth.target = Some(state::DepthTarget {
+            z_info: 3 | (5 << 20),
+            stencil_info: 1 | (5 << 20),
+            depth_info: 0xc20,
+            z_read_base: 0x8100000,
+            z_write_base: 0x8100000,
+            stencil_read_base: 0x8054700,
+            stencil_write_base: 0x8054700,
+            size: (1920 / 8 - 1) | ((1088 / 8 - 1) << 11),
+            slice: 1920 * 1088 / 64 - 1,
+            ..a.depth.target.unwrap()
+        });
+        assert_eq!(depth_format(&a), opgpu_vulkan::DepthFormat::D32);
+        assert_eq!(depth_format(&b), opgpu_vulkan::DepthFormat::D32S8);
+        let mut regs = opgpu_pm4::ShadowRegs::new();
+        regs.write(reg::DB_HTILE_SURFACE, [8]).unwrap();
+        regs.write(reg::DB_DEPTH_CLEAR, [0.75f32.to_bits()])
+            .unwrap();
+        let h = htile::Layout::resolve(&regs, &a).ok().flatten().unwrap();
+        let az = resolve_depth(&a).ok().flatten().unwrap();
+        let bz = resolve_depth(&b).ok().flatten().unwrap();
+        let bs = resolve_stencil(&b).ok().unwrap();
+        assert_eq!((az.levels[0].pitch, az.levels[0].height), (2048, 1152));
+        assert_eq!(az.bytes, 9_437_184);
+        assert_eq!(h.bytes, 196_608);
+        let mut maps = Mappings::default();
+        maps.create(1).unwrap();
+        let mut pages = PageImages::default();
+        for (id, va, bytes) in [
+            (3, az.base, az.bytes),
+            (4, h.base, h.bytes as u64),
+            (5, bz.base, bz.bytes),
+            (6, bs.base, bs.bytes),
+            (3, 0x830000000, az.bytes),
+            (4, 0x840000000, h.bytes as u64),
+        ] {
+            maps.map(
+                1,
+                Map {
+                    va,
+                    size: bytes,
+                    backing: id,
+                    backing_offset: 0,
+                    attr: GPU_READ | GPU_WRITE,
+                },
+            )
+            .unwrap();
+        }
+        for (id, bytes) in [
+            (3, az.bytes),
+            (4, h.bytes as u64),
+            (5, bz.bytes),
+            (6, bs.bytes),
+        ] {
+            pages
+                .insert(
+                    id,
+                    0,
+                    if id == 4 {
+                        htile::EXPANDED.to_le_bytes().repeat(bytes as usize / 4)
+                    } else {
+                        vec![0; bytes as usize]
+                    },
+                )
+                .unwrap();
+        }
+        let load =
+            |d: &DrawState, surface: &opgpu_surface::resolve::Resolved, htile| ResidentDepth {
+                input_epoch: None,
+                htile_provenance: None,
+                frame: DepthFrame::load(
+                    &maps,
+                    &pages,
+                    1,
+                    d,
+                    surface.clone(),
+                    htile,
+                    surface.levels[0].pitch,
+                    surface.levels[0].height,
+                    &mut HostStats::default(),
+                    true,
+                    None,
+                )
+                .ok()
+                .unwrap(),
+                ctx: 1,
+                read_base: u64::from(d.depth.target.unwrap().z_read_base) << 8,
+                versions: vec![],
+                revision: pages.revision(),
+                aliases: vec![],
+                dirty: true,
+            };
+        let mut engine = DrawEngine::default();
+        engine
+            .residency
+            .depths
+            .push(saved_depth(&maps, &pages, load(&a, &az, Some(h))));
+        engine
+            .residency
+            .depths
+            .push(saved_depth(&maps, &pages, load(&b, &bz, None)));
+        // The intermediate S8 registers remain programmed, but its test is off.
+        let mut again = a.clone();
+        again.targets.push(state::ColorTarget {
+            slot: 0,
+            base: 0x8500000,
+            pitch: 1920 / 8 - 1,
+            slice: 1920 * 1088 / 64 - 1,
+            view: 0,
+            info: 10 << 2,
+            attrib: 5,
+            blend: 0,
+            write_mask: 15,
+        });
+        // Live preparation chooses the CB level for a colour pass, while the
+        // depth-only producer above used its DB level. Resolve both statements
+        // instead of supplying an independently authored key or native extent.
+        let colour = opgpu_surface::resolve::color_target(&tables, &again.targets[0]).unwrap();
+        let (width, height) = (colour.levels[0].pitch, colour.levels[0].height);
+        assert_eq!((width, height), (1920, 1088));
+        again.depth.target.as_mut().unwrap().stencil_read_base =
+            b.depth.target.unwrap().stencil_read_base;
+        again.depth.target.as_mut().unwrap().stencil_write_base =
+            b.depth.target.unwrap().stencil_write_base;
+        for alias in [false, true] {
+            let mut draw = again.clone();
+            if alias {
+                let target = draw.depth.target.as_mut().unwrap();
+                target.z_read_base = 0x8300000;
+                target.z_write_base = 0x8300000;
+                target.htile_base = 0x8400000;
+            }
+            let surface = resolve_depth(&draw).ok().flatten().unwrap();
+            let h = htile::Layout::resolve(&regs, &draw).ok().flatten().unwrap();
+            let incoming =
+                incoming_depth(1, &draw, &surface, Some(h), width, height, pages.revision())
+                    .ok()
+                    .unwrap();
+            let key = depth_key(&maps, &incoming).unwrap().unwrap();
+            // Only the native extent differs. The complete physical DB/HTILE
+            // identity, layout and freshness remain mandatory.
+            let producer = &engine.residency.depths[0].key;
+            assert_ne!(key, *producer);
+            assert!(producer.same_surface(&key));
+            assert_eq!((producer.width, producer.height), (2048, 1152));
+            assert_eq!((key.width, key.height), (1920, 1088));
+            assert!(producer.can_reattach_to(&key));
+            assert!(
+                !key.can_reattach_to(producer),
+                "a crop cannot supply missing pixels"
+            );
+            assert_eq!(
+                engine
+                    .residency
+                    .depths
+                    .iter()
+                    .position(|e| e.key.can_reattach_to(&key)),
+                Some(0),
+                "the D32S8 switch must preserve the larger D32 producer"
+            );
+            assert_ne!(key, engine.residency.depths[1].key);
+            assert!(!engine.residency.depths[1].key.can_reattach_to(&key));
+            assert!(engine.residency.depths[0]
+                .freshness
+                .unchanged(&key, &pages)
+                .unwrap());
+            let diagnostic =
+                engine.depth_key_diagnostic(&maps, 1, &draw, &surface, Some(h), width, height);
+            assert!(diagnostic.contains("requested_surface_key=Some(SurfaceKey"));
+            assert!(diagnostic.contains("retained_surface_keys=[SurfaceKey"));
+            assert!(diagnostic.contains("table_identity:"));
+            assert!(diagnostic.contains("htile_bytes:"));
+            assert!(diagnostic.contains("width: 2048, height: 1152"));
+            assert!(diagnostic.contains("width: 1920, height: 1088"));
+        }
+        // Equal-value stores through an alias still make the retained version stale.
+        maps.write(&mut pages, 1, 0x830000000, &[0; 4]).unwrap();
+        let saved = &engine.residency.depths[0];
+        assert!(!saved.freshness.unchanged(&saved.key, &pages).unwrap());
+        // Exercise the live lookup as well: after finding the larger A image,
+        // freshness must reject it before any GPU import. Exact-extent lookup
+        // incorrectly reports no_matching_version instead.
+        assert_eq!(
+            engine
+                .restore_planned_depth(&maps, &pages, 1, &again, &az, Some(h), width, height)
+                .ok()
+                .unwrap(),
+            Some("generation_changed")
+        );
+        // Refused or invalidated larger producers must retain their specific
+        // reason for a smaller request, even after the native owner is gone.
+        let rejected = engine.residency.depths.remove(0).key;
+        engine
+            .residency
+            .reject_depth(rejected, "unknown_generation_at_seal");
+        assert_eq!(
+            engine
+                .restore_planned_depth(&maps, &pages, 1, &again, &az, Some(h), width, height)
+                .ok()
+                .unwrap(),
+            Some("unknown_generation_at_seal")
+        );
+        let diagnostic = engine.depth_key_diagnostic(&maps, 1, &again, &az, Some(h), width, height);
+        assert!(diagnostic.contains("rejected_surface_keys=[(SurfaceKey"));
+        assert!(diagnostic.contains("unknown_generation_at_seal"));
+        assert!(diagnostic.contains("width: 2048, height: 1152"));
+        assert!(diagnostic.contains("width: 1920, height: 1088"));
+    }
+    fn keyed_maps() -> Mappings {
+        let mut maps = Mappings::default();
+        maps.create(1).unwrap();
+        for (va, backing) in [(0x4000, 3), (0x8000, 3), (0xc000, 4), (0x10000, 5)] {
+            maps.map(
+                1,
+                Map {
+                    va,
+                    size: 4096,
+                    attr: GPU_READ | GPU_WRITE,
+                    backing,
+                    backing_offset: 0,
+                },
+            )
+            .unwrap();
+        }
+        for (va, backing_offset) in [(0x14000, 0), (0x14800, 2048)] {
+            maps.map(
+                1,
+                Map {
+                    va,
+                    size: 2048,
+                    attr: GPU_READ | GPU_WRITE,
+                    backing: 3,
+                    backing_offset,
+                },
+            )
+            .unwrap();
+        }
+        maps
+    }
+    fn keyed_pages() -> PageImages {
+        let mut pages = PageImages::default();
+        for id in [3, 4, 5, 6] {
+            pages.insert(id, 0, vec![0; 16384]).unwrap();
+        }
+        pages
+    }
+    #[test]
+    fn depth_keys_retain_a_b_a_and_canonical_aliases_without_extent_identity() {
+        let maps = keyed_maps();
+        let a = keyed_depth(0x4000);
+        let b = keyed_depth(0xc000);
+        let alias = keyed_depth(0x8000);
+        let key = |d: &ResidentDepth| depth_key(&maps, d).unwrap().unwrap();
+        assert!(key(&a) == key(&alias), "VA aliases share physical identity");
+        assert!(
+            key(&a) == key(&keyed_depth(0x14000)),
+            "MAP fragment boundaries do not change physical identity"
+        );
+        assert!(
+            key(&a) != key(&b),
+            "identical extents have independent authority"
+        );
+        let mut store = Store::default();
+        let pages = keyed_pages();
+        store.depths.push(PlannedDepth {
+            host_charge: None,
+            key: key(&a),
+            depth: a.clone(),
+            freshness: DepthFreshness::capture(&key(&a), &pages).unwrap().unwrap(),
+        });
+        store.depths.push(PlannedDepth {
+            host_charge: None,
+            key: key(&b),
+            freshness: DepthFreshness::capture(&key(&b), &pages).unwrap().unwrap(),
+            depth: b,
+        });
+        assert_eq!(
+            store.depths.iter().filter(|e| e.key == key(&alias)).count(),
+            1
+        );
+        assert_eq!(store.depths.len(), 2);
+        // An incompatible overlapping colour/HTILE write removes only its
+        // transitive input owner; disjoint B still has a usable version.
+        let mut engine = DrawEngine::default();
+        engine.residency = store;
+        engine
+            .index_depth_output(None, None, None, &vec![(3, 32, 4)], &vec![], &maps, &pages)
+            .unwrap();
+        assert_eq!(engine.residency.depths.len(), 1);
+        assert_eq!(engine.residency.depths[0].depth.read_base, 0xc000);
+    }
+    fn planned_htile_depth() -> (
+        Mappings,
+        PageImages,
+        DrawState,
+        ResidentDepth,
+        htile::Layout,
+    ) {
+        let mut maps = keyed_maps();
+        for va in [0x20000, 0x24000] {
+            maps.map(
+                1,
+                Map {
+                    va,
+                    size: 16384,
+                    attr: GPU_READ | GPU_WRITE,
+                    backing: 6,
+                    backing_offset: 0,
+                },
+            )
+            .unwrap();
+        }
+        let mut d = state::derive(
+            &opgpu_pm4::ShadowRegs::new(),
+            &PacketState::default(),
+            DrawPacket {
+                kind: DrawKind::Auto,
+                count: 3,
+                initiator: 2,
+                predicate: false,
+            },
+        );
+        d.targets.clear();
+        d.depth.depth_control = 0x76;
+        d.depth.target = Some(state::DepthTarget {
+            z_info: 3 | (2 << 20) | (1 << 29),
+            stencil_info: 1 << 29,
+            depth_info: 0xc20,
+            z_read_base: 0x40,
+            z_write_base: 0x40,
+            stencil_read_base: 0x100,
+            stencil_write_base: 0x100,
+            size: 7 | (7 << 11),
+            slice: 63,
+            view: 0,
+            htile_base: 0x200,
+        });
+        let mut regs = opgpu_pm4::ShadowRegs::new();
+        regs.write(reg::DB_HTILE_SURFACE, [0]).unwrap();
+        regs.write(reg::DB_DEPTH_CLEAR, [0.75f32.to_bits()])
+            .unwrap();
+        let layout = htile::Layout::resolve(&regs, &d).ok().flatten().unwrap();
+        let mut depth = keyed_depth(0x4000);
+        depth.frame.htile = Some(htile::Frame {
+            layout,
+            clear: None,
+            baseline: htile::EXPANDED.to_le_bytes().repeat(layout.bytes / 4),
+            state: htile::State::Expanded,
+        });
+        let mut pages = keyed_pages();
+        pages
+            .write(6, 0, &depth.frame.htile.as_ref().unwrap().baseline)
+            .unwrap();
+        (maps, pages, d, depth, layout)
+    }
+    fn saved_depth(maps: &Mappings, backing: &impl Backing, depth: ResidentDepth) -> PlannedDepth {
+        let key = depth_key(maps, &depth).unwrap().unwrap();
+        let freshness = DepthFreshness::capture(&key, backing).unwrap().unwrap();
+        PlannedDepth {
+            host_charge: None,
+            key,
+            depth,
+            freshness,
+        }
+    }
+    fn assert_planned_reload(
+        maps: &Mappings,
+        backing: &impl Backing,
+        d: &DrawState,
+        saved: PlannedDepth,
+        layout: htile::Layout,
+    ) {
+        let frame = saved.depth.frame.clone();
+        let mut engine = DrawEngine {
+            mode: GpuMode::Faithful,
+            ..Default::default()
+        };
+        engine.residency.depths.push(saved);
+        // No GPU is installed: accepting this candidate would reach the import
+        // path and panic, so this exercises the actual restore admission guard.
+        engine
+            .restore_planned_depth(
+                maps,
+                backing,
+                1,
+                d,
+                &frame.surface,
+                Some(layout),
+                frame.width,
+                frame.height,
+            )
+            .unwrap_or_else(|_| panic!("restore"));
+        assert!(engine.depth_resident.is_none());
+        assert_eq!(engine.resident_stats.hits, 0);
+    }
+    #[test]
+    fn accepted_htile_reattachments_count_without_sealed_metadata_overlap() {
+        let (maps, _, _, depth, layout) = planned_htile_depth();
+        let mut engine = DrawEngine::default();
+        let before = engine.resident_stats.clone();
+        assert!(!engine.sealed_overlap(&maps, depth.ctx, layout.base, layout.bytes as u64));
+        for _ in 0..3 {
+            engine.accept_depth_reattachment(depth.clone());
+        }
+        assert_eq!(engine.resident_stats.htile_joins_avoided, 3);
+        assert_eq!(engine.resident_stats.hits, 3);
+        let mut plain = depth;
+        plain.frame.htile = None;
+        engine.accept_depth_reattachment(plain);
+        assert_eq!(engine.resident_stats.htile_joins_avoided, 3);
+        assert_eq!(engine.resident_stats.hits, 4);
+        assert!(engine
+            .resident_stats
+            .fields_since(&before)
+            .contains("htile_joins_avoided=3"));
+        let after = engine.resident_stats.clone();
+        assert!(engine
+            .resident_stats
+            .fields_since(&after)
+            .contains("htile_joins_avoided=0"));
+    }
+    #[test]
+    fn htile_reload_explains_rejected_producer_and_current_freshness() {
+        let (maps, mut pages, d, depth, layout) = planned_htile_depth();
+        let frame = depth.frame.clone();
+        let mut engine = DrawEngine::default();
+        let key = depth_key(&maps, &depth).unwrap().unwrap();
+        engine
+            .residency
+            .reject_depth(key, "unknown_generation_at_seal");
+        let reason = engine
+            .restore_planned_depth(
+                &maps,
+                &pages,
+                1,
+                &d,
+                &frame.surface,
+                Some(layout),
+                frame.width,
+                frame.height,
+            )
+            .unwrap_or_else(|_| panic!("restore"));
+        assert_eq!(reason, Some("unknown_generation_at_seal"));
+        engine
+            .residency
+            .depths
+            .push(saved_depth(&maps, &pages, depth));
+        pages.write(6, 0, &[0; 4]).unwrap();
+        let reason = engine
+            .restore_planned_depth(
+                &maps,
+                &pages,
+                1,
+                &d,
+                &frame.surface,
+                Some(layout),
+                frame.width,
+                frame.height,
+            )
+            .unwrap_or_else(|_| panic!("restore"));
+        assert_eq!(reason, Some("generation_changed"));
+        assert_eq!(
+            engine.resident_stats.htile_joins_avoided, 0,
+            "misses never count as avoided work"
+        );
+        let before = engine.resident_stats.clone();
+        engine
+            .resident_stats
+            .htile_join_fallbacks
+            .insert("generation_changed", 2);
+        assert!(engine
+            .resident_stats
+            .fields_since(&before)
+            .contains("htile_join_fallbacks={\"generation_changed\": 2}"));
+    }
+    #[test]
+    fn cropped_readonly_fast_clear_cannot_reattach_for_depth_writes() {
+        let (maps, pages, d, mut depth, layout) = planned_htile_depth();
+        assert!(z_write(&d));
+        assert!(depth.frame.width < depth.frame.surface.levels[0].pitch);
+        depth.frame.write_depth = false;
+        let h = depth.frame.htile.as_mut().unwrap();
+        h.clear = Some(0.75f32.to_bits());
+        h.state = htile::State::UniformClear(0.75f32.to_bits());
+        assert!(
+            h.planned_reusable(Some(layout)),
+            "same clear bits alone are insufficient"
+        );
+        assert!(
+            !retainable_depth(&depth),
+            "do not reserve a partial expansion"
+        );
+        assert_planned_reload(&maps, &pages, &d, saved_depth(&maps, &pages, depth), layout);
+    }
+    #[test]
+    fn planned_depth_guest_reclear_or_equal_write_through_alias_requires_reload() {
+        for (va, data) in [
+            (0x24000, vec![0; 16384]), // Guest re-clears A's HTILE after publication.
+            (0x24000, htile::EXPANDED.to_le_bytes().to_vec()), // Equal-value CP write.
+            (0x8000, vec![0; 4]),      // Equal-value Z write through another VA.
+        ] {
+            let (maps, mut pages, d, depth, layout) = planned_htile_depth();
+            let saved = saved_depth(&maps, &pages, depth);
+            assert!(saved.freshness.unchanged(&saved.key, &pages).unwrap());
+            maps.write(&mut pages, 1, va, &data).unwrap();
+            assert!(!saved.freshness.unchanged(&saved.key, &pages).unwrap());
+            assert_planned_reload(&maps, &pages, &d, saved, layout);
+        }
+    }
+    #[test]
+    fn planned_depth_freshness_includes_readonly_stencil_and_all_htile_bytes() {
+        let (maps, mut pages, _, mut depth, _) = planned_htile_depth();
+        let mut stencil = depth.frame.surface.clone();
+        stencil.base = 0x10000;
+        depth.frame.stencil = Some(StencilFrame {
+            surface: stencil,
+            read_base: 0x10000,
+            tiled: vec![],
+        });
+        depth.frame.write_stencil = false;
+        for (id, off) in [(3, 4092), (5, 4092), (6, 16380)] {
+            let saved = saved_depth(&maps, &pages, depth.clone());
+            pages.write(id, off, &[0; 4]).unwrap();
+            assert!(!saved.freshness.unchanged(&saved.key, &pages).unwrap());
+        }
+    }
+    #[test]
+    fn planned_depth_unknown_publication_generations_require_reload() {
+        let (maps, mut pages, d, depth, layout) = planned_htile_depth();
+        for id in [3, 6] {
+            let saved = saved_depth(&maps, &pages, depth.clone());
+            let guarded = DrawBacking::new(&mut pages, vec![(id, 0, 16384)], vec![]);
+            assert!(DepthFreshness::capture(&saved.key, &guarded)
+                .unwrap()
+                .is_none());
+            assert!(!saved.freshness.unchanged(&saved.key, &guarded).unwrap());
+            assert_planned_reload(&maps, &guarded, &d, saved, layout);
+        }
+    }
+    #[test]
+    fn planned_depth_off_or_check_tracking_requires_reload_even_with_equal_bytes() {
+        struct Untracked<'a>(&'a PageImages);
+        impl Backing for Untracked<'_> {
+            // Same unknown freshness contract as off/check transport tracking.
+            fn check(&self, id: u32, off: u64, len: usize, write: bool) -> Result<(), String> {
+                self.0.check(id, off, len, write)
+            }
+            fn read(&self, id: u32, off: u64, out: &mut [u8]) -> Result<(), String> {
+                self.0.read(id, off, out)
+            }
+            fn write(&mut self, _: u32, _: u64, _: &[u8]) -> Result<(), String> {
+                unreachable!()
+            }
+        }
+        let (maps, pages, d, depth, layout) = planned_htile_depth();
+        let saved = saved_depth(&maps, &pages, depth);
+        let untracked = Untracked(&pages);
+        assert!(DepthFreshness::capture(&saved.key, &untracked)
+            .unwrap()
+            .is_none());
+        assert_planned_reload(&maps, &untracked, &d, saved, layout);
+    }
+    #[test]
+    fn planned_depth_changes_since_proves_only_disjoint_granule_writes_clean() {
+        let (maps, mut pages, _, depth, _) = planned_htile_depth();
+        let mut saved = saved_depth(&maps, &pages, depth);
+        pages.write(3, 8192, &[1; 4]).unwrap();
+        assert!(saved.freshness.unchanged(&saved.key, &pages).unwrap());
+        saved.freshness.revision = None;
+        assert!(
+            !saved.freshness.unchanged(&saved.key, &pages).unwrap(),
+            "unknown history must reload"
+        );
+    }
+    #[test]
+    fn depth_keys_separate_d32s8_permissions_remaps_and_independent_write_planes() {
+        let mut maps = keyed_maps();
+        let a = keyed_depth(0x4000);
+        let original = depth_key(&maps, &a).unwrap().unwrap();
+        let mut combined = a.clone();
+        let mut stencil = a.frame.surface.clone();
+        stencil.base = 0x10000;
+        stencil.source = opgpu_surface::resolve::Source::Stencil;
+        combined.frame.stencil = Some(StencilFrame {
+            surface: stencil,
+            read_base: 0x10000,
+            tiled: vec![],
+        });
+        assert!(original != depth_key(&maps, &combined).unwrap().unwrap());
+        let mut distinct_write = a.clone();
+        distinct_write.frame.surface.base = 0xc000;
+        assert!(depth_key(&maps, &distinct_write).unwrap().is_none());
+        // A read-only plane never needs writable MAP authority.
+        distinct_write.frame.write_depth = false;
+        assert!(original == depth_key(&maps, &distinct_write).unwrap().unwrap());
+        maps.unmap(1, 0x4000, 4096).unwrap();
+        maps.map(
+            1,
+            Map {
+                va: 0x4000,
+                size: 4096,
+                attr: GPU_READ,
+                backing: 3,
+                backing_offset: 0,
+            },
+        )
+        .unwrap();
+        assert!(
+            depth_key(&maps, &a).is_err(),
+            "write permission revalidated on every use"
+        );
+        let mut readonly = a.clone();
+        readonly.frame.write_depth = false;
+        assert!(
+            original != depth_key(&maps, &readonly).unwrap().unwrap(),
+            "table replacement invalidates the epoch"
+        );
+    }
+    #[test]
     fn colour_restore_preparation_fault_keeps_the_completed_entry_owned() {
         for bad_extent in [true, false] {
             let mut r = super::super::host_tests::resident_fixture(1);
@@ -1172,6 +3112,7 @@ mod tests {
             let surface = r.surface.clone();
             let mut engine = DrawEngine::default();
             engine.residency.entries.push(Entry {
+                host_charge: None,
                 version: 17,
                 image: Image::Colour(r),
                 checks: vec![check],
@@ -1241,6 +3182,7 @@ mod tests {
                 assert!(planes_overlap(&planes.iter().collect::<Vec<_>>()));
                 let mut store = Store::default();
                 store.entries.push(Entry {
+                    host_charge: None,
                     version: 1,
                     image: Image::Colour(super::super::host_tests::resident_fixture(1)),
                     checks: vec![Check::new(&maps, 1, 0x4000, &[17; 128]).unwrap()],
@@ -1250,6 +3192,7 @@ mod tests {
                 // An already-conflicting cache cannot become reusable just
                 // because the incoming draw happens to be disjoint.
                 store.entries.push(Entry {
+                    host_charge: None,
                     version: 2,
                     image: Image::Colour(super::super::host_tests::resident_fixture(1)),
                     checks: vec![Check::new(&maps, 2, 0xc000, &[17; 256]).unwrap()],
@@ -1281,6 +3224,7 @@ mod tests {
         );
         let mut engine = DrawEngine::default();
         engine.residency.entries.push(Entry {
+            host_charge: None,
             version: 1,
             image: Image::Colour(super::super::host_tests::resident_fixture(1)),
             checks: vec![Check::new(&maps, 1, 0x4000, &[17; 8192]).unwrap()],
@@ -1371,6 +3315,8 @@ mod tests {
         let mut engine = DrawEngine::default();
         engine.resident = Some(colour);
         engine.depth_resident = Some(ResidentDepth {
+            input_epoch: None,
+            htile_provenance: None,
             ctx: 1,
             read_base: 0x4000,
             versions: vec![],
@@ -1378,6 +3324,7 @@ mod tests {
             aliases: vec![],
             dirty: true,
             frame: DepthFrame {
+                attachment: None,
                 surface: z.clone(),
                 stencil: Some(StencilFrame {
                     read_base: stencil.base,
@@ -1388,7 +3335,7 @@ mod tests {
                     layout,
                     clear: None,
                     baseline: vec![0; layout.bytes],
-                    expanded: true,
+                    state: htile::State::Expanded,
                 }),
                 write_depth: false,
                 write_stencil: false,
@@ -1448,8 +3395,11 @@ mod tests {
             let mut stencil_surface = surface.clone();
             stencil_surface.bytes = 64;
             let entry = Entry {
+                host_charge: None,
                 version: 1,
                 image: Image::Depth(ResidentDepth {
+                    input_epoch: None,
+                    htile_provenance: None,
                     ctx: 1,
                     read_base: 0x4000,
                     versions: vec![],
@@ -1457,6 +3407,7 @@ mod tests {
                     aliases: vec![],
                     dirty: true,
                     frame: DepthFrame {
+                        attachment: None,
                         htile: None,
                         stencil: Some(StencilFrame {
                             surface: stencil_surface,
@@ -1581,18 +3532,23 @@ mod tests {
         let c = super::super::host_tests::resident_fixture(1);
         b.ctx = 9;
         let mut store = Store {
+            depths: Vec::new(),
+            depth_rejections: Vec::new(),
             entries: vec![
                 Entry {
+                    host_charge: None,
                     version: 1,
                     image: Image::Colour(a),
                     checks: vec![],
                 },
                 Entry {
+                    host_charge: None,
                     version: 2,
                     image: Image::Colour(b),
                     checks: vec![],
                 },
                 Entry {
+                    host_charge: None,
                     version: 3,
                     image: Image::Colour(c),
                     checks: vec![],
@@ -1638,6 +3594,7 @@ mod tests {
             ..Default::default()
         };
         engine.residency.entries.push(Entry {
+            host_charge: None,
             version: 1,
             image: Image::Colour(target),
             checks: vec![check],
@@ -1700,6 +3657,7 @@ mod tests {
         // metadata through a different VA. Neither case overlaps incoming Z.
         for plane in ["stencil", "htile"] {
             let entry = Entry {
+                host_charge: None,
                 version: 1,
                 image: Image::Colour(super::super::host_tests::resident_fixture(1)),
                 checks: vec![Check::new(&maps, 1, 0x4040, &[17; 128]).unwrap()],

@@ -975,8 +975,11 @@ impl ActiveCharge {
 #[derive(Default)]
 struct RecordingCharge {
     sealed_bytes: usize,
+    texture_bytes: usize,
+    attachment_image_bytes: usize,
     seen: RecordingOwners,
     sealed_seen: RecordingOwners,
+    sealed_classes: [usize; 2],
     active: ActiveCharge,
 }
 impl Vk {
@@ -998,6 +1001,26 @@ impl Vk {
         held_depth: Option<(SurfaceResult, ImportedRange)>,
         retaining: bool,
     ) -> Result<usize, String> {
+        self.seal_interval_with_depth(
+            pixels,
+            destinations,
+            depth_planes,
+            held_depth,
+            retaining,
+            false,
+        )
+    }
+
+    /// Retain a depth preimage without changing any publication destination.
+    pub fn seal_interval_with_depth(
+        &self,
+        pixels: usize,
+        destinations: [Option<ImportedRange>; 2],
+        depth_planes: Vec<(usize, ImportedRange, bool)>,
+        held_depth: Option<(SurfaceResult, ImportedRange)>,
+        retaining: bool,
+        retain_depth: bool,
+    ) -> Result<usize, String> {
         let batch = self.lane.batch.lock().map_err(|_| "batch poisoned")?;
         if batch.commands.is_empty() {
             return Ok(batch.sealed.len());
@@ -1006,14 +1029,14 @@ impl Vk {
             return Err("interval recording budget requires completion".into());
         }
         let ordinal = batch.sealed.len();
-        let plans: Vec<_> = if retaining {
+        let plans: Vec<_> = if retaining || retain_depth {
             batch
                 .commands
                 .iter()
                 .filter_map(|c| match c {
                     Command::Load {
                         tiling: Some(p), ..
-                    } => Some((0, p.clone(), None)),
+                    } if retaining => Some((0, p.clone(), None)),
                     Command::DepthLoad {
                         tiling: Some(p),
                         format,
@@ -1029,10 +1052,16 @@ impl Vk {
         let mut native = [None, None];
         let mut native_estimate = 0usize;
         for (plane, plan, format) in plans {
-            match self.reserve_native_surface(&plan, format) {
+            let reservation = if plane == 1 && !retaining {
+                self.reserve_rendered_depth(&plan, format.unwrap())
+            } else {
+                self.reserve_native_surface(&plan, format)
+            };
+            match reservation {
                 Ok(token) => {
                     native[plane] = Some(token);
-                    native_estimate += scratch_bytes(plan.tiled_bytes()) + plan.linear_bytes();
+                    native_estimate += scratch_bytes(plan.tiled_bytes())
+                        + if retaining { plan.linear_bytes() } else { 0 };
                 }
                 Err(error) => {
                     for token in native.into_iter().flatten() {
@@ -1045,6 +1074,36 @@ impl Vk {
         // No ownership moves until every fallible native reservation succeeds.
         let mut batch = self.lane.batch.lock().map_err(|_| "batch poisoned")?;
         self.update_recording_charge(&mut batch);
+        let mut transferred_image_bytes = 0;
+        for c in &batch.commands {
+            if let Command::DepthLoad {
+                image,
+                width,
+                height,
+                format,
+                ..
+            } = c
+            {
+                if native[1]
+                    .and_then(|token| {
+                        self.native_image(SurfaceSource::Native(token))
+                            .ok()
+                            .flatten()
+                    })
+                    .is_some_and(|(retained, _, _)| {
+                        retained == *image && *image != vk::Image::null()
+                    })
+                {
+                    let bytes = *width as usize * *height as usize * format.bytes();
+                    native_estimate += bytes;
+                    transferred_image_bytes += bytes;
+                }
+            }
+        }
+        batch.recording.attachment_image_bytes = batch
+            .recording
+            .attachment_image_bytes
+            .saturating_sub(transferred_image_bytes);
         let seen = &mut batch.recording.seen;
         let native_bytes: usize = native
             .iter()
@@ -1060,6 +1119,10 @@ impl Vk {
             .saturating_add(pixels);
         batch.recording.sealed_bytes = batch.recording.sealed_bytes.saturating_add(charge);
         batch.recording.sealed_seen = batch.recording.seen.clone();
+        batch.recording.sealed_classes = [
+            batch.recording.texture_bytes,
+            batch.recording.attachment_image_bytes,
+        ];
         batch.recording.active = ActiveCharge::default();
         let commands = std::mem::take(&mut batch.commands);
         if let Some(depth) = batch.depth.take() {
@@ -1240,7 +1303,7 @@ impl Vk {
     pub fn attachment_recording_bytes(tiled: usize, linear: usize) -> usize {
         scratch_bytes(tiled)
             .saturating_mul(2)
-            .saturating_add(scratch_bytes(linear).saturating_mul(2))
+            .saturating_add(scratch_bytes(linear))
     }
     pub fn recording_budget_bytes(&self) -> usize {
         recording_limit(*self.recording_heap_bytes.lock().unwrap())
@@ -1298,6 +1361,19 @@ impl Vk {
             .sealed_bytes
             .saturating_add(batch.recording.active.total(false))
     }
+    /// Disjoint credit classes after allocation-identity deduplication. Retained
+    /// native images/baselines are exclusively in the residency ceiling.
+    pub fn recording_credit_bytes(&self) -> [usize; 3] {
+        let total = self.recorded_bytes();
+        let batch = self.lane.batch.lock().unwrap();
+        let textures = batch.recording.texture_bytes;
+        let images = batch.recording.attachment_image_bytes;
+        [
+            textures,
+            images,
+            total.saturating_sub(textures).saturating_sub(images),
+        ]
+    }
     fn update_recording_charge(&self, batch: &mut Batch) {
         let first = batch.sealed.is_empty();
         let charge = &mut batch.recording;
@@ -1336,10 +1412,9 @@ impl Vk {
                     ..
                 } => {
                     let linear = *width as usize * *height as usize * 4;
-                    active.bytes = active
-                        .bytes
-                        .saturating_add(seen.image(*front, linear))
-                        .saturating_add(seen.image(*scratch, linear));
+                    let images = seen.image(*front, linear) + seen.image(*scratch, linear);
+                    active.bytes = active.bytes.saturating_add(images);
+                    charge.attachment_image_bytes += images;
                     for retaining in [false, true] {
                         let n = usize::from(retaining);
                         active.loads[n] = active.loads[n].saturating_add(
@@ -1360,7 +1435,9 @@ impl Vk {
                     format,
                 } => {
                     let linear = *width as usize * *height as usize * format.bytes();
-                    active.bytes = active.bytes.saturating_add(seen.image(*image, linear));
+                    let images = seen.image(*image, linear);
+                    active.bytes = active.bytes.saturating_add(images);
+                    charge.attachment_image_bytes += images;
                     for retaining in [false, true] {
                         let n = usize::from(retaining);
                         active.loads[n] = active.loads[n].saturating_add(
@@ -1384,12 +1461,12 @@ impl Vk {
                             active.bytes = active.bytes.saturating_add(p.output.size);
                         }
                     }
-                    active.bytes = active.bytes.saturating_add(
-                        prepared
-                            .textures
-                            .as_ref()
-                            .map_or(0, |t| t.pending_bytes(&mut seen.textures)),
-                    );
+                    let textures = prepared
+                        .textures
+                        .as_ref()
+                        .map_or(0, |t| t.pending_bytes(&mut seen.textures));
+                    active.bytes = active.bytes.saturating_add(textures);
+                    charge.texture_bytes += textures;
                     if let Some(textures) = &prepared.textures {
                         for source in textures.retained_sources() {
                             active.bytes =
@@ -1421,7 +1498,7 @@ impl Vk {
         if let Some(p) = plan {
             let tiled = p.tiled_bytes();
             let native = p
-                .source
+                .native_source()
                 .and_then(|s| self.native_image(s).ok().flatten())
                 .is_some();
             // Native reservation owns the sole baseline and image. Completion
@@ -1429,7 +1506,9 @@ impl Vk {
             if retaining || p.source.is_some() || !p.plane_sources.is_empty() {
                 bytes = bytes.saturating_add(scratch_bytes(tiled));
             }
-            if !native {
+            // The ordered LOAD and STORE share one linear workspace. Native
+            // inputs need it only for STORE; retaining needs it only for LOAD.
+            if !native || !retaining {
                 bytes = bytes.saturating_add(scratch_bytes(p.linear_bytes()));
             }
             if p.depth_clear.is_some() && (!native || !retaining) {
@@ -1438,9 +1517,7 @@ impl Vk {
             if retaining {
                 bytes = bytes.saturating_add(linear); // one private native image
             } else {
-                bytes = bytes
-                    .saturating_add(scratch_bytes(tiled))
-                    .saturating_add(scratch_bytes(p.linear_bytes()));
+                bytes = bytes.saturating_add(scratch_bytes(tiled));
             }
         } else if !retaining {
             bytes = bytes.saturating_add(scratch_bytes(linear));
@@ -1471,6 +1548,10 @@ impl Vk {
         if changed {
             batch.recording.active = ActiveCharge::default();
             batch.recording.seen = batch.recording.sealed_seen.clone();
+            [
+                batch.recording.texture_bytes,
+                batch.recording.attachment_image_bytes,
+            ] = batch.recording.sealed_classes;
         }
         if !batch
             .commands
@@ -1632,8 +1713,28 @@ impl Vk {
         Ok(completed.result)
     }
     /// Complete and validate a prefix, retaining its native attachment versions.
-    pub fn finish_batch_retaining(&self) -> Result<BatchResult, String> {
-        self.finish_batch_mode(&mut [], [None, None], None, true)
+    /// None means admission was refused before consuming any commands. The
+    /// caller must retry admission after reclaiming safe content, or finish
+    /// through ordinary publication. Completion errors still propagate.
+    pub fn finish_batch_retaining(&self) -> Result<Option<BatchResult>, String> {
+        if !self
+            .lane
+            .batch
+            .lock()
+            .map_err(|_| "batch poisoned")?
+            .sealed
+            .is_empty()
+        {
+            return Err("sealed intervals require complete_for_host_consumer".into());
+        }
+        if self.seal_interval(0, [None, None], None, true).is_err() {
+            return Ok(None);
+        }
+        Ok(Some(
+            self.complete_for_host_consumer()?
+                .pop()
+                .map_or_else(empty_result, |completed| completed.result),
+        ))
     }
     fn finish_batch_mode(
         &self,
@@ -2271,7 +2372,7 @@ impl Vk {
                         native.image,
                         native.plan,
                         native.format,
-                    );
+                    )?;
                     if matches!(c, Command::Load { .. }) {
                         colour_gpu = Some(token)
                     } else {
@@ -2296,6 +2397,13 @@ impl Vk {
                             } else {
                                 0
                             };
+                        continue;
+                    }
+                    // Reserved native versions already own this borrowed raw
+                    // baseline. In read-only and recovered-prefix intervals,
+                    // return that native version instead of transferring its
+                    // baseline into a second independently freed byte result.
+                    if interval.native[plane].is_some() {
                         continue;
                     }
                     let token = self.retain_surface(baseline, output);
@@ -2676,13 +2784,17 @@ impl Vk {
             };
             if let Some(plan) = plan {
                 let native = plan
-                    .source
+                    .native_source()
                     .map(|s| self.native_image(s))
                     .transpose()?
                     .flatten();
-                let clear = native
-                    .as_ref()
-                    .map_or(plan.depth_clear, |(_, p, _)| p.depth_clear);
+                let clear = if plan.attachment.is_some() {
+                    None
+                } else {
+                    native
+                        .as_ref()
+                        .map_or(plan.depth_clear, |(_, p, _)| p.depth_clear)
+                };
                 let linear = native
                     .is_none()
                     .then(|| {
@@ -2740,8 +2852,10 @@ impl Vk {
                 load_clears.push(None);
             }
         }
-        let colour_linear = colour_output
-            .filter(|_| !retaining)
+        // LOAD consumes the linear workspace before rasterization; STORE can
+        // overwrite it afterwards. Keep its original owner through replay.
+        let colour_store = colour_output
+            .filter(|(i, _)| !retaining && load_linear[*i].is_none())
             .map(|(_, p)| {
                 Buffer::scratch(
                     self,
@@ -2750,6 +2864,9 @@ impl Vk {
                 )
             })
             .transpose()?;
+        let colour_linear = colour_output
+            .filter(|_| !retaining)
+            .and_then(|(i, _)| load_linear[i].as_ref().or(colour_store.as_ref()));
         let colour_tile = colour_output
             .filter(|_| !retaining)
             .map(|(_, p)| {
@@ -2762,8 +2879,8 @@ impl Vk {
                 )
             })
             .transpose()?;
-        let depth_linear = depth_output
-            .filter(|_| !retaining)
+        let depth_store = depth_output
+            .filter(|(i, _)| !retaining && load_linear[*i].is_none())
             .map(|(_, p)| {
                 Buffer::scratch(
                     self,
@@ -2772,6 +2889,9 @@ impl Vk {
                 )
             })
             .transpose()?;
+        let depth_linear = depth_output
+            .filter(|_| !retaining)
+            .and_then(|(i, _)| load_linear[i].as_ref().or(depth_store.as_ref()));
         // The host-visible output contains guest-layout bytes, including padding.
         if let Some((_, p)) = depth_output.filter(|_| !retaining) {
             depth_readback = Some(Buffer::scratch(
@@ -2818,6 +2938,7 @@ impl Vk {
                 plan.depth_clear = source.depth_clear;
             }
             plan.source = None;
+            plan.attachment = None;
             plan.plane_sources.clear();
             Ok(guest_surface::NativeSnapshot {
                 image,
@@ -2856,7 +2977,7 @@ impl Vk {
             .map(|c| match c {
                 Command::Load { tiling, .. } | Command::DepthLoad { tiling, .. } => tiling
                     .as_ref()
-                    .and_then(|p| p.source)
+                    .and_then(|p| p.native_source())
                     .map(|s| self.native_image(s))
                     .transpose()
                     .map(Option::flatten),
@@ -2873,8 +2994,15 @@ impl Vk {
                         width,
                         height,
                         format: f,
+                        tiling: Some(request),
                         ..
-                    } => *format == Some(*f) && (*width, *height) == (plan.width, plan.height),
+                    } => {
+                        // Apply the same complete plan and crop validation as
+                        // draw admission, including during valid-prefix replay.
+                        request.validate_depth(*f, *width, *height)?;
+                        self.validate_native_plan(request, Some(*f))?;
+                        *format == Some(*f)
+                    }
                     _ => false,
                 };
                 if !compatible {
@@ -3773,6 +3901,18 @@ impl Vk {
             if let Some(t) = surface_timer.as_mut() {
                 t.command = None;
             }
+            let workspace = [vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::TRANSFER_READ)
+                .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)];
+            d.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &workspace,
+                &[],
+                &[],
+            );
             let readback_span =
                 tiling::SurfaceTimer::span(surface_timer.as_mut(), d, cmd, "target_readback");
             if let Some(native) = native_colour_image {
@@ -3787,7 +3927,11 @@ impl Vk {
                     prefix.is_none() || reserved_native[0].is_none(),
                 );
             }
-            if let (Some(native), Some((image, w, h, format))) = (native_depth_image, depth) {
+            if let (Some(native), Some((image, w, h, format))) = (
+                native_depth_image
+                    .filter(|&native| depth.is_none_or(|(image, ..)| native != image)),
+                depth,
+            ) {
                 copy_native_image(
                     d,
                     cmd,
@@ -3934,8 +4078,8 @@ impl Vk {
             .into_iter()
             .flatten()
             .chain(logical_inputs.into_iter().flatten())
-            .chain(colour_linear)
-            .chain(depth_linear)
+            .chain(colour_store)
+            .chain(depth_store)
             .map(Buffer::into_cached)
             .collect();
         let scratch = publications
@@ -4816,7 +4960,7 @@ mod recording_budget_tests {
         let linear = 1920 * 1088 * 4;
         assert_eq!(
             Vk::attachment_recording_bytes(tiled, linear),
-            2 * tiled + 2 * linear
+            2 * tiled + linear
         );
         assert_eq!(scratch_bytes(0), 4);
         for bytes in [17, tiled, linear] {

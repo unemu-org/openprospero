@@ -2,6 +2,274 @@
 //! Private device snapshots and post-validation publication to imported RAM.
 use super::*;
 use std::collections::BTreeMap;
+
+pub const NATIVE_RESIDENCY_LIMIT: u64 = 256 * 1024 * 1024;
+pub const NATIVE_RESIDENCY_PRESSURE: &str = "native residency budget requires materialization";
+
+#[derive(Default)]
+pub(super) struct ResidencyBudget {
+    bytes: u64,
+    reserved: u64,
+    entries: usize,
+}
+pub(super) fn process_residency() -> std::sync::Arc<Mutex<ResidencyBudget>> {
+    static BUDGET: std::sync::OnceLock<std::sync::Arc<Mutex<ResidencyBudget>>> =
+        std::sync::OnceLock::new();
+    BUDGET.get_or_init(Default::default).clone()
+}
+// One charge per immutable allocation owner, independent of lane/command references.
+struct ResidencyCharge {
+    budget: std::sync::Arc<Mutex<ResidencyBudget>>,
+    bytes: u64,
+    reserved: u64,
+    entries: usize,
+}
+impl ResidencyCharge {
+    fn new(budget: &std::sync::Arc<Mutex<ResidencyBudget>>, bytes: u64) -> Result<Self, String> {
+        Self::reserve(budget, bytes, 1)
+    }
+    fn reserve(
+        budget: &std::sync::Arc<Mutex<ResidencyBudget>>,
+        bytes: u64,
+        entries: usize,
+    ) -> Result<Self, String> {
+        let mut usage = budget.lock().unwrap();
+        if usage.entries + entries > 64
+            || bytes > NATIVE_RESIDENCY_LIMIT.saturating_sub(usage.bytes)
+        {
+            return Err(NATIVE_RESIDENCY_PRESSURE.into());
+        }
+        usage.entries += entries;
+        usage.bytes += bytes;
+        Ok(Self {
+            budget: budget.clone(),
+            bytes,
+            reserved: 0,
+            entries,
+        })
+    }
+    fn grow(&mut self, bytes: u64) -> Result<(), String> {
+        let mut usage = self.budget.lock().unwrap();
+        if bytes > NATIVE_RESIDENCY_LIMIT.saturating_sub(usage.bytes) {
+            return Err(NATIVE_RESIDENCY_PRESSURE.into());
+        }
+        usage.bytes += bytes;
+        self.bytes += bytes;
+        Ok(())
+    }
+    fn reserve_conversion(&mut self, bytes: u64) -> Result<(), String> {
+        self.grow(bytes)?;
+        self.budget.lock().unwrap().reserved += bytes;
+        self.reserved += bytes;
+        Ok(())
+    }
+    fn consume_conversion(&mut self, bytes: u64) -> Result<(), String> {
+        if bytes > self.reserved {
+            self.grow(bytes - self.reserved)?;
+        }
+        let mut usage = self.budget.lock().unwrap();
+        let unused = self.reserved.saturating_sub(bytes);
+        usage.bytes -= unused;
+        self.bytes -= unused;
+        usage.reserved -= self.reserved;
+        self.reserved = 0;
+        Ok(())
+    }
+}
+impl Drop for ResidencyCharge {
+    fn drop(&mut self) {
+        let mut usage = self.budget.lock().unwrap();
+        usage.bytes -= self.bytes;
+        usage.reserved -= self.reserved;
+        usage.entries -= self.entries;
+    }
+}
+
+/// Private host preimages share the native residency ceiling across contexts.
+/// Holding this owner charges its bytes once, independently of command pins.
+pub struct ResidencyReservation {
+    _charge: ResidencyCharge,
+}
+
+#[cfg(test)]
+mod residency_budget_tests {
+    use super::*;
+
+    fn plan() -> TransferPlan {
+        let layout = opgpu_tiling::Layout::new(
+            &opgpu_tiling::Tables::liverpool(opgpu_tiling::RowSize::Kib2),
+            opgpu_tiling::Surface {
+                tile_index: 5,
+                element_bytes: 4,
+                pitch: 16,
+                height: 16,
+            },
+        )
+        .unwrap();
+        TransferPlan::depth_planes(layout, None, 16, 16).unwrap()
+    }
+
+    #[test]
+    fn pressure_releases_safe_oldest_but_preserves_pins_and_ordinary_sealing() {
+        let gpu = crate::lifetime_tests::gpu_with_native_images();
+        gpu.set_deferred(true);
+        let mut plan = plan();
+        let first = gpu
+            .reserve_native_surface(&plan, Some(DepthFormat::D32))
+            .unwrap();
+        let committed = gpu.native_surface_bytes();
+        let charged = gpu.native_residency.lock().unwrap().bytes;
+        assert!(
+            charged > committed,
+            "publication capacity is reserved before admission"
+        );
+        let pressure =
+            ResidencyCharge::new(&gpu.native_residency, NATIVE_RESIDENCY_LIMIT - charged).unwrap();
+        gpu.pin_surface(first).unwrap();
+        gpu.lane.guest_surfaces.lock().unwrap().retire(first);
+        assert_eq!(
+            gpu.reserve_native_surface(&plan, Some(DepthFormat::D32)),
+            Err(NATIVE_RESIDENCY_PRESSURE.into())
+        );
+        assert_eq!(
+            gpu.native_surface_bytes(),
+            NATIVE_RESIDENCY_LIMIT - (charged - committed)
+        );
+
+        plan.source = Some(SurfaceSource::Imported(host_import::recording_test_range(
+            plan.tiled_bytes(),
+        )));
+        let rendered = gpu
+            .image_objects(
+                16,
+                16,
+                DepthFormat::D32.vk(),
+                DepthFormat::D32.aspect(),
+                vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
+            )
+            .unwrap();
+        let rendered_image = rendered.image;
+        gpu.lane.batch.lock().unwrap().depth = Some(rendered);
+        gpu.lane
+            .batch
+            .lock()
+            .unwrap()
+            .commands
+            .push(Command::DepthLoad {
+                image: rendered_image,
+                format: DepthFormat::D32,
+                pixels: vec![],
+                tiling: Some(plan),
+                width: 16,
+                height: 16,
+            });
+        let before = gpu.recorded_bytes();
+        assert_eq!(
+            gpu.seal_interval_with_depth(0, [None, None], vec![], None, false, true),
+            Err(NATIVE_RESIDENCY_PRESSURE.into())
+        );
+        assert_eq!(
+            gpu.lane.batch.lock().unwrap().commands.len(),
+            1,
+            "failed retention keeps active commands intact"
+        );
+        assert_eq!(
+            gpu.lane.batch.lock().unwrap().depth.as_ref().unwrap().image,
+            rendered_image,
+            "residency refusal preserves the original rendered owner"
+        );
+        assert_eq!(gpu.recorded_bytes(), before);
+        let ordinal = gpu
+            .seal_interval_with_depth(0, [None, None], vec![], None, false, false)
+            .unwrap();
+        assert_eq!(gpu.sealed_native_surfaces(ordinal), [None, None]);
+        assert!(gpu.recorded_bytes() > 0);
+        assert_eq!(gpu.phase_stats().fence_waits, 0);
+        gpu.discard_batch();
+        gpu.unpin_surface(first);
+        drop(pressure);
+        assert_eq!(gpu.native_surface_bytes(), 0);
+
+        let oldest = gpu
+            .reserve_native_surface(&self::plan(), Some(DepthFormat::D32))
+            .unwrap();
+        let charged = gpu.native_residency.lock().unwrap().bytes;
+        let pressure =
+            ResidencyCharge::new(&gpu.native_residency, NATIVE_RESIDENCY_LIMIT - charged).unwrap();
+        // Published with no command/recovery pins: the next normal completion
+        // boundary can release this oldest owner without extra publication.
+        gpu.lane.guest_surfaces.lock().unwrap().retire(oldest);
+        assert_eq!(
+            gpu.reserve_native_surface(&self::plan(), Some(DepthFormat::D32)),
+            Err(NATIVE_RESIDENCY_PRESSURE.into())
+        );
+        // Model the normal completion boundary, not mid-frame admission.
+        gpu.collect_published_surfaces();
+        let retry = gpu
+            .reserve_native_surface(&self::plan(), Some(DepthFormat::D32))
+            .unwrap();
+        assert!(gpu
+            .surface_source_len(SurfaceSource::Native(oldest))
+            .is_err());
+        assert_eq!(gpu.phase_stats().fence_waits, 0);
+        gpu.discard_surface(retry);
+        drop(pressure);
+        assert_eq!(gpu.native_surface_bytes(), 0);
+        gpu.destroy_resource_pools();
+    }
+
+    #[test]
+    fn private_baselines_and_conversion_capacity_share_the_native_ceiling() {
+        let budget = Default::default();
+        let mut native = ResidencyCharge::new(&budget, 4096).unwrap();
+        native.reserve_conversion(4096).unwrap();
+        let host = ResidencyCharge::reserve(&budget, NATIVE_RESIDENCY_LIMIT - 8192, 0).unwrap();
+        assert_eq!(
+            budget.lock().unwrap().entries,
+            1,
+            "host bytes do not consume a second surface entry"
+        );
+        assert!(ResidencyCharge::reserve(&budget, 1, 0).is_err());
+        native.consume_conversion(4096).unwrap();
+        assert_eq!(budget.lock().unwrap().reserved, 0);
+        assert_eq!(budget.lock().unwrap().bytes, NATIVE_RESIDENCY_LIMIT);
+        drop(host);
+        drop(native);
+        assert_eq!(budget.lock().unwrap().bytes, 0);
+    }
+
+    #[test]
+    fn shared_ceiling_counts_real_sizes_and_keeps_pinned_capacity_until_release() {
+        let budget = Default::default();
+        let mut oldest = ResidencyCharge::new(&budget, NATIVE_RESIDENCY_LIMIT - 8192).unwrap();
+        let successor = ResidencyCharge::new(&budget, 4096).unwrap();
+        assert!(ResidencyCharge::new(&budget, 4097).is_err());
+        oldest.grow(4096).unwrap();
+        assert_eq!(budget.lock().unwrap().bytes, NATIVE_RESIDENCY_LIMIT);
+        assert!(successor.budget.lock().unwrap().bytes == NATIVE_RESIDENCY_LIMIT);
+        assert!(oldest.grow(1).is_err());
+        drop(oldest);
+        let retry = ResidencyCharge::new(&budget, NATIVE_RESIDENCY_LIMIT - 4096).unwrap();
+        drop(successor);
+        drop(retry);
+        assert_eq!(budget.lock().unwrap().bytes, 0);
+        assert_eq!(budget.lock().unwrap().entries, 0);
+    }
+
+    #[test]
+    fn entry_bound_refuses_without_disturbing_earlier_owners() {
+        let budget = Default::default();
+        let mut versions: Vec<_> = (0..64)
+            .map(|_| ResidencyCharge::new(&budget, 1024).unwrap())
+            .collect();
+        assert!(ResidencyCharge::new(&budget, 1).is_err());
+        assert_eq!(budget.lock().unwrap().bytes, 64 * 1024);
+        versions.remove(0);
+        versions.push(ResidencyCharge::new(&budget, 1024).unwrap());
+        drop(versions);
+        assert_eq!(budget.lock().unwrap().bytes, 0);
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct SurfaceResult {
     owner: u64,
@@ -21,6 +289,7 @@ struct Snapshot {
     published: bool,
     pins: usize,
     native: Option<NativeSnapshot>,
+    residency: Option<ResidencyCharge>,
 }
 pub(super) struct NativeSnapshot {
     pub image: Objects,
@@ -110,6 +379,11 @@ impl GuestSurfaces {
     }
 }
 impl Vk {
+    pub fn reserve_residency_bytes(&self, bytes: u64) -> Result<ResidencyReservation, String> {
+        Ok(ResidencyReservation {
+            _charge: ResidencyCharge::reserve(&self.native_residency, bytes, 0)?,
+        })
+    }
     pub(super) fn native_image(
         &self,
         source: SurfaceSource,
@@ -140,7 +414,7 @@ impl Vk {
         format: Option<DepthFormat>,
     ) -> Result<(), String> {
         if let Some((_, native, native_format)) = plan
-            .source
+            .native_source()
             .map(|s| self.native_image(s))
             .transpose()?
             .flatten()
@@ -148,8 +422,13 @@ impl Vk {
             if native_format != format
                 || native.layout != plan.layout
                 || native.stencil_layout != plan.stencil_layout
-                || native.width != plan.width
-                || native.height != plan.height
+                || if plan.attachment.is_some() && plan.role == TransferRole::Depth {
+                    // Reattachment copies only the requested top-left region.
+                    // Its raw ordered LOAD owns padding and recovery bytes.
+                    native.width < plan.width || native.height < plan.height
+                } else {
+                    native.width != plan.width || native.height != plan.height
+                }
                 || native.slices != plan.slices
                 || native.htile_bytes != plan.htile_bytes
                 || native.role != plan.role
@@ -167,6 +446,41 @@ impl Vk {
         image: Objects,
         plan: TransferPlan,
         format: Option<DepthFormat>,
+    ) -> Result<SurfaceResult, String> {
+        let residency = self.native_surface_charge(baseline, image.memory_bytes)?;
+        Ok(self.insert_native_surface(baseline, image, plan, format, residency))
+    }
+    fn native_surface_charge(
+        &self,
+        baseline: &Buffer<'_>,
+        image_bytes: usize,
+    ) -> Result<ResidencyCharge, String> {
+        let baseline_bytes = baseline
+            .allocation
+            .as_ref()
+            .map_or(baseline.size as u64, |a| a.bytes);
+        // The eventual publication conversion uses the same scratch allocation
+        // size/usage as the baseline. Reserve its driver requirement now, so a
+        // full cache can always materialize its oldest version under pressure.
+        let reserve = || {
+            let mut charge =
+                ResidencyCharge::new(&self.native_residency, baseline_bytes + image_bytes as u64)?;
+            charge.reserve_conversion(baseline_bytes)?;
+            Ok::<_, String>(charge)
+        };
+        // Pressure is an admission refusal, never a new synchronization or
+        // pool-destruction point. Ordinary completion retires published owners
+        // in allocation order after their command/recovery pins are released.
+        let residency = reserve()?;
+        Ok(residency)
+    }
+    fn insert_native_surface(
+        &self,
+        baseline: &mut Buffer<'_>,
+        image: Objects,
+        plan: TransferPlan,
+        format: Option<DepthFormat>,
+        residency: ResidencyCharge,
     ) -> SurfaceResult {
         let baseline = CachedBuffer {
             buffer: std::mem::replace(&mut baseline.buffer, vk::Buffer::null()),
@@ -197,6 +511,7 @@ impl Vk {
                     plan,
                     format,
                 }),
+                residency: Some(residency),
             },
         );
         SurfaceResult {
@@ -236,8 +551,55 @@ impl Vk {
             native_plan.depth_clear = source.depth_clear;
         }
         native_plan.source = None;
+        native_plan.attachment = None;
         native_plan.plane_sources.clear();
-        Ok(self.retain_native_surface(&mut baseline, image, native_plan, format))
+        self.retain_native_surface(&mut baseline, image, native_plan, format)
+    }
+    /// Faithful retention transfers the rendered depth allocation itself. It is
+    /// immutable after sealing, including while its valid prefix is recovered.
+    /// Reserve everything before taking it so refusal preserves ordinary draws.
+    pub(super) fn reserve_rendered_depth(
+        &self,
+        plan: &TransferPlan,
+        format: DepthFormat,
+    ) -> Result<SurfaceResult, String> {
+        let has_depth = self.lane.batch.lock().unwrap().depth.is_some();
+        if !has_depth {
+            return self.reserve_native_surface(plan, Some(format));
+        }
+        let mut baseline = Buffer::scratch(
+            self,
+            plan.tiled_bytes().next_multiple_of(4),
+            vk::BufferUsageFlags::TRANSFER_SRC
+                | vk::BufferUsageFlags::TRANSFER_DST
+                | vk::BufferUsageFlags::STORAGE_BUFFER
+                | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+        )?;
+        let mut native_plan = plan.clone();
+        if let Some((_, source, _)) = plan
+            .source
+            .map(|s| self.native_image(s))
+            .transpose()?
+            .flatten()
+        {
+            native_plan.depth_clear = source.depth_clear;
+        }
+        native_plan.source = None;
+        native_plan.attachment = None;
+        native_plan.plane_sources.clear();
+        // Keep the reservation outside the batch lock, before ownership moves.
+        let image_bytes = self
+            .lane
+            .batch
+            .lock()
+            .unwrap()
+            .depth
+            .as_ref()
+            .unwrap()
+            .memory_bytes;
+        let charge = self.native_surface_charge(&baseline, image_bytes)?;
+        let image = self.lane.batch.lock().unwrap().depth.take().unwrap();
+        Ok(self.insert_native_surface(&mut baseline, image, native_plan, Some(format), charge))
     }
     /// The sealed interval owns this allocation through completion and replay.
     /// The wrapper borrows handles only; its BufferView caller never frees it.
@@ -314,6 +676,7 @@ impl Vk {
         let format = native.format;
         let mut plan = native.plan.clone();
         plan.source = None;
+        plan.attachment = None;
         let baseline = snapshot.baseline.buffer;
         let usage = vk::BufferUsageFlags::STORAGE_BUFFER
             | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
@@ -337,14 +700,15 @@ impl Vk {
         let dispatch = self.surface_dispatch(&plan, 1, linear.address(), output_address, 0)?;
         drop(store);
         if let Some(output) = output.as_mut() {
-            self.lane
-                .guest_surfaces
-                .lock()
-                .unwrap()
-                .results
-                .get_mut(&result.id)
-                .unwrap()
-                .output = CachedBuffer {
+            let mut store = self.lane.guest_surfaces.lock().unwrap();
+            let snapshot = store.results.get_mut(&result.id).unwrap();
+            snapshot.residency.as_mut().unwrap().consume_conversion(
+                output
+                    .allocation
+                    .as_ref()
+                    .map_or(output.size as u64, |a| a.bytes),
+            )?;
+            snapshot.output = CachedBuffer {
                 buffer: std::mem::replace(&mut output.buffer, vk::Buffer::null()),
                 memory: std::mem::replace(&mut output.memory, vk::DeviceMemory::null()),
                 mapped: std::mem::take(&mut output.mapped),
@@ -490,31 +854,14 @@ impl Vk {
             .push(Command::SurfaceConversion(work));
         Ok(result)
     }
-    /// Allocation requirements of retained native images and their private buffers.
+    /// Process-wide live residency: driver allocation sizes and private host
+    /// preimages. Unallocated conversion capacity is reported separately.
     pub fn native_surface_bytes(&self) -> u64 {
-        self.lane
-            .guest_surfaces
-            .lock()
-            .unwrap()
-            .results
-            .values()
-            .filter(|s| s.native.is_some())
-            .map(|s| {
-                let buffer =
-                    |b: &CachedBuffer| b.allocation.as_ref().map_or(b.size as u64, |a| a.bytes);
-                buffer(&s.baseline)
-                    + if s.output.buffer == vk::Buffer::null() {
-                        0
-                    } else {
-                        buffer(&s.output)
-                    }
-                    + unsafe {
-                        self.device
-                            .get_image_memory_requirements(s.native.as_ref().unwrap().image.image)
-                            .size
-                    }
-            })
-            .sum()
+        let budget = self.native_residency.lock().unwrap();
+        budget.bytes - budget.reserved
+    }
+    pub fn residency_reserved_bytes(&self) -> u64 {
+        self.native_residency.lock().unwrap().reserved
     }
     /// Charge retained token allocations, shared by LOADs, conversions and
     /// sampled descriptors, by their actual allocation identities.
@@ -526,6 +873,14 @@ impl Vk {
     ) -> usize {
         let store = self.lane.guest_surfaces.lock().unwrap();
         let snapshot = &store.results[&result.id];
+        if snapshot.residency.is_some() {
+            // These allocations already belong to the process residency class.
+            // Mark identities so later descriptor/conversion references agree.
+            buffers.insert(snapshot.baseline.buffer);
+            buffers.insert(snapshot.output.buffer);
+            images.insert(snapshot.native.as_ref().unwrap().image.image);
+            return 0;
+        }
         let mut bytes = 0;
         for b in [&snapshot.baseline, &snapshot.output] {
             if b.buffer != vk::Buffer::null() && buffers.insert(b.buffer) {
@@ -681,6 +1036,7 @@ impl Vk {
                 published: false,
                 pins: 0,
                 native: None,
+                residency: None,
             },
         );
         SurfaceResult {
@@ -745,7 +1101,7 @@ impl Vk {
                     }
                     _ => None,
                 };
-                match p.and_then(|p| p.source) {
+                match p.and_then(|p| p.native_source()) {
                     Some(SurfaceSource::Retained(r) | SurfaceSource::Native(r)) => Some(r.id),
                     _ => None,
                 }
@@ -1163,12 +1519,14 @@ mod native_tests {
         )
         .unwrap();
         baseline.write(0, &original).unwrap();
-        let token = gpu.retain_native_surface(
-            &mut baseline,
-            Objects::new(&gpu),
-            plan.clone(),
-            Some(DepthFormat::D32S8),
-        );
+        let token = gpu
+            .retain_native_surface(
+                &mut baseline,
+                Objects::new(&gpu),
+                plan.clone(),
+                Some(DepthFormat::D32S8),
+            )
+            .unwrap();
         drop(baseline);
         plan.source = Some(SurfaceSource::Native(token));
         plan.depth_clear = None; // runtime does not reapply a clear to native LOAD
@@ -1177,6 +1535,26 @@ mod native_tests {
             .unwrap();
         let mut wrong = plan.clone();
         wrong.width = 8; // same byte count, different native extent
+        assert!(gpu
+            .validate_native_plan(&wrong, Some(DepthFormat::D32S8))
+            .is_err());
+        // A depth-only producer can cover more pixels than the returning CB.
+        // This is allowed only for a native attachment with a separate raw LOAD.
+        wrong.attachment = Some(token);
+        wrong.validate_depth(DepthFormat::D32S8, 8, 16).unwrap();
+        gpu.validate_native_plan(&wrong, Some(DepthFormat::D32S8))
+            .unwrap();
+        wrong.height = 17;
+        assert!(gpu
+            .validate_native_plan(&wrong, Some(DepthFormat::D32S8))
+            .is_err());
+        wrong.height = 16;
+        wrong.width = 17;
+        assert!(gpu
+            .validate_native_plan(&wrong, Some(DepthFormat::D32S8))
+            .is_err());
+        wrong.width = 8;
+        wrong.layout = layout(2);
         assert!(gpu
             .validate_native_plan(&wrong, Some(DepthFormat::D32S8))
             .is_err());
@@ -1239,7 +1617,11 @@ impl Conversion {
         let snapshot = &store.results[&result.id];
         let capacity =
             |b: &CachedBuffer| b.allocation.as_ref().map_or(b.size, |a| a.bytes as usize);
-        let token_bytes = [capacity(&snapshot.baseline), capacity(&snapshot.output)];
+        let token_bytes = if snapshot.residency.is_some() {
+            [0, 0]
+        } else {
+            [capacity(&snapshot.baseline), capacity(&snapshot.output)]
+        };
         Self {
             result,
             device: gpu.device.clone(),

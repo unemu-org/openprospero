@@ -140,6 +140,12 @@ impl<B: Backing> Backing for DrawBacking<'_, B> {
     ) -> Result<opgpu_vulkan::SharedRegion, &'static str> {
         self.inner.shared_write_region(id, off, len)
     }
+    fn gpu_input_epoch(&self, spans: &[(u32, u64, usize)]) -> Option<(u64, u64)> {
+        self.inner.gpu_input_epoch(spans)
+    }
+    fn gpu_input_unchanged(&self, epoch: (u64, u64), spans: &[(u32, u64, usize)]) -> Option<bool> {
+        self.inner.gpu_input_unchanged(epoch, spans)
+    }
     fn revision(&self) -> Option<u64> {
         self.inner.revision()
     }

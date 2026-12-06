@@ -154,6 +154,9 @@ struct Client {
     oracle_bytes: usize,
     failed: bool,
     sync_serial: u64,
+    host_write_serial: u64,
+    host_changes: Vec<(u64, u64, u64)>,
+    host_history_floor: u64,
     harvested_serial: u64,
     subscribed_words: std::collections::BTreeSet<usize>,
 }
@@ -219,6 +222,9 @@ impl Client {
             oracle_bytes: 0,
             failed: false,
             sync_serial: 0,
+            host_write_serial: 0,
+            host_changes: Vec::new(),
+            host_history_floor: 0,
             harvested_serial: 0,
             subscribed_words: Default::default(),
         };
@@ -362,6 +368,63 @@ impl Client {
         }
         self.ensure_harvest();
         true
+    }
+    fn note_host_write(&mut self, first: u64, end: u64) {
+        self.host_write_serial = self
+            .host_write_serial
+            .checked_add(1)
+            .expect("S34 host write exhaustion");
+        self.host_changes.push((self.host_write_serial, first, end));
+        if self.host_changes.len() > 65536 {
+            self.host_history_floor = self.host_changes[32767].0;
+            self.host_changes.drain(..32768);
+        }
+    }
+    fn gpu_input_unchanged(&self, epoch: (u64, u64), spans: &[(u32, u64, usize)]) -> Option<bool> {
+        let current = self.gpu_input_epoch(spans)?;
+        if epoch.0 != current.0 {
+            return Some(false);
+        }
+        if epoch.1 < self.host_history_floor || epoch.1 > current.1 {
+            return None;
+        }
+        Some(
+            !self.host_changes[self
+                .host_changes
+                .partition_point(|&(serial, _, _)| serial <= epoch.1)..]
+                .iter()
+                .any(|&(_, first, end)| {
+                    spans.iter().any(|&(_, off, len)| {
+                        off < end * self.granule && first * self.granule < off + len as u64
+                    })
+                }),
+        )
+    }
+    fn gpu_input_epoch(&self, spans: &[(u32, u64, usize)]) -> Option<(u64, u64)> {
+        if self.failed
+            || self.word(3).load(Ordering::Acquire) != 1
+            || self.sync_serial != self.harvested_serial
+            || spans.is_empty()
+        {
+            return None;
+        }
+        for &(id, off, len) in spans {
+            let (first, end) = self.extent(off, len)?;
+            if id != 0
+                || !self.range_identity(off, len)
+                || self
+                    .alias_pages
+                    .iter()
+                    .any(|&(lo, hi)| first < hi && lo < end)
+                || !self.ledger.input_covered(first, end)
+                || bitmap_words(first, end).any(|(w, mask)| {
+                    self.word(512 + 2 * WORDS + w).load(Ordering::Acquire) & mask != 0
+                })
+            {
+                return None;
+            }
+        }
+        Some((self.sync_serial, self.host_write_serial))
     }
     fn advance_sync(&mut self) {
         self.sync_serial = self
@@ -606,6 +669,7 @@ pub fn begin_host_write(off: u64, len: usize) -> HostWriteGuard {
     let mut client = source.map(|c| c.lock().unwrap());
     let extent = client.as_ref().and_then(|c| c.extent(off, len));
     if let (Some(c), Some((first, end))) = (client.as_mut(), extent) {
+        c.note_host_write(first, end);
         c.ledger.host_write(first, end);
     }
     HostWriteGuard { client, extent }
@@ -614,9 +678,42 @@ impl Drop for HostWriteGuard {
     fn drop(&mut self) {
         if let (Some(c), Some((first, end))) = (self.client.as_mut(), self.extent) {
             let _profile = ProfileScope::new(Cost::Host);
+            c.note_host_write(first, end);
             c.ledger.host_write(first, end);
         }
     }
+}
+/// Provenance for ordered native consumers in one CPU synchronization interval.
+/// Unlike a RAM generation, own GPU leases do not revoke this proof. An
+/// overlapping host mutation or CPU acquire does. Range identity, coverage and
+/// live-write checks stay mandatory. Unavailable in off/check mode.
+pub fn gpu_input_epoch(spans: &[(u32, u64, usize)]) -> Option<(u64, u64)> {
+    if check_mode() {
+        return None;
+    }
+    let source = client()?;
+    let _profile = ProfileScope::new(Cost::Metadata);
+    let mut c = source.lock().unwrap();
+    // Subscribe the complete input before the ordinary lazy CPU rendezvous.
+    // Newly subscribed, unharvested bytes remain unknown until that rendezvous.
+    for &(id, off, len) in spans {
+        if id != 0 {
+            return None;
+        }
+        c.subscribe(off, len);
+    }
+    c.ensure_harvest();
+    c.gpu_input_epoch(spans)
+}
+/// This is exclusively an ordered-producer proof, never a RAM generation.
+/// Missing/truncated mutation history and every new CPU acquire revoke reuse.
+pub fn gpu_input_unchanged(epoch: (u64, u64), spans: &[(u32, u64, usize)]) -> Option<bool> {
+    if check_mode() {
+        return None;
+    }
+    let source = client()?;
+    let _profile = ProfileScope::new(Cost::Metadata);
+    source.lock().unwrap().gpu_input_unchanged(epoch, spans)
 }
 pub fn revision() -> Option<u64> {
     if check_mode() {
@@ -1050,6 +1147,90 @@ mod qualification_tests {
         io::{Seek, SeekFrom},
         os::fd::IntoRawFd,
     };
+
+    #[test]
+    fn native_input_provenance_survives_own_leases_but_never_certifies_pending_ram() {
+        let dir = std::env::temp_dir().join(format!("wt-native-input-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let mut bitmap = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(dir.join("bitmap"))
+            .unwrap();
+        bitmap.set_len(SIZE as u64).unwrap();
+        for word in [MAGIC, 4096, PAGES as u64, 1] {
+            bitmap.write_all(&word.to_ne_bytes()).unwrap();
+        }
+        bitmap.seek(SeekFrom::Start(88)).unwrap();
+        bitmap.write_all(&1u64.to_ne_bytes()).unwrap();
+        let (socket, _peer) = UnixStream::pair().unwrap();
+        let mut c = Client::from_file(bitmap, socket).unwrap();
+        c.table = vec![(0, 16384, 5, 6, 0)];
+        for (i, value) in [0, 16384, 5, 6, 0, 1].into_iter().enumerate() {
+            c.word(64 + i).store(value, Ordering::Release);
+        }
+        c.word(16).store(1, Ordering::Release);
+        c.subscribe(0, 8192);
+        let spans = [(0, 0, 8192)];
+        assert_eq!(c.gpu_input_epoch(&spans), None, "unharvested input");
+        c.ledger.harvest(|_| false);
+        let epoch = c.gpu_input_epoch(&spans).unwrap();
+        c.ledger.begin_gpu_write(0, 2);
+        assert_eq!(c.generation(0, 8192), None);
+        assert_eq!(c.revision(), None);
+        assert_eq!(c.gpu_input_epoch(&spans), Some(epoch));
+        // Multiple seals/acquire_mem/attachment_switch publications are GPU
+        // ordering, not a new CPU dependency. Their leases may overlap.
+        c.ledger.begin_gpu_write(0, 2);
+        c.ledger.complete_gpu_write(0, 2);
+        assert_eq!(c.gpu_input_epoch(&spans), Some(epoch));
+        c.ledger.complete_gpu_write(0, 2);
+        assert_eq!(c.gpu_input_epoch(&spans), Some(epoch));
+        c.note_host_write(3, 4); // disjoint virtqueue/CP bookkeeping
+        assert_ne!(c.gpu_input_epoch(&spans), Some(epoch));
+        assert_eq!(c.gpu_input_unchanged(epoch, &spans), Some(true));
+        c.note_host_write(0, 1); // equal-byte CP/host write revokes the proof
+        assert_eq!(c.gpu_input_unchanged(epoch, &spans), Some(false));
+        let epoch = c.gpu_input_epoch(&spans).unwrap();
+        c.advance_sync(); // CPU memory WAIT / next submit
+        assert_eq!(c.gpu_input_epoch(&spans), None);
+        c.harvested_serial = c.sync_serial;
+        assert_ne!(c.gpu_input_epoch(&spans), Some(epoch));
+        let epoch = c.gpu_input_epoch(&spans).unwrap();
+        for (word, wrong) in [(66, 99), (67, 99), (68, 4096), (69, 0), (16, 0), (3, 0)] {
+            let old = c.word(word).swap(wrong, Ordering::AcqRel);
+            assert_eq!(
+                c.gpu_input_epoch(&spans),
+                None,
+                "identity/revocation word={word}"
+            );
+            c.word(word).store(old, Ordering::Release);
+            assert_eq!(c.gpu_input_epoch(&spans), Some(epoch));
+        }
+        c.alias_pages.push((0, 1));
+        assert_eq!(c.gpu_input_epoch(&spans), None);
+        c.alias_pages.clear();
+        c.word(512 + 2 * WORDS).store(1, Ordering::Release);
+        assert_eq!(c.gpu_input_epoch(&spans), None, "live CPU write");
+        c.word(512 + 2 * WORDS).store(0, Ordering::Release);
+        assert_eq!(c.gpu_input_epoch(&[(0, 8192, 4)]), None, "unknown range");
+        for _ in 0..65537 {
+            c.note_host_write(3, 4);
+        }
+        assert!(c.host_changes.len() <= 65536);
+        assert_eq!(
+            c.gpu_input_unchanged(epoch, &spans),
+            None,
+            "truncated history"
+        );
+        let current = c.gpu_input_epoch(&spans).unwrap();
+        assert_eq!(c.gpu_input_unchanged(current, &spans), Some(true));
+        c.failed = true;
+        assert_eq!(c.gpu_input_epoch(&spans), None);
+        drop(c);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn identity_alias_and_replayed_reply_cannot_authorize_a_generation() {

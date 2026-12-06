@@ -16,7 +16,10 @@ pub mod profile_log;
 pub mod trace;
 pub use gfx7::{BlendState, DepthFormat, StencilState};
 mod guest_surface;
-pub use guest_surface::{SurfaceResult, SurfaceSource};
+pub use guest_surface::{
+    ResidencyReservation, SurfaceResult, SurfaceSource, NATIVE_RESIDENCY_LIMIT,
+    NATIVE_RESIDENCY_PRESSURE,
+};
 mod host_import;
 #[cfg(target_os = "linux")]
 mod udmabuf;
@@ -78,6 +81,7 @@ pub struct Device {
     memory: vk::PhysicalDeviceMemoryProperties,
     limits: vk::PhysicalDeviceLimits,
     recording_heap_bytes: Mutex<u64>,
+    native_residency: std::sync::Arc<Mutex<guest_surface::ResidencyBudget>>,
     submission: std::sync::Mutex<()>,
     buffer_pool: std::sync::Arc<Mutex<reuse::Pool<reuse::BufferKey, CachedBuffer>>>,
     staging_pool: std::sync::Arc<Mutex<reuse::Pool<reuse::BufferKey, CachedBuffer>>>,
@@ -760,6 +764,7 @@ impl Vk {
                     family,
                     memory,
                     recording_heap_bytes: Mutex::new(recording_heap_bytes),
+                    native_residency: guest_surface::process_residency(),
                     limits: props.limits,
                     timestamp_bits,
                     submission: std::sync::Mutex::new(()),
@@ -3454,6 +3459,7 @@ mod tests {
                     timestamp_bits: 0,
                     memory: Default::default(),
                     recording_heap_bytes: Mutex::new(0),
+                    native_residency: Default::default(),
                     limits: Default::default(),
                     submission: Default::default(),
                     buffer_pool: std::sync::Arc::new(Mutex::new(reuse::Pool::new(

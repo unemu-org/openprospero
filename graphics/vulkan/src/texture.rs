@@ -1130,6 +1130,49 @@ pub(super) mod tests {
             bytes,
         }
     }
+    pub(crate) fn share_descriptors(d: &Descriptors) -> Descriptors {
+        Descriptors {
+            allocation: d.allocation.clone(),
+            images: d.images.clone(),
+        }
+    }
+    pub(crate) fn budget_descriptors(gpu: &Vk, bytes: usize) -> Descriptors {
+        let layout = opgpu_tiling::Layout::new(
+            &opgpu_tiling::Tables::liverpool(opgpu_tiling::RowSize::Kib2),
+            opgpu_tiling::Surface {
+                tile_index: 13,
+                element_bytes: 4,
+                pitch: 8,
+                height: 8,
+            },
+        )
+        .unwrap();
+        let plan = TransferPlan::new(layout, 1, 1, 1).unwrap();
+        let mut i = image(gpu, 1, bytes / 2);
+        i.gpu = Some(GpuImage {
+            retained: None,
+            device: gpu.device.clone(),
+            linear: CachedBuffer {
+                size: bytes - bytes / 2,
+                ..Default::default()
+            },
+            lookup: CachedBuffer::default(),
+            dispatch: gpu.surface_dispatch(&plan, 0, 0, 0, 0).unwrap(),
+        });
+        Descriptors {
+            allocation: Arc::new(DescriptorAllocation {
+                device: gpu.device.clone(),
+                pool: vk::DescriptorPool::null(),
+                capacity: 0,
+                profile: gpu.lane.preparation_profile.clone(),
+                cache: std::sync::Weak::new(),
+                sets: [vk::DescriptorSet::null(); 2],
+                _identities: vec![],
+                _samplers: vec![],
+            }),
+            images: vec![Arc::new(i)],
+        }
+    }
     fn binding(id: u64, allocation: u64) -> TextureBinding {
         TextureBinding {
             data: Arc::new(TextureData {
@@ -1174,8 +1217,9 @@ pub(super) mod tests {
             | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
         let mut baseline = Buffer::scratch(&gpu, plan.tiled_bytes(), usage).unwrap();
         baseline.write(0, &vec![17; plan.tiled_bytes()]).unwrap();
-        let result =
-            gpu.retain_native_surface(&mut baseline, Objects::new(&gpu), plan.clone(), None);
+        let result = gpu
+            .retain_native_surface(&mut baseline, Objects::new(&gpu), plan.clone(), None)
+            .unwrap();
         drop(baseline);
         let mut binding = binding(2, 1);
         let data = Arc::get_mut(&mut binding.data).unwrap();

@@ -73,6 +73,12 @@ impl Backing for RamBacking<'_> {
             self.0, off, len,
         ))
     }
+    fn gpu_input_epoch(&self, spans: &[(u32, u64, usize)]) -> Option<(u64, u64)> {
+        opgpu_vhost::write_tracking::gpu_input_epoch(spans)
+    }
+    fn gpu_input_unchanged(&self, epoch: (u64, u64), spans: &[(u32, u64, usize)]) -> Option<bool> {
+        opgpu_vhost::write_tracking::gpu_input_unchanged(epoch, spans)
+    }
     fn revision(&self) -> Option<u64> {
         opgpu_vhost::write_tracking::revision()
     }

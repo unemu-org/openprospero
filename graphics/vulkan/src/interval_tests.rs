@@ -784,8 +784,8 @@ fn budget_pressure_releases_only_signalled_gpu_scratch_and_preserves_fence_reuse
             )
         };
         assert_eq!(
-            scratch_bytes, 8,
-            "LOAD and output linear conversion scratch"
+            scratch_bytes, 4,
+            "LOAD and STORE share one linear workspace"
         );
         watch_status(status_memory);
         let joins = gpu.join_origin_summary();

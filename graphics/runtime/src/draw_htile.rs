@@ -68,6 +68,15 @@ impl Layout {
     }
 }
 
+/// Planned semantic interpretation, carried with each immutable depth version.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum State {
+    #[default]
+    Unknown,
+    UniformClear(u32),
+    Expanded,
+}
+
 #[derive(Clone)]
 pub(super) struct Frame {
     pub layout: Layout,
@@ -75,7 +84,7 @@ pub(super) struct Frame {
     /// Guest snapshot remains unchanged until publication; planned state advances
     /// in draw order even though queued GPU stores have not executed yet.
     pub baseline: Vec<u8>,
-    pub expanded: bool,
+    pub state: State,
 }
 
 // Uniform semantic states do not require a coordinate-to-HTILE address codec:
@@ -162,15 +171,22 @@ impl Frame {
             layout,
             clear,
             baseline: bytes,
-            expanded: clear.is_none(),
+            state: clear.map_or(State::Expanded, State::UniformClear),
         })
     }
 
     pub fn reusable(&self, next: Option<Layout>) -> bool {
+        next.is_some_and(|next| self.layout.base == next.base && self.planned_reusable(Some(next)))
+    }
+
+    pub fn planned_reusable(&self, next: Option<Layout>) -> bool {
         next.is_some_and(|next| {
-            self.layout.base == next.base
-                && self.layout.bytes == next.bytes
-                && (self.expanded || self.layout.clear_value == next.clear_value)
+            self.layout.bytes == next.bytes
+                && match self.state {
+                    State::Unknown => false,
+                    State::UniformClear(bits) => next.clear_value == Some(bits),
+                    State::Expanded => true,
+                }
         })
     }
 
@@ -655,9 +671,15 @@ mod deferred_host_tests {
             .unwrap_or_else(|_| panic!("metadata LOAD"));
         let mut next = layout;
         next.clear_value = Some(0.125f32.to_bits());
+        assert_eq!(h.state, State::UniformClear(0.75f32.to_bits()));
+        assert!(h.planned_reusable(Some(layout)));
+        assert!(!h.planned_reusable(Some(next)));
         assert!(h.reusable(Some(layout)));
         assert!(!h.reusable(Some(next)));
-        h.expanded = true; // A queued, writing draw plans expansion in order.
+        h.state = State::Unknown;
+        assert!(!h.planned_reusable(Some(layout)));
+        h.state = State::Expanded; // A queued, writing draw plans expansion in order.
+        assert!(h.planned_reusable(Some(next)));
         assert!(h.reusable(Some(next)));
         assert!(!h.reusable(None));
         next.base += 0x800;
@@ -783,7 +805,7 @@ mod deferred_host_tests {
             None,
         )
         .unwrap_or_else(|_| panic!("LOAD"));
-        frame.htile.as_mut().unwrap().expanded = true;
+        frame.htile.as_mut().unwrap().state = State::Expanded;
         let mut aliases = maps
             .read_aliases(fixture::CTX, colour.base, baseline.len())
             .unwrap();
@@ -810,6 +832,8 @@ mod deferred_host_tests {
             revision: None,
         });
         engine.depth_resident = Some(ResidentDepth {
+            input_epoch: None,
+            htile_provenance: None,
             frame,
             ctx: fixture::CTX,
             read_base: surface.base,
@@ -901,7 +925,8 @@ mod deferred_host_tests {
                 .htile
                 .as_ref()
                 .unwrap()
-                .expanded
+                .state
+                == State::Expanded
         );
         assert!(engine.gpu.is_none());
         assert!(maps
