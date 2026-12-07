@@ -9586,7 +9586,7 @@ fn resolved_buffer_catalogue_follows_fetch_calls_loaded_descriptors_and_base_pad
 fn resolved_buffer_modules_share_walk_and_conversion_and_one_fault_publication_site() {
     use opgpu_gcn_spirv::rspirv::{
         dr::{load_words, Operand},
-        spirv::{FunctionControl, Op},
+        spirv::{FunctionControl, LoopControl, Op},
     };
     for dump in [
         fixture::fixture(),
@@ -9603,11 +9603,54 @@ fn resolved_buffer_modules_share_walk_and_conversion_and_one_fault_publication_s
                     .filter(|i| i.class.opcode == op)
                     .count()
             };
-            assert_eq!(
-                count(Op::LoopMerge),
-                0,
-                "straight-line guest code must not gain feedback/fetch wrapper loops"
-            );
+            let bounded_helpers: Vec<_> = m
+                .debug_names
+                .iter()
+                .filter_map(|i| match i.operands.as_slice() {
+                    [Operand::IdRef(id), Operand::LiteralString(name)]
+                        if name.starts_with("scalar_words_")
+                            || name.starts_with("buffer_components_")
+                            || name.starts_with("buffer_raw_")
+                            || name == "graphics_triangle_corners"
+                            || name == "graphics_precompute_vertices" =>
+                    {
+                        Some(*id)
+                    }
+                    _ => None,
+                })
+                .collect();
+            let fetch_headers: Vec<_> = m
+                .debug_names
+                .iter()
+                .filter_map(|i| match i.operands.as_slice() {
+                    [Operand::IdRef(id), Operand::LiteralString(name)]
+                        if name == "buffer_fetch_table" =>
+                    {
+                        Some(*id)
+                    }
+                    _ => None,
+                })
+                .collect();
+            for f in &m.functions {
+                for block in &f.blocks {
+                    for i in block
+                        .instructions
+                        .iter()
+                        .filter(|i| i.class.opcode == Op::LoopMerge)
+                    {
+                        assert!(
+                            bounded_helpers.contains(&f.def.as_ref().unwrap().result_id.unwrap())
+                                || fetch_headers
+                                    .contains(&block.label.as_ref().unwrap().result_id.unwrap()),
+                            "only bounded memory, fetch tables and vertex-corner wrappers may loop"
+                        );
+                        assert!(
+                            matches!(i.operands[2], Operand::LoopControl(flags) if flags.contains(LoopControl::DONT_UNROLL)),
+                            "bounded helper loops must resist driver unrolling"
+                        );
+                    }
+                }
+            }
             assert_eq!(
                 count(Op::AtomicOr),
                 1,
@@ -9689,11 +9732,35 @@ fn resolved_buffer_modules_share_walk_and_conversion_and_one_fault_publication_s
                 "discard bypassed publication"
             );
             // Static architectural state must remain individual scalars. Push,
-            // interface and descriptor arrays are not architectural register files.
+            // interface, descriptor, bounded fetch results and vec4 corner
+            // snapshots are not register files.
+            let fetch_arrays: Vec<_> = m
+                .debug_names
+                .iter()
+                .filter_map(|i| match i.operands.as_slice() {
+                    [Operand::IdRef(id), Operand::LiteralString(name)]
+                        if matches!(
+                            name.as_str(),
+                            "buffer_fetch_table_inputs"
+                                | "buffer_fetch_table_results"
+                                | "buffer_fetch_table_descriptors"
+                        ) =>
+                    {
+                        Some(*id)
+                    }
+                    _ => None,
+                })
+                .collect();
             let arrays: Vec<_> = m
                 .types_global_values
                 .iter()
                 .filter(|i| i.class.opcode == Op::TypeArray)
+                .filter(|i| {
+                    m.types_global_values.iter().any(|t| {
+                        t.class.opcode == Op::TypeInt
+                            && t.result_id.map(Operand::IdRef).as_ref() == i.operands.first()
+                    })
+                })
                 .filter_map(|i| i.result_id)
                 .collect();
             let array_ptrs: Vec<_> = m.types_global_values.iter().filter(|i| i.class.opcode == Op::TypePointer
@@ -9703,7 +9770,8 @@ fn resolved_buffer_modules_share_walk_and_conversion_and_one_fault_publication_s
                 !m.types_global_values
                     .iter()
                     .any(|i| i.class.opcode == Op::Variable
-                        && i.result_type.is_some_and(|id| array_ptrs.contains(&id))),
+                        && i.result_type.is_some_and(|id| array_ptrs.contains(&id))
+                        && !i.result_id.is_some_and(|id| fetch_arrays.contains(&id))),
                 "whole register file was made an array"
             );
             for f in &m.functions {

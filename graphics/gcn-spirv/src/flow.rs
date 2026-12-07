@@ -308,8 +308,16 @@ impl<'p> Emitter<'p> {
                 .checked_sub(1)
                 .ok_or(shape("a block without its branch"))?,
         };
-        for (o, i) in &insts[..n] {
-            crate::step(c, *o, i)?;
+        let mut at = 0;
+        while at < n {
+            let batched = crate::mem::fetch_batch(c, &insts[at..n])?;
+            if batched > 0 {
+                at += batched;
+            } else {
+                let (o, i) = &insts[at];
+                crate::step(c, *o, i)?;
+                at += 1;
+            }
         }
         Ok(())
     }
@@ -547,6 +555,9 @@ impl<'p> Emitter<'p> {
         // are sound because they are monotone: `definite` (paths from the header only add
         // writes, so the entry set is the join) and `epoch` (bumped here, so no uniform
         // fact of the entry survives).
+        // Proof IDs belong to this emission and cannot be loop-carried or
+        // retained in retry hints from a previous SPIR-V module.
+        assume.fetch_proofs.clear();
         assume.uniform.clear();
         assume.epoch += 1;
         assume.all_active = false;

@@ -77,6 +77,10 @@ pub struct Spv {
     /// `PhysicalStorageBuffer` pointers to `u32` and `u64` (0 until [`Spv::physical`]).
     psb: (Word, Word),
     helpers: HashMap<(String, Word, Vec<Word>), Word>,
+    pure_calls: HashMap<(usize, Word, String, Vec<Word>), Word>,
+    u32_values: HashMap<Word, u32>,
+    known_bits: HashMap<Word, (u32, u32)>,
+    positive_ranges: HashMap<Word, (f32, f32)>,
 }
 
 type R<T> = Result<T, rspirv::dr::Error>;
@@ -117,6 +121,10 @@ impl Spv {
             caps,
             psb: (0, 0),
             helpers: HashMap::new(),
+            pure_calls: HashMap::new(),
+            u32_values: HashMap::new(),
+            known_bits: HashMap::new(),
+            positive_ranges: HashMap::new(),
         }
     }
 
@@ -172,6 +180,29 @@ impl Spv {
     ) -> R<Word> {
         let args: Vec<_> = args.iter().map(|&v| (self.t.u32, v)).collect();
         self.helper(name, self.t.u32, &args, emit)
+    }
+
+    /// Reuse a pure arithmetic call for identical SSA operands in a block.
+    /// A block-local key guarantees dominance even across helper emission,
+    /// guest register writes and sibling branches. Never use for memory/ABI calls.
+    pub(crate) fn pure_u32_helper(
+        &mut self,
+        name: &str,
+        args: &[Word],
+        emit: impl FnOnce(&mut Self, &[Word]) -> R<Word>,
+    ) -> R<Word> {
+        let key = (
+            self.b.selected_function().unwrap(),
+            self.label(),
+            name.to_owned(),
+            args.to_vec(),
+        );
+        if let Some(&value) = self.pure_calls.get(&key) {
+            return Ok(value);
+        }
+        let value = self.u32_helper(name, args, emit)?;
+        self.pure_calls.insert(key, value);
+        Ok(value)
     }
 
     /// Guest memory through device addresses (port 8d): the
@@ -286,7 +317,32 @@ impl Spv {
     /// A `u32` constant.
     pub fn u32c(&mut self, v: u32) -> Word {
         let t = self.t.u32;
-        self.constant(t, u64::from(v), false)
+        let id = self.constant(t, u64::from(v), false);
+        self.u32_values.insert(id, v);
+        id
+    }
+
+    fn bits(&self, id: Word) -> (u32, u32) {
+        self.u32_values.get(&id).map_or_else(
+            || self.known_bits.get(&id).copied().unwrap_or_default(),
+            |&v| (v, !v),
+        )
+    }
+
+    /// Bounds on positive, finite normal f32 bit patterns. Unknown SSA values
+    /// have no facts; constants and integer masks need no control-flow inference.
+    pub(crate) fn positive_range(&self, id: Word) -> Option<(f32, f32)> {
+        if let Some(&range) = self.positive_ranges.get(&id) {
+            return Some(range);
+        }
+        let (ones, zeros) = self.bits(id);
+        let hi = !zeros;
+        (ones >= 0x0080_0000 && hi < 0x7f80_0000)
+            .then(|| (f32::from_bits(ones), f32::from_bits(hi)))
+    }
+
+    pub(crate) fn record_positive_range(&mut self, id: Word, range: (f32, f32)) {
+        self.positive_ranges.insert(id, range);
     }
 
     /// An `i32` constant.
@@ -381,7 +437,17 @@ impl Spv {
 
     /// A two-operand instruction.
     pub fn op2(&mut self, op: Op, ty: Word, a: Word, b: Word) -> R<Word> {
-        self.emit(op, Some(ty), vec![Operand::IdRef(a), Operand::IdRef(b)])
+        let id = self.emit(op, Some(ty), vec![Operand::IdRef(a), Operand::IdRef(b)])?;
+        if ty == self.t.u32 && matches!(op, Op::BitwiseAnd | Op::BitwiseOr) {
+            let ((ao, az), (bo, bz)) = (self.bits(a), self.bits(b));
+            let bits = if op == Op::BitwiseAnd {
+                (ao & bo, az | bz)
+            } else {
+                (ao | bo, az & bz)
+            };
+            self.known_bits.insert(id, bits);
+        }
+        Ok(id)
     }
 
     /// `OpSelect`.

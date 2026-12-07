@@ -184,6 +184,10 @@ fn attempt(
     let mut c = Ctx::new(s, host, launch);
     c.vskip_possible = vskip;
     c.stores_possible = stores;
+    mem::plan_fetches(&mut c, p);
+    for sub in subs.values() {
+        mem::plan_fetches(&mut c, sub);
+    }
     let mut e = flow::Emitter::new(p, None, subs, hints);
     if e.program(&mut c)? {
         return Err(CompileError::Shape(

@@ -484,3 +484,913 @@ fn compact_native_count_is_logged_with_the_pipeline_key() {
     assert!(lines[0].contains("native_sample_sites=1 compact_native_sites=1 hybrid_sample_sites=0 software_sample_sites=0"));
     eprintln!("{}", lines[0]);
 }
+
+#[path = "../../gcn-spirv/tests/support/spirv_cpu.rs"]
+mod spirv_cpu;
+
+// Full production ABI: MAP permissions, partial-page coverage, feedback retry
+// bits, the common publication epilogue, and fragment discard all execute here.
+#[test]
+fn scalar_range_graphics_outputs_and_fault_publication_are_exact() {
+    memory_graphics_outputs_and_fault_publication_are_exact(0);
+}
+
+#[test]
+fn buffer_range_graphics_outputs_and_fault_publication_are_exact() {
+    for vector in 1..=3 {
+        memory_graphics_outputs_and_fault_publication_are_exact(vector);
+    }
+}
+
+#[test]
+fn fetch_tables_graphics_outputs_and_fault_publication_are_exact() {
+    for vector in 1..=3 {
+        memory_graphics_outputs_and_fault_publication_impl(vector, true);
+    }
+}
+
+fn memory_graphics_outputs_and_fault_publication_are_exact(vector: u32) {
+    memory_graphics_outputs_and_fault_publication_impl(vector, false);
+}
+
+fn memory_graphics_outputs_and_fault_publication_impl(vector: u32, table: bool) {
+    use opgpu_gcn_spirv::{abi::Fault, rspirv::spirv::StorageClass};
+    use spirv_cpu::{Cpu, Value};
+    const ROOT: u64 = 0x1000_0000;
+    const L2: u64 = 0x2000_0000;
+    const DATA: u64 = 0x3000_0000;
+    const USER: u64 = 0x4000_0000;
+    const FAULT: u64 = 0x5000_0000;
+    const PARAM: u64 = 0x6000_0000;
+    const FEEDBACK: u64 = 0x7000_0000;
+    const COVERAGE: u64 = 0x8000_0000;
+    fn put(words: &mut [u32], byte: usize, value: u64) {
+        words[byte / 4] = value as u32;
+        words[byte / 4 + 1] = (value >> 32) as u32;
+    }
+    for (base, records, mapped, partial, dirty) in [
+        (0x10000, 64, true, false, false),
+        (0x10000, 6, true, false, false),
+        (0x10000, 0, false, false, true),
+        (0x10000, 64, false, false, false),
+        (0x10ffc, 64, true, false, false),
+        (0x10000, 64, true, true, false),
+        (0x10000, 64, true, false, true),
+        (0x10000, 64, false, false, true),
+        (0x10000, 64, true, true, true),
+    ] {
+        for early_end in [false, true] {
+            for undefined_destination in [false, true] {
+                if vector != 0 && undefined_destination {
+                    continue;
+                }
+                let mut a = abi();
+                // Old destination words are defined launch inputs, including OOB.
+                let mut user = vec![0; 13];
+                user[0] = base;
+                user[2] = records;
+                if vector != 0 {
+                    user[3] = 4 | 5 << 3 | 6 << 6 | 7 << 9 | 14 << 15;
+                }
+                for k in 8..12 {
+                    user[k] = (0.25f32 + k as f32 / 32.).to_bits();
+                }
+                let destination = if undefined_destination { 16 } else { 8 };
+                // s_buffer_load_dwordx4, s0..3, 0
+                let mut code = if vector == 0 {
+                    vec![0xc280_0100 | destination << 15]
+                } else if vector == 2 {
+                    vec![0xe800_0000 | 7 << 23 | 14 << 19 | 3 << 16, 0x8000_0400]
+                } else {
+                    let name = if vector == 1 {
+                        "buffer_load_dwordx4"
+                    } else {
+                        "buffer_load_format_xyzw"
+                    };
+                    let op = opcodes::MUBUF.iter().find(|(_, n)| *n == name).unwrap().0 as u32;
+                    vec![0xe000_0000 | op << 18, 0x8000_0400]
+                };
+                if table {
+                    let fetch = [code[0], code[1]];
+                    for offset in [16, 32] {
+                        code.extend([fetch[0] | offset, fetch[1]]);
+                    }
+                }
+                if !early_end {
+                    if vector == 0 {
+                        for k in 0..4 {
+                            code.push(0x7e00_0200 | (4 + k) << 17 | (destination + k));
+                        }
+                    }
+                    code.extend(EXPORT);
+                }
+                code.push(END);
+                let c = build(&code, &mut a);
+                let mut cpu = Cpu::new(&c.words);
+                let mut root = vec![0; crate::mirror::ROOT_BYTES / 4];
+                put(&mut root, 0, L2);
+                let mut l2 = vec![0; crate::mirror::L2_BYTES / 4];
+                if mapped {
+                    put(&mut l2, 16 * 8, DATA | 1);
+                }
+                // The second page stays unmapped: a late fault must not touch it.
+                if partial {
+                    put(&mut l2, crate::mirror::COVERAGE_OFFSET + 16 * 8, COVERAGE);
+                }
+                let mut coverage = vec![u32::MAX; 4096 / 8 / 4];
+                coverage[0] &= !(1 << 8); // only one byte missing in component 2
+                let data: Vec<_> = (0..4096 / 4)
+                    .map(|k| (0.5f32 + k as f32 / 4096.).to_bits())
+                    .collect();
+                let aliases = [(if partial { 0x1000c } else { 0x10008 }, 0x10010)];
+                let mut feedback = crate::feedback::Table::new(if dirty { &aliases } else { &[] });
+                feedback.relocate(FEEDBACK);
+                let feedback_words: Vec<_> = feedback
+                    .bytes
+                    .chunks_exact(4)
+                    .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+                    .collect();
+                let mut push = vec![0; 96 / 4];
+                put(&mut push, 0, ROOT);
+                put(&mut push, 8, FAULT);
+                put(&mut push, 24, USER);
+                put(&mut push, 88, PARAM);
+                if dirty {
+                    put(&mut push, 48, FEEDBACK);
+                }
+                cpu.storage(StorageClass::PushConstant, Value::words(&push));
+                cpu.memory = vec![
+                    (ROOT, root),
+                    (L2, l2),
+                    (DATA, data.clone()),
+                    (USER, user.clone()),
+                    (FAULT, vec![0]),
+                    (PARAM, a.runtime_words()),
+                    (FEEDBACK, feedback_words),
+                    (COVERAGE, coverage),
+                ];
+                cpu.run();
+                let in_words = if vector >= 2 {
+                    if records >= 16 {
+                        4
+                    } else {
+                        0
+                    }
+                } else {
+                    (records / 4).min(4)
+                };
+                let bad_map = in_words > 0
+                    && (!mapped || base == 0x10ffc && in_words > 1 || partial && in_words > 2);
+                let feedback_hit = dirty && in_words > 2 && mapped && !partial;
+                let want_fault = if bad_map || feedback_hit {
+                    Fault::Memory.bit()
+                } else if undefined_destination && in_words < 4 {
+                    crate::shader::UNDEFINED_SCALAR_OOB
+                } else {
+                    0
+                } | if feedback_hit {
+                    crate::shader::RESIDENT_FEEDBACK
+                } else {
+                    0
+                };
+                assert_eq!(cpu.read32(FAULT), want_fault, "base={base:x} records={records} mapped={mapped} partial={partial} dirty={dirty} early={early_end}");
+                assert_eq!(
+                    cpu.atomics,
+                    if want_fault == 0 {
+                        vec![]
+                    } else {
+                        vec![(FAULT, want_fault)]
+                    }
+                );
+                assert_eq!(cpu.killed, early_end || want_fault != 0);
+                if !cpu.killed {
+                    let output = cpu
+                        .module
+                        .types_global_values
+                        .iter()
+                        .find(|i| {
+                            i.class.opcode == opgpu_gcn_spirv::rspirv::spirv::Op::Variable
+                                && i.operands[0]
+                                    == opgpu_gcn_spirv::rspirv::dr::Operand::StorageClass(
+                                        StorageClass::Output,
+                                    )
+                        })
+                        .unwrap()
+                        .result_id
+                        .unwrap();
+                    let final_words = if !table {
+                        in_words
+                    } else if vector >= 2 {
+                        if records >= 48 {
+                            4
+                        } else {
+                            0
+                        }
+                    } else {
+                        (records.saturating_sub(32) / 4).min(4)
+                    };
+                    let want: Vec<_> = (0..4)
+                        .map(|k| {
+                            if k < final_words as usize {
+                                data[(base as usize & 4095) / 4 + if table { 8 } else { 0 } + k]
+                            } else if vector == 0 {
+                                user[8 + k]
+                            } else {
+                                0
+                            }
+                        })
+                        .collect();
+                    assert_eq!(cpu.variables[&output], Value::words(&want));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn strided_fetch_tables_preserve_fragment_vertex_and_prepass_outputs() {
+    use opgpu_gcn_spirv::rspirv::{dr::Operand, spirv::StorageClass};
+    use spirv_cpu::{Cpu, Value};
+    const ROOT: u64 = 0x1000_0000;
+    const L2: u64 = 0x2000_0000;
+    const DATA: u64 = 0x3000_0000;
+    const USER: u64 = 0x4000_0000;
+    const FAULT: u64 = 0x5000_0000;
+    const PARAM: u64 = 0x6000_0000;
+    const IDS: u64 = 0x7000_0000;
+    const RECORD: u64 = 0x8000_0000;
+    let op = opcodes::MUBUF
+        .iter()
+        .find(|(_, n)| *n == "buffer_load_dwordx4")
+        .unwrap()
+        .0 as u32;
+    for stage in ["fragment", "vertex", "prepass"] {
+        eprintln!("strided fetch output check: {stage}");
+        let mut a = if stage == "fragment" {
+            abi()
+        } else {
+            vertex_abi()
+        };
+        if stage == "prepass" {
+            a = a.with_vertex_mode(crate::shader::VertexMode::Precompute);
+        }
+        let mut code = initial();
+        code.extend(mov(0, 0));
+        for offset in [0, 16] {
+            code.extend([0xe000_0000 | op << 18 | 1 << 13 | offset, 0x8000_0800]);
+        }
+        if stage == "fragment" {
+            code.extend([0xf800_180f, 0x0b0a_0908]); // mrt0 = v8..11
+        } else {
+            code.extend([0xf800_00cf, 0x0706_0504]); // safe position
+            code.extend([0xf800_020f, 0x0b0a_0908]); // param0 = v8..11
+        }
+        code.push(END);
+        let c = build(&code, &mut a);
+        let mut cpu = Cpu::new(&c.words);
+        for name in [
+            "buffer_fetch_table_inputs",
+            "buffer_fetch_table_descriptors",
+        ] {
+            assert!(
+                cpu.module.debug_names.iter().any(|i| matches!(
+                    i.operands.as_slice(),
+                    [Operand::IdRef(_), Operand::LiteralString(n)] if n == name
+                )),
+                "{stage}: missing compact table {name}"
+            );
+        }
+        let mut root = vec![0; crate::mirror::ROOT_BYTES / 4];
+        root[0] = L2 as u32;
+        let mut l2 = vec![0; crate::mirror::L2_BYTES / 4];
+        l2[16 * 2] = DATA as u32 | 1;
+        let mut user = vec![0; 13];
+        user[..4].copy_from_slice(&[0x10000, 20 << 16, 4, 14 << 15]);
+        let data: Vec<_> = (0..4096 / 4).map(|k| 1f32.to_bits() + k).collect();
+        let mut push = vec![0; 24];
+        for (byte, address) in [
+            (0, ROOT),
+            (8, FAULT),
+            (16, USER),
+            (24, USER),
+            (40, IDS),
+            (56, RECORD),
+            (80, PARAM),
+            (88, PARAM),
+        ] {
+            push[byte / 4] = address as u32;
+        }
+        push[36 / 4] = 1;
+        cpu.storage(StorageClass::PushConstant, Value::words(&push));
+        if stage != "fragment" {
+            cpu.storage(
+                StorageClass::Input,
+                if stage == "prepass" {
+                    Value::words(&[0; 3])
+                } else {
+                    Value::Int(0)
+                },
+            );
+        }
+        cpu.memory = vec![
+            (ROOT, root),
+            (L2, l2),
+            (DATA, data.clone()),
+            (USER, user),
+            (FAULT, vec![0]),
+            (PARAM, a.runtime_words()),
+            (IDS, vec![0; 3]),
+            (
+                RECORD,
+                vec![
+                    0;
+                    if stage == "fragment" {
+                        4
+                    } else {
+                        a.vertex_record_bytes() / 4
+                    }
+                ],
+            ),
+        ];
+        cpu.run();
+        assert_eq!(cpu.read32(FAULT), 0, "{stage}");
+        assert!(cpu.atomics.is_empty());
+        let want = [data[4], 0, 0, 0];
+        if stage == "prepass" {
+            for (k, value) in want.into_iter().enumerate() {
+                assert_eq!(cpu.read32(RECORD + 16 + k as u64 * 4), value, "{stage}");
+            }
+        } else {
+            let output = if stage == "fragment" {
+                a.output
+            } else {
+                a.params[0]
+            };
+            assert_eq!(cpu.variables[&output], Value::words(&want), "{stage}");
+        }
+        let reads: Vec<_> = cpu
+            .reads
+            .iter()
+            .copied()
+            .filter(|a| (DATA..DATA + 4096).contains(a))
+            .collect();
+        let repeats = if stage == "vertex" { 3 } else { 1 };
+        let expected: Vec<_> = (0..repeats)
+            .flat_map(|_| (0..5).map(|k| DATA + k * 4))
+            .collect();
+        assert_eq!(reads, expected, "{stage}: no read beyond the stride");
+    }
+}
+
+#[test]
+fn scalar_range_instruction_counts_for_large_authored_shaders() {
+    use opgpu_gcn_spirv::rspirv::{dr::load_words, spirv::Op};
+    // Comparable to the diagnosed 187 read sites, without external shader bytes.
+    for (n, sites) in [(16, 12), (8, 24), (4, 48)] {
+        let mut code = initial();
+        for r in 16..32 {
+            code.extend([0xbe80_03ff | r << 16, 0x3f00_0000]);
+        }
+        let name = format!("s_buffer_load_dwordx{n}");
+        let op = opcodes::SMRD.iter().find(|(_, s)| *s == name).unwrap().0 as u32;
+        let xor = opcodes::VOP2
+            .iter()
+            .find(|(_, s)| *s == "v_xor_b32")
+            .unwrap()
+            .0 as u32;
+        for site in 0..sites {
+            code.push(0xc000_0000 | op << 22 | 16 << 15 | 1 << 8 | (site * n) % 256);
+            for k in 0..n {
+                code.push(xor << 25 | 4 << 17 | 4 << 9 | (16 + k));
+            }
+        }
+        let c = build(&finish(code), &mut abi());
+        let m = load_words(&c.words).unwrap();
+        let atomic_sites = m
+            .functions
+            .iter()
+            .flat_map(|f| &f.blocks)
+            .flat_map(|b| &b.instructions)
+            .filter(|i| i.class.opcode == Op::AtomicOr)
+            .count();
+        assert_eq!(atomic_sites, 1);
+        report(&format!("scalar_{sites}x{n}"), &c);
+        if let Some(dir) = std::env::var_os("OPGPU_SCALAR_SIZE_DUMP") {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                std::path::Path::new(&dir).join(format!("scalar_{sites}x{n}.spv")),
+                c.words
+                    .iter()
+                    .flat_map(|w| w.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+        }
+    }
+}
+
+fn vertex_abi() -> GraphicsAbi {
+    let mut a = abi();
+    a.shader.stage = Stage::Vs;
+    a.launch = launch::vertex(a.shader.rsrc1, a.shader.rsrc2, Some(0)).unwrap();
+    a.with_io(opgpu_drawstate::state::ShaderIo {
+        vs_out_config: 0,
+        pos_format: 4,
+        ps_input_ena: 0,
+        ps_input_addr: 0,
+        ps_in_control: 1,
+        baryc_cntl: 0,
+        z_format: 0,
+        col_format: 9,
+        ps_input_cntl: [0; 32],
+        primitive_id_en: 0,
+    })
+}
+
+// Authored Shell UI shape: 52 word/component reads and 12 MADs per guest
+// evaluation, including ten dynamic-format components (30 exact quotients).
+fn shell_vertex_code() -> Vec<u32> {
+    let mut code = initial();
+    for (name, count) in [("buffer_load_format_xyzw", 2), ("buffer_load_format_xy", 1)] {
+        let op = opcodes::MUBUF.iter().find(|(_, n)| *n == name).unwrap().0 as u32;
+        for site in 0..count {
+            code.extend([0xe000_0000 | op << 18 | 1 << 13 | site * 16, 0x8000_0400]);
+        }
+    }
+    for site in 0..11 {
+        let n = if site == 10 { 1 } else { 3 };
+        // tbuffer_load_format_{xy,xyzw}, 32-bit components, indexed by v0.
+        code.extend([
+            0xe800_0000 | 7 << 23 | 14 << 19 | n << 16 | 1 << 13 | site * 16,
+            0x8000_0400,
+        ]);
+    }
+    for _ in 0..12 {
+        code.extend([0xd282_0004, 260 | 261 << 9 | 262 << 18]); // v_mad_f32
+    }
+    code.extend(mov(7, 1f32.to_bits()));
+    code.extend([0xf800_00cf, 0x0706_0504]); // exp pos0
+    code.extend([0xf800_0a0f, 0x0706_0504]); // exp param0 done
+    code.push(END);
+    code
+}
+
+fn expanded_instructions(words: &[u32]) -> usize {
+    use opgpu_gcn_spirv::rspirv::{
+        dr::{load_words, Module, Operand},
+        spirv::Op,
+    };
+    fn expanded(m: &Module, function: u32) -> usize {
+        let f = m
+            .functions
+            .iter()
+            .find(|f| f.def.as_ref().unwrap().result_id == Some(function))
+            .unwrap();
+        f.blocks
+            .iter()
+            .flat_map(|b| &b.instructions)
+            .map(|i| {
+                if i.class.opcode == Op::FunctionCall {
+                    let Operand::IdRef(callee) = i.operands[0] else {
+                        panic!("callee");
+                    };
+                    expanded(m, callee)
+                } else {
+                    1
+                }
+            })
+            .sum()
+    }
+    let m = load_words(words).unwrap();
+    let Operand::IdRef(entry) = m.entry_points[0].operands[1] else {
+        panic!("entry");
+    };
+    expanded(&m, entry)
+}
+
+#[test]
+fn shell_vertex_instruction_count() {
+    let c = build(&shell_vertex_code(), &mut vertex_abi());
+    let size = expanded_instructions(&c.words);
+    eprintln!("shell_vertex expanded_body_instructions={size}");
+    assert!(size < 11_000, "vertex helper expansion regressed: {size}");
+    assert_eq!(c.shape.lowering.buffer_sites, 14);
+    report("shell_vertex_52_reads", &c);
+    if let Some(dir) = std::env::var_os("OPGPU_VERTEX_SIZE_DUMP") {
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            std::path::Path::new(&dir).join("shell_vertex.spv"),
+            c.words
+                .iter()
+                .flat_map(|w| w.to_le_bytes())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn vertex_corner_loop_preserves_position_parameters_and_id_order() {
+    use opgpu_gcn_spirv::rspirv::{
+        dr::Operand,
+        spirv::{BuiltIn, Decoration, Op, StorageClass},
+    };
+    use spirv_cpu::{Cpu, Value};
+    // Position is exact finite constants; every parameter channel exposes the
+    // raw guest vertex ID. Distinct indices catch sharing the wrong evaluation.
+    let mut code = initial();
+    let convert = opcodes::VOP1
+        .iter()
+        .find(|(_, n)| *n == "v_cvt_f32_u32")
+        .unwrap()
+        .0 as u32;
+    code.push(0x7e00_0000 | 4 << 17 | convert << 9 | 256);
+    code.extend(mov(7, 1f32.to_bits()));
+    code.extend([0xf800_00cf, 0x0706_0504]);
+    code.extend([0xf800_0a0f, 0]); // param0 = v0 in all channels
+    code.push(END);
+    // initial() must not replace the input vertex ID.
+    code.drain(..2);
+    for rect in [false, true] {
+        let c = build(&code, &mut vertex_abi().with_rectlist(rect, false));
+        for vertex in 0..6 {
+            let mut cpu = Cpu::new(&c.words);
+            let mut push = vec![0; 24];
+            push[2] = 0x1000_0000; // fault address
+            push[10] = 0x2000_0000; // vertex-ID stream
+            cpu.storage(StorageClass::PushConstant, Value::words(&push));
+            cpu.storage(StorageClass::Input, Value::Int(vertex));
+            cpu.memory = vec![
+                (0x1000_0000, vec![0]),
+                (0x2000_0000, vec![7, 13, 29, 3, 5, 11]),
+            ];
+            cpu.run();
+            assert_eq!(cpu.read32(0x1000_0000), 0);
+            assert!(cpu.atomics.is_empty());
+            let repetitions = if rect { 3 } else { 1 };
+            let stream_first = if rect { 0 } else { vertex / 3 * 3 };
+            assert_eq!(
+                cpu.reads
+                    .iter()
+                    .filter(|&&a| a >= 0x2000_0000 && a < 0x2000_0018)
+                    .copied()
+                    .collect::<Vec<_>>(),
+                (0..repetitions)
+                    .flat_map(|_| (0..3).map(|k| 0x2000_0000 + (stream_first + k) * 4))
+                    .collect::<Vec<_>>()
+            );
+            let first = vertex as usize / 3 * 3;
+            let ids = if rect {
+                [7, 13, 29, 35, 29, 13]
+            } else {
+                [7, 13, 29, 3, 5, 11]
+            };
+            for (corner, id) in ids[first..first + 3].iter().enumerate() {
+                let var = cpu.module.annotations.iter().find_map(|i| match i.operands.as_slice() {
+                [Operand::IdRef(var), Operand::Decoration(Decoration::Location), Operand::LiteralBit32(n)] if *n == corner as u32 => Some(*var), _ => None,
+            }).unwrap();
+                assert_eq!(cpu.variables[&var], Value::words(&[*id; 4]));
+            }
+            let position = cpu.module.annotations.iter().find_map(|i| match i.operands.as_slice() {
+            [Operand::IdRef(var), Operand::Decoration(Decoration::BuiltIn), Operand::BuiltIn(BuiltIn::Position)] => Some(*var), _ => None,
+        }).unwrap();
+            assert_eq!(
+                cpu.variables[&position],
+                Value::words(&[
+                    (ids[vertex as usize] as f32).to_bits(),
+                    0.40625f32.to_bits(),
+                    0.71875f32.to_bits(),
+                    1f32.to_bits()
+                ])
+            );
+            assert_eq!(
+                cpu.module
+                    .functions
+                    .iter()
+                    .flat_map(|f| &f.blocks)
+                    .flat_map(|b| &b.instructions)
+                    .filter(|i| i.class.opcode == Op::LoopMerge)
+                    .count(),
+                if rect { 2 } else { 1 }
+            );
+        }
+    }
+}
+
+// Authored from the published operation counts, never external shader bytes.
+fn fetch_cut_code(vertex: bool) -> Vec<u32> {
+    let mut code = initial();
+    let mut destinations = Vec::new();
+    let vector = opcodes::MUBUF
+        .iter()
+        .find(|(_, n)| *n == "buffer_load_dwordx3")
+        .unwrap()
+        .0 as u32;
+    let word = opcodes::MUBUF
+        .iter()
+        .find(|(_, n)| *n == "buffer_load_dword")
+        .unwrap()
+        .0 as u32;
+    let mut dst = 8;
+    if vertex {
+        for site in 0..44 {
+            // Three stable descriptors; per-vertex index plus constant deltas.
+            let descriptor = site / 15;
+            code.extend([
+                0xe000_0000 | vector << 18 | 1 << 13 | (site % 15) * 12,
+                0x8000_0000 | descriptor << 16 | dst << 8,
+            ]);
+            destinations.extend(dst..dst + 3);
+            dst += 3;
+        }
+    }
+    for site in 0..if vertex { 62 } else { 117 } {
+        let descriptor = site / 39;
+        // Vector-register addressed reads from the same descriptor with deltas.
+        code.extend([
+            0xe000_0000 | word << 18 | 1 << 12 | (site % 39) * 4,
+            0x8000_0000 | descriptor << 16 | dst << 8,
+        ]);
+        destinations.push(dst);
+        dst += 1;
+    }
+    let xor = opcodes::VOP2
+        .iter()
+        .find(|(_, n)| *n == "v_xor_b32")
+        .unwrap()
+        .0 as u32;
+    for dst in destinations {
+        code.push(xor << 25 | 4 << 17 | 4 << 9 | (256 + dst));
+    }
+    for _ in 0..if vertex { 141 } else { 146 } {
+        code.extend([0xd282_0005, 261 | 262 << 9 | 263 << 18]);
+    }
+    if vertex {
+        code.extend([0xf800_00cf, 0x0302_0100]);
+        code.extend([0xf800_0a0f, 0x0706_0504]);
+        code.push(END);
+        code
+    } else {
+        finish(code)
+    }
+}
+
+#[test]
+fn fetch_cut_instruction_counts_for_large_authored_shaders() {
+    for (name, vertex, precompute) in [
+        ("fetch_vertex_44_vectors_62_words", true, false),
+        ("fetch_prepass_44_vectors_62_words", true, true),
+        ("fetch_fragment_117_words", false, false),
+    ] {
+        let mut a = if vertex { vertex_abi() } else { abi() };
+        a.shader.rsrc1 = a.shader.rsrc1 & !63 | 63; // all 256 VGPRs
+        a.launch = if vertex {
+            launch::vertex(a.shader.rsrc1, a.shader.rsrc2, Some(0)).unwrap()
+        } else {
+            launch::pixel(a.shader.rsrc1, a.shader.rsrc2, 0, 0).unwrap()
+        };
+        if precompute {
+            a = a.with_vertex_mode(crate::shader::VertexMode::Precompute);
+        }
+        let c = build(&fetch_cut_code(vertex), &mut a);
+        let expanded = expanded_instructions(&c.words);
+        let limit = if vertex { 6_000 } else { 4_500 };
+        assert!(
+            expanded < limit,
+            "{name}: {expanded} expanded instructions exceed {limit}"
+        );
+        assert_eq!(
+            c.shape.lowering.buffer_sites,
+            if vertex { 106 } else { 117 }
+        );
+        assert!(c.shape.spirv.bytes < if vertex { 85_000 } else { 60_000 });
+        eprintln!("{name} expanded_body_instructions={expanded}");
+        report(name, &c);
+        if let Some(dir) = std::env::var_os("OPGPU_FETCH_SIZE_DUMP") {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                std::path::Path::new(&dir).join(format!("{name}.spv")),
+                c.words
+                    .iter()
+                    .flat_map(|w| w.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+        }
+    }
+}
+
+// Runtime MAD inputs make these fixtures useful even after driver constant folding.
+// Keep the earlier, identical fetch fixtures for comparison with the Fetch cut.
+#[test]
+fn fragment_cut_instruction_counts_for_runtime_operands_and_images() {
+    for (name, vertex, bounded) in [
+        ("fragment_prepass_bounded", true, true),
+        ("fragment_prepass_arbitrary", true, false),
+        ("fragment_pixel_bounded", false, true),
+        ("fragment_pixel_arbitrary", false, false),
+    ] {
+        let mut code = fetch_cut_code(vertex);
+        // Keep the runtime seed observable through the complete chain, rather
+        // than converging to a constant through repeated multiplication by <1.
+        code[6 * 2 + 1] = 1f32.to_bits();
+        code[7 * 2 + 1] = (1.0f32 / 1024.0).to_bits();
+        let mut seed = vec![0x7e00_0000 | 5 << 17 | 1 << 9 | 12]; // v_mov_b32 v5, s12
+        if bounded {
+            for (name, bits) in [("v_and_b32", 0x7f_ffff), ("v_or_b32", 0x3f00_0000)] {
+                let op = opcodes::VOP2.iter().find(|(_, n)| *n == name).unwrap().0 as u32;
+                seed.extend([op << 25 | 5 << 17 | 5 << 9 | 255, bits]);
+            }
+        }
+        code.splice(initial().len()..initial().len(), seed);
+        let mut a = if vertex { vertex_abi() } else { abi() };
+        a.shader.rsrc1 = a.shader.rsrc1 & !63 | 63;
+        a.launch = if vertex {
+            launch::vertex(a.shader.rsrc1, a.shader.rsrc2, Some(0)).unwrap()
+        } else {
+            launch::pixel(a.shader.rsrc1, a.shader.rsrc2, 0, 0).unwrap()
+        };
+        if vertex {
+            a = a.with_vertex_mode(crate::shader::VertexMode::Precompute);
+        }
+        let c = build(&code, &mut a);
+        eprintln!(
+            "{name} expanded_body_instructions={}",
+            expanded_instructions(&c.words)
+        );
+        assert!(expanded_instructions(&c.words) < if bounded { 6000 } else { 9000 });
+        report(name, &c);
+        dump_fragment_fixture(name, &c);
+    }
+    let (code, sites) = image_code(4);
+    let mut b = binding(0, true);
+    let mut raw = b.resources[0].words().to_vec();
+    raw[1] = 12 << 20 | 7 << 26; // RGBA16 FLOAT
+    b.resources[0] = Resource::new(&raw).unwrap();
+    let mut a = abi().with_images(sites.iter().map(|&s| (s, b.clone())).collect());
+    let c = build(&code, &mut a);
+    report("fragment_four_rgba16_linear_samples", &c);
+    dump_fragment_fixture("fragment_four_rgba16_linear_samples", &c);
+}
+
+fn dump_fragment_fixture(name: &str, c: &Compilation) {
+    if let Some(dir) = std::env::var_os("OPGPU_FRAGMENT_SIZE_DUMP") {
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            std::path::Path::new(&dir).join(format!("{name}.spv")),
+            c.words
+                .iter()
+                .flat_map(|w| w.to_le_bytes())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn fetch_range_proofs_reuse_only_a_common_dominator() {
+    use opgpu_gcn_spirv::rspirv::{
+        dr::{load_words, Operand},
+        spirv::Op,
+    };
+    let op = opcodes::MUBUF
+        .iter()
+        .find(|(_, n)| *n == "buffer_load_dwordx4")
+        .unwrap()
+        .0 as u32;
+    for dominating in [false, true] {
+        let fetch = |offset| [0xe000_0000 | op << 18 | offset, 0x8000_0400];
+        let mut code = initial();
+        if dominating {
+            code.extend(fetch(0));
+        }
+        code.extend([0xbf06_800c, 0xbf85_0003]); // if s12 == 0
+        code.extend(fetch(16));
+        code.push(0xbf82_0002);
+        code.extend(fetch(32));
+        code.extend(fetch(48));
+        let c = build(&finish(code), &mut abi());
+        let m = load_words(&c.words).unwrap();
+        let proofs: Vec<_> = m
+            .debug_names
+            .iter()
+            .filter_map(|i| match i.operands.as_slice() {
+                [Operand::IdRef(id), Operand::LiteralString(n)]
+                    if n.starts_with("graphics_buffer_block_") =>
+                {
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .collect();
+        let count = m
+            .functions
+            .iter()
+            .flat_map(|f| &f.blocks)
+            .flat_map(|b| &b.instructions)
+            .filter(|i| {
+                i.class.opcode == Op::FunctionCall
+                    && matches!(i.operands.first(), Some(Operand::IdRef(id)) if proofs.contains(id))
+            })
+            .count();
+        assert_eq!(
+            count,
+            if dominating { 1 } else { 3 },
+            "sibling proofs cannot escape their arms"
+        );
+    }
+}
+
+#[test]
+fn image_weight_complements_are_shared_and_interpolation_bits_are_exact() {
+    use opgpu_gcn_spirv::rspirv::{dr::Operand, spirv::Op};
+    use spirv_cpu::{Cpu, Value};
+    let (code, sites) = image_code(1);
+    let c = build(&code, &mut image_abi(&sites, 0, true, 1, false));
+    let mut cpu = Cpu::new(&c.words);
+    let named = |name: &str| {
+        cpu.module
+            .debug_names
+            .iter()
+            .find_map(|i| match i.operands.as_slice() {
+                [Operand::IdRef(id), Operand::LiteralString(n)] if n == name => Some(*id),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let complement = named("image_weight_complement");
+    let lerp = named("image_lerp");
+    let calls = cpu
+        .module
+        .functions
+        .iter()
+        .flat_map(|f| &f.blocks)
+        .flat_map(|b| &b.instructions)
+        .filter(|i| {
+            i.class.opcode == Op::FunctionCall && i.operands[0] == Operand::IdRef(complement)
+        })
+        .count();
+    assert_eq!(
+        calls, 2,
+        "one complement per x/y weight, shared across all channels/taps"
+    );
+    let edges = [
+        0,
+        0x8000_0000,
+        1,
+        0x8000_0001,
+        0x0080_0000,
+        0x8080_0000,
+        0x3f80_0000,
+        0xbf80_0000,
+        0x7f80_0000,
+        0xff80_0000,
+        0x7fa1_2345,
+        0xffc2_3456,
+    ];
+    for weight in [0.0f32, 1.0 / 256.0, 0.25, 0.5, 255.0 / 256.0, 1.0] {
+        let inv = cpu.call(complement, &[Value::Int(u64::from(weight.to_bits()))]);
+        for a in edges {
+            for b in edges {
+                let got = cpu
+                    .call(
+                        lerp,
+                        &[
+                            Value::Int(a.into()),
+                            Value::Int(b.into()),
+                            Value::Int(u64::from(weight.to_bits())),
+                            inv.clone(),
+                        ],
+                    )
+                    .int() as u32;
+                let want = opgpu_gcn::interp::texture::lerp(a, b, weight);
+                assert_eq!(got, want, "lerp {a:08x} {b:08x} weight={weight}");
+            }
+        }
+    }
+    let mut seed = 0x2026_1207u32;
+    for index in 0..2048 {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        let weight = (index % 257) as f32 / 256.0;
+        let (a, b) = (seed, seed.rotate_left(13));
+        let inv = cpu.call(complement, &[Value::Int(u64::from(weight.to_bits()))]);
+        let got = cpu
+            .call(
+                lerp,
+                &[
+                    Value::Int(a.into()),
+                    Value::Int(b.into()),
+                    Value::Int(u64::from(weight.to_bits())),
+                    inv,
+                ],
+            )
+            .int() as u32;
+        assert_eq!(
+            got,
+            opgpu_gcn::interp::texture::lerp(a, b, weight),
+            "lerp {a:08x} {b:08x} weight={weight}"
+        );
+    }
+}

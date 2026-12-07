@@ -24,7 +24,7 @@
 //! Operand reading and writing follow `opgpu_gcn::interp` (`sread`, `sread64`, `swrite`,
 //! `swrite64`) case by case, including the forms it refuses.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use opgpu_gcn::decode::{Format, Instruction};
 use opgpu_gcn::Operand;
@@ -117,6 +117,9 @@ impl RegFile {
 /// control flow meets (`flow.rs`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Flow {
+    /// Non-faulting buffer proofs common to every incoming path. SSA IDs are
+    /// never carried around guest loops or retained across emission retries.
+    pub fetch_proofs: HashMap<crate::mem::FetchKey, crate::mem::FetchProof>,
     /// Registers that are not the same in every invocation (absent: [`Spread::Wave`]).
     pub spread: BTreeMap<StateReg, Spread>,
     /// Scalar registers written under per-lane control flow, or computed from such a
@@ -218,6 +221,12 @@ impl Flow {
         }
         let same_epoch = self.epoch == o.epoch;
         Flow {
+            fetch_proofs: self
+                .fetch_proofs
+                .iter()
+                .filter(|(k, v)| o.fetch_proofs.get(k) == Some(v))
+                .map(|(k, v)| (*k, *v))
+                .collect(),
             spread,
             diverged: {
                 let mut d = self.diverged.clone();
@@ -373,6 +382,8 @@ pub(crate) struct Ctx<'a> {
     pub lane_read: bool,
     /// Registers the instruction being translated wrote.
     pub touched: Vec<StateReg>,
+    /// Covering byte spans of statically matching buffer address families.
+    pub fetch_plans: HashMap<crate::mem::FetchKey, u32>,
 }
 
 impl<'a> Ctx<'a> {
@@ -406,6 +417,7 @@ impl<'a> Ctx<'a> {
             lane_ok: false,
             lane_read: false,
             touched: Vec::new(),
+            fetch_plans: HashMap::new(),
         }
     }
 
@@ -695,6 +707,7 @@ impl<'a> Ctx<'a> {
     /// Store `v` (u32) to `r`; `r` is then the same in every invocation unless marked.
     pub fn set(&mut self, r: StateReg, v: Word) -> CResult<()> {
         self.check(r)?;
+        self.flow.fetch_proofs.retain(|k, _| !k.depends(r));
         self.flow.spread.remove(&r);
         // Facts on a 64-bit pair end with a write to either half.
         if let Some(lo) = pair_lo(r) {

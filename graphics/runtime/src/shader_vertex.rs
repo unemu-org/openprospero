@@ -46,19 +46,49 @@ impl GraphicsAbi {
         let vars: Vec<_> = std::iter::once(self.output)
             .chain(self.params.iter().copied())
             .collect();
+        let count = s.u32c(3);
+        let array = s.b.type_array(self.v4, count);
+        let snapshots: Vec<_> = vars
+            .iter()
+            .map(|_| s.global(array, StorageClass::Private))
+            .collect();
+        let ptr = s.b.type_pointer(None, StorageClass::Private, self.v4);
+        let zero = s.u32c(0);
+        let pre = s.label();
+        let (header, body, cont, done) = (s.b.id(), s.b.id(), s.b.id(), s.b.id());
+        let next = s.b.id();
+        s.b.branch(header)?;
+        s.b.begin_block(Some(header))?;
+        let k = s.b.phi(s.t.u32, None, [(zero, pre), (next, cont)])?;
+        let more = s.cmp(Op::ULessThan, k, count)?;
+        s.b.loop_merge(done, cont, LoopControl::DONT_UNROLL, [])?;
+        s.b.branch_conditional(more, body, done, [])?;
+        s.b.begin_block(Some(body))?;
+        let at = s.add(s.t.u32, first, k)?;
+        let id = self.vertex_id(s, at)?;
+        s.store(self.corner_vertex, id)?;
+        let zero = s.b.constant_null(self.v4);
+        for &var in &vars {
+            s.store(var, zero)?;
+        }
+        s.b.function_call(s.t.void, None, main, [])?;
+        for (&var, &snapshot) in vars.iter().zip(&snapshots) {
+            let value = s.load(self.v4, var)?;
+            let at = s.chain(ptr, snapshot, &[k])?;
+            s.store(at, value)?;
+        }
+        s.b.branch(cont)?;
+        s.b.begin_block(Some(cont))?;
+        let one = s.u32c(1);
+        s.b.i_add(s.t.u32, Some(next), k, one)?;
+        s.b.branch(header)?;
+        s.b.begin_block(Some(done))?;
         let mut values = vec![[0; 3]; vars.len()];
-        for k in 0..3 {
-            let kword = s.u32c(k as u32);
-            let at = s.add(s.t.u32, first, kword)?;
-            let id = self.vertex_id(s, at)?;
-            s.store(self.corner_vertex, id)?;
-            let zero = s.b.constant_null(self.v4);
-            for &var in &vars {
-                s.store(var, zero)?;
-            }
-            s.b.function_call(s.t.void, None, main, [])?;
-            for (var, v) in vars.iter().zip(values.iter_mut()) {
-                v[k] = s.load(self.v4, *var)?;
+        for (&snapshot, values) in snapshots.iter().zip(&mut values) {
+            for (k, value) in values.iter_mut().enumerate() {
+                let k = s.u32c(k as u32);
+                let at = s.chain(ptr, snapshot, &[k])?;
+                *value = s.load(self.v4, at)?;
             }
         }
         // [0,1,2] and [3,2,1] have the same facing and tile the parallelogram
@@ -155,6 +185,7 @@ impl GraphicsAbi {
         let void = s.t.void;
         let ty = s.b.type_function(void, []);
         let outer = s.b.begin_function(void, None, FunctionControl::NONE, ty)?;
+        s.b.name(outer, "graphics_precompute_vertices");
         s.b.begin_block(None)?;
         let v3 = s.b.type_vector(s.t.u32, 3);
         let invocation = s.load(v3, self.vertex)?;

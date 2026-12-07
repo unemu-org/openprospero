@@ -16,6 +16,10 @@ struct Eval {
 
 impl Eval {
     fn new(op: &str) -> Self {
+        Self::known(op, 0)
+    }
+
+    fn known(op: &str, mask: u32) -> Self {
         let mut s = Spv::new();
         let t = s.t.u32;
         let ty = s.b.type_function(t, [t, t, t]);
@@ -23,6 +27,11 @@ impl Eval {
             .unwrap();
         let p: Vec<_> = (0..3).map(|_| s.b.function_parameter(t).unwrap()).collect();
         s.b.begin_block(None).unwrap();
+        for (k, &id) in p.iter().enumerate() {
+            if mask & (1 << k) != 0 {
+                s.record_positive_range(id, (f32::MIN_POSITIVE, f32::MAX));
+            }
+        }
         let e = Env {
             m: Mode::of(0xc0),
             nan: NanMode::Gcn,
@@ -111,6 +120,159 @@ impl Eval {
     fn run(&self, args: &[u32]) -> u32 {
         self.call(self.module.functions[0].def_id().unwrap(), args)
     }
+}
+
+#[test]
+fn mad_positive_multiplier_and_addend_keep_exact_edge_bits() {
+    let emitted = Eval::known("mad", 6);
+    let positives = [
+        0x0080_0000,
+        0x0080_0001,
+        0x3f00_0000,
+        0x3f80_0001,
+        0x7f7f_ffff,
+    ];
+    let mut values = vec![
+        0,
+        SIGN,
+        1,
+        SIGN | 1,
+        INF,
+        INF | SIGN,
+        0x7fa1_2345,
+        0xffc2_3456,
+    ];
+    for exponent in 0..=255 {
+        for mantissa in [0, 1, 0x3f_ffff, 0x7f_ffff] {
+            values.extend([exponent << 23 | mantissa, SIGN | exponent << 23 | mantissa]);
+        }
+    }
+    for a in values {
+        for &b in &positives {
+            for &c in &positives {
+                assert_eq!(
+                    emitted.run(&[a, b, c]),
+                    reference("mad", a, b, c),
+                    "positive bc: {a:08x} {b:08x} {c:08x}"
+                );
+            }
+        }
+    }
+    let mut seed = 0x3dec_2026u32;
+    for _ in 0..20_000 {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        let b = positives[seed as usize % positives.len()];
+        let c = positives[seed.rotate_left(7) as usize % positives.len()];
+        for a in [seed, (c | SIGN).wrapping_add(1), (c | SIGN).wrapping_sub(1)] {
+            assert_eq!(
+                emitted.run(&[a, b, c]),
+                reference("mad", a, b, c),
+                "positive bc: {a:08x} {b:08x} {c:08x}"
+            );
+        }
+    }
+    let helper = &emitted.module.functions[1];
+    let instructions = helper.blocks.iter().flat_map(|b| &b.instructions).count();
+    assert!(
+        instructions <= 28,
+        "specialized MAD expanded to {instructions}"
+    );
+    assert_eq!(helper.blocks.len(), 1);
+}
+
+#[test]
+fn mad_plain_operations_require_positive_normal_product_and_sum_proofs() {
+    let mut s = Spv::new();
+    let t = s.t.u32;
+    let ty = s.b.type_function(t, [t, t, t]);
+    s.b.begin_function(t, None, FunctionControl::NONE, ty)
+        .unwrap();
+    let p: Vec<_> = (0..3).map(|_| s.b.function_parameter(t).unwrap()).collect();
+    s.b.begin_block(None).unwrap();
+    // A runtime integer bit pattern masked to [0.5, 1): never a constant result.
+    let (mantissa, half) = (s.u32c(0x7f_ffff), s.u32c(0x3f00_0000));
+    let mut args = Vec::new();
+    for &id in &p {
+        let bits = s.and(t, id, mantissa).unwrap();
+        args.push(s.or(t, bits, half).unwrap());
+    }
+    let e = Env {
+        m: Mode::of(0xc0),
+        nan: NanMode::Gcn,
+    };
+    let result = mad(&mut s, e, args[0], args[1], args[2]).unwrap();
+    assert!(s.positive_range(result).is_some());
+    s.b.ret_value(result).unwrap();
+    s.b.end_function().unwrap();
+    let module = s.b.module();
+    assert_eq!(module.functions.len(), 2);
+    assert!(module.functions[1].blocks[0]
+        .instructions
+        .iter()
+        .all(|i| matches!(
+            i.class.opcode,
+            Op::Bitcast | Op::FMul | Op::FAdd | Op::ReturnValue
+        )));
+    let ops: Vec<_> = module.functions[1].blocks[0]
+        .instructions
+        .iter()
+        .filter(|i| matches!(i.class.opcode, Op::FMul | Op::FAdd))
+        .collect();
+    assert_eq!(ops.len(), 2);
+    for op in ops {
+        assert!(module.annotations.iter().any(|i| i.operands
+            == [
+                Operand::IdRef(op.result_id.unwrap()),
+                Operand::Decoration(Decoration::NoContraction)
+            ]));
+    }
+    let mut constants = vec![0; module.header.as_ref().unwrap().bound as usize];
+    for i in &module.types_global_values {
+        if i.class.opcode == Op::Constant {
+            let Operand::LiteralBit32(x) = i.operands[0] else {
+                panic!("constant")
+            };
+            constants[i.result_id.unwrap() as usize] = x;
+        }
+    }
+    let emitted = Eval { module, constants };
+    let mut seed = 0x2026_1207u32;
+    let mut distinguishes_fma = false;
+    for _ in 0..20_000 {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        let raw = [seed, seed.rotate_left(13), seed.rotate_right(7)];
+        let [a, b, c] = raw.map(|x| (x & 0x7f_ffff) | 0x3f00_0000);
+        let want = reference("mad", a, b, c);
+        assert_eq!(emitted.run(&raw), want);
+        distinguishes_fma |= f32::from_bits(a)
+            .mul_add(f32::from_bits(b), f32::from_bits(c))
+            .to_bits()
+            != want;
+    }
+    assert!(
+        distinguishes_fma,
+        "fixture must distinguish fused arithmetic"
+    );
+    // Broad positive-normal inputs can still underflow or overflow the product.
+    let mut bounds = Spv::new();
+    for (a, b, c) in [
+        (f32::MIN_POSITIVE, f32::MIN_POSITIVE, f32::MIN_POSITIVE),
+        (f32::MAX, 2.0, 1.0),
+        (f32::MAX, 1.0, f32::MAX),
+    ] {
+        let (a, b, c) = (
+            bounds.u32c(a.to_bits()),
+            bounds.u32c(b.to_bits()),
+            bounds.u32c(c.to_bits()),
+        );
+        assert!(positive_mad_range(&bounds, a, b, c).is_none());
+    }
+    let unsafe_range = Eval::known("mad", 7);
+    assert_eq!(unsafe_range.module.functions.len(), 2);
 }
 
 fn ftz(x: u32) -> u32 {

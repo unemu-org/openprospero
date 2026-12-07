@@ -531,6 +531,7 @@ impl GraphicsAbi {
         let void = s.t.void;
         let ty = s.b.type_function(void, []);
         let outer = s.b.begin_function(void, None, FunctionControl::NONE, ty)?;
+        s.b.name(outer, "graphics_triangle_corners");
         s.b.begin_block(None)?;
         let vi = s.load(s.t.i32, self.vertex)?;
         let vi = s.op1(Op::Bitcast, s.t.u32, vi)?;
@@ -555,24 +556,61 @@ impl GraphicsAbi {
                 s.store(var, value)?;
             }
         }
+        // Coefficients need all three vertex IDs, in order. Keep one call site
+        // so driver inlining does not clone the entire guest program three times.
+        let count = s.u32c(3);
+        let array = s.b.type_array(self.v4, count);
+        let positions_var = s.global(array, StorageClass::Private);
+        let ptr = s.b.type_pointer(None, StorageClass::Private, self.v4);
+        let zero = s.u32c(0);
+        let pre = s.label();
+        let (header, body, cont, done) = (s.b.id(), s.b.id(), s.b.id(), s.b.id());
+        let next = s.b.id();
+        s.b.branch(header)?;
+        s.b.begin_block(Some(header))?;
+        let k = s.b.phi(s.t.u32, None, [(zero, pre), (next, cont)])?;
+        let more = s.cmp(Op::ULessThan, k, count)?;
+        s.b.loop_merge(done, cont, LoopControl::DONT_UNROLL, [])?;
+        s.b.branch_conditional(more, body, done, [])?;
+        s.b.begin_block(Some(body))?;
+        let index = s.add(s.t.u32, first, k)?;
+        if self.vertex_mode == VertexMode::Cached {
+            self.load_cached_corner(s, index)?;
+        } else if self.rectlist {
+            self.rect_corner(s, main, index)?;
+        } else {
+            let id = self.vertex_id(s, index)?;
+            s.store(self.corner_vertex, id)?;
+            s.b.function_call(void, None, main, [])?;
+        }
+        let position = s.load(self.v4, self.output)?;
+        let at = s.chain(ptr, positions_var, &[k])?;
+        s.store(at, position)?;
+        for corner in 0..3 {
+            let n = s.u32c(corner as u32);
+            let yes = s.cmp(Op::IEqual, k, n)?;
+            let (write, merge) = (s.b.id(), s.b.id());
+            s.b.selection_merge(merge, SelectionControl::NONE)?;
+            s.b.branch_conditional(yes, write, merge, [])?;
+            s.b.begin_block(Some(write))?;
+            for (param, vars) in self.params.iter().zip(&self.corners) {
+                let value = s.load(self.v4, *param)?;
+                s.store(vars[corner], value)?;
+            }
+            s.b.branch(merge)?;
+            s.b.begin_block(Some(merge))?;
+        }
+        s.b.branch(cont)?;
+        s.b.begin_block(Some(cont))?;
+        let one = s.u32c(1);
+        s.b.i_add(s.t.u32, Some(next), k, one)?;
+        s.b.branch(header)?;
+        s.b.begin_block(Some(done))?;
         let mut positions = [0; 3];
         for (k, position) in positions.iter_mut().enumerate() {
             let n = s.u32c(k as u32);
-            let index = s.add(s.t.u32, first, n)?;
-            if self.vertex_mode == VertexMode::Cached {
-                self.load_cached_corner(s, index)?;
-            } else if self.rectlist {
-                self.rect_corner(s, main, index)?;
-            } else {
-                let id = self.vertex_id(s, index)?;
-                s.store(self.corner_vertex, id)?;
-                s.b.function_call(void, None, main, [])?;
-            }
-            *position = s.load(self.v4, self.output)?;
-            for (param, vars) in self.params.iter().zip(&self.corners) {
-                let v = s.load(self.v4, *param)?;
-                s.store(vars[k], v)?;
-            }
+            let at = s.chain(ptr, positions_var, &[n])?;
+            *position = s.load(self.v4, at)?;
         }
         let mut position = positions[0];
         for (k, other) in positions.iter().enumerate().skip(1) {
@@ -604,6 +642,9 @@ impl GraphicsAbi {
     }
 }
 impl HostAbi for GraphicsAbi {
+    fn buffer_fetch_tables(&self) -> bool {
+        true
+    }
     fn native_image_reason(
         &self,
         site: usize,
@@ -1528,6 +1569,9 @@ impl GraphicsAbi {
     /// block. Partial coverage, cross-page loads and any dirty feedback page
     /// retain the ordered word path and its exact first-fault behaviour.
     fn mapped_block(&self, s: &mut Spv, va: Word, bytes: u32) -> R<Word> {
+        if bytes > 4096 {
+            return Ok(s.u64c(0));
+        }
         let root = self.address(s, 0)?;
         let address = opgpu_gcn_spirv::mem::map_walk_4k(s, root, va, false)?;
         let wide = s.u64();

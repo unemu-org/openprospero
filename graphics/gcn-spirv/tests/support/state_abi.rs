@@ -109,6 +109,9 @@ pub fn target_code(t: ExportTarget) -> u32 {
 }
 
 pub struct StateAbi {
+    /// Exercise contiguous read proofs in scalar range differential tests.
+    pub block_reads: bool,
+    pub fetch_tables: bool,
     pub images: Option<opgpu_gcn_spirv::image::Bindings>,
     /// Opt-in test launch premise: subgroup quads coincide with consecutive local
     /// invocation quads. The ignored image differential checks this premise too.
@@ -140,6 +143,8 @@ pub struct StateAbi {
 impl Default for StateAbi {
     fn default() -> Self {
         StateAbi {
+            block_reads: false,
+            fetch_tables: true,
             images: None,
             image_quads: false,
             sgprs: 104,
@@ -329,6 +334,24 @@ impl StateAbi {
 }
 
 impl HostAbi for StateAbi {
+    fn buffer_fetch_tables(&self) -> bool {
+        self.fetch_tables
+    }
+    fn buffer_block(&mut self, s: &mut Spv, va: Word, bytes: u32, _: u8) -> R<Option<Word>> {
+        if !self.block_reads {
+            return Ok(None);
+        }
+        // Test MAP entries grant whole 16 KiB pages. Cross-page spans decline
+        // even if both pages happen to be mapped: adjacency is not guaranteed.
+        let address = self.mem_word(s, va, opgpu_gcn_spirv::abi::Access::Read)?;
+        let wide = s.u64();
+        let low = s.u64c(super::PAGE - 1);
+        let offset = s.and(wide, va, low)?;
+        let last = s.u64c(super::PAGE - u64::from(bytes));
+        let within = s.cmp(Op::ULessThanEqual, offset, last)?;
+        let zero = s.u64c(0);
+        Ok(Some(s.select(wide, within, address, zero)?))
+    }
     fn images(&mut self, _: usize) -> Result<opgpu_gcn_spirv::image::Bindings, AbiError> {
         self.images.clone().ok_or(AbiError::Unsupported(
             "image descriptor catalogue (port 8e)",

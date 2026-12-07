@@ -727,3 +727,89 @@ fn fma_sign_rule_is_exact() {
     eprintln!("fma sign rule: {n} tiny results checked, {zeros} exact cancellations");
     assert!(n > 10_000 && zeros > 100, "{n} {zeros}");
 }
+
+#[path = "support/spirv_cpu.rs"]
+mod spirv_cpu;
+
+/// The emitted instructions run on the CPU as well as in the optional Vulkan
+/// tests. In particular legacy zero multiplication must never select MAD's
+/// shorter non-legacy helper, and kept denormals must keep the software path.
+#[test]
+fn mad_mac_fma_and_legacy_edge_bits_without_gpu() {
+    use opgpu_gcn::opcodes;
+    use opgpu_gcn_spirv::rspirv::spirv::StorageClass;
+    use spirv_cpu::{Cpu, Value};
+    let triples = [
+        [0x8000_0000, ONE, 0x8000_0000],
+        [0, 0xbf80_0000, 0x8000_0000],
+        [1, 0x7f7f_ffff, 0x8000_0001],
+        [0x8080_0000, 0x3f00_0000, 1],
+        [0x0080_0001, 0x3f7f_ffff, 0x8080_0000],
+        [0x7f80_0000, 0, ONE],
+        [0, 0xff80_0000, 0x8000_0000],
+        [0, 0x7fa1_2345, ONE],
+        [0x7fa1_2345, 0x7fc2_3456, 0xffa3_4567],
+        [ONE, 0x7fa2_3456, 0x7fc3_4567],
+        [ONE, ONE, 0xffa3_4567],
+        [0x7f7f_ffff, 0x4000_0000, 0xff80_0000],
+        [0x3f80_0400, 0x3f7f_f800, 0xbf80_0000], // two roundings vs FMA
+    ];
+    for name in [
+        "v_mad_f32",
+        "v_mac_f32",
+        "v_mad_legacy_f32",
+        "v_mac_legacy_f32",
+        "v_fma_f32",
+    ] {
+        let op = opcodes::VOP3.iter().find(|(_, n)| *n == name).unwrap().0 as u32;
+        let code = [
+            0xd000_000a | op << 17,
+            256 | 257 << 9 | 258 << 18,
+            0xbf81_0000,
+        ];
+        let p = Program::build(&code, Kind::Shader).unwrap();
+        for mode in [0xc0, 0x10, 0x20, 0x30] {
+            let mut wave = Wave {
+                exec: u64::MAX,
+                mode,
+                ..Wave::default()
+            };
+            for lane in 0..LANES {
+                let [a, b, c] = triples[lane % triples.len()];
+                wave.vgpr[0][lane] = a;
+                wave.vgpr[1][lane] = b;
+                wave.vgpr[2][lane] = c;
+                wave.vgpr[10][lane] = c; // MAC's accumulator
+            }
+            // FMA with retained denormals is explicitly outside the admitted profile.
+            if name == "v_fma_f32" && mode != 0xc0 {
+                continue;
+            }
+            let (expected, result) = support::run_interp(wave.clone(), Regions::default(), &p);
+            result.unwrap();
+            let words =
+                compile_with(&p, &mut StateAbi::for_wave(&wave), &Options::default()).unwrap();
+            support::spirv_val("mad_edge_cpu", &words).unwrap();
+            let mut cpu = Cpu::new(&words);
+            let (input, lds) = support::inputs(&wave);
+            cpu.binding(0, &input);
+            cpu.binding(1, &lds);
+            let output = cpu.binding(2, &vec![0; OUT_REC as usize * LANES]);
+            for lane in 0..triples.len() {
+                cpu.storage(StorageClass::Input, Value::Int(lane as u64));
+                cpu.run();
+                let got = cpu.variables[&output]
+                    .at(&[
+                        0,
+                        lane * OUT_REC as usize + slot(StateReg::Vgpr(10)) as usize,
+                    ])
+                    .int() as u32;
+                assert_eq!(
+                    got, expected.vgpr[10][lane],
+                    "{name} MODE={mode:x} operands={:x?}",
+                    triples[lane]
+                );
+            }
+        }
+    }
+}

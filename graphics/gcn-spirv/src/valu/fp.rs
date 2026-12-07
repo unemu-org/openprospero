@@ -204,7 +204,7 @@ pub(crate) fn out(s: &mut Spv, e: Env, r: Word, inputs: &[Word]) -> R<Word> {
 /// NaN selection with a separately established result for the non-NaN branch.
 /// Native add/mul cores already flush with the correct zero sign, so their
 /// callers can omit a redundant output flush.
-fn nan_out(s: &mut Spv, e: Env, r: Word, f: Word, inputs: &[Word]) -> R<Word> {
+pub(crate) fn nan_out(s: &mut Spv, e: Env, r: Word, f: Word, inputs: &[Word]) -> R<Word> {
     if e.nan == NanMode::Host {
         return Ok(f);
     }
@@ -315,9 +315,76 @@ pub(crate) fn binary(s: &mut Spv, e: Env, name: &str, a: Word, b: Word) -> R<Wor
 /// `v_mad_f32` (`interp::valu`): `a * b` rounded and input-flushed, plus `c`; the NaN
 /// rule over the three.
 pub(crate) fn mad(s: &mut Spv, e: Env, a: Word, b: Word, c: Word) -> R<Word> {
+    if e.m.native() && s.positive_range(b).is_some() && s.positive_range(c).is_some() {
+        if let Some(range) = positive_mad_range(s, a, b, c) {
+            // Every operand, product and sum is positive normal and finite.
+            // Neither host FTZ, zero signs nor NaN selection can change them.
+            let r = s.u32_helper("fp_mad_positive_normal", &[a, b, c], |s, p| {
+                let (x, y, z) = (to_f(s, p[0])?, to_f(s, p[1])?, to_f(s, p[2])?);
+                let product = s.op2(Op::FMul, s.t.f32, x, y)?;
+                s.b.decorate(product, Decoration::NoContraction, []);
+                let r = s.op2(Op::FAdd, s.t.f32, product, z)?;
+                s.b.decorate(r, Decoration::NoContraction, []);
+                to_u(s, r)
+            })?;
+            s.record_positive_range(r, range);
+            return Ok(r);
+        }
+        return s.u32_helper(&format!("fp_mad_positive_bc_{e:?}"), &[a, b, c], |s, p| {
+            // b and c are finite positive normals, not merely uniform values.
+            // Invalid inf*0 / inf+-inf cannot arise. Only a can supply a NaN.
+            let x = input(s, e, p[0])?;
+            let product = mul_flushed(s, x, p[1])?;
+            let r = native2(s, Op::FAdd, product, p[2])?;
+            let tiny = is_tiny(s, r)?;
+            // A tiny sum requires a negative normal product cancelling c.
+            // Equality cancels to +0; otherwise the larger magnitude wins.
+            let magnitude = and(s, product, ABS)?;
+            let negative = s.cmp(Op::UGreaterThan, magnitude, p[2])?;
+            let (sign, zero) = (s.u32c(SIGN), s.u32c(0));
+            let sign = sel(s, negative, sign, zero)?;
+            let repaired = sel(s, tiny, sign, r)?;
+            if e.nan == NanMode::Host {
+                Ok(repaired)
+            } else {
+                let nan = is_nan(s, p[0])?;
+                let quiet = quiet(s, p[0])?;
+                sel(s, nan, quiet, repaired)
+            }
+        });
+    }
     s.u32_helper(&format!("fp_mad_{e:?}"), &[a, b, c], |s, p| {
         mad_body(s, e, p[0], p[1], p[2])
     })
+}
+
+/// Outward-rounded bounds, including the separately rounded product. These are
+/// proof bounds only, never replacement arithmetic or a fused evaluation.
+fn positive_mad_range(s: &Spv, a: Word, b: Word, c: Word) -> Option<(f32, f32)> {
+    fn outward(lo: f64, hi: f64) -> Option<(f32, f32)> {
+        if lo < f32::MIN_POSITIVE as f64 || hi > f32::MAX as f64 {
+            return None;
+        }
+        let (l, h) = (lo as f32, hi as f32);
+        let l = if l as f64 > lo {
+            f32::from_bits(l.to_bits() - 1)
+        } else {
+            l
+        };
+        let h = if (h as f64) < hi {
+            f32::from_bits(h.to_bits() + 1)
+        } else {
+            h
+        };
+        Some((l, h))
+    }
+    let ((al, ah), (bl, bh), (cl, ch)) = (
+        s.positive_range(a)?,
+        s.positive_range(b)?,
+        s.positive_range(c)?,
+    );
+    let (pl, ph) = outward(al as f64 * bl as f64, ah as f64 * bh as f64)?;
+    outward(pl as f64 + cl as f64, ph as f64 + ch as f64)
 }
 
 fn mad_body(s: &mut Spv, e: Env, a: Word, b: Word, c: Word) -> R<Word> {
@@ -357,20 +424,6 @@ fn mul_body(s: &mut Spv, e: Env, a: Word, b: Word) -> R<Word> {
     let slow_needed = slow_case(s, &[a, b], fast)?;
     let u32 = s.t.u32;
     s.guarded(u32, slow_needed, fast, |s| soft_mul(s, a, b))
-}
-
-/// `a + b` of flushed inputs, as [`mul`].
-pub(crate) fn add(s: &mut Spv, e: Env, a: Word, b: Word) -> R<Word> {
-    // As for mul: only the native/software core class affects this body.
-    s.u32_helper(
-        if e.m.native() {
-            "fp_add_native"
-        } else {
-            "fp_add_soft"
-        },
-        &[a, b],
-        |s, p| add_body(s, e, p[0], p[1]),
-    )
 }
 
 fn add_body(s: &mut Spv, e: Env, a: Word, b: Word) -> R<Word> {

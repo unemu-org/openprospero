@@ -10,7 +10,7 @@ use crate::valu::fp;
 use opgpu_gcn::interp::texture::{Sampler as Modes, LOG_STEPS, WEIGHT_BITS};
 
 fn arithmetic(s: &mut Spv, a: Word, b: Word, multiply: bool) -> R<Word> {
-    s.u32_helper(
+    s.pure_u32_helper(
         if multiply { "image_mul" } else { "image_add" },
         &[a, b],
         |s, p| arithmetic_body(s, p[0], p[1], multiply),
@@ -21,13 +21,9 @@ fn arithmetic_body(s: &mut Spv, a: Word, b: Word, multiply: bool) -> R<Word> {
         m: fp::Mode::of(0xc0),
         nan: crate::NanMode::Gcn,
     };
-    let (x, y) = (fp::input(s, e, a)?, fp::input(s, e, b)?);
-    let r = if multiply {
-        fp::mul(s, e, x, y)?
-    } else {
-        fp::add(s, e, x, y)?
-    };
-    fp::out(s, e, r, &[a, b])
+    // The complete binary core already repairs/flushes native results. Using
+    // out() again here used to duplicate the result flush at every image tap.
+    fp::binary(s, e, if multiply { "v_mul_f32" } else { "v_add_f32" }, a, b)
 }
 fn sub(s: &mut Spv, a: Word, b: Word) -> R<Word> {
     let sign = s.u32c(0x8000_0000);
@@ -35,17 +31,34 @@ fn sub(s: &mut Spv, a: Word, b: Word) -> R<Word> {
     arithmetic(s, a, b, false)
 }
 pub(super) fn lerp(s: &mut Spv, a: Word, b: Word, w: Word) -> R<Word> {
-    s.u32_helper("image_lerp", &[a, b, w], |s, p| {
-        lerp_body(s, p[0], p[1], p[2])
+    // The complement depends on the coordinate weight, not the sampled channel.
+    // Hoist it outside the per-channel helper, before drivers inline that helper.
+    let inv = s.pure_u32_helper("image_weight_complement", &[w], |s, p| {
+        let one = s.u32c(1f32.to_bits());
+        sub(s, one, p[0])
+    })?;
+    s.pure_u32_helper("image_lerp", &[a, b, w, inv], |s, p| {
+        lerp_body(s, p[0], p[1], p[2], p[3])
     })
 }
-fn lerp_body(s: &mut Spv, a: Word, b: Word, w: Word) -> R<Word> {
+fn lerp_body(s: &mut Spv, a: Word, b: Word, w: Word, inv: Word) -> R<Word> {
     let t = s.t.u32;
     let (one, zero) = (s.u32c(1f32.to_bits()), s.u32c(0));
-    let inv = sub(s, one, w)?;
-    let x = arithmetic(s, a, inv, true)?;
-    let y = arithmetic(s, b, w, true)?;
-    let v = arithmetic(s, x, y, false)?;
+    // All callers supply quantized fractions in [0, 1]; interior weights and
+    // their complements are positive normals. Flush sample inputs and each
+    // product, retain two separately rounded multiplications and an addition,
+    // but select NaN payloads only once. An interior invalid result can only
+    // come from opposing infinities, or a sample NaN (a before b). At endpoints
+    // the raw sample below wins, even for an unquieted signalling NaN.
+    let e = fp::Env {
+        m: fp::Mode::of(0xc0),
+        nan: crate::NanMode::Gcn,
+    };
+    let (a_in, b_in) = (fp::input(s, e, a)?, fp::input(s, e, b)?);
+    let x = fp::mul_flushed(s, a_in, inv)?;
+    let y = fp::mul_flushed(s, b_in, w)?;
+    let r = fp::add_flushed(s, x, y)?;
+    let v = fp::nan_out(s, e, r, r, &[a, b])?;
     let wz = s.cmp(Op::IEqual, w, zero)?;
     let wo = s.cmp(Op::IEqual, w, one)?;
     let v = s.select(t, wz, a, v)?;

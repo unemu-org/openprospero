@@ -286,6 +286,15 @@ pub trait State {
 /// the block the recompiler has selected in [`Spv::b`]; `begin` and `entry` run outside
 /// any function.
 pub trait HostAbi {
+    /// Allow ordered fetch tables for compatible buffer reads with stable inputs.
+    /// Faults must be reported independently of their static instruction offset:
+    /// one dynamic table row shares the call site's offset. Architectural register
+    /// contents after a fatal fault must not be observable (as in `end`). Other
+    /// ABIs keep individual instruction lowering and exact static offsets.
+    fn buffer_fetch_tables(&self) -> bool {
+        false
+    }
+
     /// Optional contiguous read hint. Return a device address only when every
     /// byte in this aligned block has exactly the same permissions/feedback
     /// policy as mem_word; zero means unavailable and keeps the exact fallback.

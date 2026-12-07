@@ -203,3 +203,39 @@ fn emitted_buffer_offsets_keep_zero_record_stride_and_swizzle_semantics() {
     // by zero in the linear path. They are not guest INDEX_STRIDE encodings.
     assert_eq!(eval(&m, &constants, &[0, 0, 0, 0, u32::MAX, 7]), 7);
 }
+
+#[test]
+fn exact_quotient_reuses_only_identical_dominating_operand_pairs() {
+    let mut s = Spv::new();
+    let t = s.t.u32;
+    let ty = s.b.type_function(t, [t, t]);
+    s.b.begin_function(t, None, FunctionControl::NONE, ty)
+        .unwrap();
+    let num = s.b.function_parameter(t).unwrap();
+    let den = s.b.function_parameter(t).unwrap();
+    s.b.begin_block(None).unwrap();
+    let first = exact_quotient(&mut s, num, den).unwrap();
+    assert_eq!(first, exact_quotient(&mut s, num, den).unwrap());
+    assert_ne!(first, exact_quotient(&mut s, den, num).unwrap());
+    let one = s.u32c(1);
+    let changed = s.add(t, num, one).unwrap();
+    assert_ne!(first, exact_quotient(&mut s, changed, den).unwrap());
+    let next = s.b.id();
+    s.b.branch(next).unwrap();
+    s.b.begin_block(Some(next)).unwrap();
+    // No unsafe cross-block use: sibling paths may not dominate each other.
+    let later = exact_quotient(&mut s, num, den).unwrap();
+    assert_ne!(first, later);
+    assert_eq!(later, exact_quotient(&mut s, num, den).unwrap());
+    s.b.ret_value(later).unwrap();
+    s.b.end_function().unwrap();
+    let module = s.b.module();
+    let calls = module
+        .functions
+        .iter()
+        .flat_map(|f| &f.blocks)
+        .flat_map(|b| &b.instructions)
+        .filter(|i| i.class.opcode == Op::FunctionCall)
+        .count();
+    assert_eq!(calls, 4);
+}

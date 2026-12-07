@@ -32,8 +32,10 @@
 //!
 //! Every access in range of its resource whose word is not mapped (or lacks the
 //! permission) reports [`Fault::Memory`] and stops the invocation, as the interpreter stops
-//! the wave. A word is translated per access; one walk per instruction when all its words
-//! fall in one 16 KiB page is the obvious later optimisation (not done: correctness first).
+//! the wave. Multiword scalar and buffer reads share an instruction-local covering
+//! proof, with ordered word/component fallback when the ABI cannot prove complete
+//! bounds/MAP/feedback coverage. Stable buffer address families also reuse a
+//! dominating non-faulting range proof across instructions and basic blocks.
 
 use opgpu_gcn::decode::{Body, Instruction, SmrdOffset};
 use opgpu_gcn::disasm::widths::mem_data;
@@ -139,6 +141,413 @@ fn walk(s: &mut Spv, root: Word, va: Word, write: bool, page_bits: u32) -> R<Wor
     let off = s.and(u64, va, mo)?;
     let addr = s.add(u64, page, off)?;
     s.select(u64, ok, addr, z)
+}
+
+/// Address identity of a read family. Writes of any input end its proof; joining
+/// control flow retains only the identical dominating proof on every path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct FetchKey {
+    slot: u8,
+    idxen: bool,
+    offen: bool,
+    vaddr: u8,
+    soffset: Operand,
+}
+impl FetchKey {
+    fn of(i: &Instruction) -> Option<Self> {
+        let Body::Buffer {
+            srsrc,
+            idxen,
+            offen,
+            vaddr,
+            soffset,
+            addr64: false,
+            lds: false,
+            tfe: false,
+            ..
+        } = i.body
+        else {
+            return None;
+        };
+        if !i.name().contains("load") {
+            return None;
+        }
+        Some(Self {
+            slot: srsrc,
+            idxen,
+            offen,
+            vaddr,
+            soffset,
+        })
+    }
+    pub(crate) fn depends(self, r: StateReg) -> bool {
+        let address = match r {
+            StateReg::Sgpr(n) => {
+                (u16::from(self.slot)..u16::from(self.slot) + 4).contains(&u16::from(n))
+            }
+            StateReg::Vgpr(n) => {
+                (self.idxen && n == self.vaddr)
+                    || (self.offen && u16::from(n) == u16::from(self.vaddr) + u16::from(self.idxen))
+            }
+            _ => false,
+        };
+        address
+            || match self.soffset {
+                Operand::Sgpr(n) => r == StateReg::Sgpr(n),
+                Operand::Int(_) | Operand::Float(_) | Operand::Literal(_) => false,
+                // Special-register operands are rare. Conservatively end the proof
+                // on any register write rather than invent a partial alias model.
+                _ => true,
+            }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FetchProof {
+    va: Word,
+    address: Word,
+    bytes: u32,
+}
+
+struct FetchInput {
+    offset: Word,
+    words: [Word; 4],
+    proof: FetchProof,
+}
+
+pub(crate) fn plan_fetches(c: &mut Ctx, p: &opgpu_gcn::cfg::Program) {
+    for (_, i) in &p.insts {
+        if let (Some(key), Body::Buffer { offset, .. }) = (FetchKey::of(i), i.body) {
+            let end = u32::from(offset) + 20;
+            c.fetch_plans
+                .entry(key)
+                .and_modify(|n| *n = (*n).max(end))
+                .or_insert(end);
+        }
+    }
+}
+
+/// A non-faulting, possibly wider proof. It never translates a failing word or
+/// publishes feedback early. Descriptor bounds stay at the executed instruction;
+/// holes, wrapping, swizzles and dirty pages decline to the ordered fallback.
+fn fetch_proof(
+    c: &mut Ctx,
+    o: usize,
+    i: &Instruction,
+    v: &VSharp,
+    index: Word,
+    voff: Word,
+    soff: Word,
+) -> CResult<FetchProof> {
+    let key = FetchKey::of(i).expect("buffer read");
+    // MODE.VSKIP inserts an instruction-local selection whose taken arm does
+    // not dominate the next instruction. Do not retain arm-local SSA proofs.
+    if !c.vskip_possible {
+        if let Some(&proof) = c.flow.fetch_proofs.get(&key) {
+            return Ok(proof);
+        }
+    }
+    let bytes = c.fetch_plans.get(&key).copied().unwrap_or(20);
+    let s = &mut c.s;
+    let t = s.t.u32;
+    let wide = s.u64();
+    let linear = s.op2(Op::IMul, t, index, v.stride)?;
+    let linear = s.add(t, linear, voff)?;
+    let offset = s.op1(Op::UConvert, wide, linear)?;
+    let last_delta = s.u32c(bytes - 20);
+    let last_off = s.add(t, voff, last_delta)?;
+    let length = s.u32c(20);
+    let bounds = in_range(s, v, index, last_off, soff, key.idxen, length)?;
+    let last_voff = s.u32c(u32::MAX - bytes);
+    let off_nowrap = s.cmp(Op::ULessThanEqual, voff, last_voff)?;
+    let bounds = and(s, bounds, off_nowrap)?;
+    let soff = s.op1(Op::UConvert, wide, soff)?;
+    let va = s.add(wide, v.base, soff)?;
+    let va = s.add(wide, va, offset)?;
+    let va = align4(s, va)?;
+    let address = if let Some(address) = c
+        .abi
+        .buffer_block(s, va, bytes, key.slot)
+        .map_err(abi(Some(o)))?
+    {
+        let unswizzled = eq(s, v.swizzle, 0)?;
+        let last = s.u32c(u32::MAX - bytes);
+        let nowrap = s.cmp(Op::ULessThanEqual, linear, last)?;
+        let eligible = and(s, unswizzled, nowrap)?;
+        let eligible = and(s, eligible, bounds)?;
+        let zero = s.u64c(0);
+        s.select(wide, eligible, address, zero)?
+    } else {
+        s.u64c(0)
+    };
+    let proof = FetchProof { va, address, bytes };
+    if !c.vskip_possible {
+        c.flow.fetch_proofs.insert(key, proof);
+    }
+    Ok(proof)
+}
+
+/// A fetch table has one real helper call site, even when a driver ignores
+/// DontInline. It batches equal-opcode reads with stable address inputs. Waits,
+/// nops and total integer VALU operations may separate them; register writes are
+/// replayed in source order. No access crosses a branch, call, possible fault,
+/// export or store. Descriptor/format/feedback checks retain their original order.
+pub(crate) fn fetch_batch(c: &mut Ctx, insts: &[(usize, Instruction)]) -> CResult<usize> {
+    use rspirv::spirv::{LoopControl, StorageClass};
+    if c.vskip_possible || !c.abi.buffer_fetch_tables() {
+        return Ok(0);
+    }
+    let (o, first) = &insts[0];
+    let Some(key) = FetchKey::of(first) else {
+        return Ok(0);
+    };
+    let width = u32::from(opgpu_gcn::disasm::widths::mem_data(first.name()));
+    // Any destination which feeds this or a later fetch ends the run. All other
+    // destinations may overlap: scatter below preserves the last write.
+    let mut count = 0;
+    let mut keys = std::collections::HashSet::new();
+    let mut selected = Vec::new();
+    let mut consumed = 0;
+    for entry @ (_, i) in insts {
+        if matches!(i.name(), "s_waitcnt" | "s_nop") {
+            consumed += 1;
+            continue;
+        }
+        if matches!(
+            i.name(),
+            "v_mov_b32"
+                | "v_xor_b32"
+                | "v_and_b32"
+                | "v_or_b32"
+                | "v_lshlrev_b32"
+                | "v_lshrrev_b32"
+        ) {
+            let dest = match i.body {
+                Body::Vop1 {
+                    vdst: Operand::Vgpr(r),
+                    ..
+                }
+                | Body::Vop2 {
+                    vdst: Operand::Vgpr(r),
+                    ..
+                } => Some(StateReg::Vgpr(r)),
+                _ => None,
+            };
+            if dest.is_some_and(|r| !key.depends(r)) {
+                consumed += 1;
+                continue;
+            }
+        }
+        let Some(other) = FetchKey::of(i) else { break };
+        let mut address = other;
+        address.slot = key.slot;
+        if address != key || i.name() != first.name() {
+            break;
+        }
+        keys.insert(other);
+        let Body::Buffer {
+            vdata, dfmt, nfmt, ..
+        } = i.body
+        else {
+            unreachable!()
+        };
+        let Body::Buffer {
+            dfmt: f, nfmt: n, ..
+        } = first.body
+        else {
+            unreachable!()
+        };
+        if dfmt != f || nfmt != n {
+            break;
+        }
+        if (0..width).any(|k| {
+            u8::try_from(u32::from(vdata) + k).is_err()
+                || keys
+                    .iter()
+                    .any(|key| key.depends(StateReg::Vgpr((u32::from(vdata) + k) as u8)))
+        }) {
+            break;
+        }
+        count += 1;
+        consumed += 1;
+        selected.push(*entry);
+    }
+    if count < 2 {
+        return Ok(0);
+    }
+    c.at(*o, first);
+    no_load_after_store(c, *o, first)?;
+    // Emit the shared proof before entering the fetch loop, so inlining cannot
+    // copy it into the component fallback or one copy per table row.
+    let mut descriptors = std::collections::BTreeMap::new();
+    let mut bytes = 20;
+    for (_, i) in &selected {
+        let key = FetchKey::of(i).unwrap();
+        if descriptors.contains_key(&key.slot) {
+            continue;
+        }
+        let v = VSharp::read(c, key.slot)?;
+        let raw_index = if key.idxen {
+            c.get(StateReg::Vgpr(key.vaddr))?
+        } else {
+            c.s.u32c(0)
+        };
+        let lane = c.lane(*o)?;
+        let tid = c.s.nz(v.add_tid)?;
+        let z = c.s.u32c(0);
+        let lane = c.s.select(c.s.t.u32, tid, lane, z)?;
+        let index = c.s.add(c.s.t.u32, raw_index, lane)?;
+        let voff = if key.offen {
+            c.get(StateReg::Vgpr(
+                key.vaddr
+                    .checked_add(u8::from(key.idxen))
+                    .ok_or_else(|| unsupported(*o, first, "VGPR outside the wave's allocation"))?,
+            ))?
+        } else {
+            z
+        };
+        let soff = c.src(*o, first, key.soffset)?;
+        let proof = fetch_proof(c, *o, i, &v, index, voff, soff)?;
+        bytes = bytes.max(proof.bytes);
+        descriptors.insert(key.slot, (v.words, proof));
+    }
+    let s = &mut c.s;
+    let t = s.t.u32;
+    let wide = s.u64();
+    let n = s.u32c(count as u32);
+    // Dynamic descriptor/proof snapshots occur once per descriptor. Static rows
+    // contain only a packed descriptor index + 12-bit instruction offset.
+    let row_ty = s.b.type_struct([t, t, t, t, wide, wide, t]);
+    let descriptor_count = s.u32c(descriptors.len() as u32);
+    let descriptors_ty = s.b.type_array(row_ty, descriptor_count);
+    let descriptor_table = s.global(descriptors_ty, StorageClass::Private);
+    s.b.name(descriptor_table, "buffer_fetch_table_descriptors");
+    let ptr_row = s.b.type_pointer(None, StorageClass::Private, row_ty);
+    let mut descriptor_indices = std::collections::BTreeMap::new();
+    for (row, (&slot, &(words, proof))) in descriptors.iter().enumerate() {
+        descriptor_indices.insert(slot, row as u32);
+        let size = s.u32c(proof.bytes);
+        let value = s.b.composite_construct(
+            row_ty,
+            None,
+            [
+                words[0],
+                words[1],
+                words[2],
+                words[3],
+                proof.va,
+                proof.address,
+                size,
+            ],
+        )?;
+        let row = s.u32c(row as u32);
+        let at = s.chain(ptr_row, descriptor_table, &[row])?;
+        s.store(at, value)?;
+    }
+    let table_ty = s.b.type_array(t, n);
+    let mut rows = Vec::with_capacity(selected.len());
+    for (_, i) in &selected {
+        let Body::Buffer { offset, srsrc, .. } = i.body else {
+            unreachable!()
+        };
+        rows.push(s.u32c(u32::from(offset) | descriptor_indices[&srsrc] << 12));
+    }
+    let initializer = s.b.constant_composite(table_ty, rows);
+    let table = s.global_init(table_ty, StorageClass::Private, initializer);
+    s.b.name(table, "buffer_fetch_table_inputs");
+    let size = s.u32c(count as u32 * (width + 1));
+    let results_ty = s.b.type_array(t, size);
+    let results = s.global(results_ty, StorageClass::Private);
+    s.b.name(results, "buffer_fetch_table_results");
+    let ptr = s.b.type_pointer(None, StorageClass::Private, t);
+    let zero = s.u32c(0);
+    let pre = s.label();
+    let (header, body, cont, done) = (s.b.id(), s.b.id(), s.b.id(), s.b.id());
+    s.b.name(header, "buffer_fetch_table");
+    let next = s.b.id();
+    s.b.branch(header)?;
+    s.b.begin_block(Some(header))?;
+    let row = s.b.phi(t, None, [(zero, pre), (next, cont)])?;
+    let more = s.cmp(Op::ULessThan, row, n)?;
+    s.b.loop_merge(done, cont, LoopControl::DONT_UNROLL, [])?;
+    s.b.branch_conditional(more, body, done, [])?;
+    s.b.begin_block(Some(body))?;
+    let at = s.chain(ptr, table, &[row])?;
+    let packed = s.load(t, at)?;
+    let mask = s.u32c(0xfff);
+    let offset = s.and(t, packed, mask)?;
+    let shift = s.u32c(12);
+    let descriptor = s.shr(t, packed, shift)?;
+    let at = s.chain(ptr_row, descriptor_table, &[descriptor])?;
+    let input = s.load(row_ty, at)?;
+    let mut words = [0; 4];
+    for (k, word) in words.iter_mut().enumerate() {
+        *word = s.b.composite_extract(t, None, input, [k as u32])?;
+    }
+    let va = s.b.composite_extract(wide, None, input, [4])?;
+    let address = s.b.composite_extract(wide, None, input, [5])?;
+    let size = s.b.composite_extract(t, None, input, [6])?;
+    // A row's proof may be shorter than the common helper's static bound.
+    // Range checks use this row's actual size, never the family's maximum.
+    let proof = FetchProof { va, address, bytes };
+    let values = buffer_inner(
+        c,
+        *o,
+        first,
+        Some(FetchInput {
+            offset,
+            words,
+            proof,
+        }),
+        Some(size),
+    )?;
+    let s = &mut c.s;
+    let stride = s.u32c(width + 1);
+    let start = s.op2(Op::IMul, t, row, stride)?;
+    assert_eq!(values.len(), width as usize + 1);
+    for (k, value) in values.into_iter().enumerate() {
+        let k = s.u32c(k as u32);
+        let at = s.add(t, start, k)?;
+        let at = s.chain(ptr, results, &[at])?;
+        s.store(at, value)?;
+    }
+    s.b.branch(cont)?;
+    s.b.begin_block(Some(cont))?;
+    let one = s.u32c(1);
+    s.b.i_add(t, Some(next), row, one)?;
+    s.b.branch(header)?;
+    s.b.begin_block(Some(done))?;
+    let mut row = 0;
+    for (o, i) in &insts[..consumed] {
+        if FetchKey::of(i).is_none() {
+            crate::step(c, *o, i)?;
+            continue;
+        }
+        c.at(*o, i);
+        let Body::Buffer { vdata, .. } = i.body else {
+            unreachable!()
+        };
+        let at = c.s.u32c(row as u32 * (width + 1) + width);
+        let at = c.s.chain(ptr, results, &[at])?;
+        let live = c.s.load(t, at)?;
+        let live = c.s.nz(live)?;
+        for k in 0..width {
+            let r = StateReg::Vgpr((u32::from(vdata) + k) as u8);
+            let at = c.s.u32c(row as u32 * (width + 1) + k);
+            let at = c.s.chain(ptr, results, &[at])?;
+            let value = c.s.load(t, at)?;
+            let value = if c.proven_active() {
+                value
+            } else {
+                let old = c.get(r)?;
+                c.s.select(t, live, value, old)?
+            };
+            c.set(r, value)?;
+        }
+        c.done();
+        row += 1;
+    }
+    c.s.shape.buffer_sites += count;
+    Ok(consumed)
 }
 
 /// A V# (guide table 8.5), its fields as SPIR-V values (u32 unless noted).
@@ -558,7 +967,7 @@ fn dfmt_runtime(s: &mut Spv, dfmt: Word) -> R<(Word, Word, Word)> {
 /// integers so the host's division and denormal handling play no part. The quotient is
 /// never denormal (|num| >= 1, den < 2^20).
 fn exact_quotient(s: &mut Spv, num: Word, den: Word) -> R<Word> {
-    s.u32_helper("exact_quotient", &[num, den], |s, p| {
+    s.pure_u32_helper("exact_quotient", &[num, den], |s, p| {
         exact_quotient_body(s, p[0], p[1])
     })
 }
@@ -648,7 +1057,7 @@ pub(crate) fn image_to_reg(s: &mut Spv, raw: Word, bits: u32, nfmt: u32) -> R<Wo
     if bits == 32 || nfmt == 4 {
         return Ok(raw);
     }
-    s.u32_helper(&format!("image_to_reg_{bits}_{nfmt}"), &[raw], |s, p| {
+    s.pure_u32_helper(&format!("image_to_reg_{bits}_{nfmt}"), &[raw], |s, p| {
         let raw = p[0];
         let u32 = s.t.u32;
         let signed = |s: &mut Spv| -> R<Word> {
@@ -968,56 +1377,163 @@ fn in_range_body(
     s.select(bt, flat_stride, flat, strided)
 }
 
-/// One shared component operation: descriptor bounds, wrapped/swizzled offset,
-/// resolved address (or exact ABI fallback), witness, and guarded load. The high
-/// word reports an unmapped access; the caller stops before consuming its value.
+/// Consume a dominating descriptor-range proof. The direct arm uses plain
+/// loads; proof misses retain ordered component bounds, conversion and the
+/// first fault. Fetch tables instantiate this fallback once for all their rows.
 #[allow(clippy::too_many_arguments)]
-fn load_component32(
+fn load_components(
     c: &mut Ctx,
     o: usize,
     words: [Word; 4],
-    slot: u8,
+    slot: Option<u8>,
     idxen: bool,
     index: Word,
     off: Word,
-    check_off: Word,
     soff: Word,
-    len: Word,
+    bits: Word,
+    ncomp: Word,
+    nf: Word,
+    width: u32,
+    formatted: bool,
+    fixed: Option<(u32, u32)>,
     guard: Word,
-) -> CResult<Word> {
+    proof: FetchProof,
+    proof_bytes: Option<Word>,
+) -> CResult<Vec<Word>> {
     let (s, host) = (&mut c.s, &mut c.abi);
+    let t = s.t.u32;
+    let count = s.u32c(width);
+    let array = s.b.type_array(t, count);
+    let result_ty = s.b.type_struct([array, t]);
     let mut args: Vec<_> = words
         .into_iter()
-        .chain([index, off, check_off, soff, len])
-        .map(|v| (s.t.u32, v))
+        .chain([index, off, soff, bits, ncomp, nf])
+        .map(|v| (t, v))
         .collect();
     args.push((s.t.bool, guard));
     let wide = s.u64();
+    args.push((wide, proof.va));
+    args.push((wide, proof.address));
+    let proof_bytes = proof_bytes.unwrap_or_else(|| s.u32c(proof.bytes));
+    args.push((t, proof_bytes));
+    // The full descriptor-range proof dominates these attribute loads. The
+    // fallback has one call site in a fetch-table loop, never one per row.
+    let fast_result = if fixed.is_some_and(|(b, _)| b == 32) {
+        let v = VSharp::from_words(s, words)?;
+        let present = s.cmp(Op::IEqual, ncomp, count)?;
+        // A covering MAP proof does not establish each component's descriptor
+        // bound: strided in_range ignores length. For raw loads the last
+        // component (without offset wrap) proves every preceding component too.
+        // Formatted loads retain their instruction-wide start/length check.
+        let (check, length, nowrap) = if formatted {
+            (off, s.u32c(width * 4), s.boolc(true))
+        } else {
+            let step = s.u32c((width - 1) * 4);
+            let last = s.add(t, off, step)?;
+            let nowrap = s.cmp(Op::UGreaterThanEqual, last, off)?;
+            (last, s.u32c(4), nowrap)
+        };
+        let bounds = in_range(s, &v, index, check, soff, idxen, length)?;
+        let bounds = and(s, bounds, nowrap)?;
+        let linear = s.op2(Op::IMul, t, index, v.stride)?;
+        let linear = s.add(t, linear, off)?;
+        let offset = s.op1(Op::UConvert, wide, linear)?;
+        let soff64 = s.op1(Op::UConvert, wide, soff)?;
+        let va = s.add(wide, v.base, soff64)?;
+        let va = s.add(wide, va, offset)?;
+        let va = align4(s, va)?;
+        let delta = s.sub(wide, va, proof.va)?;
+        let size = s.op1(Op::UConvert, wide, proof_bytes)?;
+        let length = s.u64c(u64::from(width * 4));
+        let limit = s.sub(wide, size, length)?;
+        let inside = s.cmp(Op::ULessThanEqual, delta, limit)?;
+        let mapped = s.nz64(proof.address)?;
+        let fast = and(s, mapped, inside)?;
+        let fast = and(s, fast, present)?;
+        let fast = and(s, fast, guard)?;
+        let fast = and(s, fast, bounds)?;
+        let (direct, slow, done) = (s.b.id(), s.b.id(), s.b.id());
+        s.b.selection_merge(done, rspirv::spirv::SelectionControl::NONE)?;
+        s.b.branch_conditional(fast, direct, slow, [])?;
+        s.b.begin_block(Some(direct))?;
+        let address = s.add(wide, proof.address, delta)?;
+        let mut values = Vec::new();
+        for k in 0..width {
+            let offset = s.u64c(u64::from(k * 4));
+            let word = s.add(wide, va, offset)?;
+            let address = s.add(wide, address, offset)?;
+            let mask = s.u32c(15);
+            host.mem_witness(s, word, mask, false)
+                .map_err(abi(Some(o)))?;
+            values.push(s.load_u32_at(address)?);
+        }
+        let values = s.b.composite_construct(array, None, values)?;
+        let zero = s.u32c(0);
+        let result = s.b.composite_construct(result_ty, None, [values, zero])?;
+        let tail = s.label();
+        s.b.branch(done)?;
+        s.b.begin_block(Some(slow))?;
+        Some((result, tail, done))
+    } else {
+        None
+    };
     let result = s
         .helper(
-            &format!("buffer_load32_{slot}_{idxen}"),
-            wide,
+            &format!(
+                "buffer_components_{slot:?}_{idxen}_{width}_{formatted}_{fixed:?}_{}",
+                proof.bytes
+            ),
+            result_ty,
             &args,
             |s, p| {
+                use rspirv::spirv::{LoopControl, SelectionControl, StorageClass};
+                let zero = s.u32c(0);
+                let one = s.u32c(1);
+                let empty = s.b.constant_null(array);
+                let ptr_array = s.b.type_pointer(None, StorageClass::Function, array);
+                let ptr_word = s.b.type_pointer(None, StorageClass::Function, t);
+                let values =
+                    s.b.variable(ptr_array, None, StorageClass::Function, Some(empty));
                 let v = VSharp::from_words(s, p[..4].try_into().unwrap())?;
+                let wide = s.u64();
+                let eight = s.u32c(8);
+                let bytes = s.op2(Op::UDiv, t, p[7], eight)?;
+                let total = s.op2(Op::IMul, t, bytes, p[8])?;
+                let soff = s.op1(Op::UConvert, wide, p[6])?;
+                let base = s.add(wide, v.base, soff)?;
+                let range_va = p[11];
+                let range = p[12];
+                let pre = s.label();
+                let (header, body, cont, done) = (s.b.id(), s.b.id(), s.b.id(), s.b.id());
+                let next = s.b.id();
+                s.b.branch(header)?;
+                s.b.begin_block(Some(header))?;
+                let k = s.b.phi(t, None, [(zero, pre), (next, cont)])?;
+                let more = s.cmp(Op::ULessThan, k, count)?;
+                s.b.loop_merge(done, cont, LoopControl::DONT_UNROLL, [])?;
+                s.b.branch_conditional(more, body, done, [])?;
+                s.b.begin_block(Some(body))?;
+                let present = s.cmp(Op::ULessThan, k, p[8])?;
+                let go = and(s, p[10], present)?;
+                let byte = s.op2(Op::IMul, t, bytes, k)?;
+                let off = s.add(t, p[5], byte)?;
+                let (check, len) = if formatted {
+                    (p[5], total)
+                } else {
+                    (off, bytes)
+                };
                 let inr = in_range_body(
                     s,
                     v.num_records,
                     v.stride,
                     v.add_tid,
                     p[4],
+                    check,
                     p[6],
-                    p[7],
                     idxen,
-                    p[8],
+                    len,
                 )?;
-                let go = and(s, p[9], inr)?;
-                let zero = s.u64c(0);
-                let head = s.label();
-                let (read, done) = (s.b.id(), s.b.id());
-                s.b.selection_merge(done, rspirv::spirv::SelectionControl::NONE)?;
-                s.b.branch_conditional(go, read, done, [])?;
-                s.b.begin_block(Some(read))?;
+                let read = and(s, go, inr)?;
                 let offset = buffer_offset_body(
                     s,
                     v.index_stride,
@@ -1025,206 +1541,82 @@ fn load_component32(
                     v.stride,
                     v.swizzle,
                     p[4],
-                    p[5],
+                    off,
                 )?;
                 let offset = s.op1(Op::UConvert, wide, offset)?;
-                let soff = s.op1(Op::UConvert, wide, p[7])?;
-                let va = s.add(wide, v.base, soff)?;
-                let va = s.add(wide, va, offset)?;
-                let va = align4(s, va)?;
-                let address = host.buffer_word(s, va, Access::Read, slot)?;
-                let mapped = s.nz64(address)?;
-                let (load, missing, merge) = (s.b.id(), s.b.id(), s.b.id());
-                s.b.selection_merge(merge, rspirv::spirv::SelectionControl::NONE)?;
-                s.b.branch_conditional(mapped, load, missing, [])?;
-                s.b.begin_block(Some(load))?;
-                let mask = s.u32c(15);
-                host.mem_witness(s, va, mask, false)?;
-                let value = s.load_u32_at(address)?;
-                let value = s.op1(Op::UConvert, wide, value)?;
-                let loaded = s.label();
-                s.b.branch(merge)?;
-                s.b.begin_block(Some(missing))?;
-                let bad = s.u64c(1 << 32);
-                s.b.branch(merge)?;
-                s.b.begin_block(Some(merge))?;
-                let value = s.b.phi(wide, None, [(value, loaded), (bad, missing)])?;
-                s.b.branch(done)?;
+                let va = s.add(wide, base, offset)?;
+                let is32 = eq(s, p[7], 32)?;
+                let aligned = align4(s, va)?;
+                let va = s.select(wide, is32, aligned, va)?;
+                let raw_result = buffer_raw(
+                    s,
+                    *host,
+                    va,
+                    p[7],
+                    read,
+                    range_va,
+                    range,
+                    slot,
+                    fixed.is_some_and(|(bits, _)| bits == 32),
+                    p[13],
+                )?;
+                let raw = s.b.composite_extract(t, None, raw_result, [0])?;
+                let bad = s.b.composite_extract(s.t.bool, None, raw_result, [1])?;
+                let (fail, ok) = (s.b.id(), s.b.id());
+                s.b.selection_merge(ok, SelectionControl::NONE)?;
+                s.b.branch_conditional(bad, fail, ok, [])?;
+                s.b.begin_block(Some(fail))?;
+                let result = s.b.composite_construct(result_ty, None, [empty, one])?;
+                s.b.ret_value(result)?;
+                s.b.begin_block(Some(ok))?;
+                let (value, valid) = if let Some((bits, nf)) = fixed {
+                    (image_to_reg(s, raw, bits, nf)?, s.boolc(true))
+                } else {
+                    to_reg(s, raw, p[7], p[9])?
+                };
+                let converts = if formatted { inr } else { s.boolc(true) };
+                let need = and(s, go, converts)?;
+                let invalid = not(s, valid)?;
+                let invalid = and(s, need, invalid)?;
+                let (fail, ok) = (s.b.id(), s.b.id());
+                s.b.selection_merge(ok, SelectionControl::NONE)?;
+                s.b.branch_conditional(invalid, fail, ok, [])?;
+                s.b.begin_block(Some(fail))?;
+                let two = s.u32c(2);
+                let result = s.b.composite_construct(result_ty, None, [empty, two])?;
+                s.b.ret_value(result)?;
+                s.b.begin_block(Some(ok))?;
+                let value = s.select(t, converts, value, zero)?;
+                let value = s.select(t, present, value, zero)?;
+                let at = s.chain(ptr_word, values, &[k])?;
+                s.store(at, value)?;
+                s.b.branch(cont)?;
+                s.b.begin_block(Some(cont))?;
+                s.b.i_add(t, Some(next), k, one)?;
+                s.b.branch(header)?;
                 s.b.begin_block(Some(done))?;
-                Ok::<_, crate::abi::AbiError>(s.b.phi(
-                    wide,
+                let values = s.load(array, values)?;
+                Ok::<_, crate::abi::AbiError>(s.b.composite_construct(
+                    result_ty,
                     None,
-                    [(value, merge), (zero, head)],
+                    [values, zero],
                 )?)
             },
         )
         .map_err(abi(Some(o)))?;
-    let (value, bad) = c.s.split(result)?;
-    let bad = c.s.nz(bad)?;
-    c.fault_stop(Fault::Memory, o, bad)?;
-    Ok(value)
-}
-
-// Formatted 32-bit XY/XYZ/XYZW loads share descriptor decoding, the formatted
-// access bounds and the 64-bit base+soffset addition. Preserve component order,
-// wrapped/swizzled offsets, witnesses and first-unmapped-component termination.
-fn load_vector32(
-    c: &mut Ctx,
-    o: usize,
-    words: [Word; 4],
-    slot: u8,
-    idxen: bool,
-    index: Word,
-    off: Word,
-    soff: Word,
-    n: u32,
-    width: u32,
-    guard: Word,
-) -> CResult<Vec<Word>> {
-    let (s, host) = (&mut c.s, &mut c.abi);
-    let t = s.t.u32;
-    let v4 = s.b.type_vector(t, 4);
-    let result_ty = s.b.type_struct([v4, t]);
-    let zero = s.u32c(0);
-    let one = s.u32c(1);
-    let zero_vector = s.b.constant_composite(v4, [zero; 4]);
-    let empty = s.b.constant_composite(result_ty, [zero_vector, zero]);
-    let bad = s.b.constant_composite(result_ty, [zero_vector, one]);
-    let mut args: Vec<_> = words
-        .into_iter()
-        .chain([index, off, soff])
-        .map(|v| (t, v))
-        .collect();
-    args.push((s.t.bool, guard));
-    let result = s
-        .helper(
-            &format!("buffer_vector32_{slot}_{idxen}_{n}"),
-            result_ty,
-            &args,
-            |s, p| {
-                let v = VSharp::from_words(s, p[..4].try_into().unwrap())?;
-                let len = s.u32c(n * 4);
-                let inr = in_range_body(
-                    s,
-                    v.num_records,
-                    v.stride,
-                    v.add_tid,
-                    p[4],
-                    p[5],
-                    p[6],
-                    idxen,
-                    len,
-                )?;
-                let go = and(s, p[7], inr)?;
-                let head = s.label();
-                let (read, done) = (s.b.id(), s.b.id());
-                s.b.selection_merge(done, rspirv::spirv::SelectionControl::NONE)?;
-                s.b.branch_conditional(go, read, done, [])?;
-                s.b.begin_block(Some(read))?;
-                let wide = s.u64();
-                let soff = s.op1(Op::UConvert, wide, p[6])?;
-                let base = s.add(wide, v.base, soff)?;
-                // A plain strided vector needs one contiguous span check, not
-                // three/four independent descriptor decodes and VA walks.
-                // Keep the ordered scalar path for swizzle, offset wrap, holes,
-                // feedback aliases, and ABIs that do not supply this hint.
-                let linear = s.op2(Op::IMul, t, p[4], v.stride)?;
-                let linear = s.add(t, linear, p[5])?;
-                let offset = s.op1(Op::UConvert, wide, linear)?;
-                let va = s.add(wide, base, offset)?;
-                let va = align4(s, va)?;
-                // MSL uint3 has uint4 size/alignment. Prove its padded span
-                // too; four-byte-aligned or exact-tail vectors use scalar loads.
-                let vector_bytes = if n == 2 { 8 } else { 16 };
-                if let Some(address) = host.buffer_block(s, va, vector_bytes, slot)? {
-                    let is_linear = s.cmp(Op::IEqual, v.swizzle, zero)?;
-                    let last = s.u32c(u32::MAX - (n - 1) * 4);
-                    let no_wrap = s.cmp(Op::ULessThanEqual, linear, last)?;
-                    let eligible = and(s, is_linear, no_wrap)?;
-                    let mapped = s.nz64(address)?;
-                    let alignment_mask = s.u64c(u64::from(vector_bytes - 1));
-                    let low = s.op2(Op::BitwiseAnd, wide, address, alignment_mask)?;
-                    let wide_zero = s.u64c(0);
-                    let aligned = s.cmp(Op::IEqual, low, wide_zero)?;
-                    let fast = and(s, eligible, mapped)?;
-                    let fast = and(s, fast, aligned)?;
-                    let (load, slow) = (s.b.id(), s.b.id());
-                    s.b.selection_merge(slow, rspirv::spirv::SelectionControl::NONE)?;
-                    s.b.branch_conditional(fast, load, slow, [])?;
-                    s.b.begin_block(Some(load))?;
-                    for k in 0..n {
-                        let step = s.u64c(u64::from(k * 4));
-                        let word = s.add(wide, va, step)?;
-                        let mask = s.u32c(15);
-                        host.mem_witness(s, word, mask, false)?;
-                    }
-                    let _ = s.physical();
-                    let vector_ty = s.b.type_vector(t, n);
-                    let pointer_ty = s.b.type_pointer(
-                        None,
-                        rspirv::spirv::StorageClass::PhysicalStorageBuffer,
-                        vector_ty,
-                    );
-                    let pointer = s.op1(Op::ConvertUToPtr, pointer_ty, address)?;
-                    let loaded = s.b.load(
-                        vector_ty,
-                        None,
-                        pointer,
-                        Some(rspirv::spirv::MemoryAccess::ALIGNED),
-                        [rspirv::dr::Operand::LiteralBit32(vector_bytes)],
-                    )?;
-                    let mut values = [zero; 4];
-                    for k in 0..n {
-                        values[k as usize] = s.b.composite_extract(t, None, loaded, [k])?;
-                    }
-                    let vector = s.b.composite_construct(v4, None, values)?;
-                    let result = s.b.composite_construct(result_ty, None, [vector, zero])?;
-                    s.b.ret_value(result)?;
-                    s.b.begin_block(Some(slow))?;
-                }
-                let mut values = [zero; 4];
-                for k in 0..n {
-                    let step = s.u32c(k * 4);
-                    let off = s.add(t, p[5], step)?;
-                    let offset = buffer_offset_body(
-                        s,
-                        v.index_stride,
-                        v.element_size,
-                        v.stride,
-                        v.swizzle,
-                        p[4],
-                        off,
-                    )?;
-                    let offset = s.op1(Op::UConvert, wide, offset)?;
-                    let va = s.add(wide, base, offset)?;
-                    let va = align4(s, va)?;
-                    let address = host.buffer_word(s, va, Access::Read, slot)?;
-                    let mapped = s.nz64(address)?;
-                    let (load, missing, merge) = (s.b.id(), s.b.id(), s.b.id());
-                    s.b.selection_merge(merge, rspirv::spirv::SelectionControl::NONE)?;
-                    s.b.branch_conditional(mapped, load, missing, [])?;
-                    s.b.begin_block(Some(missing))?;
-                    s.b.ret_value(bad)?;
-                    s.b.begin_block(Some(load))?;
-                    let mask = s.u32c(15);
-                    host.mem_witness(s, va, mask, false)?;
-                    values[k as usize] = s.load_u32_at(address)?;
-                    s.b.branch(merge)?;
-                    s.b.begin_block(Some(merge))?;
-                }
-                let vector = s.b.composite_construct(v4, None, values)?;
-                let value = s.b.composite_construct(result_ty, None, [vector, zero])?;
-                let tail = s.label();
-                s.b.branch(done)?;
-                s.b.begin_block(Some(done))?;
-                s.b.phi(result_ty, None, [(value, tail), (empty, head)])
-                    .map_err(crate::abi::AbiError::from)
-            },
-        )
-        .map_err(abi(Some(o)))?;
-    let bad = c.s.b.composite_extract(t, None, result, [1])?;
-    let bad = c.s.nz(bad)?;
-    c.fault_stop(Fault::Memory, o, bad)?;
+    let result = if let Some((fast, tail, done)) = fast_result {
+        let slow = c.s.label();
+        c.s.b.branch(done)?;
+        c.s.b.begin_block(Some(done))?;
+        c.s.b.phi(result_ty, None, [(fast, tail), (result, slow)])?
+    } else {
+        result
+    };
+    let fault = c.s.b.composite_extract(t, None, result, [1])?;
+    let memory = eq(&mut c.s, fault, 1)?;
+    c.fault_stop(Fault::Memory, o, memory)?;
+    let format = eq(&mut c.s, fault, 2)?;
+    c.fault_stop(Fault::Format, o, format)?;
     (0..width)
         .map(|k| {
             c.s.b
@@ -1232,6 +1624,342 @@ fn load_vector32(
                 .map_err(Into::into)
         })
         .collect()
+}
+
+/// Resolve all words of one component before loading either. A covering proof
+/// permits plain loads only for this lane's actual words inside that range.
+#[allow(clippy::too_many_arguments)]
+fn buffer_raw(
+    s: &mut Spv,
+    host: &mut dyn crate::abi::HostAbi,
+    va: Word,
+    bits: Word,
+    guard: Word,
+    range_va: Word,
+    range: Word,
+    slot: Option<u8>,
+    only32: bool,
+    range_bytes: Word,
+) -> Result<Word, crate::abi::AbiError> {
+    use rspirv::spirv::{LoopControl, SelectionControl, StorageClass};
+    let t = s.t.u32;
+    let wide = s.u64();
+    let result_ty = s.b.type_struct([t, s.t.bool]);
+    s.helper(
+        &format!("buffer_raw_{slot:?}_{only32}"),
+        result_ty,
+        &[
+            (wide, va),
+            (t, bits),
+            (s.t.bool, guard),
+            (wide, range_va),
+            (wide, range),
+            (t, range_bytes),
+        ],
+        |s, p| {
+            let zero = s.u32c(0);
+            let one = s.u32c(1);
+            let two = s.u32c(2);
+            let zero64 = s.u64c(0);
+            let no = s.boolc(false);
+            let yes = s.boolc(true);
+            let empty = s.b.constant_composite(result_ty, [zero, no]);
+            let bad = s.b.constant_composite(result_ty, [zero, yes]);
+            let array = s.b.type_array(wide, two);
+            let ptr_array = s.b.type_pointer(None, StorageClass::Function, array);
+            let ptr_word = s.b.type_pointer(None, StorageClass::Function, wide);
+            let addresses = s.b.variable(ptr_array, None, StorageClass::Function, None);
+            let (run, done) = (s.b.id(), s.b.id());
+            s.b.selection_merge(done, SelectionControl::NONE)?;
+            s.b.branch_conditional(p[2], run, done, [])?;
+            s.b.begin_block(Some(done))?;
+            s.b.ret_value(empty)?;
+            s.b.begin_block(Some(run))?;
+            if only32 {
+                // A fixed dword has exactly one aligned word. Avoid the narrow
+                // split/translation loop, including its second-word bookkeeping.
+                let delta = s.sub(wide, p[0], p[3])?;
+                let size = s.op1(Op::UConvert, wide, p[5])?;
+                let three = s.u64c(3);
+                let limit = s.sub(wide, size, three)?;
+                let inside = s.cmp(Op::ULessThan, delta, limit)?;
+                let mapped = s.nz64(p[4])?;
+                let fast = and(s, inside, mapped)?;
+                let direct = s.add(wide, p[4], delta)?;
+                let head = s.label();
+                let (walk, merge) = (s.b.id(), s.b.id());
+                s.b.selection_merge(merge, SelectionControl::NONE)?;
+                s.b.branch_conditional(fast, merge, walk, [])?;
+                s.b.begin_block(Some(walk))?;
+                let fallback = if let Some(slot) = slot {
+                    host.buffer_word(s, p[0], Access::Read, slot)?
+                } else {
+                    host.mem_word(s, p[0], Access::Read)?
+                };
+                let tail = s.label();
+                s.b.branch(merge)?;
+                s.b.begin_block(Some(merge))?;
+                let address = s.b.phi(wide, None, [(direct, head), (fallback, tail)])?;
+                let mapped = s.nz64(address)?;
+                let head = s.label();
+                let (load, merge) = (s.b.id(), s.b.id());
+                s.b.selection_merge(merge, SelectionControl::NONE)?;
+                s.b.branch_conditional(mapped, load, merge, [])?;
+                s.b.begin_block(Some(load))?;
+                let mask = s.u32c(15);
+                host.mem_witness(s, p[0], mask, false)?;
+                let value = s.load_u32_at(address)?;
+                let tail = s.label();
+                s.b.branch(merge)?;
+                s.b.begin_block(Some(merge))?;
+                let value = s.b.phi(t, None, [(value, tail), (zero, head)])?;
+                let missing = not(s, mapped)?;
+                return s
+                    .b
+                    .composite_construct(result_ty, None, [value, missing])
+                    .map_err(Into::into);
+            }
+            let sp = span(s, p[0], p[1])?;
+            let any_hi = s.nz(sp.m_hi)?;
+            let count = s.select(t, any_hi, two, one)?;
+            let pre = s.label();
+            let (header, body, cont, end) = (s.b.id(), s.b.id(), s.b.id(), s.b.id());
+            let next = s.b.id();
+            let next_bad = s.b.id();
+            s.b.branch(header)?;
+            s.b.begin_block(Some(header))?;
+            let k = s.b.phi(t, None, [(zero, pre), (next, cont)])?;
+            let missing = s.b.phi(s.t.bool, None, [(no, pre), (next_bad, cont)])?;
+            let more = s.cmp(Op::ULessThan, k, count)?;
+            s.b.loop_merge(end, cont, LoopControl::DONT_UNROLL, [])?;
+            s.b.branch_conditional(more, body, end, [])?;
+            s.b.begin_block(Some(body))?;
+            let first = s.cmp(Op::IEqual, k, zero)?;
+            let word = s.select(wide, first, sp.w0, sp.w1)?;
+            let delta = s.sub(wide, word, p[3])?;
+            let size = s.op1(Op::UConvert, wide, p[5])?;
+            let three = s.u64c(3);
+            let limit = s.sub(wide, size, three)?; // covering 20 bytes: last word starts at +16
+            let inside = s.cmp(Op::ULessThan, delta, limit)?;
+            let mapped = s.nz64(p[4])?;
+            let fast = and(s, mapped, inside)?;
+            let direct = s.add(wide, p[4], delta)?;
+            let slow = not(s, fast)?;
+            let head = s.label();
+            let (walk, merge) = (s.b.id(), s.b.id());
+            s.b.selection_merge(merge, SelectionControl::NONE)?;
+            s.b.branch_conditional(slow, walk, merge, [])?;
+            s.b.begin_block(Some(walk))?;
+            let fallback = if let Some(slot) = slot {
+                host.buffer_word(s, word, Access::Read, slot)?
+            } else {
+                host.mem_word(s, word, Access::Read)?
+            };
+            let tail = s.label();
+            s.b.branch(merge)?;
+            s.b.begin_block(Some(merge))?;
+            let address = s.b.phi(wide, None, [(fallback, tail), (direct, head)])?;
+            let absent = s.cmp(Op::IEqual, address, zero64)?;
+            let absent = or(s, missing, absent)?;
+            let at = s.chain(ptr_word, addresses, &[k])?;
+            s.store(at, address)?;
+            s.b.branch(cont)?;
+            s.b.begin_block(Some(cont))?;
+            s.b.i_add(t, Some(next), k, one)?;
+            s.b.logical_or(s.t.bool, Some(next_bad), absent, no)?;
+            s.b.branch(header)?;
+            s.b.begin_block(Some(end))?;
+            let (fail, load) = (s.b.id(), s.b.id());
+            s.b.selection_merge(load, SelectionControl::NONE)?;
+            s.b.branch_conditional(missing, fail, load, [])?;
+            s.b.begin_block(Some(fail))?;
+            s.b.ret_value(bad)?;
+            s.b.begin_block(Some(load))?;
+            let bytes = bytes_of(s, sp.m_lo)?;
+            host.mem_witness(s, sp.w0, bytes, false)?;
+            let (witness, merge) = (s.b.id(), s.b.id());
+            s.b.selection_merge(merge, SelectionControl::NONE)?;
+            s.b.branch_conditional(any_hi, witness, merge, [])?;
+            s.b.begin_block(Some(witness))?;
+            let bytes = bytes_of(s, sp.m_hi)?;
+            host.mem_witness(s, sp.w1, bytes, false)?;
+            s.b.branch(merge)?;
+            s.b.begin_block(Some(merge))?;
+            let at = s.chain(ptr_word, addresses, &[zero])?;
+            let address = s.load(wide, at)?;
+            let w0 = s.load_u32_at(address)?;
+            let head = s.label();
+            let (read, merge) = (s.b.id(), s.b.id());
+            s.b.selection_merge(merge, SelectionControl::NONE)?;
+            s.b.branch_conditional(any_hi, read, merge, [])?;
+            s.b.begin_block(Some(read))?;
+            let at = s.chain(ptr_word, addresses, &[one])?;
+            let address = s.load(wide, at)?;
+            let value = s.load_u32_at(address)?;
+            let tail = s.label();
+            s.b.branch(merge)?;
+            s.b.begin_block(Some(merge))?;
+            let w1 = s.b.phi(t, None, [(value, tail), (zero, head)])?;
+            let lo = s.shr(t, w0, sp.sh)?;
+            let k32 = s.u32c(32);
+            let rs = s.sub(t, k32, sp.sh)?;
+            let aligned = s.cmp(Op::IEqual, sp.sh, zero)?;
+            let rs = s.select(t, aligned, zero, rs)?;
+            let hi = s.shl(t, w1, rs)?;
+            let hi = s.select(t, aligned, zero, hi)?;
+            let value = s.or(t, lo, hi)?;
+            let mask = width_mask(s, p[1])?;
+            let value = s.and(t, value, mask)?;
+            s.b.composite_construct(result_ty, None, [value, no])
+                .map_err(Into::into)
+        },
+    )
+}
+
+/// Snapshot one scalar instruction's covering range before writing destinations.
+/// A successful block proof leaves only plain loads. The ordered fallback loop
+/// translates no clamped word and stops at the first missing word. Inlining thus
+/// retains one MAP/coverage/feedback walk, rather than one copy per component.
+fn scalar_words(
+    c: &mut Ctx,
+    o: usize,
+    addr: Word,
+    limit: Option<Word>,
+    n: u32,
+    slot: u8,
+) -> CResult<(Vec<Word>, Word)> {
+    let (s, host) = (&mut c.s, &mut c.abi);
+    let t = s.t.u32;
+    let wide = s.u64();
+    let count = s.u32c(n);
+    let array = s.b.type_array(t, count);
+    let result_ty = s.b.type_struct([array, t, s.t.bool]);
+    let bounded = limit.is_some();
+    let limit = limit.unwrap_or_else(|| s.u64c(0));
+    let result = s
+        .helper(
+            &format!("scalar_words_{slot}_{n}_{bounded}"),
+            result_ty,
+            &[(wide, addr), (wide, limit)],
+            |s, p| {
+                use rspirv::spirv::{LoopControl, SelectionControl, StorageClass};
+                let zero = s.u32c(0);
+                let zero64 = s.u64c(0);
+                let no = s.boolc(false);
+                let empty = s.b.constant_null(array);
+                let ptr_array = s.b.type_pointer(None, StorageClass::Function, array);
+                let ptr_word = s.b.type_pointer(None, StorageClass::Function, t);
+                // Function variables precede every executable instruction.
+                let values =
+                    s.b.variable(ptr_array, None, StorageClass::Function, Some(empty));
+                let bytes = s.u64c(u64::from(n * 4));
+                let end = s.add(wide, p[0], bytes)?;
+                let no_wrap = s.cmp(Op::UGreaterThan, end, p[0])?;
+                let covered = if bounded {
+                    let inr = s.cmp(Op::ULessThanEqual, end, p[1])?;
+                    and(s, no_wrap, inr)?
+                } else {
+                    no_wrap
+                };
+                if let Some(address) = host.buffer_block(s, p[0], n * 4, slot)? {
+                    let mapped = s.nz64(address)?;
+                    let fast = and(s, covered, mapped)?;
+                    let (load, slow) = (s.b.id(), s.b.id());
+                    s.b.selection_merge(slow, SelectionControl::NONE)?;
+                    s.b.branch_conditional(fast, load, slow, [])?;
+                    s.b.begin_block(Some(load))?;
+                    let mut words = Vec::new();
+                    for k in 0..n {
+                        let step = s.u64c(u64::from(k * 4));
+                        let at = s.add(wide, address, step)?;
+                        words.push(s.load_u32_at(at)?);
+                    }
+                    let words = s.b.composite_construct(array, None, words)?;
+                    let mask = s.u32c((1 << n) - 1);
+                    let result =
+                        s.b.composite_construct(result_ty, None, [words, mask, no])?;
+                    s.b.ret_value(result)?;
+                    s.b.begin_block(Some(slow))?;
+                }
+                let pre = s.label();
+                let (header, body, cont, done) = (s.b.id(), s.b.id(), s.b.id(), s.b.id());
+                let (next_i, next_mask) = (s.b.id(), s.b.id());
+                s.b.branch(header)?;
+                s.b.begin_block(Some(header))?;
+                let i = s.b.phi(t, None, [(zero, pre), (next_i, cont)])?;
+                let mask = s.b.phi(t, None, [(zero, pre), (next_mask, cont)])?;
+                let more = s.cmp(Op::ULessThan, i, count)?;
+                s.b.loop_merge(done, cont, LoopControl::DONT_UNROLL, [])?;
+                s.b.branch_conditional(more, body, done, [])?;
+                s.b.begin_block(Some(body))?;
+                let offset = s.op1(Op::UConvert, wide, i)?;
+                let four = s.u64c(4);
+                let offset = s.op2(Op::IMul, wide, offset, four)?;
+                let va = s.add(wide, p[0], offset)?;
+                let inr = if bounded {
+                    let end = s.add(wide, va, four)?;
+                    s.cmp(Op::ULessThanEqual, end, p[1])?
+                } else {
+                    s.boolc(true)
+                };
+                let head = s.label();
+                let (translate, merge) = (s.b.id(), s.b.id());
+                s.b.selection_merge(merge, SelectionControl::NONE)?;
+                s.b.branch_conditional(inr, translate, merge, [])?;
+                s.b.begin_block(Some(translate))?;
+                let address = host.buffer_word(s, va, Access::Read, slot)?;
+                let tail = s.label();
+                s.b.branch(merge)?;
+                s.b.begin_block(Some(merge))?;
+                let address = s.b.phi(wide, None, [(address, tail), (zero64, head)])?;
+                let missing = missing(s, address, inr)?;
+                let (fail, read) = (s.b.id(), s.b.id());
+                s.b.selection_merge(read, SelectionControl::NONE)?;
+                s.b.branch_conditional(missing, fail, read, [])?;
+                s.b.begin_block(Some(fail))?;
+                let words = s.load(array, values)?;
+                let yes = s.boolc(true);
+                let result =
+                    s.b.composite_construct(result_ty, None, [words, mask, yes])?;
+                s.b.ret_value(result)?;
+                s.b.begin_block(Some(read))?;
+                let value = s.guarded(t, inr, zero, |s| s.load_u32_at(address))?;
+                let target = s.b.access_chain(ptr_word, None, values, [i])?;
+                s.store(target, value)?;
+                let one = s.u32c(1);
+                let bit = s.shl(t, one, i)?;
+                let bit = s.select(t, inr, bit, zero)?;
+                let updated = s.or(t, mask, bit)?;
+                s.b.branch(cont)?;
+                s.b.begin_block(Some(cont))?;
+                s.b.i_add(t, Some(next_i), i, one)?;
+                s.b.bitwise_or(t, Some(next_mask), updated, zero)?;
+                s.b.branch(header)?;
+                s.b.begin_block(Some(done))?;
+                let words = s.load(array, values)?;
+                Ok::<_, crate::abi::AbiError>(s.b.composite_construct(
+                    result_ty,
+                    None,
+                    [words, mask, no],
+                )?)
+            },
+        )
+        .map_err(abi(Some(o)))?;
+    let bad = c.s.b.composite_extract(c.s.t.bool, None, result, [2])?;
+    // A scalar V# base/size and its offset cannot wrap u64: clamping
+    // leaves a suffix of old destinations, never a later in-range access.
+    // Thus no scalar_load_old refusal can precede this Memory fault. After a
+    // fault the ABI's end-state registers are unspecified (HostAbi::end).
+    c.fault_stop(Fault::Memory, o, bad)?;
+    let mask = c.s.b.composite_extract(t, None, result, [1])?;
+    let words = (0..n)
+        .map(|k| {
+            c.s.b
+                .composite_extract(t, None, result, [0, k])
+                .map_err(Into::into)
+        })
+        .collect::<CResult<Vec<_>>>()?;
+    Ok((words, mask))
 }
 
 /// SMRD (guide chapter 7; `interp/vmem.rs` `smrd`), then the barrier of rule R-M7.
@@ -1374,15 +2102,24 @@ fn smrd_load(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
         }
         return Err(unsupported(o, i, "SMRD wide load to a special register"));
     };
+    let range = if n > 1 {
+        Some(scalar_words(c, o, addr, limit, n, sbase)?)
+    } else {
+        None
+    };
     for k in 0..n {
         let r = StateReg::Sgpr(
             d.checked_add(k as u8)
                 .ok_or_else(|| unsupported(o, i, "SGPR outside the wave's allocation"))?,
         );
-        let kk = c.s.u64c(4 * u64::from(k));
-        let a = c.s.add(u64, addr, kk)?;
-        let inr = in_range(c, a)?;
-        let w = load_word(c, o, a, inr, sbase)?;
+        let (w, inr) = if let Some((words, mask)) = &range {
+            let bit = c.s.u32c(1 << k);
+            let bit = c.s.and(c.s.t.u32, *mask, bit)?;
+            (words[k as usize], c.s.nz(bit)?)
+        } else {
+            let inr = in_range(c, addr)?;
+            (load_word(c, o, addr, inr, sbase)?, inr)
+        };
         let nv = if limit.is_some() {
             // The old value matters only on OOB. An ABI may refuse that path
             // before supplying an unreachable placeholder, including when the
@@ -1414,6 +2151,15 @@ fn smrd_load(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
 
 /// MUBUF and MTBUF loads and stores (guide 8.1; `interp/vmem.rs` `buffer`).
 pub(crate) fn buffer(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
+    buffer_inner(c, o, i, None, None).map(|_| ())
+}
+fn buffer_inner(
+    c: &mut Ctx,
+    o: usize,
+    i: &Instruction,
+    table_input: Option<FetchInput>,
+    table_bytes: Option<Word>,
+) -> CResult<Vec<Word>> {
     let Body::Buffer {
         offset,
         offen,
@@ -1508,7 +2254,11 @@ pub(crate) fn buffer(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
         Kind::Fixed { n, .. } => n,
         _ => count,
     };
-    let v = VSharp::read(c, srsrc)?;
+    let v = if let Some(input) = &table_input {
+        VSharp::from_words(&mut c.s, input.words)?
+    } else {
+        VSharp::read(c, srsrc)?
+    };
     let live = c.live(o)?;
     let live = c
         .abi
@@ -1565,27 +2315,54 @@ pub(crate) fn buffer(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
         z
     };
     let s = &mut c.s;
-    let imm = s.u32c(u32::from(offset));
+    let imm = table_input
+        .as_ref()
+        .map_or_else(|| s.u32c(u32::from(offset)), |input| input.offset);
     let off = s.add(u32, voff, imm)?;
+    let proof = if !store {
+        Some(if let Some(input) = &table_input {
+            input.proof
+        } else {
+            fetch_proof(c, o, i, &v, index, voff, soff)?
+        })
+    } else {
+        None
+    };
+    let s = &mut c.s;
     let k8 = s.u32c(8);
     let bytes_per = s.op2(Op::UDiv, u32, bits, k8)?;
     let elem = s.op2(Op::IMul, u32, bytes_per, ncomp)?;
     let is32 = eq(s, bits, 32)?;
     let mut regs = Vec::new();
-    let vector = if !store && width <= 4 {
-        if let Kind::Typed { bits: 32, n, .. } = kind {
-            n > 1
-        } else {
-            false
-        }
-    } else {
-        false
-    };
+    let vector = !store && width > 1;
     if vector {
-        let Kind::Typed { n, .. } = kind else {
-            unreachable!()
+        let fixed = match kind {
+            Kind::Fixed { bits, nf, .. } | Kind::Typed { bits, nf, .. } => Some((bits, nf)),
+            Kind::Resource => None,
         };
-        regs = load_vector32(c, o, v.words, srsrc, idxen, index, off, soff, n, width, go)?;
+        regs = load_components(
+            c,
+            o,
+            v.words,
+            if table_input.is_some() {
+                None
+            } else {
+                Some(srsrc)
+            },
+            idxen,
+            index,
+            off,
+            soff,
+            bits,
+            ncomp,
+            nf,
+            width,
+            format,
+            fixed,
+            go,
+            proof.unwrap(),
+            table_bytes,
+        )?;
     }
     for k in 0..if vector { 0 } else { width } {
         let s = &mut c.s;
@@ -1601,12 +2378,32 @@ pub(crate) fn buffer(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
             )
         {
             let guard = and(s, go, present)?;
-            let value = load_component32(
-                c, o, v.words, srsrc, idxen, index, ob, coff, soff, len, guard,
+            let value = load_components(
+                c,
+                o,
+                v.words,
+                if table_input.is_some() {
+                    None
+                } else {
+                    Some(srsrc)
+                },
+                idxen,
+                index,
+                ob,
+                soff,
+                bits,
+                ncomp,
+                nf,
+                1,
+                format,
+                Some((32, 4)),
+                guard,
+                proof.unwrap(),
+                table_bytes,
             )?;
             // Every 32-bit number format is a bit-preserving load. Absent and
             // out-of-range components return zero, including formatted loads.
-            regs.push(value);
+            regs.push(value[0]);
             continue;
         }
         let inr = in_range(s, &v, index, coff, soff, idxen, len)?;
@@ -1632,7 +2429,28 @@ pub(crate) fn buffer(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
             write_bits(c, o, va, raw, bits, wg)?;
         } else {
             let rg = and(s, g, inr)?;
-            let raw = read_buffer_bits(c, o, va, bits, rg, Some(srsrc))?;
+            let proof = proof.unwrap();
+            let size = table_bytes.unwrap_or_else(|| c.s.u32c(proof.bytes));
+            let raw = buffer_raw(
+                &mut c.s,
+                c.abi,
+                va,
+                bits,
+                rg,
+                proof.va,
+                proof.address,
+                if table_input.is_some() {
+                    None
+                } else {
+                    Some(srsrc)
+                },
+                false,
+                size,
+            )
+            .map_err(abi(Some(o)))?;
+            let bad = c.s.b.composite_extract(c.s.t.bool, None, raw, [1])?;
+            c.fault_stop(Fault::Memory, o, bad)?;
+            let raw = c.s.b.composite_extract(u32, None, raw, [0])?;
             let s = &mut c.s;
             let (val, ok) = match kind {
                 Kind::Fixed { bits, nf, .. } | Kind::Typed { bits, nf, .. } => {
@@ -1657,7 +2475,7 @@ pub(crate) fn buffer(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
     }
     if store {
         c.flow.stored = true;
-        return Ok(());
+        return Ok(Vec::new());
     }
     let s = &mut c.s;
     let out: Vec<Word> = if format && !typed {
@@ -1685,6 +2503,15 @@ pub(crate) fn buffer(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
     } else {
         regs
     };
+    if table_input.is_some() {
+        let mut out: Vec<_> = out
+            .into_iter()
+            .map(|x| s.select(u32, unbound, z, x))
+            .collect::<R<_>>()?;
+        let one = s.u32c(1);
+        out.push(s.select(u32, live, one, z)?);
+        return Ok(out);
+    }
     for (k, x) in out.into_iter().enumerate() {
         let s = &mut c.s;
         let x = s.select(u32, unbound, z, x)?;
@@ -1701,5 +2528,5 @@ pub(crate) fn buffer(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
         };
         c.set(r, nv)?;
     }
-    Ok(())
+    Ok(Vec::new())
 }
