@@ -338,7 +338,10 @@ impl Client {
             self.oracle_bytes = 0;
             self.table = table;
         }
-        // No cached range, or no consumer yet: no socket/barrier work.
+        // Admission always advances freshness, even when this submit never
+        // consumes a generation. Skipping consumers must never acknowledge or
+        // clear that interval: the next cache query still has to harvest all
+        // CPU writes ordered by the latest submit/completed memory wait.
         self.advance_sync();
         SUBMIT_STATS.with(|s| s.set((0, 0, 0)));
         Ok(())
@@ -1001,8 +1004,19 @@ mod tests {
             "host write cannot harvest CPU stores"
         );
         assert_eq!(client.revision(), None);
-        client.ingress(&ram).unwrap();
-        client.ensure_harvest();
+        for _ in 0..3 {
+            client.ingress(&ram).unwrap();
+            assert_eq!(submit_stats().0, 0, "no consumer, no harvest");
+            assert!(client.sync_serial > client.harvested_serial);
+        }
+        client.advance_sync(); // a completed memory wait must also stay pending
+        assert!(client.ensure_range_harvest(0, 16));
+        assert_eq!(client.harvested_serial, client.sync_serial);
+        assert_eq!(
+            submit_stats().0,
+            1,
+            "one harvest covers skipped submits/wait"
+        );
         assert!(client.generation(0, 16).unwrap() > first);
         assert!(client.revision().is_some());
         assert!(client

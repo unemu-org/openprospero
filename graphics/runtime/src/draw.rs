@@ -33,6 +33,9 @@ mod htile;
 mod preparation_tests;
 #[path = "draw_refusals.rs"]
 mod refusal_summary;
+#[cfg(test)]
+#[path = "draw_write_tracking_tests.rs"]
+mod write_tracking_tests;
 pub use cache::{KeyHistogramStats, TranslationStats};
 use opgpu_tiling::{RowSize, Tables};
 use opgpu_vulkan::{PrepMark, PrepPhase, PrepStats};
@@ -4179,7 +4182,14 @@ impl DrawEngine {
                     gpu.load_target(width, height, &pixels).map_err(gpu_fault)?;
                     pixels
                 };
-                let versions = target_versions(maps, backing, ctx, surface.base, size)?;
+                let (versions, revision) = target_freshness(
+                    maps,
+                    backing,
+                    ctx,
+                    surface.base,
+                    size,
+                    imported.is_none() || self.mode != GpuMode::Faithful,
+                )?;
                 let mut aliases = maps.read_aliases(ctx, surface.base, size)?;
                 let colour_alias_count = aliases.len();
                 if let Some((depth, _)) = &self.held_depth {
@@ -4200,7 +4210,7 @@ impl DrawEngine {
                     baseline_pixels: pixels,
                     dirty: false,
                     versions,
-                    revision: backing.revision(),
+                    revision,
                 });
                 if self.last_dropped_surface.as_ref().is_some_and(
                     |(old_ctx, old_surface, old_swap)| {
@@ -4813,6 +4823,30 @@ fn target_versions(
                 .map_err(|e| Fault::address(base, len as u64, e))
         })
         .collect()
+}
+
+fn target_freshness(
+    maps: &Mappings,
+    backing: &impl Backing,
+    ctx: u32,
+    base: u64,
+    len: usize,
+    cpu_baseline: bool,
+) -> Result<(Vec<Option<u64>>, Option<u64>), Fault> {
+    // Faithful imported LOADs read current guest RAM in GPU order. Their reuse
+    // path never compares a CPU baseline (see AttachmentColourCheck), so these
+    // tokens have no consumer. Do not trigger a CPU harvest or walk the range
+    // merely to discard them. Import permissions/capabilities are still checked
+    // by import_range; copies and native retention still need freshness proofs.
+    // Keep off/check hooks, including the byte oracle, exactly as before.
+    if !cpu_baseline
+        && opgpu_vhost::write_tracking::enabled()
+        && !opgpu_vhost::write_tracking::check_mode()
+    {
+        return Ok((Vec::new(), None));
+    }
+    let versions = target_versions(maps, backing, ctx, base, len)?;
+    Ok((versions, backing.revision()))
 }
 
 pub(crate) fn read_set(

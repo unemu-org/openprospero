@@ -1135,7 +1135,15 @@ impl Mirror {
             }
             return Ok(Vec::new());
         }
-        let revision = backing.revision();
+        // Only a full refresh of copied payload consumes the aggregate proof.
+        // Imported bytes are read directly by the GPU; bounded copies already
+        // query their own generations below. A speculative revision query can
+        // otherwise force a tracker roundtrip for an entirely imported submit.
+        let revision = if ranges.is_none() && !self.copy_pieces.is_empty() {
+            backing.revision()
+        } else {
+            None
+        };
         if ranges.is_none() {
             // Stable imported pages need no CPU walk or generation check.
             stats.imported_bytes += self.imported_readable;
@@ -1151,7 +1159,7 @@ impl Mirror {
                 return Ok(Vec::new());
             }
         }
-        let dirty = if ranges.is_none() {
+        let dirty = if ranges.is_none() && !self.copy_pieces.is_empty() {
             self.revision.and_then(|v| backing.changes_since(v))
         } else {
             None
@@ -3130,6 +3138,12 @@ mod tests {
             imports: Cell<usize>,
         }
         impl Backing for ImportOracle {
+            fn revision(&self) -> Option<u64> {
+                panic!("a fully imported mirror has no generation consumer")
+            }
+            fn changes_since(&self, _: u64) -> Option<Vec<(u32, u64, u64)>> {
+                panic!("an old copy revision cannot trigger an imported-only harvest")
+            }
             fn check(&self, id: u32, off: u64, n: usize, w: bool) -> Result<(), String> {
                 assert_eq!(id, 1);
                 assert!(!w);
@@ -3197,6 +3211,8 @@ mod tests {
         assert_eq!(m.imported.len(), pages);
         assert!(m.wide_imports_complete);
         assert_eq!(m.copied_bytes, 0);
+        // A previous copied selection can leave an aggregate revision behind.
+        m.revision = Some(42);
         let pointer = m.bytes.as_ptr();
         let reads = [(0, 4), (size - 4, size)];
         let mut stats = MirrorStats::default();
