@@ -19,9 +19,11 @@
 //! `opgpu_gcn::interp` instruction by instruction; the differential test
 //! (`tests/differential.rs`) runs both on the interpreter's known-answer cases.
 //!
-//! Floating point follows chapter 09 ("Host floating-point arithmetic"): the host
+//! Exact-policy floating point follows chapter 09 ("Host floating-point arithmetic"): the host
 //! flushes f32 denormals and makes NaNs canonical whatever the module asks for, so the
-//! recompiler never relies on its float behaviour where it differs from GCN (`valu/fp.rs`).
+//! recompiler repairs its float behaviour where it differs from GCN (`valu/fp.rs`).
+//! [`FloatMode::Fast`] uses native arithmetic and GCN instruction modifiers, while
+//! legacy operations retain the exact lowering. The runtime selects one process-wide policy.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -29,6 +31,9 @@
 pub mod abi;
 mod error;
 pub mod float;
+#[path = "../../float_mode.rs"]
+mod float_mode;
+pub use float_mode::FloatMode;
 mod flow;
 pub mod image;
 mod io;
@@ -68,10 +73,22 @@ pub enum NanMode {
 }
 
 /// Translation options.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 pub struct Options {
     /// The NaN policy.
     pub nan: NanMode,
+    /// Arithmetic policy. Library defaults retain the original output; opgpu supplies
+    /// the process-wide OPGPU_FLOAT setting explicitly (unset = fast).
+    pub float_mode: FloatMode,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            nan: NanMode::Gcn,
+            float_mode: FloatMode::Exact,
+        }
+    }
 }
 
 /// Translate `p` into a SPIR-V module (words) run through `host`, with the default
@@ -143,7 +160,15 @@ pub fn compile_full_shape(
     });
     let mut hints = flow::Hints::new();
     for _ in 0..ATTEMPTS {
-        if let Some(words) = attempt(p, subs, host, launch, (vskip, stores), &mut hints)? {
+        if let Some(words) = attempt(
+            p,
+            subs,
+            host,
+            launch,
+            opts.float_mode,
+            (vskip, stores),
+            &mut hints,
+        )? {
             return Ok(words);
         }
     }
@@ -166,10 +191,12 @@ fn attempt(
     subs: &BTreeMap<u64, Program>,
     host: &mut dyn HostAbi,
     launch: Launch,
+    float_mode: FloatMode,
     (vskip, stores): (bool, bool),
     hints: &mut flow::Hints,
 ) -> Result<Option<shape::Compilation>, CompileError> {
     let mut s = Spv::new();
+    s.float_mode = float_mode;
     host.begin(&mut s).map_err(abi(None))?;
     let void = s.t.void;
     let fn_ty = s.b.type_function(void, []);

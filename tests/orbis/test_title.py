@@ -29,6 +29,10 @@ RUN16 = [
 
 
 class GuestMemory(unittest.TestCase):
+    def test_gate_float_policy_overrides_inherited_fast(self):
+        self.assertEqual(run.vm_environment({}, False, "result")["OPGPU_FLOAT"], "exact")
+        self.assertEqual(run.vm_environment({"OPGPU_FLOAT": "fast"}, False, "result")["OPGPU_FLOAT"], "exact")
+
     def test_title_gate_defaults_to_8g_and_keeps_explicit_memory(self):
         self.assertEqual(run.vm_environment({},True,"result")["MEM"],"8G")
         self.assertEqual(run.vm_environment({},False,"result")["MEM"],"4G")

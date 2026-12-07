@@ -292,7 +292,10 @@ pub fn options() -> Options {
     static SAID: std::sync::Once = std::sync::Once::new();
     let nan = nan_mode();
     SAID.call_once(|| eprintln!("NaN mode: {nan:?} (OPGPU_NAN=host selects the host's NaNs)"));
-    Options { nan }
+    Options {
+        nan,
+        ..Options::default()
+    }
 }
 
 fn is_nan(x: u32) -> bool {

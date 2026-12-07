@@ -2643,7 +2643,7 @@ def xlate_reference_cpu():
 
 
 def vm_environment(environ, title, results):
-    env = dict(environ, RESULTS=results)
+    env = dict(environ, RESULTS=results, OPGPU_FLOAT="exact")
     # ASSUMED host policy, owner 2026-11-02: title capacity needs 8 GiB RAM.
     env.setdefault("MEM", "8G" if title else "4G")
     # READ runtime/orbis-xlate/xlate/src/lib.rs: the translator checks the host CPUID

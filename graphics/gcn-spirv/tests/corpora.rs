@@ -517,6 +517,7 @@ fn llvm_buffer_programs_agree() {
                         if support::nan_mode() == opgpu_gcn_spirv::NanMode::Host {
                             let gcn = opgpu_gcn_spirv::Options {
                                 nan: opgpu_gcn_spirv::NanMode::Gcn,
+                                ..Default::default()
                             };
                             let mut abi = StateAbi::for_wave(&w);
                             let exact = compile_with(&p, &mut abi, &gcn)

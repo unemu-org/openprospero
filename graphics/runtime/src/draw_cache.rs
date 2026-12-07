@@ -6,7 +6,7 @@
 //! are refreshed even when the structural program hits the cache.
 use crate::shader::{AbiKey, GraphicsAbi};
 use opgpu_gcn::{cfg::Program, decode::Instruction};
-use opgpu_gcn_spirv::{compile_full_shape, shape::ShaderShape, CompileError, Options};
+use opgpu_gcn_spirv::{compile_full_shape, shape::ShaderShape, CompileError, FloatMode, Options};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     sync::Arc,
@@ -100,11 +100,13 @@ struct Key {
     program: Arc<Code>,
     subroutines: Vec<Arc<Code>>,
     abi: AbiKey,
-    // Options::default currently has exactly one input: NanMode::Gcn.
+    float_mode: FloatMode,
+    // The NaN policy is independent of the arithmetic policy.
     // Persist nothing here, so ABI/compiler versions cannot cross process runs.
     gcn_nan: bool,
 }
 pub(super) struct Translations {
+    pub(super) float_mode: FloatMode,
     words: HashMap<Key, (Arc<[u32]>, ShaderShape)>,
     pub stats: TranslationStats,
     pub histogram: KeyHistogram,
@@ -113,6 +115,7 @@ pub(super) struct Translations {
 impl Default for Translations {
     fn default() -> Self {
         Self {
+            float_mode: FloatMode::Exact,
             words: HashMap::new(),
             stats: TranslationStats::default(),
             histogram: KeyHistogram::default(),
@@ -145,16 +148,21 @@ impl Translations {
             .values()
             .all(|p| p.kind == opgpu_gcn::cfg::Kind::Subroutine));
         abi.set_subroutines(subs.keys().copied());
-        let options = Options::default();
+        let options = Options {
+            float_mode: self.float_mode,
+            ..Options::default()
+        };
         let key = Key {
             program: prepared.main.code.clone(),
             subroutines: prepared.subcodes.clone(),
             abi: abi.compilation_key(),
+            float_mode: options.float_mode,
             gcn_nan: options.nan == opgpu_gcn_spirv::NanMode::Gcn,
         };
         let cached = self.words.get(&key);
         if cached.is_none() || self.diagnostic_hits {
             let mut fields = abi.specialization_fields();
+            fields.insert("float_mode", key.float_mode as u64);
             fields.insert("code", fingerprint(&key.program.insts, profile));
             fields.insert(
                 "subroutine_code",
@@ -268,6 +276,26 @@ mod tests {
         state::{Shader, Stage},
     };
     use opgpu_gcn::cfg::Kind;
+    #[test]
+    fn float_policy_separates_translations_even_for_identical_word_streams() {
+        // This shader has no float arithmetic: differing modes must still miss.
+        let p = Program::build(&[0xbf810000], Kind::Shader).unwrap();
+        let mut cache = Translations::default();
+        cache.float_mode = FloatMode::Exact;
+        let exact = cache.compile(&p, &BTreeMap::new(), &mut abi()).unwrap();
+        cache.float_mode = FloatMode::Fast;
+        let fast = cache.compile(&p, &BTreeMap::new(), &mut abi()).unwrap();
+        assert_eq!(&*exact, &*fast);
+        assert!(!Arc::ptr_eq(&exact, &fast));
+        assert_eq!(cache.stats.compiled, 2);
+        cache.float_mode = FloatMode::Exact;
+        assert!(Arc::ptr_eq(
+            &exact,
+            &cache.compile(&p, &BTreeMap::new(), &mut abi()).unwrap()
+        ));
+        assert_eq!(cache.stats.hits, 1);
+    }
+
     #[test]
     fn counted_fingerprints_preserve_hashes() {
         let profile = opgpu_vulkan::PreparationProfile::default();

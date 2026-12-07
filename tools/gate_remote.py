@@ -356,6 +356,8 @@ def worker(a):
             if (run.parent/'vm.lock/owner').read_text().strip() != run.name:
                 raise ValueError('remote reservation owner changed')
             env = board_environment()
+            # Override env.sh only for the gate; dev_remote shares the loader.
+            env['OPGPU_FLOAT'] = 'exact'
             if a.allow_cold:
                 env['OP_ALLOW_COLD'] = '1'
             print(check_board(repo, env), file=log, flush=True)

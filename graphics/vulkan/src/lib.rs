@@ -5,6 +5,8 @@ use std::{ffi::CStr, sync::Mutex};
 
 mod batch;
 mod command_reuse;
+#[path = "../../float_mode.rs"]
+mod float_mode;
 pub use command_reuse::CommandLifecycleStats;
 mod wait_attribution;
 pub use wait_attribution::WaitScope;

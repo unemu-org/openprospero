@@ -103,6 +103,8 @@ impl HeapStats {
 mod residency;
 pub use residency::{GpuMode, ResidentStats};
 
+/// Library clients and reference tests default to exact arithmetic. The runtime
+/// frontend selects its validated process policy with [`Self::with_float_mode`].
 #[derive(Default)]
 pub struct DrawEngine {
     /// Expensive draw/MAP inventories and detail logs. Counters stay enabled.
@@ -394,6 +396,17 @@ impl Resident {
     }
 }
 impl DrawEngine {
+    /// Select arithmetic explicitly; the library default uses exact reference lowering.
+    pub fn with_float_mode(float_mode: opgpu_gcn_spirv::FloatMode) -> Self {
+        let mut engine = Self::default();
+        engine.translations.float_mode = float_mode;
+        engine
+    }
+
+    pub fn float_mode(&self) -> opgpu_gcn_spirv::FloatMode {
+        self.translations.float_mode
+    }
+
     pub(crate) fn fault_dump_snapshot(&self) -> (u64, usize, usize) {
         (self.serial, self.pending.len(), self.intervals.len())
     }

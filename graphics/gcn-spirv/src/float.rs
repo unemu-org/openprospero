@@ -4,7 +4,7 @@
 //! GCN float arithmetic for host ABIs that compute a float result themselves, such as the
 //! test ABI's `v_interp_*` ([`HostAbi::interpolate`](crate::HostAbi::interpolate)): the
 //! recompiler's own lowering (`valu/fp.rs`), so that the result follows MODE and the NaN
-//! policy exactly as a VALU instruction would, whatever the host's float behaviour.
+//! policy as a VALU instruction would, under the module's arithmetic policy.
 
 use rspirv::spirv::Word;
 
@@ -38,7 +38,7 @@ impl FloatEnv {
 }
 
 /// `v_mad_f32` on bits (u32 words): `a * b` rounded, then `+ c`, both as GCN computes
-/// them under `env` (`gcn::interp`): denormals per FP_DENORM, the NaN rule over `a, b, c`.
+/// them under `env` (`gcn::interp`) in exact mode. Fast mode uses a native FMA.
 pub fn mad(spv: &mut Spv, env: FloatEnv, a: Word, b: Word, c: Word) -> Result<Word, AbiError> {
     Ok(fp::mad(spv, env.env(), a, b, c)?)
 }

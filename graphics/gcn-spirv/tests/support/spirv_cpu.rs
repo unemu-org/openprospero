@@ -44,28 +44,31 @@ impl Value {
         }
     }
 }
-// f32 operations here are used only by the authored geometry goldens. Buffer
-// number conversions and exact quotient tests execute their integer lowering.
-fn float_binary(op: Op, a: Value, b: Value) -> Value {
+// Native f32 operations for authored geometry and float-lowering regressions.
+// Buffer number conversions and exact quotient tests execute their integer lowering.
+fn float_binary(op: Op, a: Value, b: Value, flush_results: bool) -> Value {
     match (a, b) {
         (Value::Composite(a), Value::Composite(b)) => Value::Composite(
             a.into_iter()
                 .zip(b)
-                .map(|(a, b)| float_binary(op, a, b))
+                .map(|(a, b)| float_binary(op, a, b, flush_results))
                 .collect(),
         ),
         (Value::Int(a), Value::Int(b)) => {
             let (a, b) = (f32::from_bits(a as u32), f32::from_bits(b as u32));
-            Value::Int(u64::from(
-                match op {
-                    Op::FAdd => a + b,
-                    Op::FSub => a - b,
-                    Op::FMul => a * b,
-                    Op::FDiv => a / b,
-                    _ => unreachable!(),
-                }
-                .to_bits(),
-            ))
+            let result = match op {
+                Op::FAdd => a + b,
+                Op::FSub => a - b,
+                Op::FMul => a * b,
+                Op::FDiv => a / b,
+                _ => unreachable!(),
+            };
+            let bits = if flush_results && result.is_subnormal() {
+                result.to_bits() & 0x8000_0000
+            } else {
+                result.to_bits()
+            };
+            Value::Int(u64::from(bits))
         }
         _ => panic!("float operand shape"),
     }
@@ -127,6 +130,8 @@ pub struct Cpu {
     pub reads: Vec<u64>,
     pub atomics: Vec<(u64, u32)>,
     pub killed: bool,
+    /// Model a host that flushes native float arithmetic results to signed zero.
+    pub flush_float_results: bool,
     steps: usize,
 }
 impl Cpu {
@@ -139,6 +144,7 @@ impl Cpu {
             reads: vec![],
             atomics: vec![],
             killed: false,
+            flush_float_results: false,
             steps: 0,
         };
         for i in cpu.module.types_global_values.clone() {
@@ -421,9 +427,18 @@ impl Cpu {
                     Op::FOrdLessThan => int(u64::from(
                         f32::from_bits(a(0) as u32) < f32::from_bits(a(1) as u32),
                     )),
-                    Op::FAdd | Op::FSub | Op::FMul | Op::FDiv => {
-                        Some(float_binary(i.class.opcode, val(0), val(1)))
-                    }
+                    Op::FOrdGreaterThan => int(u64::from(
+                        f32::from_bits(a(0) as u32) > f32::from_bits(a(1) as u32),
+                    )),
+                    Op::FOrdGreaterThanEqual => int(u64::from(
+                        f32::from_bits(a(0) as u32) >= f32::from_bits(a(1) as u32),
+                    )),
+                    Op::FAdd | Op::FSub | Op::FMul | Op::FDiv => Some(float_binary(
+                        i.class.opcode,
+                        val(0),
+                        val(1),
+                        self.flush_float_results,
+                    )),
                     Op::ExtInst => int(match literal(&i.operands[1]) {
                         38 => a(2).min(a(3)), // UMin
                         39 => ((a(2) as u32 as i32).min(a(3) as u32 as i32)) as u32 as u64,

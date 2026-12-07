@@ -259,7 +259,17 @@ fn trial(
     let w0 = w.clone();
     let mut abi = StateAbi::for_wave(&w0);
     let (mut wf, r) = support::run_interp(w, Regions::default(), &p);
-    let words = match (compile_with(&p, &mut abi, &Options { nan }), &r) {
+    let words = match (
+        compile_with(
+            &p,
+            &mut abi,
+            &Options {
+                nan,
+                ..Options::default()
+            },
+        ),
+        &r,
+    ) {
         (Err(_), Err(_)) => return Trial::RefusedByBoth,
         (Err(e), Ok(_)) => return Trial::Refused(e.reason()),
         (Ok(words), _) => words,

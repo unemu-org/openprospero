@@ -124,6 +124,8 @@ pub struct StateAbi {
     pub mode: u32,
     /// The registers whose dumped words are spread over the lanes (filled by `end`).
     pub spread: Vec<(StateReg, Spread)>,
+    /// Limit dumps for CPU arithmetic matrices; None preserves the full ABI.
+    pub output_regs: Option<Vec<StateReg>>,
     input: Word,
     lds: Word,
     output: Word,
@@ -151,6 +153,7 @@ impl Default for StateAbi {
             vgprs: 256,
             mode: 0,
             spread: Vec::new(),
+            output_regs: None,
             input: 0,
             lds: 0,
             output: 0,
@@ -708,7 +711,7 @@ impl HostAbi for StateAbi {
         // all 368 at wave start and keep them live through the program, and Apple's Metal
         // compiler then fails ("internal compiler error") on some programs (MEASURED).
         self.spread.clear();
-        for r in all_regs() {
+        for r in self.output_regs.clone().unwrap_or_else(all_regs) {
             let sp = state.spread(r);
             if sp != Spread::Wave {
                 self.spread.push((r, sp));

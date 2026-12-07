@@ -191,6 +191,9 @@ fn and_k(s: &mut Spv, x: Word, k: u32) -> R<Word> {
 /// The lane's result.
 pub(super) fn lane(c: &mut Ctx, l: &mut Lane) -> CResult<Out> {
     let name = l.v.name;
+    if c.s.float_mode == crate::FloatMode::Fast && super::native::handles(name) {
+        return super::native::lane(c, l);
+    }
     let o = l.o;
     if let Some(rest) = name.strip_prefix("v_cmp") {
         return compare(c, l, rest);
@@ -1387,7 +1390,9 @@ pub(super) fn modifiers(c: &mut Ctx, l: &Lane, x: Word) -> CResult<Word> {
             2 => 0x4080_0000, // 4
             _ => 0x3f00_0000, // 0.5
         });
-        let r = if e.m.native() {
+        let r = if s.float_mode == crate::FloatMode::Fast && super::native::handles(l.v.name) {
+            fp::native2(s, Op::FMul, x, k)?
+        } else if e.m.native() {
             fp::mul_flushed(s, x, k)?
         } else {
             fp::soft_mul(s, x, k)?

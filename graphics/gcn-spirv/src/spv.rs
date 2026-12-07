@@ -64,6 +64,8 @@ pub struct Types {
 
 /// The module under construction.
 pub struct Spv {
+    /// Arithmetic policy for this module, including host ABI float helpers.
+    pub float_mode: crate::FloatMode,
     /// Static lowering counters, discarded with an unsuccessful attempt.
     pub shape: crate::shape::LoweringShape,
     /// The builder. Host ABIs use it directly for their own declarations.
@@ -113,6 +115,7 @@ impl Spv {
         let mut caps = BTreeSet::new();
         caps.insert(Capability::Shader as u32);
         Spv {
+            float_mode: crate::FloatMode::Exact,
             shape: Default::default(),
             b,
             t: Types { uvec2, ..t },

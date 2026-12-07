@@ -200,6 +200,14 @@ On the BC-250 this closed the GPU idle gaps inside the frame: the frame path fel
     global runtime switch selects a named deviation (NaN with host bits) for performance measurements. The
     switch is not a per-game setting (S11 rule), and each test report states which mode it ran in.
   Never silently accept the host behaviour.
+  **Global float mode (S37, `op-1y2.47`, owner decision 2026-12-07).** One global runtime switch
+  `OPGPU_FLOAT=fast|exact` (not a per-game setting) selects the VALU lowering; `fast` is the default.
+  `fast` computes ADD/SUB/MUL natively and MAD/MAC/MADMK/MADAK/FMA as a native fused multiply-add, admits
+  IEEE = 1 for those classes, and accepts the host's FTZ, rounding and NaN-payload deviations as named
+  deviations. `exact` is word-for-word the lowering above. The legacy operations (`*_legacy_f32`) keep
+  their exact lowering in both modes, including the MAD/MAC intermediate-product repair. Every gate and
+  test path runs `exact`; `opgpu` prints the active mode at startup, and the translation cache key
+  separates the two modes. Measured on the BC-250 at a fixed 1500 MHz: execute 16.57 -> 16.18 ms.
 - **The shader compilation ladder (S21).** The Metal compiler (the Apple AGX backend, not MoltenVK) crashes
   above ~135 simultaneously live 32-bit values in 5.7–9.4% of modules, deterministically but not
   monotonically. Real shaders need up to 216 (LN: 128 VGPR + 88 SGPR). The failure shows up as

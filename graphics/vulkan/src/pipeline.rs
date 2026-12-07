@@ -233,6 +233,10 @@ impl PipelineKey {
             }
             k.extend(states.iter().map(|s| s.as_raw() as u64));
         }
+        k.push(
+            crate::float_mode::FloatMode::global().expect("validated OPGPU_FLOAT at startup")
+                as u64,
+        );
         Self(k)
     }
 }
@@ -396,6 +400,7 @@ impl PipelineKey {
         for i in 0..n {
             take(format!("dynamic.state.{i}"))?;
         }
+        take("float_mode".into())?;
         drop(take);
         if at + 2 == self.0.len() {
             fields.push(("textures.vs".into(), self.0[at]));
@@ -420,12 +425,40 @@ pub(super) fn dynamic_blend_supported(
         && features.extended_dynamic_state3_color_write_mask != 0
 }
 
+fn compute_key(
+    module: vk::ShaderModule,
+    layout: vk::PipelineLayout,
+) -> (
+    vk::ShaderModule,
+    vk::PipelineLayout,
+    crate::float_mode::FloatMode,
+) {
+    (
+        module,
+        layout,
+        crate::float_mode::FloatMode::global().expect("validated OPGPU_FLOAT at startup"),
+    )
+}
+
 pub(super) struct PipelineStore {
     pub layout: vk::PipelineLayout,
     texture_layouts: HashMap<[u32; 2], (vk::PipelineLayout, [vk::DescriptorSetLayout; 2])>,
-    vertex_compute: HashMap<(vk::ShaderModule, vk::PipelineLayout), vk::Pipeline>,
-    pending_compute:
-        HashMap<(vk::ShaderModule, vk::PipelineLayout), std::sync::Weak<batch::Request>>,
+    vertex_compute: HashMap<
+        (
+            vk::ShaderModule,
+            vk::PipelineLayout,
+            crate::float_mode::FloatMode,
+        ),
+        vk::Pipeline,
+    >,
+    pending_compute: HashMap<
+        (
+            vk::ShaderModule,
+            vk::PipelineLayout,
+            crate::float_mode::FloatMode,
+        ),
+        std::sync::Weak<batch::Request>,
+    >,
     driver: vk::PipelineCache,
     compile_threads: usize,
     shaders: HashMap<Vec<u32>, vk::ShaderModule>,
@@ -670,7 +703,7 @@ impl PipelineStore {
                 self.stats.spill_attempts += 1;
                 let alternate = fallback(words)?;
                 let p = unsafe { self.vertex_compute_pipeline(device, &alternate, layout, None) }?;
-                let key = (self.shaders[words], layout);
+                let key = compute_key(self.shaders[words], layout);
                 self.vertex_compute.insert(key, p);
                 // Both shader keys alias the same owned pipeline; teardown deduplicates.
                 Ok(p)
@@ -686,7 +719,7 @@ impl PipelineStore {
         compiled: Option<(Creation, u64)>,
     ) -> Result<vk::Pipeline, String> {
         unsafe {
-            let key = (module, layout);
+            let key = compute_key(module, layout);
             if let Some(&p) = self.vertex_compute.get(&key) {
                 self.stats.compute_pipeline_hits += 1;
                 return Ok(p);
@@ -987,6 +1020,15 @@ fn cache_path(
     props: &vk::PhysicalDeviceProperties,
     driver: [u8; 16],
 ) -> Result<PathBuf, String> {
+    cache_path_for_mode(dir, props, driver, crate::float_mode::FloatMode::global()?)
+}
+
+fn cache_path_for_mode(
+    dir: PathBuf,
+    props: &vk::PhysicalDeviceProperties,
+    driver: [u8; 16],
+    float_mode: crate::float_mode::FloatMode,
+) -> Result<PathBuf, String> {
     if !dir.is_absolute() {
         return Err(
             "OPGPU_PIPELINE_CACHE_DIR must be an absolute host directory outside git repositories"
@@ -1008,7 +1050,8 @@ fn cache_path(
     std::fs::create_dir_all(&dir).map_err(|e| format!("pipeline cache directory: {e}"))?;
     let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
     Ok(dir.join(format!(
-        "opgpu-v1-{}-{}-{:08x}-{:08x}-{:08x}.bin",
+        "opgpu-float-v1-{}-{}-{}-{:08x}-{:08x}-{:08x}.bin",
+        float_mode.name(),
         hex(&driver),
         hex(&props.pipeline_cache_uuid),
         props.vendor_id,
@@ -1031,6 +1074,39 @@ fn compatible(bytes: &[u8], props: &vk::PhysicalDeviceProperties) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn float_policy_separates_pipeline_keys_and_persistent_namespaces() {
+        use crate::float_mode::FloatMode;
+        let states = [
+            vk::DynamicState::VIEWPORT,
+            vk::DynamicState::SCISSOR,
+            vk::DynamicState::BLEND_CONSTANTS,
+            vk::DynamicState::STENCIL_REFERENCE,
+            vk::DynamicState::DEPTH_BIAS,
+        ];
+        let mut recipe = Recipe::default();
+        recipe.stages =
+            [vk::ShaderStageFlags::VERTEX, vk::ShaderStageFlags::FRAGMENT].map(|stage| {
+                vk::PipelineShaderStageCreateInfo::default()
+                    .stage(stage)
+                    .name(c"main")
+            });
+        recipe.dynamic = recipe.dynamic.dynamic_states(&states);
+        recipe.ms.rasterization_samples = vk::SampleCountFlags::TYPE_1;
+        let mut fast = recipe.key();
+        let mut exact = fast.clone();
+        *fast.0.last_mut().unwrap() = FloatMode::Fast as u64;
+        *exact.0.last_mut().unwrap() = FloatMode::Exact as u64;
+        assert_ne!(fast, exact);
+        assert_ne!(fast.field_values(), exact.field_values());
+        let dir = std::env::temp_dir();
+        let props = vk::PhysicalDeviceProperties::default();
+        assert_ne!(
+            cache_path_for_mode(dir.clone(), &props, [0; 16], FloatMode::Fast).unwrap(),
+            cache_path_for_mode(dir, &props, [0; 16], FloatMode::Exact).unwrap()
+        );
+    }
+
     #[derive(Clone, Default)]
     struct Recipe<'a> {
         stages: [vk::PipelineShaderStageCreateInfo<'a>; 2],

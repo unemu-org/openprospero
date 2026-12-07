@@ -79,6 +79,9 @@
 set -u
 set -m
 
+# All gate descendants, including direct/quick runs, use the reference lowering.
+export OPGPU_FLOAT=exact
+
 case "${1:-all}" in
 -h|--help) sed -n '2,/^set -u/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; exit 0 ;;
 quick) shift; exec python3 "$(dirname "$0")/../tests/orbis/impact.py" "$@" ;;

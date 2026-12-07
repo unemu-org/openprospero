@@ -183,7 +183,7 @@ class Inputs(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, patch.object(Path, 'home', return_value=Path(tmp)):
             config = Path(tmp)/'op-gate/env.sh'
             config.parent.mkdir()
-            config.write_text('export ACCEL=kvm\nexport FREEBSD_SRC="$HOME/fixed-src"\n')
+            config.write_text('export ACCEL=kvm\nexport FREEBSD_SRC="$HOME/fixed-src"\nexport OPGPU_FLOAT=fast\n')
             # Execute only a local Bash+Python environment probe, never the board.
             script = 'import json,os; print(json.dumps(dict(os.environ)))'
             original = gate.subprocess.check_output
@@ -193,6 +193,7 @@ class Inputs(unittest.TestCase):
             with patch.object(gate.subprocess, 'check_output', side_effect=probe):
                 env = gate.board_environment()
             self.assertEqual(env['ACCEL'], 'kvm')
+            self.assertEqual(env['OPGPU_FLOAT'], 'fast')  # shared loader also serves dev_remote
             self.assertEqual(env['PYTHONDONTWRITEBYTECODE'], '1')
             config.write_text('export ACCEL=tcg\n')
             with patch.object(gate.subprocess, 'check_output', side_effect=probe), \
@@ -283,7 +284,7 @@ class Lifecycle(unittest.TestCase):
         process = MagicMock(pid=12345)
         process.__enter__.return_value = process
         process.wait.return_value = 4
-        with patch.object(gate, 'board_environment', return_value={'ACCEL':'kvm', 'MAKEOBJDIRPREFIX':'/fixed/obj'}), \
+        with patch.object(gate, 'board_environment', return_value={'ACCEL':'kvm', 'MAKEOBJDIRPREFIX':'/fixed/obj', 'OPGPU_FLOAT':'fast'}), \
              patch.object(gate, 'check_board', return_value='QEMU emulator version 11.1.4'), \
              patch.object(gate.subprocess, 'Popen', return_value=process) as launch, \
              patch.object(gate, 'cpu_profile', return_value=('model,enforce', '8')), \
@@ -291,6 +292,7 @@ class Lifecycle(unittest.TestCase):
             self.assertEqual(gate.worker(args), 4)
         self.assertEqual(launch.call_args.args[0], ['bash', str(self.run.parent/'src/tools/check.sh'), 'all'])
         env = launch.call_args.kwargs['env']
+        self.assertEqual(env['OPGPU_FLOAT'], 'exact')
         self.assertEqual(env['OP_ALLOW_COLD'], '1')
         self.assertEqual(env['MAKEOBJDIRPREFIX'], '/fixed/obj')
         self.assertEqual(env['OP_TITLE_REQUIRED'], '1')

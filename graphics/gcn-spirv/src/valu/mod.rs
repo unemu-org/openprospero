@@ -19,6 +19,7 @@
 //! [`DENORM_OK`] have an exact lowering; the rest are refused.
 
 pub(crate) mod fp;
+mod native;
 mod ops;
 
 use opgpu_gcn::decode::{Body, Instruction};
@@ -49,6 +50,13 @@ pub(crate) struct V {
     pub nsrc: usize,
 }
 
+fn normalized_name(name: &'static str) -> &'static str {
+    match name {
+        "v_madmk_f32" | "v_madak_f32" => "v_mad_f32",
+        n => n,
+    }
+}
+
 fn norm(i: &Instruction) -> V {
     let name = i.name();
     let none = Operand::Int(0);
@@ -76,10 +84,7 @@ fn norm(i: &Instruction) -> V {
                     | "v_subb_u32"
                     | "v_subbrev_u32"
             );
-            let name = match name {
-                "v_madmk_f32" | "v_madak_f32" => "v_mad_f32",
-                n => n,
-            };
+            let name = normalized_name(name);
             V {
                 name,
                 dst: vdst,
@@ -215,7 +220,11 @@ const DENORM_OK: &[&str] = &[
 /// The float environment of a float instruction, or the reason it is refused.
 fn env(c: &Ctx, o: usize, i: &Instruction, name: &str) -> CResult<Env> {
     let e = base_env(c, o, i)?;
-    if !e.m.native() && !name.starts_with("v_cmp") && !DENORM_OK.contains(&name) {
+    if !e.m.native()
+        && !name.starts_with("v_cmp")
+        && !DENORM_OK.contains(&name)
+        && !(c.s.float_mode == crate::FloatMode::Fast && native::handles(name))
+    {
         return Err(unsupported(
             o,
             i,
@@ -238,7 +247,9 @@ pub(crate) fn base_env(c: &Ctx, o: usize, i: &Instruction) -> CResult<Env> {
         ));
     };
     let m = Mode::of(mode);
-    if m.ieee {
+    if m.ieee
+        && !(c.s.float_mode == crate::FloatMode::Fast && native::handles(normalized_name(i.name())))
+    {
         return Err(unsupported(
             o,
             i,

@@ -291,6 +291,15 @@ pub(crate) fn add_flushed(s: &mut Spv, a: Word, b: Word) -> R<Word> {
 /// MODE 192 matches host denormal flushing, but S21 measured different NaN bits
 /// and signed zero: these repairs cannot be removed merely because MODE flushes.
 pub(crate) fn binary(s: &mut Spv, e: Env, name: &str, a: Word, b: Word) -> R<Word> {
+    if s.float_mode == crate::FloatMode::Fast {
+        return match name {
+            "v_mul_f32" => native2(s, Op::FMul, a, b),
+            "v_add_f32" => native2(s, Op::FAdd, a, b),
+            "v_sub_f32" => native2(s, Op::FSub, a, b),
+            "v_subrev_f32" => native2(s, Op::FSub, b, a),
+            _ => unreachable!(),
+        };
+    }
     s.u32_helper(&format!("fp_{name}_{e:?}"), &[a, b], |s, p| {
         let (a, b) = (input(s, e, p[0])?, input(s, e, p[1])?);
         let r = match name {
@@ -319,6 +328,10 @@ pub(crate) fn binary(s: &mut Spv, e: Env, name: &str, a: Word, b: Word) -> R<Wor
 /// `v_mad_f32` (`interp::valu`): `a * b` rounded and input-flushed, plus `c`; the NaN
 /// rule over the three.
 pub(crate) fn mad(s: &mut Spv, e: Env, a: Word, b: Word, c: Word) -> R<Word> {
+    if s.float_mode == crate::FloatMode::Fast {
+        // One native fused instruction is cheaper than two repaired roundings.
+        return native_ext(s, glsl::FMA, &[a, b, c]);
+    }
     if e.m.native() && s.positive_range(b).is_some() && s.positive_range(c).is_some() {
         if let Some(range) = positive_mad_range(s, a, b, c) {
             // Every operand, product and sum is positive normal and finite.

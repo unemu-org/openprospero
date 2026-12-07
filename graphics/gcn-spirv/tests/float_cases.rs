@@ -451,7 +451,15 @@ fn float_instruction_helpers_validate_all_s21_modes_without_gpu() {
         result.unwrap();
         assert_eq!(expected.vgpr[10][0], case.gcn, "{}", case.name);
         for nan in [NanMode::Gcn, NanMode::Host] {
-            let words = compile_with(&p, &mut StateAbi::for_wave(&wave), &Options { nan }).unwrap();
+            let words = compile_with(
+                &p,
+                &mut StateAbi::for_wave(&wave),
+                &Options {
+                    nan,
+                    ..Options::default()
+                },
+            )
+            .unwrap();
             support::spirv_val("shared_float_modes", &words).unwrap();
         }
     }
@@ -490,7 +498,14 @@ fn s21_float_cases() {
                 NanMode::Host => case.host.unwrap_or(case.gcn),
             };
             let mut abi = StateAbi::for_wave(&w0);
-            let words = match compile_with(&p, &mut abi, &Options { nan }) {
+            let words = match compile_with(
+                &p,
+                &mut abi,
+                &Options {
+                    nan,
+                    ..Options::default()
+                },
+            ) {
                 Ok(w) => w,
                 Err(e) => {
                     bad.push(format!("{} ({nan:?}): refused: {e}", case.name));
@@ -540,7 +555,15 @@ fn strict_mode_rejects_a_nan_payload_difference() {
     let o = r.unwrap();
     let run = |nan| {
         let mut abi = StateAbi::for_wave(&w);
-        let words = compile_with(&p, &mut abi, &Options { nan }).unwrap();
+        let words = compile_with(
+            &p,
+            &mut abi,
+            &Options {
+                nan,
+                ..Options::default()
+            },
+        )
+        .unwrap();
         let (inp, lds) = support::inputs(&w);
         let out = vk
             .run(&words, &[&inp, &lds], OUT_REC as usize * 64)

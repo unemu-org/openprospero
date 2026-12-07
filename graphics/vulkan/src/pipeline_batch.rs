@@ -357,11 +357,11 @@ impl PipelineStore {
                 .map(PipelineRef::Ready);
         }
         let module = unsafe { self.shader(device, words)? };
-        if let Some(&pipeline) = self.vertex_compute.get(&(module, layout)) {
+        if let Some(&pipeline) = self.vertex_compute.get(&compute_key(module, layout)) {
             self.stats.compute_pipeline_hits += 1;
             return Ok(PipelineRef::Ready(pipeline));
         }
-        let key = (module, layout);
+        let key = compute_key(module, layout);
         // Intern before copying SPIR-V: repeated cold draws retain one shader
         // copy, not draw_count copies outside the recording budget.
         if let Some(request) = self.pending_compute.get(&key).and_then(Weak::upgrade) {
@@ -437,9 +437,9 @@ impl PipelineStore {
                             || self.failed.contains_key(key)
                             || self.alternates.contains_key(key)
                     }
-                    CompileKey::Compute(module, layout) => {
-                        self.vertex_compute.contains_key(&(*module, *layout))
-                    }
+                    CompileKey::Compute(module, layout) => self
+                        .vertex_compute
+                        .contains_key(&compute_key(*module, *layout)),
                 };
                 if cached {
                     let result = unsafe { self.resolve_request(device, r, None) };

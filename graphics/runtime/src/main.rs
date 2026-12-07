@@ -39,6 +39,8 @@ impl Sink for Output {
     }
 }
 fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let mode = opgpu_gcn_spirv::FloatMode::global()?;
+    eprintln!("opgpu: OPGPU_FLOAT={}", mode.name());
     let mut args: Vec<_> = std::env::args().skip(1).collect();
     if args == ["capabilities"] {
         // Build capability only: driver/device/udmabuf access is qualified at startup.
@@ -217,7 +219,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         println!("{}", opgpu_runtime::display::POLICY);
         let mut backend = opgpu_runtime::vhost::Session::new(HostClock::default());
         if args[1] == "--draws" {
-            backend.runtime.lane.draws = Some(Default::default());
+            backend.runtime.lane.draws =
+                Some(opgpu_runtime::draw::DrawEngine::with_float_mode(mode));
         }
         backend.pad = pad;
         backend.capture = capture;
@@ -276,7 +279,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     println!("{POLICY}; original_queue=3 protocol_queue=0; EOP route=-14/0x41 (future adapter)");
     let mut runtime = Runtime::default();
     if args[1] == "--draws" {
-        runtime.lane.draws = Some(Default::default());
+        runtime.lane.draws = Some(opgpu_runtime::draw::DrawEngine::with_float_mode(mode));
     }
     let result = dump.replay(
         &mut runtime,
