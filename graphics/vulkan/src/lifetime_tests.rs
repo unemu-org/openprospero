@@ -17,6 +17,8 @@ pub(super) enum Event {
 thread_local! {
     static FORBID_RELEASE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static EVENTS: RefCell<Vec<Event>> = const { RefCell::new(Vec::new()) };
+    static VIEW_COMPONENTS: RefCell<Vec<vk::ComponentMapping>> = const { RefCell::new(Vec::new()) };
+    static IMAGE_COPIES: RefCell<Vec<vk::ImageCopy>> = const { RefCell::new(Vec::new()) };
     static ALLOW_NATIVE_IMAGES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 // Optional per-fence completion model. Existing tests retain their scripted
@@ -324,13 +326,14 @@ unsafe extern "system" fn bind_image(
 }
 unsafe extern "system" fn create_view(
     _: vk::Device,
-    _: *const vk::ImageViewCreateInfo<'_>,
+    info: *const vk::ImageViewCreateInfo<'_>,
     _: *const vk::AllocationCallbacks<'_>,
     out: *mut vk::ImageView,
 ) -> vk::Result {
     if take_failure("view") {
         return vk::Result::ERROR_OUT_OF_DEVICE_MEMORY;
     }
+    VIEW_COMPONENTS.with(|v| v.borrow_mut().push(unsafe { (*info).components }));
     unsafe {
         *out = vk::ImageView::from_raw(next());
     }
@@ -342,10 +345,21 @@ unsafe extern "system" fn copy_image(
     _: vk::ImageLayout,
     _: vk::Image,
     _: vk::ImageLayout,
-    _: u32,
-    _: *const vk::ImageCopy,
+    count: u32,
+    regions: *const vk::ImageCopy,
 ) {
+    IMAGE_COPIES.with(|copies| {
+        copies
+            .borrow_mut()
+            .extend_from_slice(unsafe { std::slice::from_raw_parts(regions, count as usize) })
+    });
     record(Event::Object("native_copy", source.as_raw()));
+}
+pub(super) fn view_components() -> vk::ComponentMapping {
+    VIEW_COMPONENTS.with(|v| *v.borrow().last().unwrap())
+}
+pub(super) fn image_copies() -> Vec<vk::ImageCopy> {
+    IMAGE_COPIES.with(|v| v.borrow().clone())
 }
 pub(super) fn forbid_release() {
     FORBID_RELEASE.with(|flag| flag.set(true));
@@ -453,6 +467,8 @@ pub(super) fn gpu() -> ManuallyDrop<Vk> {
     MEMORY_LIMIT.with(|limit| limit.set(usize::MAX));
     ALLOW_NATIVE_IMAGES.with(|allowed| allowed.set(false));
     EVENTS.with(|events| events.borrow_mut().clear());
+    VIEW_COMPONENTS.with(|v| v.borrow_mut().clear());
+    IMAGE_COPIES.with(|v| v.borrow_mut().clear());
     let mut gpu = ManuallyDrop::new(tests::teardown_test_device());
     // Only typed callbacks are called; no Vulkan loader or GPU is needed.
     let shared = std::sync::Arc::get_mut(&mut gpu.shared).unwrap();

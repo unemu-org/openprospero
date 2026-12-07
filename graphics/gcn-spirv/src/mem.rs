@@ -1248,6 +1248,37 @@ fn exact_quotient_body(s: &mut Spv, num: Word, den: Word) -> R<Word> {
     s.select(u32, n_zero, z, v)
 }
 
+/// Correctly rounded UNORM8 quotient without the general u64 divider. For
+/// 1 <= v < 255, v/255 has the repeating binary fraction 0.vvvvvvvv_vvvvvvvv...
+/// Let k = floor(log2(v)). Repeating v four times, adding the rounding bit,
+/// then shifting by k+1 gives the 24-bit significand. The omitted tail is
+/// strictly below half an ulp and cannot tie (255 is odd). Zero and one are
+/// selected separately; clamp v before FindUMsb to keep every shift defined.
+fn unorm8_to_reg(s: &mut Spv, raw: Word) -> R<Word> {
+    let t = s.t.u32;
+    let one = s.u32c(1);
+    let safe = s.ext(t, glsl::U_MAX, &[raw, one])?;
+    let k = s.ext(t, glsl::FIND_U_MSB, &[safe])?;
+    let repeat = s.u32c(0x0101_0101);
+    let repeated = s.op2(Op::IMul, t, raw, repeat)?;
+    let half = s.shl(t, one, k)?;
+    let rounded = s.add(t, repeated, half)?;
+    let shift = s.add(t, k, one)?;
+    let significand = s.shr(t, rounded, shift)?;
+    let bias = s.u32c(118);
+    let exponent = s.add(t, k, bias)?;
+    let k23 = s.u32c(23);
+    let exponent = s.shl(t, exponent, k23)?;
+    let value = s.add(t, exponent, significand)?;
+    let max = s.u32c(255);
+    let full = s.cmp(Op::IEqual, raw, max)?;
+    let float_one = s.u32c(1f32.to_bits());
+    let value = s.select(t, full, float_one, value)?;
+    let zero = s.u32c(0);
+    let empty = s.cmp(Op::IEqual, raw, zero)?;
+    s.select(t, empty, zero, value)
+}
+
 /// Statically admitted image/typed-buffer conversion: format is a class, not a runtime
 /// branch over every supported buffer format. Use the same exact primitives as
 /// to_reg, shared once per actual format in this module.
@@ -1265,6 +1296,7 @@ pub(crate) fn image_to_reg(s: &mut Spv, raw: Word, bits: u32, nfmt: u32) -> R<Wo
             s.sar(s.t.i32, v, shift)
         };
         Ok(match nfmt {
+            0 if bits == 8 => unorm8_to_reg(s, raw)?,
             0 => {
                 let max = s.u32c((1 << bits) - 1);
                 exact_quotient(s, raw, max)?

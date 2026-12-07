@@ -674,7 +674,7 @@ impl DrawEngine {
                 trim_us
             );
             profile_eprintln!(
-                "opgpu: phase=texture_cache images_created={} images_updated={} images_reused_unchanged={} image_evictions={} uploaded_bytes={} descriptor_sets={} descriptor_updates={} image_misses={} image_version_misses={} image_reuse_blocked_referenced={} image_reuse_blocked_unready={} image_evicted_bytes={} image_cached_bytes={} image_referenced_bytes={} image_idle_budget_bytes={} image_working_set_bytes={}",
+                "opgpu: phase=texture_cache images_created={} images_updated={} images_reused_unchanged={} image_evictions={} uploaded_bytes={} descriptor_sets={} descriptor_updates={} image_misses={} image_version_misses={} image_reuse_blocked_referenced={} image_reuse_blocked_unready={} image_evicted_bytes={} image_cached_bytes={} image_referenced_bytes={} image_idle_budget_bytes={} image_working_set_bytes={} native_samples={}",
                 now.images_created - old.images_created,
                 now.images_updated - old.images_updated,
                 now.image_hits - old.image_hits,
@@ -690,7 +690,8 @@ impl DrawEngine {
                 now.image_cached_bytes,
                 now.image_referenced_bytes,
                 now.image_idle_budget_bytes,
-                now.image_working_set_bytes
+                now.image_working_set_bytes,
+                now.native_samples - old.native_samples
             );
             let native = &self.native_textures.stats;
             let [hits, tracked, untracked] = self.imported_textures_before;
@@ -3358,6 +3359,7 @@ impl DrawEngine {
                 let gpu = self.gpu.as_ref();
                 let mut sources = self.resident_texture_sources();
                 sources.extend(active_sources);
+                let residency = &self.residency;
                 self.native_textures.plan_resident_with_reasons(
                     &image_bindings,
                     p,
@@ -3370,7 +3372,11 @@ impl DrawEngine {
                         .filter(|_| !self.disable_host_import && !self.cpu_tiling),
                     |r, format| {
                         gpu.and_then(|gpu| {
-                            residency::texture_data(&sources, maps, ctx, r, format, gpu)
+                            residency
+                                .published_texture_data(maps, backing, ctx, r, format, gpu)
+                                .or_else(|| {
+                                    residency::texture_data(&sources, maps, ctx, r, format, gpu)
+                                })
                         })
                     },
                 )
@@ -3401,7 +3407,9 @@ impl DrawEngine {
                                     .get(&(site, ri, si))
                                     .and_then(|(slot, _)| textures.get(*slot as usize))
                                     .is_some_and(|b| {
-                                        b.data.tiled.as_ref().is_none_or(|t| t.imported.is_none())
+                                        b.data.tiled.as_ref().is_none_or(|t| {
+                                            t.imported.is_none() && t.retained.is_none()
+                                        })
                                     })
                                 {
                                     return skip("retry_resident_feedback");
@@ -3430,7 +3438,7 @@ impl DrawEngine {
                     }
                 }
             }
-            if self.mode == GpuMode::Resident {
+            {
                 for source in textures.iter().filter_map(|b| {
                     b.data
                         .tiled

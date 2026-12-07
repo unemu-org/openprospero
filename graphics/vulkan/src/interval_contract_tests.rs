@@ -1727,3 +1727,88 @@ fn colour_retention_refusal_leaves_the_eager_interval_available_for_fallback() {
     drop(heap);
     gpu.destroy_resource_pools();
 }
+
+#[test]
+fn d32s8_to_d32_reattachment_bridges_only_native_z_without_detile() {
+    use ash::vk::Handle;
+    let gpu = crate::lifetime_tests::gpu_with_native_images();
+    let layout = |bytes| {
+        opgpu_tiling::Layout::new(
+            &opgpu_tiling::Tables::liverpool(opgpu_tiling::RowSize::Kib2),
+            opgpu_tiling::Surface {
+                tile_index: 5,
+                element_bytes: bytes,
+                pitch: 16,
+                height: 16,
+            },
+        )
+        .unwrap()
+    };
+    let source_plan = TransferPlan::depth_planes(layout(4), Some(layout(1)), 16, 16).unwrap();
+    let token = gpu
+        .reserve_native_surface(&source_plan, Some(DepthFormat::D32S8))
+        .unwrap();
+    let source_image = gpu
+        .native_image(SurfaceSource::Native(token))
+        .unwrap()
+        .unwrap()
+        .0;
+    let mut request = TransferPlan::depth_planes(layout(4), None, 8, 12).unwrap();
+    request.attachment = Some(token);
+    let mut baseline = Buffer::scratch(
+        &gpu,
+        request.tiled_bytes(),
+        vk::BufferUsageFlags::TRANSFER_SRC,
+    )
+    .unwrap();
+    let mut raw = Buffer::scratch(
+        &gpu,
+        request.tiled_bytes(),
+        vk::BufferUsageFlags::TRANSFER_SRC,
+    )
+    .unwrap();
+    let raw_token = gpu.retain_surface(&mut baseline, &mut raw);
+    request.source = Some(SurfaceSource::Retained(raw_token));
+    let mut heap = Buffer::scratch(&gpu, 16, vk::BufferUsageFlags::TRANSFER_DST).unwrap();
+    heap.write(0, &[0; 16]).unwrap();
+    target(&gpu);
+    interval(&gpu, &heap, 0, 0);
+    let depth = gpu
+        .image_objects(
+            8,
+            12,
+            DepthFormat::D32.vk(),
+            DepthFormat::D32.aspect(),
+            vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
+        )
+        .unwrap();
+    let image = depth.image;
+    gpu.lane.batch.lock().unwrap().depth = Some(depth);
+    gpu.lane.batch.lock().unwrap().commands.insert(
+        1,
+        Command::DepthLoad {
+            publication_required: false,
+            image,
+            format: DepthFormat::D32,
+            pixels: vec![0; request.tiled_bytes()],
+            tiling: Some(request),
+            width: 8,
+            height: 12,
+        },
+    );
+    gpu.seal_interval_with_depth(4, [None, None], vec![], None, false, true)
+        .unwrap();
+    assert_eq!(gpu.phase_stats().fence_waits, 0);
+    let complete = gpu.complete_for_host_consumer().unwrap();
+    assert_eq!(complete.len(), 1);
+    assert!(events().contains(&Event::Object("image_readback", source_image.as_raw())));
+    assert!(
+        !events().contains(&Event::Object("native_copy", source_image.as_raw())),
+        "different depth formats cannot use vkCmdCopyImage"
+    );
+    assert_eq!(gpu.surface_stats().detiles, 0);
+    gpu.discard_surface(token);
+    gpu.discard_surface(raw_token);
+    drop(heap);
+    gpu.destroy_resource_pools();
+}

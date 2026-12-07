@@ -49,6 +49,8 @@ pub struct TransferConversion {
 }
 #[derive(Clone, Debug)]
 pub struct TiledData {
+    /// Copy the compatible retained native colour image, without byte expansion.
+    pub native: bool,
     pub plan: TransferPlan,
     pub bytes: std::sync::Arc<[u8]>,
     pub imported: Option<ImportedRange>,

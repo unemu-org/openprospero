@@ -3231,8 +3231,17 @@ impl Vk {
                         .as_ref()
                         .map_or(plan.depth_clear, |(_, p, _)| p.depth_clear)
                 };
-                let linear = native
-                    .is_none()
+                let depth_bridge = matches!(
+                    (c, native.as_ref()),
+                    (
+                        Command::DepthLoad {
+                            format: DepthFormat::D32,
+                            ..
+                        },
+                        Some((_, _, Some(DepthFormat::D32S8)))
+                    )
+                );
+                let linear = (native.is_none() || depth_bridge)
                     .then(|| {
                         Buffer::scratch(
                             self,
@@ -3259,6 +3268,7 @@ impl Vk {
                     .transpose()?;
                 let dispatch = linear
                     .as_ref()
+                    .filter(|_| native.is_none())
                     .map(|linear| {
                         self.surface_dispatch(
                             plan,
@@ -3438,6 +3448,7 @@ impl Vk {
                         request.validate_depth(*f, *width, *height)?;
                         self.validate_native_plan(request, Some(*f))?;
                         *format == Some(*f)
+                            || (*format == Some(DepthFormat::D32S8) && *f == DepthFormat::D32)
                     }
                     _ => false,
                 };
@@ -4021,7 +4032,71 @@ impl Vk {
                                 &[],
                             );
                         }
-                        if let Some((source, _, _)) = &native_sources[i] {
+                        if let Some((source, _, source_format)) = &native_sources[i] {
+                            if *source_format == Some(DepthFormat::D32S8)
+                                && *format == DepthFormat::D32
+                            {
+                                // Vulkan requires matching depth/stencil image
+                                // formats for image copies. Bridge the tightly
+                                // packed D32 aspect through the shared LOAD/STORE
+                                // workspace, never through tiled guest memory.
+                                let buffer = load_linear[i].as_ref().unwrap().buffer;
+                                image_barrier_aspect(
+                                    d,
+                                    cmd,
+                                    *source,
+                                    DepthFormat::D32S8.aspect(),
+                                    vk::ImageLayout::GENERAL,
+                                    vk::AccessFlags::MEMORY_WRITE,
+                                    vk::AccessFlags::TRANSFER_READ,
+                                );
+                                image_barrier_aspect(
+                                    d,
+                                    cmd,
+                                    *image,
+                                    format.aspect(),
+                                    vk::ImageLayout::GENERAL,
+                                    vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
+                                    vk::AccessFlags::TRANSFER_WRITE,
+                                );
+                                let regions = format.regions(*width, *height, 0);
+                                d.cmd_copy_image_to_buffer(
+                                    cmd,
+                                    *source,
+                                    vk::ImageLayout::GENERAL,
+                                    buffer,
+                                    &regions,
+                                );
+                                let barrier = [vk::MemoryBarrier::default()
+                                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                                    .dst_access_mask(vk::AccessFlags::TRANSFER_READ)];
+                                d.cmd_pipeline_barrier(
+                                    cmd,
+                                    vk::PipelineStageFlags::TRANSFER,
+                                    vk::PipelineStageFlags::TRANSFER,
+                                    vk::DependencyFlags::empty(),
+                                    &barrier,
+                                    &[],
+                                    &[],
+                                );
+                                d.cmd_copy_buffer_to_image(
+                                    cmd,
+                                    buffer,
+                                    *image,
+                                    vk::ImageLayout::GENERAL,
+                                    &regions,
+                                );
+                                image_barrier_aspect(
+                                    d,
+                                    cmd,
+                                    *image,
+                                    format.aspect(),
+                                    vk::ImageLayout::GENERAL,
+                                    vk::AccessFlags::TRANSFER_WRITE,
+                                    vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
+                                );
+                                continue;
+                            }
                             copy_native_image(
                                 d,
                                 cmd,
@@ -5683,7 +5758,7 @@ mod tests {
 }
 
 // All versions use GENERAL. Native sources remain immutable through recovery.
-unsafe fn copy_native_image(
+pub(super) unsafe fn copy_native_image(
     d: &ash::Device,
     cmd: vk::CommandBuffer,
     source: vk::Image,

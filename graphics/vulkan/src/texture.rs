@@ -128,6 +128,8 @@ impl TextureBinding {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TextureStats {
     pub images_created: u64,
+    /// Prepared bindings sampling a native producer without RAM detile/expansion.
+    pub native_samples: u64,
     pub images_updated: u64,
     pub image_evictions: u64,
     pub image_hits: u64,
@@ -318,6 +320,7 @@ struct Image {
     // Source kind survives retirement of the one-shot conversion resources.
     tiled: bool,
     gpu: Option<GpuImage>,
+    native: Option<NativeImage>,
     uploaded_raw: usize,
     width: u32,
     height: u32,
@@ -329,6 +332,11 @@ struct Image {
     ready: AtomicBool,
     id: u64,
     bytes: usize,
+}
+struct NativeImage {
+    result: SurfaceResult,
+    source: vk::Image,
+    swap_rb: bool,
 }
 struct GpuImage {
     retained: Option<SurfaceResult>,
@@ -512,9 +520,13 @@ impl Descriptors {
         })
     }
     pub(super) fn retained_sources(&self) -> impl Iterator<Item = SurfaceResult> + '_ {
-        self.images
-            .iter()
-            .filter_map(|image| image.gpu.as_ref().and_then(|g| g.retained))
+        self.images.iter().filter_map(|image| {
+            image
+                .native
+                .as_ref()
+                .map(|n| n.result)
+                .or_else(|| image.gpu.as_ref().and_then(|g| g.retained))
+        })
     }
     // Referenced completed images remain live too. Upload traffic is zero for
     // imported/retained textures, but their image and conversion buffers are not.
@@ -552,6 +564,27 @@ impl Descriptors {
                 continue;
             }
             unsafe {
+                if let Some(native) = &image.native {
+                    batch::copy_native_image(
+                        d,
+                        cmd,
+                        native.source,
+                        image.objects.image,
+                        vk::ImageAspectFlags::COLOR,
+                        image.width,
+                        image.height,
+                        !image.initialized,
+                    );
+                    image_barrier(
+                        d,
+                        cmd,
+                        image.objects.image,
+                        vk::ImageLayout::GENERAL,
+                        vk::AccessFlags::TRANSFER_WRITE,
+                        vk::AccessFlags::SHADER_READ,
+                    );
+                    continue;
+                }
                 let host = [vk::MemoryBarrier::default()
                     .src_access_mask(vk::AccessFlags::HOST_WRITE)
                     .dst_access_mask(
@@ -669,6 +702,108 @@ impl Vk {
                     .count(crate::PrepCounter::TextureHits, 1);
                 cache.stats.image_hits += 1;
                 image
+            } else if let Some(tiled) = data.tiled.as_ref().filter(|t| t.native) {
+                let (result, offset) = tiled.retained.ok_or("native texture missing result")?;
+                if offset != 0 {
+                    return Err("native texture offset".into());
+                }
+                let (source, swap_rb) =
+                    self.native_texture_source(result, &tiled.plan, data.format)?;
+                if !self.supports_texture(data.format, false, data.width, data.height) {
+                    return Err("native texture device capability mismatch".into());
+                }
+                let reusable = cache
+                    .images
+                    .iter()
+                    .find(|(_, image)| {
+                        image.allocation == data.allocation
+                            && image.width == data.width
+                            && image.height == data.height
+                            && image.format == data.format
+                            && image.native.as_ref().is_some_and(|n| n.swap_rb == swap_rb)
+                            && Arc::strong_count(image) == 1
+                            && image.ready.load(Ordering::Acquire)
+                    })
+                    .map(|(&id, _)| id);
+                let image = if let Some(id) = reusable {
+                    cache.used.remove(&id);
+                    let mut image = cache.images.remove(&id).unwrap();
+                    let unique = Arc::get_mut(&mut image).unwrap();
+                    unique.id = data.id;
+                    unique.native = Some(NativeImage {
+                        result,
+                        source,
+                        swap_rb,
+                    });
+                    unique.initialized = true;
+                    unique.ready.store(false, Ordering::Release);
+                    cache.stats.images_updated += 1;
+                    image
+                } else {
+                    let mut objects = self.image_objects(
+                        data.width,
+                        data.height,
+                        vk::Format::from_raw(data.format),
+                        vk::ImageAspectFlags::COLOR,
+                        vk::ImageUsageFlags::SAMPLED,
+                    )?;
+                    // Copy preserves the BGRA attachment's raw memory. NORMAL guest
+                    // RGBA was swapped on LOAD/STORE, so undo that permutation here.
+                    if swap_rb {
+                        let view = unsafe {
+                            self.device.create_image_view(
+                                &vk::ImageViewCreateInfo::default()
+                                    .image(objects.image)
+                                    .view_type(vk::ImageViewType::TYPE_2D)
+                                    .format(vk::Format::from_raw(data.format))
+                                    .components(
+                                        vk::ComponentMapping::default()
+                                            .r(vk::ComponentSwizzle::B)
+                                            .b(vk::ComponentSwizzle::R),
+                                    )
+                                    .subresource_range(
+                                        vk::ImageSubresourceRange::default()
+                                            .aspect_mask(vk::ImageAspectFlags::COLOR)
+                                            .level_count(1)
+                                            .layer_count(1),
+                                    ),
+                                None,
+                            )
+                        }
+                        .map_err(err("native sampled view"))?;
+                        unsafe {
+                            self.device.destroy_image_view(objects.view, None);
+                        }
+                        objects.view = view;
+                    }
+                    let image = Arc::new(Image {
+                        descriptor_identity: Arc::new(()),
+                        objects,
+                        staging: CachedBuffer::default(),
+                        tiled: true,
+                        gpu: None,
+                        native: Some(NativeImage {
+                            result,
+                            source,
+                            swap_rb,
+                        }),
+                        uploaded_raw: 0,
+                        width: data.width,
+                        height: data.height,
+                        format: data.format,
+                        allocation: data.allocation,
+                        pixels: Arc::from([]),
+                        regions: Vec::new(),
+                        initialized: false,
+                        ready: AtomicBool::new(false),
+                        id: data.id,
+                        bytes: tiled.plan.output_bytes(),
+                    });
+                    cache.stats.images_created += 1;
+                    image
+                };
+                cache.images.insert(data.id, image.clone());
+                image
             } else {
                 self.lane
                     .preparation_profile
@@ -690,7 +825,8 @@ impl Vk {
                 let mut referenced = false;
                 let mut unready = false;
                 for (&id, image) in &cache.images {
-                    if image.allocation != data.allocation
+                    if image.native.is_some()
+                        || image.allocation != data.allocation
                         || image.width != data.width
                         || image.height != data.height
                         || image.format != data.format
@@ -750,6 +886,7 @@ impl Vk {
                         staging,
                         tiled: data.tiled.is_some(),
                         gpu: None,
+                        native: None,
                         uploaded_raw: 0,
                         width: data.width,
                         height: data.height,
@@ -936,6 +1073,7 @@ impl Vk {
                 cache.images.insert(data.id, image.clone());
                 image
             };
+            cache.stats.native_samples += u64::from(image.native.is_some());
             let sampler = if let Some(s) = cache.samplers.get(&binding.sampler) {
                 s.clone()
             } else {
@@ -1136,6 +1274,7 @@ pub(super) mod tests {
             },
             tiled: false,
             gpu: None,
+            native: None,
             uploaded_raw: 0,
             width: 1,
             height: 1,
@@ -1293,6 +1432,7 @@ pub(super) mod tests {
         let data = Arc::get_mut(&mut binding.data).unwrap();
         data.pixels = Arc::from([]);
         data.tiled = Some(TiledData {
+            native: false,
             plan: plan.clone(),
             bytes: data.pixels.clone(),
             lookup: Arc::from([]),
@@ -2058,6 +2198,7 @@ pub(super) mod tests {
                     },
                     tiled: false,
                     gpu: None,
+                    native: None,
                     uploaded_raw: 0,
                     width: 4096,
                     height: 4096,
@@ -2134,6 +2275,7 @@ pub(super) mod tests {
                         format: texture_format(bits, components, 4).unwrap(),
                         pixels: pixels.clone(),
                         tiled: Some(TiledData {
+                            native: false,
                             retained: None,
                             plan,
                             bytes: pixels,
@@ -2253,5 +2395,176 @@ pub(super) mod tests {
         b.sampler.max_anisotropy = 0;
         b.sampler.address[1] = 3;
         assert!(b.validate().is_err());
+    }
+    #[test]
+    fn native_sample_copies_cropped_colour_without_upload_or_expansion_and_reuses_storage() {
+        use crate::lifetime_tests::{events, Event};
+        for swap_rb in [false, true] {
+            let gpu = crate::lifetime_tests::gpu_with_native_images();
+            let layout = opgpu_tiling::Layout::new(
+                &opgpu_tiling::Tables::liverpool(opgpu_tiling::RowSize::Kib2),
+                opgpu_tiling::Surface {
+                    tile_index: 13,
+                    element_bytes: 4,
+                    pitch: 8,
+                    height: 8,
+                },
+            )
+            .unwrap();
+            let mut source = TransferPlan::new(layout, 8, 8, 1).unwrap();
+            source.swap_rb = swap_rb;
+            let mut texture = binding(100, 1);
+            let mut tokens = Vec::new();
+            let mut last_image = None;
+            gpu.textures.lock().unwrap().samplers.insert(
+                texture.sampler,
+                Arc::new(Sampler {
+                    device: gpu.device.clone(),
+                    handle: vk::Sampler::null(),
+                }),
+            );
+            for version in 0..2 {
+                let result = gpu.reserve_native_surface(&source, None).unwrap();
+                tokens.push(result);
+                let raw_image = gpu
+                    .native_image(SurfaceSource::Native(result))
+                    .unwrap()
+                    .unwrap()
+                    .0;
+                let mut crop = source.clone();
+                crop.width = 4;
+                crop.height = 5;
+
+                let data = Arc::make_mut(&mut texture.data);
+                data.id = 100 + version;
+                data.width = crop.width;
+                data.height = crop.height;
+                data.pixels = Arc::from([]);
+                data.tiled = Some(TiledData {
+                    native: true,
+                    plan: crop,
+                    bytes: data.pixels.clone(),
+                    imported: None,
+                    retained: Some((result, 0)),
+                    lookup: Arc::from([]),
+                });
+                let bindings = [texture.clone()];
+                let descriptors = gpu
+                    .texture_descriptors([&bindings, &[]], [vk::DescriptorSetLayout::null(); 2])
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(gpu.phase_stats().fence_waits, version);
+                assert_eq!(descriptors.retained_sources().collect::<Vec<_>>(), [result]);
+                assert!(descriptors.images[0].gpu.is_none());
+                assert_eq!(descriptors.images[0].staging.size, 0);
+                assert_eq!(
+                    descriptors.images[0].native.as_ref().unwrap().swap_rb,
+                    swap_rb
+                );
+                if version == 0 {
+                    let mapping = crate::lifetime_tests::view_components();
+                    assert_eq!(
+                        mapping.r,
+                        if swap_rb {
+                            vk::ComponentSwizzle::B
+                        } else {
+                            vk::ComponentSwizzle::IDENTITY
+                        }
+                    );
+                    assert_eq!(
+                        mapping.b,
+                        if swap_rb {
+                            vk::ComponentSwizzle::R
+                        } else {
+                            vk::ComponentSwizzle::IDENTITY
+                        }
+                    );
+                    assert_eq!(mapping.g, vk::ComponentSwizzle::IDENTITY);
+                    assert_eq!(mapping.a, vk::ComponentSwizzle::IDENTITY);
+                }
+                let image = descriptors.images[0].objects.image;
+                if let Some(last) = last_image {
+                    assert_eq!(last, image, "completed native sample reuses storage");
+                }
+                last_image = Some(image);
+                gpu.commands(|d, cmd| unsafe {
+                    descriptors.uploads(d, cmd, &mut HashSet::new());
+                })
+                .unwrap();
+                assert!(events().contains(&Event::Object("native_copy", raw_image.as_raw())));
+                let copies = crate::lifetime_tests::image_copies();
+                let copy = copies.last().unwrap();
+                assert_eq!(
+                    (copy.extent.width, copy.extent.height, copy.extent.depth),
+                    (4, 5, 1)
+                );
+                assert_eq!(
+                    copy.src_subresource.aspect_mask,
+                    vk::ImageAspectFlags::COLOR
+                );
+                assert_eq!(copy.src_offset, vk::Offset3D::default());
+                assert_eq!(copy.dst_offset, vk::Offset3D::default());
+                assert_eq!(gpu.surface_stats().detiles, 0);
+                assert_eq!(gpu.surface_stats().tiles, 0);
+                assert_eq!(gpu.texture_stats().uploaded_bytes, 0);
+                descriptors.completed();
+                drop(descriptors);
+            }
+            assert_eq!(gpu.texture_stats().native_samples, 2);
+            assert_eq!(gpu.texture_stats().images_created, 1);
+            assert_eq!(gpu.texture_stats().images_updated, 1);
+            for token in tokens {
+                gpu.discard_surface(token);
+            }
+            gpu.destroy_resource_pools();
+        }
+    }
+
+    #[test]
+    fn native_sample_binding_rejects_offset_or_unproved_format() {
+        let gpu = crate::lifetime_tests::gpu_with_native_images();
+        let layout = opgpu_tiling::Layout::new(
+            &opgpu_tiling::Tables::liverpool(opgpu_tiling::RowSize::Kib2),
+            opgpu_tiling::Surface {
+                tile_index: 13,
+                element_bytes: 4,
+                pitch: 8,
+                height: 8,
+            },
+        )
+        .unwrap();
+        let plan = TransferPlan::new(layout, 1, 1, 1).unwrap();
+        let result = gpu.reserve_native_surface(&plan, None).unwrap();
+        let mut b = binding(200, 1);
+        let data = Arc::make_mut(&mut b.data);
+        data.pixels = Arc::from([]);
+        let mut plan = plan;
+        data.tiled = Some(TiledData {
+            native: true,
+            plan,
+            bytes: data.pixels.clone(),
+            imported: None,
+            retained: Some((result, 4)),
+            lookup: Arc::from([]),
+        });
+        assert_eq!(
+            gpu.texture_descriptors([&[b.clone()], &[]], [vk::DescriptorSetLayout::null(); 2])
+                .err()
+                .unwrap(),
+            "native texture offset"
+        );
+        let data = Arc::make_mut(&mut b.data);
+        data.tiled.as_mut().unwrap().retained = Some((result, 0));
+        data.format = texture_format(8, 4, 0).unwrap();
+        b.sampler.integer = false;
+        assert_eq!(
+            gpu.texture_descriptors([&[b], &[]], [vk::DescriptorSetLayout::null(); 2])
+                .err()
+                .unwrap(),
+            "native texture plan mismatch"
+        );
+        assert_eq!(gpu.texture_stats().native_samples, 0);
+        gpu.discard_surface(result);
+        gpu.destroy_resource_pools();
     }
 }

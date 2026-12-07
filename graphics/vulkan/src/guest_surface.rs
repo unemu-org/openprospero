@@ -385,6 +385,35 @@ impl Vk {
             _charge: ResidencyCharge::reserve(&self.native_residency, bytes, 0)?,
         })
     }
+    /// Native colour can be copied bit-for-bit to a raw sampled RGBA8 image.
+    /// Reject reinterpretations, split tiles, offsets and missing pixels.
+    pub fn native_texture_compatible(
+        &self,
+        result: SurfaceResult,
+        plan: &TransferPlan,
+        format: i32,
+    ) -> bool {
+        self.native_image(SurfaceSource::Native(result))
+            .ok()
+            .flatten()
+            .is_some_and(|(_, source, depth)| {
+                native_texture_plan_compatible(&source, depth, plan, format)
+            })
+    }
+    pub(super) fn native_texture_source(
+        &self,
+        result: SurfaceResult,
+        plan: &TransferPlan,
+        format: i32,
+    ) -> Result<(vk::Image, bool), String> {
+        let (image, source, depth) = self
+            .native_image(SurfaceSource::Native(result))?
+            .ok_or("missing native texture")?;
+        if !native_texture_plan_compatible(&source, depth, plan, format) {
+            return Err("native texture plan mismatch".into());
+        }
+        Ok((image, source.swap_rb))
+    }
     pub(super) fn native_image(
         &self,
         source: SurfaceSource,
@@ -420,9 +449,13 @@ impl Vk {
             .transpose()?
             .flatten()
         {
-            if native_format != format
+            let depth_projection = plan.attachment.is_some()
+                && native_format == Some(DepthFormat::D32S8)
+                && format == Some(DepthFormat::D32)
+                && plan.stencil_layout.is_none();
+            if (native_format != format && !depth_projection)
                 || native.layout != plan.layout
-                || native.stencil_layout != plan.stencil_layout
+                || (native.stencil_layout != plan.stencil_layout && !depth_projection)
                 || if plan.attachment.is_some() && plan.role == TransferRole::Depth {
                     // Reattachment copies only the requested top-left region.
                     // Its raw ordered LOAD owns padding and recovery bytes.
@@ -1760,5 +1793,170 @@ impl Drop for Conversion {
         unsafe {
             std::mem::take(&mut self.linear).release(&self.device);
         }
+    }
+}
+
+// BGRA8 attachment bytes are copied, not numerically converted. A sampled UINT
+// view restores guest channel order; the existing Raw shader performs exact GCN
+// conversion/filtering. Height may differ only when it affects slice stride alone.
+fn native_texture_plan_compatible(
+    source: &TransferPlan,
+    depth: Option<DepthFormat>,
+    plan: &TransferPlan,
+    format: i32,
+) -> bool {
+    let mut surface = plan.layout.surface();
+    surface.height = source.layout.surface().height;
+    depth.is_none()
+        && format == vk::Format::R8G8B8A8_UINT.as_raw()
+        && plan.conversion.is_none()
+        && source.conversion.is_none()
+        && source.role == TransferRole::Other
+        && plan.role == TransferRole::Other
+        && source.stencil_layout.is_none()
+        && plan.stencil_layout.is_none()
+        && source.slices == 1
+        && plan.slices == 1
+        && source.layout.surface() == surface
+        && surface.element_bytes == 4
+        && (source.layout.surface().height == plan.layout.surface().height
+            || source
+                .layout
+                .macro_geometry()
+                .is_none_or(|g| 64 * surface.element_bytes <= g.tile_split_bytes))
+        && source.layout.tile_mode() == plan.layout.tile_mode()
+        && source.layout.micro_order() == plan.layout.micro_order()
+        && source.layout.macro_geometry() == plan.layout.macro_geometry()
+        && source.width >= plan.width
+        && source.height >= plan.height
+}
+
+#[cfg(test)]
+mod native_sample_contract_tests {
+    use super::*;
+    fn plan(tile: u8, pitch: u32, height: u32) -> TransferPlan {
+        let layout = opgpu_tiling::Layout::new(
+            &opgpu_tiling::Tables::liverpool(opgpu_tiling::RowSize::Kib2),
+            opgpu_tiling::Surface {
+                tile_index: tile,
+                element_bytes: 4,
+                pitch,
+                height,
+            },
+        )
+        .unwrap();
+        TransferPlan::new(layout, pitch, height, 1).unwrap()
+    }
+    #[test]
+    fn native_sample_requires_raw_rgba_and_address_equivalent_layout() {
+        let raw = vk::Format::R8G8B8A8_UINT.as_raw();
+        for tile in [8, 13, 14] {
+            let source = plan(tile, 128, 128);
+            let view = plan(tile, 128, 64);
+            assert!(native_texture_plan_compatible(&source, None, &view, raw));
+            for y in 0..64 {
+                for x in 0..128 {
+                    assert_eq!(source.layout.offset(x, y, 0), view.layout.offset(x, y, 0));
+                }
+            }
+            for swap in [false, true] {
+                let mut source = source.clone();
+                source.swap_rb = swap;
+                assert!(native_texture_plan_compatible(&source, None, &view, raw));
+            }
+            for field in 0..8 {
+                let mut wrong = view.clone();
+                match field {
+                    0 => wrong.width = 129,
+                    1 => wrong.height = 129,
+                    2 => wrong.slices = 2,
+                    3 => wrong.layout = plan(tile, 256, 64).layout,
+                    4 => {
+                        wrong.conversion = Some(TransferConversion {
+                            bits: 8,
+                            components: 4,
+                            integer: false,
+                            lookup: true,
+                        })
+                    }
+                    5 => wrong.role = TransferRole::Depth,
+                    6 => wrong.stencil_layout = Some(wrong.layout),
+                    _ => wrong.layout = plan(if tile == 13 { 8 } else { 13 }, 128, 64).layout,
+                }
+                assert!(
+                    !native_texture_plan_compatible(&source, None, &wrong, raw),
+                    "tile={tile} field={field}"
+                );
+            }
+            for format in [
+                vk::Format::R8G8B8A8_UNORM,
+                vk::Format::R32G32B32A32_SFLOAT,
+                vk::Format::R32_UINT,
+            ] {
+                assert!(!native_texture_plan_compatible(
+                    &source,
+                    None,
+                    &view,
+                    format.as_raw()
+                ));
+            }
+            assert!(!native_texture_plan_compatible(
+                &source,
+                Some(DepthFormat::D32),
+                &view,
+                raw
+            ));
+        }
+    }
+    #[test]
+    fn d32s8_projection_requires_attachment_and_matching_z_metadata_and_crop() {
+        let gpu = crate::lifetime_tests::gpu_with_native_images();
+        let z = plan(5, 16, 16).layout;
+        let stencil = opgpu_tiling::Layout::new(
+            &opgpu_tiling::Tables::liverpool(opgpu_tiling::RowSize::Kib2),
+            opgpu_tiling::Surface {
+                tile_index: 5,
+                element_bytes: 1,
+                pitch: 16,
+                height: 16,
+            },
+        )
+        .unwrap();
+        let mut source = TransferPlan::depth_planes(z, Some(stencil), 16, 16).unwrap();
+        source.htile_bytes = 64;
+        let token = gpu
+            .reserve_native_surface(&source, Some(DepthFormat::D32S8))
+            .unwrap();
+        let mut view = TransferPlan::depth_planes(z, None, 8, 12).unwrap();
+        view.htile_bytes = 64;
+        view.attachment = Some(token);
+        view.plane_sources
+            .push((0, host_import::recording_test_range(view.tiled_bytes())));
+        view.validate_depth(DepthFormat::D32, 8, 12).unwrap();
+        gpu.validate_native_plan(&view, Some(DepthFormat::D32))
+            .unwrap();
+        for field in 0..5 {
+            let mut wrong = view.clone();
+            match field {
+                0 => {
+                    wrong.attachment = None;
+                    wrong.source = Some(SurfaceSource::Native(token));
+                }
+                1 => wrong.width = 17,
+                2 => wrong.htile_bytes = 0,
+                3 => wrong.layout = plan(5, 32, 16).layout,
+                _ => wrong.role = TransferRole::Other,
+            }
+            assert!(
+                gpu.validate_native_plan(&wrong, Some(DepthFormat::D32))
+                    .is_err(),
+                "field={field}"
+            );
+        }
+        assert!(gpu
+            .validate_native_plan(&view, Some(DepthFormat::D16))
+            .is_err());
+        gpu.discard_surface(token);
+        gpu.destroy_resource_pools();
     }
 }

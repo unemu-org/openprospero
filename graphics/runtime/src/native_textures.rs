@@ -162,6 +162,9 @@ pub struct Cache {
     pub gpu_tiling: bool,
     pub preparation_profile: Option<Arc<opgpu_vulkan::PreparationProfile>>,
     entries: HashMap<(u32, Vec<u32>, i32), Entry>,
+    // Descriptor + immutable producer identity. Bounded metadata only; no RAM
+    // snapshots and no freshness proof is cached here.
+    resident_views: BTreeMap<(u32, Vec<u32>, i32), Arc<TextureData>>,
     pub stats: NativeTextureStats,
     clock: u64,
 }
@@ -179,6 +182,28 @@ impl Entry {
 }
 static NEXT_TEXTURE: AtomicU64 = AtomicU64::new(1);
 impl Cache {
+    fn reuse_resident_view(
+        &mut self,
+        ctx: u32,
+        r: &Resource,
+        mut data: Arc<TextureData>,
+    ) -> Arc<TextureData> {
+        let key = (ctx, r.words().to_vec(), data.format);
+        if let Some(old) = self.resident_views.get(&key) {
+            if old.tiled.as_ref().and_then(|t| t.retained).is_some()
+                && old.tiled.as_ref().map(|t| (t.retained, t.native))
+                    == data.tiled.as_ref().map(|t| (t.retained, t.native))
+            {
+                return old.clone();
+            }
+            Arc::make_mut(&mut data).allocation = old.allocation;
+        }
+        if self.resident_views.len() >= 64 {
+            self.resident_views.clear();
+        }
+        self.resident_views.insert(key, data.clone());
+        data
+    }
     pub(crate) fn discard_import_views(&mut self) {
         self.entries
             .retain(|_, e| e.data.tiled.as_ref().is_none_or(|t| t.imported.is_none()));
@@ -326,7 +351,7 @@ impl Cache {
                                         })
                                 })
                         };
-                        let native_format = if compact_native {
+                        let mut native_format = if compact_native {
                             guest_format.unwrap()
                         } else {
                             compact_hybrid.unwrap_or(expanded_format)
@@ -340,6 +365,23 @@ impl Cache {
                                     NativeReason::TextureBudget
                                 },
                             );
+                        }
+                        // Use the producer's exact raw bits. The Raw shader keeps
+                        // GCN conversion, swizzle and filtering, including borders.
+                        let native_view = if !hardware && format.bits == 8 && format.components == 4
+                        {
+                            opgpu_vulkan::texture_format(8, 4, 4)
+                                .filter(|&f| supported(f, false, t.width(), height))
+                                .and_then(|f| {
+                                    resident(r, f).filter(|data| {
+                                        data.tiled.as_ref().is_some_and(|t| t.native)
+                                    })
+                                })
+                        } else {
+                            None
+                        };
+                        if let Some(data) = &native_view {
+                            native_format = data.format;
                         }
                         let sampler = TextureSampler {
                             max_anisotropy,
@@ -381,8 +423,10 @@ impl Cache {
                             }
                             result.clone()?
                         } else {
-                            let result = if let Some(data) = resident(r, native_format) {
-                                Ok(data)
+                            let result = if let Some(data) =
+                                native_view.or_else(|| resident(r, native_format))
+                            {
+                                Ok(self.reuse_resident_view(ctx, r, data))
                             } else {
                                 self.get_imported(maps, backing, ctx, r, native_format, gpu)
                             };
@@ -939,6 +983,7 @@ pub(crate) fn gpu_texture_data(
     debug_assert!(raw.is_empty() || raw.len() == plan.tiled_bytes());
     let pixels: Arc<[u8]> = Arc::from(raw);
     let tiled = Some(opgpu_vulkan::TiledData {
+        native: false,
         retained: None,
         plan,
         bytes: pixels.clone(),
@@ -1279,6 +1324,81 @@ mod tests {
             cache.get(&maps, &pages, 1, &r, f).unwrap_err(),
             "native_partial_mapping"
         );
+    }
+    #[test]
+    fn native_producer_plan_keeps_raw_conversion_and_upload_fallbacks() {
+        let (maps, pages, resource) = setup();
+        let p = Program::build(
+            &[0xf0800f00, 0x00000400, 0xbf810000],
+            opgpu_gcn::cfg::Kind::Shader,
+        )
+        .unwrap();
+        let images = BTreeMap::from([(
+            0,
+            Bindings {
+                resources: vec![resource],
+                samplers: vec![opgpu_gcn_spirv::image::Sampler::new([2 | 2 << 3, 0, 0, 0]).unwrap()],
+            },
+        )]);
+        let raw_format = opgpu_vulkan::texture_format(8, 4, 4).unwrap();
+        let expanded = opgpu_vulkan::texture_format(32, 4, 7).unwrap();
+        let mut cache = Cache::default();
+        let make_native = |r: &Resource, format| {
+            if format != raw_format {
+                return None;
+            }
+            // The producer/mapping and Vk layout proofs are tested separately.
+            let mut data = gpu_texture_data(r, format, &[], None).unwrap();
+            Arc::make_mut(&mut data).tiled.as_mut().unwrap().native = true;
+            Some(data)
+        };
+        let (routes, bindings, _) = cache.plan_resident_with_reasons(
+            &images,
+            &p,
+            &maps,
+            &pages,
+            1,
+            |_, _, _, _| true,
+            None,
+            make_native,
+        );
+        assert_eq!(routes[&(0, 0, 0)].1, SampleType::Raw);
+        assert!(bindings[0].sampler.integer);
+        assert!(bindings[0].data.tiled.as_ref().unwrap().native);
+        assert!(bindings[0].data.pixels.is_empty());
+        assert_eq!(cache.stats.bytes_detiled, 0);
+        // Missing/stale/mismatched native producer falls through to the exact
+        // existing expanded upload, with the original format and sample type.
+        for raw_supported in [true, false] {
+            let (_, fallback, _) = cache.plan_resident_with_reasons(
+                &images,
+                &p,
+                &maps,
+                &pages,
+                1,
+                |f, _, _, _| raw_supported || f != raw_format,
+                None,
+                |_, _| None,
+            );
+            assert_eq!(fallback[0].data.format, expanded);
+            assert!(!fallback[0].data.pixels.is_empty());
+            assert!(!fallback[0].data.tiled.as_ref().is_some_and(|t| t.native));
+        }
+        // Lack of raw sampled-format support must not request a native view.
+        let (_, fallback, _) = cache.plan_resident_with_reasons(
+            &images,
+            &p,
+            &maps,
+            &pages,
+            1,
+            |f, _, _, _| f != raw_format,
+            None,
+            |r, f| {
+                assert_ne!(f, raw_format);
+                make_native(r, f)
+            },
+        );
+        assert_eq!(fallback[0].data.format, expanded);
     }
 }
 

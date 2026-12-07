@@ -56,6 +56,12 @@ fn eval(m: &Module, constants: &[u32], args: &[u32]) -> u32 {
             Op::IAdd => a(0).wrapping_add(a(1)),
             Op::ISub => a(0).wrapping_sub(a(1)),
             Op::IMul => a(0).wrapping_mul(a(1)),
+            Op::ShiftLeftLogical => a(0).checked_shl(a(1)).expect("defined u32 shift"),
+            Op::ShiftRightLogical => a(0).checked_shr(a(1)).expect("defined u32 shift"),
+            Op::ExtInst if i.operands[1] == Operand::LiteralExtInstInteger(glsl::FIND_U_MSB) => {
+                assert_ne!(a(2), 0);
+                31 - a(2).leading_zeros()
+            }
             Op::UDiv | Op::UMod => {
                 assert!(
                     a(1) >= 1,
@@ -238,4 +244,38 @@ fn exact_quotient_reuses_only_identical_dominating_operand_pairs() {
         .filter(|i| i.class.opcode == Op::FunctionCall)
         .count();
     assert_eq!(calls, 4);
+}
+
+#[test]
+fn emitted_unorm8_native_sample_conversion_matches_every_interpreter_value() {
+    let mut s = Spv::new();
+    let t = s.t.u32;
+    let ty = s.b.type_function(t, [t]);
+    s.b.begin_function(t, None, FunctionControl::NONE, ty)
+        .unwrap();
+    let raw = s.b.function_parameter(t).unwrap();
+    s.b.begin_block(None).unwrap();
+    let value = unorm8_to_reg(&mut s, raw).unwrap();
+    s.b.ret_value(value).unwrap();
+    s.b.end_function().unwrap();
+    let m = s.b.module();
+    let mut constants = vec![0; m.header.as_ref().unwrap().bound as usize];
+    for i in &m.types_global_values {
+        if i.class.opcode == Op::Constant {
+            let Operand::LiteralBit32(value) = i.operands[0] else {
+                panic!("unexpected wide constant");
+            };
+            constants[i.result_id.unwrap() as usize] = value;
+        }
+        assert!(
+            i.class.opcode != Op::TypeInt || i.operands.first() != Some(&Operand::LiteralBit32(64))
+        );
+    }
+    for raw in 0..=255 {
+        assert_eq!(
+            eval(&m, &constants, &[raw]),
+            opgpu_gcn::interp::texture::component(raw, 8, 0).unwrap(),
+            "raw={raw}"
+        );
+    }
 }

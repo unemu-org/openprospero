@@ -24,6 +24,7 @@ impl Default for GpuMode {
 #[derive(Clone, Debug, Default)]
 pub struct ResidentStats {
     pub hits: u64,
+    pub native_depth_reattachments: u64,
     pub htile_joins_avoided: u64,
     pub htile_join_fallbacks: BTreeMap<&'static str, u64>,
     pub depth_retained: u64,
@@ -71,7 +72,7 @@ impl ResidentStats {
         };
         let refused = delta(&self.depth_refused, &before.depth_refused);
         let released = delta(&self.depth_released, &before.depth_released);
-        format!("resident_hits={} htile_joins_avoided={} publications_avoided={} materializations={reasons:?} resident_bytes={} resident_evictions={} resident_invalidations={} resident_versions={} htile_join_fallbacks={htile_fallbacks:?} depth_retained={} depth_refused={refused:?} depth_released={released:?}", self.hits-before.hits, self.htile_joins_avoided-before.htile_joins_avoided, self.publications_avoided-before.publications_avoided, self.bytes, self.evictions-before.evictions, self.invalidations-before.invalidations, self.versions-before.versions, self.depth_retained-before.depth_retained)
+        format!("resident_hits={} native_depth_reattachments={} htile_joins_avoided={} publications_avoided={} materializations={reasons:?} resident_bytes={} resident_evictions={} resident_invalidations={} resident_versions={} htile_join_fallbacks={htile_fallbacks:?} depth_retained={} depth_refused={refused:?} depth_released={released:?}", self.hits-before.hits, self.native_depth_reattachments-before.native_depth_reattachments, self.htile_joins_avoided-before.htile_joins_avoided, self.publications_avoided-before.publications_avoided, self.bytes, self.evictions-before.evictions, self.invalidations-before.invalidations, self.versions-before.versions, self.depth_retained-before.depth_retained)
     }
 }
 // Counts native allocation requirements, private LOAD baselines and any private
@@ -243,7 +244,7 @@ impl Entry {
 pub(super) struct Store {
     // Oldest validated version first; successful reuse becomes the newest version.
     entries: Vec<Entry>,
-    published_colour: Option<PublishedColour>,
+    published_colour: Vec<PublishedColour>,
     depths: Vec<PlannedDepth>,
     depth_rejections: Vec<(DepthKey, &'static str)>,
 }
@@ -273,9 +274,8 @@ pub(super) fn colour_input_unchanged(
         .input_epoch
         .is_some_and(|epoch| backing.gpu_input_unchanged(epoch, &spans) == Some(true)))
 }
-// Attachment switches already know the next LOAD is incompatible. Completion
-// boundaries have no submit-local follower. Other ordering boundaries can reload
-// the same surface, and the tracker/identity proof remains mandatory there.
+// Attachment switches can sample the old target. Completion boundaries have no
+// submit-local follower; all eligible boundaries still require tracker proof.
 pub(super) fn colour_retention_boundary(
     reason: &str,
     target: &Resident,
@@ -290,6 +290,7 @@ pub(super) fn colour_retention_boundary(
             | "pfp_sync_me"
             | "eop_without_label"
             | "depth_switch_or_cpu_change"
+            | "attachment_switch"
     ) {
         colour_output_retainable(target, depth_writes, maps, backing)
     } else {
@@ -314,6 +315,22 @@ pub(super) fn colour_output_retainable(
     Ok(!overlap(&colour, depth_writes) && colour_input_unchanged(target, maps, backing)?)
 }
 impl ColourInput {
+    fn sampleable(
+        &self,
+        maps: &Mappings,
+        backing: &impl Backing,
+        ctx: u32,
+        view: &Spans,
+    ) -> Option<bool> {
+        Some(
+            self.target.ctx == ctx
+                && self.table == maps.shared_entries(ctx).ok()?
+                && contained_offset(&self.spans, view) == Some(0)
+                && !planes_overlap(&[&self.spans])
+                && colour_input_unchanged(&self.target, maps, backing).ok()?,
+        )
+    }
+
     fn reusable(
         &self,
         maps: &Mappings,
@@ -329,8 +346,42 @@ impl ColourInput {
     }
 }
 impl Store {
+    pub(super) fn published_texture_data(
+        &self,
+        maps: &Mappings,
+        backing: &impl Backing,
+        ctx: u32,
+        r: &opgpu_gcn_spirv::image::Resource,
+        format: i32,
+        gpu: &opgpu_vulkan::Vk,
+    ) -> Option<std::sync::Arc<opgpu_vulkan::TextureData>> {
+        let spans = canonical(
+            maps.read_segments(ctx, r.surface().base, r.surface().levels[0].size as usize)
+                .ok()?,
+        );
+        let (index, offset) =
+            unique_source(self.published_colour.iter().map(|c| &c.input.spans), &spans)?;
+        let source = &self.published_colour[index];
+        if offset != 0 || source.input.sampleable(maps, backing, ctx, &spans) != Some(true) {
+            return None;
+        }
+        // Float-special validation is deliberately left to the upload path.
+        if r.descriptor().num_format() == 7 {
+            return None;
+        }
+        let mut data = crate::native_textures::gpu_texture_data(r, format, &[], None).ok()?;
+        let tiled = std::sync::Arc::get_mut(&mut data)?.tiled.as_mut()?;
+        if !gpu.native_texture_compatible(source.output, &tiled.plan, format) {
+            return None;
+        }
+        tiled.native = true;
+        tiled.retained = Some((source.output, 0));
+        Some(data)
+    }
+}
+impl Store {
     pub(super) fn clear_published_colour(&mut self) {
-        self.published_colour = None;
+        self.published_colour.clear();
     }
     pub(super) fn index_published_colour(
         &mut self,
@@ -341,16 +392,13 @@ impl Store {
         maps: &Mappings,
         backing: &impl Backing,
     ) -> Result<(), Fault> {
-        if self
-            .published_colour
-            .as_ref()
-            .is_some_and(|c| overlap(&c.input.spans, writes))
-        {
-            self.published_colour = None;
-        }
+        self.published_colour
+            .retain(|c| !overlap(&c.input.spans, writes));
         if let Some(output) = output.filter(|_| target.colour && target.imported.is_some()) {
-            if colour_output_retainable(target, depth_writes, maps, backing)? {
-                self.published_colour = Some(PublishedColour {
+            if self.published_colour.len() < 64
+                && colour_output_retainable(target, depth_writes, maps, backing)?
+            {
+                self.published_colour.push(PublishedColour {
                     input: ColourInput {
                         target: target.clone(),
                         table: maps.shared_entries(target.ctx)?,
@@ -379,7 +427,12 @@ impl DrawEngine {
         let Some(swap) = swap.filter(|_| self.resident.is_none()) else {
             return Ok(());
         };
-        let Some(cached) = &self.residency.published_colour else {
+        let Some(cached) = self
+            .residency
+            .published_colour
+            .iter()
+            .find(|c| c.input.target.reusable(ctx, surface, swap, true, true))
+        else {
             return Ok(());
         };
         if !cached.input.reusable(maps, backing, ctx, surface, swap)? {
@@ -460,13 +513,7 @@ impl Store {
         planes_overlap(&planes)
     }
     fn retire_context(&mut self, ctx: u32) -> Vec<Entry> {
-        if self
-            .published_colour
-            .as_ref()
-            .is_some_and(|c| c.input.target.ctx == ctx)
-        {
-            self.clear_published_colour();
-        }
+        self.published_colour.retain(|c| c.input.target.ctx != ctx);
         self.depths.retain(|entry| entry.depth.ctx != ctx);
         self.depth_rejections.retain(|(key, _)| key.ctx != ctx);
         let (retired, retained) = std::mem::take(&mut self.entries)
@@ -519,19 +566,15 @@ impl DepthKey {
             && self.stencil == other.stencil
             && self.htile_bytes == other.htile_bytes
     }
-    fn can_supply_htile_to(&self, requested: &Self) -> bool {
-        // S8 can be disabled between producer and consumer. Do not copy native
-        // D32S8 into D32: reuse only expanded metadata provenance, and LOAD raw
-        // Z in GPU order. Independent S8 bytes are neither read nor overwritten.
+    fn can_project_z_to(&self, requested: &Self) -> bool {
         requested.stencil.is_none()
             && self.stencil.is_some()
             && std::sync::Arc::ptr_eq(&self.table, &requested.table)
             && self.ctx == requested.ctx
             && self.z == requested.z
             && self.planes.first() == requested.planes.first()
-            && self.htile_bytes != 0
             && self.htile_bytes == requested.htile_bytes
-            && self.planes.last() == requested.planes.last()
+            && (self.htile_bytes == 0 || self.planes.last() == requested.planes.last())
             && self.width >= requested.width
             && self.height >= requested.height
     }
@@ -539,7 +582,9 @@ impl DepthKey {
         // A depth-only pass can cover the padded DB extent, followed by a
         // smaller CB extent. Copy its top-left native region; the ordered raw
         // LOAD still supplies the complete publication/recovery baseline.
-        self.same_surface(requested)
+        // Dropping S8 keeps the same D32 aspect. The backend bridges formats
+        // through a linear GPU workspace; it never reads or publishes S8 here.
+        (self.same_surface(requested) || self.can_project_z_to(requested))
             && self.width >= requested.width
             && self.height >= requested.height
     }
@@ -586,6 +631,17 @@ impl DepthProvenance {
     }
 }
 impl DepthFreshness {
+    fn for_view(&self, source: &DepthKey, view: &DepthKey) -> Self {
+        let mut freshness = self.clone();
+        if !source.same_surface(view) && self.input_epoch.is_none() {
+            // Only S8 is dropped; preserve the corresponding Z/HTILE tokens.
+            let z = source.planes[0].len();
+            let stencil = source.planes[1].len();
+            freshness.generations.drain(z..z + stencil);
+        }
+        freshness
+    }
+
     fn capture(key: &DepthKey, backing: &impl Backing) -> Result<Option<Self>, Fault> {
         let revision = backing.revision();
         let mut generations = Vec::new();
@@ -1005,19 +1061,20 @@ impl DrawEngine {
         // interpretation, even after the producer left the sealed-write list.
         self.resident_stats.htile_joins_avoided += u64::from(incoming.frame.htile.is_some());
         self.resident_stats.hits += 1;
+        self.resident_stats.native_depth_reattachments += u64::from(
+            incoming.frame.attachment.is_some()
+                || matches!(
+                    incoming.frame.source,
+                    Some(opgpu_vulkan::SurfaceSource::Native(_))
+                ),
+        );
         self.depth_resident = Some(incoming);
     }
     fn planned_depth_for(&self, key: &DepthKey) -> Option<&PlannedDepth> {
-        self.residency.depths.iter().find(|entry| {
-            entry.key.can_reattach_to(key)
-                || (entry.key.can_supply_htile_to(key)
-                    && entry
-                        .depth
-                        .frame
-                        .htile
-                        .as_ref()
-                        .is_some_and(|h| h.state == htile::State::Expanded))
-        })
+        self.residency
+            .depths
+            .iter()
+            .find(|entry| entry.key.can_reattach_to(key))
     }
     /// Refusals explain a subsequent CPU metadata join; None means reattached.
     pub(super) fn restore_planned_depth(
@@ -1058,7 +1115,7 @@ impl DrawEngine {
                 .depth_rejections
                 .iter()
                 .rev()
-                .find(|(old, _)| old.can_reattach_to(&key) || old.can_supply_htile_to(&key))
+                .find(|(old, _)| old.can_reattach_to(&key))
                 .map_or("no_matching_version", |(_, reason)| *reason);
             return Ok(Some(reason));
         };
@@ -1074,7 +1131,7 @@ impl DrawEngine {
         {
             return Ok(Some("htile_state_or_clear_changed"));
         }
-        if let Some(reason) = entry.freshness.restore_refusal(&key, backing)? {
+        if let Some(reason) = entry.freshness.restore_refusal(&entry.key, backing)? {
             return Ok(Some(reason));
         }
         if let Some(target) = d.targets.first() {
@@ -1113,7 +1170,7 @@ impl DrawEngine {
         incoming.input_epoch = entry.freshness.input_epoch;
         incoming.htile_provenance = Some(DepthProvenance {
             key: key.clone(),
-            freshness: entry.freshness.clone(),
+            freshness: entry.freshness.for_view(&entry.key, &key),
         });
         if self.profile_sync && trace_depth_retention() {
             opgpu_vulkan::profile_eprintln!(
@@ -2335,7 +2392,7 @@ mod tests {
         }
     }
     #[test]
-    fn dp1_retains_five_reload_boundaries_and_skips_four_unused_versions() {
+    fn native_retains_reload_and_sampling_boundaries_but_skips_completion() {
         let maps = keyed_maps();
         let backing = PendingEpoch {
             pages: keyed_pages(),
@@ -2368,8 +2425,8 @@ mod tests {
         };
         assert_eq!(
             retained(),
-            5,
-            "five same-surface followers can use native colour"
+            8,
+            "reloads and attachment switches can use native colour"
         );
         backing.epoch.set(None);
         assert_eq!(
@@ -2384,7 +2441,6 @@ mod tests {
             "a guest store after LOAD revokes every candidate"
         );
         for reason in [
-            "attachment_switch",
             "eop_label",
             "submit_end",
             "context_destroy",
@@ -2608,8 +2664,8 @@ mod tests {
         assert_ne!(key, requested);
         assert!(key.stencil.is_some());
         assert!(requested.stencil.is_none());
-        assert!(!key.can_reattach_to(&requested));
-        assert!(key.can_supply_htile_to(&requested));
+        assert!(key.can_reattach_to(&requested));
+        assert!(key.can_project_z_to(&requested));
         for (index, mut incompatible) in [
             requested.clone(),
             requested.clone(),
@@ -2627,7 +2683,7 @@ mod tests {
                 3 => incompatible.planes.last_mut().unwrap()[0].1 += 4,
                 _ => incompatible.width += 1,
             }
-            assert!(!key.can_supply_htile_to(&incompatible));
+            assert!(!key.can_project_z_to(&incompatible));
         }
         let mut engine = DrawEngine::default();
         engine.retain_planned_depth(PlannedDepth {
@@ -2644,8 +2700,8 @@ mod tests {
             .unwrap()
             .state = htile::State::UniformClear(0.75f32.to_bits());
         assert!(
-            engine.planned_depth_for(&requested).is_none(),
-            "S8 projection requires Expanded state"
+            engine.planned_depth_for(&requested).is_some(),
+            "native Z projection also preserves a logical clear"
         );
         engine.residency.depths[0]
             .depth
@@ -3882,7 +3938,7 @@ mod tests {
         let c = super::super::host_tests::resident_fixture(1);
         b.ctx = 9;
         let mut store = Store {
-            published_colour: None,
+            published_colour: Vec::new(),
             depths: Vec::new(),
             depth_rejections: Vec::new(),
             entries: vec![
@@ -4076,5 +4132,117 @@ mod tests {
         let fields = b.fields_since(&a);
         assert!(fields.contains("resident_hits=3"));
         assert!(fields.contains("dma_data"));
+    }
+    #[test]
+    fn native_sample_input_uses_tracker_without_reading_leased_ram_and_rejects_mutations() {
+        let mut maps = keyed_maps();
+        let mut backing = PendingEpoch {
+            pages: keyed_pages(),
+            epoch: std::cell::Cell::new(Some((7, 0))),
+            leased: std::cell::Cell::new(true),
+        };
+        let mut target = super::super::host_tests::resident_fixture(1);
+        target.ctx = 1;
+        target.surface.base = 0x4000;
+        target.surface.bytes = 4096;
+        target.input_epoch = Some((7, 0));
+        let input = ColourInput {
+            target,
+            table: maps.shared_entries(1).unwrap(),
+            spans: maps.read_segments(1, 0x4000, 4096).unwrap(),
+        };
+        let alias = maps.read_segments(1, 0x8000, 1024).unwrap();
+        assert_eq!(input.sampleable(&maps, &backing, 1, &alias), Some(true));
+        assert_eq!(input.sampleable(&maps, &backing, 2, &alias), Some(false));
+        assert_eq!(
+            input.sampleable(&maps, &backing, 1, &vec![(3, 4, 1024)]),
+            Some(false)
+        );
+        assert_eq!(
+            input.sampleable(&maps, &backing, 1, &vec![(3, 0, 8192)]),
+            Some(false)
+        );
+        assert_eq!(
+            input.sampleable(&maps, &backing, 1, &vec![(4, 0, 1024)]),
+            Some(false)
+        );
+        for epoch in [None, Some((8, 0)), Some((7, 1))] {
+            backing.epoch.set(epoch);
+            assert_eq!(input.sampleable(&maps, &backing, 1, &alias), Some(false));
+        }
+        backing.epoch.set(Some((7, 0)));
+        // Equal-value guest write through another VA also revokes native reuse.
+        maps.write(&mut backing, 1, 0x8000, &[0]).unwrap();
+        assert_eq!(input.sampleable(&maps, &backing, 1, &alias), Some(false));
+        backing.epoch.set(Some((7, 0)));
+        maps.unmap(1, 0x4000, 4096).unwrap();
+        maps.map(
+            1,
+            Map {
+                va: 0x4000,
+                size: 4096,
+                backing: 4,
+                backing_offset: 0,
+                attr: GPU_READ | GPU_WRITE,
+            },
+        )
+        .unwrap();
+        assert_eq!(input.sampleable(&maps, &backing, 1, &alias), Some(false));
+    }
+
+    #[test]
+    fn native_depth_projection_proves_all_producer_planes_and_falls_back_on_writes() {
+        let maps = keyed_maps();
+        let mut pages = keyed_pages();
+        let mut producer = keyed_depth(0x4000);
+        let mut stencil = producer.frame.surface.clone();
+        stencil.base = 0xc000;
+        producer.frame.stencil = Some(StencilFrame {
+            read_base: stencil.base,
+            surface: stencil,
+            tiled: vec![],
+        });
+        producer.frame.write_stencil = true;
+        let key = depth_key(&maps, &producer).unwrap().unwrap();
+        let mut consumer = producer.clone();
+        consumer.frame.stencil = None;
+        consumer.frame.write_stencil = false;
+        consumer.frame.width -= 1;
+        let view = depth_key(&maps, &consumer).unwrap().unwrap();
+        assert!(key.can_reattach_to(&view));
+        assert!(!view.can_reattach_to(&key));
+        for field in 0..6 {
+            let mut changed = view.clone();
+            match field {
+                0 => changed.ctx += 1,
+                1 => changed.table = std::sync::Arc::new((*view.table).clone()),
+                2 => changed.planes[0][0].1 += 4,
+                3 => changed.z.levels[0].pitch += 1,
+                4 => changed.width = key.width + 1,
+                _ => changed.htile_bytes = 4,
+            }
+            assert!(!key.can_reattach_to(&changed), "field={field}");
+        }
+        let fresh = DepthFreshness::producer(&key, &producer, &pages)
+            .unwrap()
+            .unwrap();
+        assert_eq!(fresh.restore_refusal(&key, &pages).unwrap(), None);
+        let mut crop = key.clone();
+        crop.width -= 1;
+        let crop_fresh = fresh.for_view(&key, &crop);
+        assert_eq!(crop_fresh.restore_refusal(&crop, &pages).unwrap(), None);
+        assert_eq!(crop_fresh.generations, fresh.generations);
+        let projected = fresh.for_view(&key, &view);
+        assert_eq!(projected.restore_refusal(&view, &pages).unwrap(), None);
+        assert_eq!(
+            projected.generations.len(),
+            view.planes.iter().map(Vec::len).sum()
+        );
+        // Even a write to the dropped S8 plane invalidates the producer proof.
+        maps.write(&mut pages, 1, 0xc000, &[0]).unwrap();
+        assert_eq!(
+            fresh.restore_refusal(&key, &pages).unwrap(),
+            Some("generation_changed")
+        );
     }
 }
