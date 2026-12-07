@@ -333,6 +333,12 @@ fn with_submission_pins<T: Copy + Eq>(
     }
     Some((submit(), pins))
 }
+fn depth_publication_writes(prior: (bool, bool), pending: &[Pending]) -> (bool, bool) {
+    (
+        prior.0 || pending.iter().any(|p| p.z_write),
+        prior.1 || pending.iter().any(|p| p.stencil_write),
+    )
+}
 fn depth_write_spans(
     maps: &Mappings,
     depth: &ResidentDepth,
@@ -366,6 +372,8 @@ struct ResidentDepth {
 }
 #[derive(Clone)]
 struct Resident {
+    // External-writer proof anchored at LOAD; own eager GPU leases do not revoke it.
+    input_epoch: Option<(u64, u64)>,
     imported: Option<opgpu_vulkan::ImportedRange>,
     result: Option<opgpu_vulkan::SurfaceResult>,
     colour: bool,
@@ -1177,6 +1185,18 @@ impl DrawEngine {
             .depth_resident
             .as_ref()
             .map(|r| (r.read_base, r.frame.width, r.frame.height, r.dirty));
+        let depth_writes = self.profile_sync.then(|| {
+            let prior = self.depth_resident.as_ref().map_or((false, false), |r| {
+                (
+                    r.frame.result.is_some() && r.frame.write_depth,
+                    r.frame.result.is_some() && r.frame.write_stencil,
+                )
+            });
+            (
+                prior.0 || self.pending.iter().any(|p| p.z_write),
+                prior.1 || self.pending.iter().any(|p| p.stencil_write),
+            )
+        });
         let mut keep_native = self.mode == GpuMode::Resident
             && residency::lazy_boundary(reason)
             && !self.pending.is_empty()
@@ -1229,7 +1249,7 @@ impl DrawEngine {
         }
         if self.profile_sync && self.sync_points != sync {
             profile_eprintln!(
-                "opgpu: phase=attachment_publication reason={reason} colour={colour:?} depth={depth:?} tiling_us={} writeback_us={} written_bytes={} unchanged={}",
+                "opgpu: phase=attachment_publication reason={reason} colour={colour:?} depth={depth:?} depth_writes={depth_writes:?} tiling_us={} writeback_us={} written_bytes={} unchanged={}",
                 self.host.tiling_us - before.tiling_us,
                 self.host.writeback_us - before.writeback_us,
                 self.host.target_written_bytes - before.target_written_bytes,
@@ -1414,6 +1434,18 @@ impl DrawEngine {
             // GPU can publish after checking all draw statuses in the same CB.
             // A failed probe defers to the original post-recovery checks, keeping
             // fault and valid-prefix publication ordering unchanged.
+            // A raw LOAD (or an eagerly published planned predecessor) already
+            // has current guest bytes. A native resident's unpublished writes
+            // are included in prior_depth_writes; never suppress their STORE.
+            // These plane obligations are also needed for imports, retention
+            // and write tracking. Omission adds no extra pending-draw scan.
+            let depth_writes = depth_publication_writes(prior_depth_writes, &pending);
+            if depth_writes == (false, false) {
+                self.gpu
+                    .as_ref()
+                    .unwrap()
+                    .omit_unchanged_depth_publication();
+            }
             let publication_check = self.prep_mark();
             let (destinations, depth_planes) = if keep_native {
                 ([None, None], Vec::new())
@@ -1449,11 +1481,7 @@ impl DrawEngine {
                         None
                     };
                     let mut planes = Vec::new();
-                    if !hold_depth
-                        && (prior_depth_writes.0
-                            || prior_depth_writes.1
-                            || pending.iter().any(|p| p.depth_write))
-                    {
+                    if !hold_depth && (depth_writes.0 || depth_writes.1) {
                         let depth = self
                             .depth_resident
                             .as_ref()
@@ -1462,9 +1490,7 @@ impl DrawEngine {
                         if !f.gpu_tiled || (f.source.is_none() && f.plane_sources.is_empty()) {
                             return Err(Fault::packet(0, "depth publication needs CPU fallback"));
                         }
-                        let z = prior_depth_writes.0 || pending.iter().any(|p| p.z_write);
-                        let stencil =
-                            prior_depth_writes.1 || pending.iter().any(|p| p.stencil_write);
+                        let (z, stencil) = depth_writes;
                         let mut admit = |offset, base, size, word_merge| -> Result<(), Fault> {
                             // The word merge reads the current metadata; retain
                             // both MAP permissions and backing bookkeeping.
@@ -1521,9 +1547,7 @@ impl DrawEngine {
                         | "depth_switch_or_cpu_change"
                 )
                 && (keep_native || !target.colour || destinations[0].is_some())
-                && (keep_native
-                    || !pending.iter().any(|p| p.depth_write)
-                    || !depth_planes.is_empty())
+                && (keep_native || depth_writes == (false, false) || !depth_planes.is_empty())
                 && self.intervals.len() < 63;
             let seal = !self.resolving_intervals && (can_seal || !self.intervals.is_empty());
             let track_writes = opgpu_vhost::write_tracking::enabled()
@@ -1532,6 +1556,7 @@ impl DrawEngine {
                     && (destinations.iter().any(Option::is_some) || !depth_planes.is_empty()))
                     || held_publication.is_some());
             let mut spans = Vec::new();
+            let mut depth_spans = Vec::new();
             if seal || track_writes {
                 if target.colour {
                     spans.extend(maps.write_segments(
@@ -1541,12 +1566,8 @@ impl DrawEngine {
                     )?);
                 }
                 if let Some(depth) = &self.depth_resident {
-                    spans.extend(depth_write_spans(
-                        maps,
-                        depth,
-                        prior_depth_writes.0 || pending.iter().any(|p| p.z_write),
-                        prior_depth_writes.1 || pending.iter().any(|p| p.stencil_write),
-                    )?);
+                    depth_spans = depth_write_spans(maps, depth, depth_writes.0, depth_writes.1)?;
+                    spans.extend_from_slice(&depth_spans);
                 }
             }
             if track_writes && held_publication.is_some() {
@@ -1572,16 +1593,27 @@ impl DrawEngine {
                     && self.depth_resident.as_ref().is_some_and(|d| {
                         d.frame.gpu_tiled
                             && (d.frame.source.is_some() || !d.frame.plane_sources.is_empty())
-                            && (residency::retainable_depth(d)
-                                || prior_depth_writes.0
-                                || pending.iter().any(|p| p.z_write))
+                            && (residency::retainable_depth(d) || depth_writes.0)
                     });
-                let sealed = gpu.seal_interval_with_depth(
+                let retain_colour = can_seal
+                    && !keep_native
+                    && target.colour
+                    && target.gpu_tiled
+                    && target.imported.is_some()
+                    && residency::colour_retention_boundary(
+                        reason,
+                        &target,
+                        &depth_spans,
+                        maps,
+                        backing,
+                    )?;
+                let sealed = gpu.seal_interval_with_attachments(
                     pixels.len(),
                     destinations,
                     depth_planes.clone(),
                     held_publication,
                     keep_native,
+                    retain_colour,
                     retain_depth,
                 );
                 let retention_refusal = if !retain_depth {
@@ -1599,7 +1631,7 @@ impl DrawEngine {
                         }
                     })
                 };
-                let sealed = if sealed.is_err() && retain_depth {
+                let sealed = if sealed.is_err() && (retain_depth || retain_colour) {
                     gpu.seal_interval_with_depth(
                         pixels.len(),
                         destinations,
@@ -1649,10 +1681,8 @@ impl DrawEngine {
                     let interval = self.intervals.last().unwrap();
                     let mut depth = interval.depth.clone();
                     if let Some(depth) = &mut depth {
-                        depth.frame.write_depth =
-                            prior_depth_writes.0 || interval.pending.iter().any(|p| p.z_write);
-                        depth.frame.write_stencil = prior_depth_writes.1
-                            || interval.pending.iter().any(|p| p.stencil_write);
+                        depth.frame.write_depth = depth_writes.0;
+                        depth.frame.write_stencil = depth_writes.1;
                     }
                     let writes = interval.spans.clone();
                     let colour = if interval.target.colour {
@@ -1670,6 +1700,17 @@ impl DrawEngine {
                         retention_refusal,
                         &writes,
                         &colour,
+                        maps,
+                        backing,
+                    )?;
+                }
+                if !keep_native {
+                    let interval = self.intervals.last().unwrap();
+                    self.residency.index_published_colour(
+                        &interval.target,
+                        outputs[0],
+                        &interval.spans,
+                        &depth_spans,
                         maps,
                         backing,
                     )?;
@@ -1919,6 +1960,7 @@ impl DrawEngine {
         if !self.intervals.is_empty() {
             self.preparation_epoch.completed();
         }
+        self.residency.clear_published_colour();
         self.clear_planned_depths(reason);
         let result = self.complete_intervals_inner(maps, backing);
         if self
@@ -2444,6 +2486,7 @@ impl DrawEngine {
             .iter()
             .flat_map(|i| i.outputs.into_iter().flatten())
             .collect();
+        self.residency.clear_published_colour();
         self.clear_planned_depths("cancelled");
         self.forget_speculative_versions(&tokens);
         self.intervals.clear();
@@ -4122,6 +4165,10 @@ impl DrawEngine {
         if self.preparation_epoch.invalidated(preparation_epoch) {
             return skip("retry_preparation");
         }
+        if defer && self.mode == GpuMode::Faithful {
+            self.restore_published_colour(maps, backing, ctx, &surface, t.map(|t| t.comp_swap()))?;
+        }
+        let gpu = self.gpu.as_ref().unwrap();
         let device_load = self.prep_mark();
         let level = &surface.levels[0];
         let width = level.pitch;
@@ -4195,7 +4242,9 @@ impl DrawEngine {
                 if let Some((depth, _)) = &self.held_depth {
                     aliases.extend_from_slice(&depth.aliases);
                 }
+                let spans = maps.read_segments(ctx, surface.base, size)?;
                 self.resident = Some(Resident {
+                    input_epoch: backing.gpu_input_epoch(&spans),
                     imported,
                     result: None,
                     colour: true,
@@ -4233,6 +4282,7 @@ impl DrawEngine {
                 .map_err(gpu_fault)?;
             }
             self.resident = Some(Resident {
+                input_epoch: None,
                 imported: None,
                 result: None,
                 colour: false,
@@ -6491,6 +6541,84 @@ mod tests {
             htile_base: 0x3000,
         });
         d
+    }
+
+    #[test]
+    fn depth_publication_tracks_effective_writes_and_prior_unpublished_planes() {
+        let pending = |d: &DrawState| Pending {
+            serial: 1,
+            ctx: 1,
+            regs: Default::default(),
+            packets: Default::default(),
+            packet: DrawPacket {
+                kind: DrawKind::Auto,
+                count: 3,
+                initiator: 2,
+                predicate: false,
+            },
+            key: (1, "auto", 4, 3, 1),
+            textured: false,
+            refusals: Default::default(),
+            depth_write: db_writes(d),
+            z_write: z_test(d) && z_write(d),
+            stencil_write: stencil_writes(d),
+        };
+        let mut d = depth_view_state();
+        d.depth.depth_control = 0x36;
+        let writer_state = d.clone();
+        let writer = || pending(&writer_state);
+        assert!(writer().depth_write);
+        d.depth.target.as_mut().unwrap().view = fields::db_depth_view::Z_READ_ONLY.mask();
+        let reader_state = d.clone();
+        let reader = || pending(&reader_state);
+        assert!(!reader().depth_write);
+        assert_eq!(
+            depth_publication_writes((false, false), &[reader()]),
+            (false, false)
+        );
+        assert_eq!(
+            depth_publication_writes((true, false), &[reader()]),
+            (true, false)
+        );
+        assert_eq!(
+            depth_publication_writes((false, true), &[reader()]),
+            (false, true)
+        );
+        assert_eq!(
+            depth_publication_writes((false, false), &[writer(), reader()]),
+            (true, false)
+        );
+        assert_eq!(
+            depth_publication_writes((false, false), &[reader(), writer()]),
+            (true, false)
+        );
+        // Recovery of a nonwriting prefix cannot inherit speculative suffix writes.
+        assert_eq!(
+            depth_publication_writes((false, false), &[reader()]),
+            (false, false)
+        );
+        d.depth.target.as_mut().unwrap().view = 0;
+        d.depth.depth_control = 0x72; // Z test, writes disabled
+        assert!(!pending(&d).depth_write);
+        d.depth.depth_control |= 1; // stencil test, KEEP on every outcome
+        d.depth.stencil_control = 0;
+        d.depth.stencil_ref_mask = 0x00ff_ff00;
+        assert!(!pending(&d).depth_write);
+        d.depth.stencil_control = 3 << 4; // REPLACE
+        assert!(pending(&d).stencil_write);
+        d.depth.stencil_ref_mask = 0x0000_ff00; // zero write mask
+        assert!(!pending(&d).depth_write);
+        d.depth.render_control = 2; // accepted stencil clear uses a full-mask REPLACE
+        assert!(pending(&d).stencil_write);
+        d.depth.render_control = 1;
+        d.depth.depth_control = 0x76; // accepted Z clear also expands HTILE
+        assert!(pending(&d).z_write);
+        // Other compression/resummarization controls are refused before admission.
+        d.depth.render_control = 1 << 2;
+        assert!(matches!(
+            validate_db_render(&d, &Default::default()),
+            Err(DrawError::Skip("skipped_depth_render_control"))
+        ));
     }
 
     #[test]

@@ -195,8 +195,13 @@ pub enum PrepCounter {
     TargetCacheEvictedBytes,
     /// Overlaps DeviceLoad; kept as a counter to preserve its existing clock.
     TargetCreateNs,
+    NativeSurfaceReservations,
+    /// Overlaps Publication: includes both native allocation and depth handoff.
+    NativeSurfaceReservationNs,
+    AttachmentImagePoolHits,
+    AttachmentImagePoolMisses,
 }
-const COUNTERS: [&str; 45] = [
+const COUNTERS: [&str; 49] = [
     "descriptor_pools",
     "descriptor_sets",
     "descriptor_writes",
@@ -242,6 +247,10 @@ const COUNTERS: [&str; 45] = [
     "target_cache_evictions",
     "target_cache_evicted_bytes",
     "target_create_ns",
+    "native_surface_reservations",
+    "native_surface_reservation_ns",
+    "attachment_image_pool_hits",
+    "attachment_image_pool_misses",
 ];
 #[derive(Clone, Copy)]
 pub struct PrepStats {

@@ -450,6 +450,7 @@ fn nine_1080p_colour_depth_intervals_fit_without_signalled_release_or_a_larger_c
             let mut batch = gpu.lane.batch.lock().unwrap();
             batch.commands.push(budget_load(2048, 1088, 10));
             batch.commands.push(Command::DepthLoad {
+                publication_required: true,
                 image: vk::Image::from_raw(20),
                 width: 2048,
                 height: 1088,
@@ -963,6 +964,7 @@ fn retained_depth_uses_shared_residency_instead_of_recording_headroom() {
             gpu.lane.batch.lock().unwrap().commands.insert(
                 1,
                 Command::DepthLoad {
+                    publication_required: true,
                     image: vk::Image::null(),
                     format,
                     pixels: vec![],
@@ -1119,6 +1121,7 @@ fn eager_depth_snapshots_keep_raw_baseline_ownership_through_readonly_and_cancel
             gpu.lane.batch.lock().unwrap().commands.insert(
                 1,
                 Command::DepthLoad {
+                    publication_required: true,
                     image: rendered,
                     format: DepthFormat::D32,
                     pixels: vec![],
@@ -1205,6 +1208,7 @@ fn failed_eager_depth_reservation_can_seal_the_unchanged_publication_interval() 
     gpu.lane.batch.lock().unwrap().commands.insert(
         1,
         Command::DepthLoad {
+            publication_required: true,
             image: vk::Image::null(),
             format: DepthFormat::D32,
             width: 16,
@@ -1253,6 +1257,7 @@ fn synchronous_retention_refusal_preserves_the_ordinary_finish_and_valid_prefix(
         gpu.lane.batch.lock().unwrap().commands.insert(
             1,
             Command::DepthLoad {
+                publication_required: true,
                 image: vk::Image::null(),
                 format: DepthFormat::D32,
                 pixels: vec![17; plan.tiled_bytes()],
@@ -1353,6 +1358,7 @@ fn celeste_like_retained_depth_frame_has_zero_resource_budget_drains() {
                 let mut batch = gpu.lane.batch.lock().unwrap();
                 batch.commands.push(budget_load(2048, 1088, 100000));
                 batch.commands.push(Command::DepthLoad {
+                    publication_required: true,
                     image: rendered,
                     width: 1920,
                     height: 1088,
@@ -1485,4 +1491,239 @@ fn pipeline_compile_failure_recovers_prefix_and_cancels_later_intervals() {
         drop(heap);
         gpu.destroy_resource_pools();
     }
+}
+
+#[test]
+fn eager_colour_versions_reuse_native_pixels_and_keep_raw_recovery_baselines() {
+    for failing in [false, true] {
+        let gpu = crate::lifetime_tests::gpu_with_native_images();
+        let layout = opgpu_tiling::Layout::new(
+            &opgpu_tiling::Tables::liverpool(opgpu_tiling::RowSize::Kib2),
+            opgpu_tiling::Surface {
+                tile_index: 5,
+                element_bytes: 4,
+                pitch: 16,
+                height: 16,
+            },
+        )
+        .unwrap();
+        let bytes = layout.size_bytes(1) as usize;
+        let usage = vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
+        let mut baseline = Buffer::scratch(&gpu, bytes, usage).unwrap();
+        let mut raw = Buffer::scratch(&gpu, bytes, usage).unwrap();
+        baseline.write(0, &vec![17; bytes]).unwrap();
+        raw.write(0, &vec![17; bytes]).unwrap();
+        let source = gpu.retain_surface(&mut baseline, &mut raw);
+        let mut heap = Buffer::scratch(&gpu, 16, usage).unwrap();
+        heap.write(0, &[0; 16]).unwrap();
+        target(&gpu);
+        gpu.set_deferred(true);
+        let mut versions = Vec::new();
+        for index in 0..3 {
+            interval(&gpu, &heap, u32::from(failing && index == 1), 0);
+            let mut plan = TransferPlan::new(layout, 16, 16, 1).unwrap();
+            plan.source = Some(SurfaceSource::Retained(source));
+            plan.attachment = versions.last().copied();
+            gpu.validate_native_plan(&plan, None).unwrap();
+            if plan.attachment.is_some() {
+                let mut invalid = plan.clone();
+                invalid.source = None;
+                assert!(
+                    invalid.key(0).is_err(),
+                    "reuse needs an ordered raw baseline"
+                );
+                let mut invalid = plan.clone();
+                invalid.depth_clear = Some(0);
+                assert!(invalid.key(0).is_err());
+                let mut invalid = plan.clone();
+                invalid.swap_rb = !plan.swap_rb;
+                assert!(gpu.validate_native_plan(&invalid, None).is_err());
+                let mut invalid = plan.clone();
+                invalid.width = 8;
+                assert!(gpu.validate_native_plan(&invalid, None).is_err());
+            }
+            {
+                let mut batch = gpu.lane.batch.lock().unwrap();
+                let Command::Load {
+                    width,
+                    height,
+                    pixels,
+                    tiling,
+                    ..
+                } = &mut batch.commands[0]
+                else {
+                    unreachable!()
+                };
+                *width = 16;
+                *height = 16;
+                pixels.clear();
+                *tiling = Some(plan);
+            }
+            let ordinal = gpu
+                .seal_interval_with_attachments(0, [None, None], vec![], None, false, true, false)
+                .unwrap();
+            versions.push(gpu.sealed_native_surfaces(ordinal)[0].unwrap());
+            assert_eq!(gpu.phase_stats().fence_waits, 0);
+        }
+        let completed = gpu.complete_for_host_consumer().unwrap();
+        assert_eq!(completed.len(), 3);
+        assert!(!completed[0].cancelled);
+        assert_eq!(completed[1].result.first_bad, failing.then_some(0));
+        assert_eq!(completed[2].cancelled, failing);
+        for &token in &versions[..if failing { 2 } else { 3 }] {
+            assert_eq!(gpu.read_surface_baseline(token).unwrap(), vec![17; bytes]);
+        }
+        assert!(
+            events()
+                .iter()
+                .filter(|e| matches!(e, Event::Object("native_copy", _)))
+                .count()
+                >= 3
+        );
+        for token in versions {
+            gpu.discard_surface(token);
+        }
+        gpu.discard_surface(source);
+        gpu.lane.target_cache.lock().unwrap().active.take();
+        drop(heap);
+        gpu.destroy_resource_pools();
+        assert_eq!(gpu.native_surface_bytes(), 0);
+    }
+}
+
+#[test]
+fn colour_reservations_allocate_only_during_warmup_and_report_their_cost() {
+    let mut gpu = crate::lifetime_tests::gpu_with_native_images();
+    gpu.preparation_profile().set_enabled(true);
+    let heap = Buffer::scratch(&gpu, 16, vk::BufferUsageFlags::TRANSFER_DST).unwrap();
+    gpu.set_deferred(true);
+    let allocations = || {
+        events()
+            .iter()
+            .filter(|e| matches!(e, Event::Object("image_allocation_attempt", _)))
+            .count()
+    };
+    let mut warm = 0;
+    for frame in 0..3 {
+        let mut tokens = Vec::new();
+        // Five live retained versions, like dp1's five useful reloads. Different
+        // extents must have independent keys, not a single recycled image.
+        for width in [16, 32, 16, 32, 16] {
+            interval(&gpu, &heap, 0, 0);
+            let layout = opgpu_tiling::Layout::new(
+                &opgpu_tiling::Tables::liverpool(opgpu_tiling::RowSize::Kib2),
+                opgpu_tiling::Surface {
+                    tile_index: 5,
+                    element_bytes: 4,
+                    pitch: width,
+                    height: 16,
+                },
+            )
+            .unwrap();
+            let plan = TransferPlan::new(layout, width, 16, 1).unwrap();
+            {
+                let mut batch = gpu.lane.batch.lock().unwrap();
+                let Command::Load { tiling, .. } = &mut batch.commands[0] else {
+                    unreachable!()
+                };
+                *tiling = Some(plan);
+            }
+            let ordinal = gpu
+                .seal_interval_with_attachments(0, [None, None], vec![], None, false, true, false)
+                .unwrap();
+            let token = gpu.sealed_native_surfaces(ordinal)[0].unwrap();
+            let image = gpu
+                .native_image(SurfaceSource::Native(token))
+                .unwrap()
+                .unwrap()
+                .0;
+            assert!(
+                !tokens.iter().any(|&old| gpu
+                    .native_image(SurfaceSource::Native(old))
+                    .unwrap()
+                    .unwrap()
+                    .0
+                    == image),
+                "pending intervals cannot share immutable native storage"
+            );
+            tokens.push(token);
+        }
+        if frame == 0 {
+            warm = allocations();
+            assert_eq!(warm, 5);
+        } else {
+            assert_eq!(
+                allocations(),
+                warm,
+                "steady frames must not allocate colour images"
+            );
+        }
+        // Even a discarded producer stays allocated until its recovery pin goes.
+        let pinned = tokens[0];
+        gpu.pin_surface(pinned).unwrap();
+        gpu.discard_batch();
+        assert_eq!(gpu.native_colour_image_pool.lock().unwrap().len(), 4);
+        assert!(gpu.native_surface_bytes() > 0);
+        gpu.unpin_surface(pinned);
+        assert_eq!(gpu.native_colour_image_pool.lock().unwrap().len(), 5);
+        assert_eq!(gpu.native_surface_bytes(), 0);
+    }
+    let fields = gpu
+        .preparation_profile()
+        .stats()
+        .fields_since(PrepStats::default(), 0);
+    for field in [
+        "prep_native_surface_reservations=15",
+        "prep_attachment_image_pool_hits=10",
+        "prep_attachment_image_pool_misses=5",
+    ] {
+        assert!(fields.split_whitespace().any(|f| f == field), "{fields}");
+    }
+    assert!(
+        fields
+            .split_whitespace()
+            .find_map(|f| f.strip_prefix("prep_native_surface_reservation_ns="))
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+            > 0
+    );
+    drop(heap);
+    unsafe { std::mem::ManuallyDrop::drop(&mut gpu) };
+    assert_eq!(crate::lifetime_tests::allocated_bytes(), 0);
+}
+
+#[test]
+fn colour_retention_refusal_leaves_the_eager_interval_available_for_fallback() {
+    let gpu = gpu(); // Mock refuses native image allocations.
+    let heap = Buffer::scratch(&gpu, 16, vk::BufferUsageFlags::TRANSFER_DST).unwrap();
+    gpu.set_deferred(true);
+    interval(&gpu, &heap, 0, 0);
+    let layout = opgpu_tiling::Layout::new(
+        &opgpu_tiling::Tables::liverpool(opgpu_tiling::RowSize::Kib2),
+        opgpu_tiling::Surface {
+            tile_index: 5,
+            element_bytes: 4,
+            pitch: 16,
+            height: 16,
+        },
+    )
+    .unwrap();
+    {
+        let mut batch = gpu.lane.batch.lock().unwrap();
+        let Command::Load { tiling, .. } = &mut batch.commands[0] else {
+            unreachable!()
+        };
+        *tiling = Some(TransferPlan::new(layout, 1, 1, 1).unwrap());
+    }
+    let before = gpu.lane.batch.lock().unwrap().commands.len();
+    assert!(gpu
+        .seal_interval_with_attachments(4, [None, None], vec![], None, false, true, false,)
+        .is_err());
+    assert_eq!(gpu.lane.batch.lock().unwrap().commands.len(), before);
+    assert_eq!(gpu.native_surface_bytes(), 0);
+    gpu.seal_interval(4, [None, None], None, false).unwrap();
+    gpu.discard_batch();
+    drop(heap);
+    gpu.destroy_resource_pools();
 }

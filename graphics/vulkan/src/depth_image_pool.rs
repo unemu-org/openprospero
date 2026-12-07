@@ -1,10 +1,11 @@
 // Copyright (c) 2026 Mikołaj Mikołajczyk
 // SPDX-License-Identifier: BSD-2-Clause
-//! Idle depth image allocations only; command, framebuffer and recovery owners
+//! Idle attachment image allocations; command, framebuffer and recovery owners
 //! must all release the image before it enters this pool. No content is cached.
 use super::{reuse, vk};
 use std::sync::{Arc, Mutex, Weak};
 
+// Each pool has its own bound: depth and retained colour never evict each other.
 const MAX_IDLE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_IDLE_IMAGES: usize = 16;
 

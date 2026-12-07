@@ -901,6 +901,7 @@ fn setup(swap: u32) -> (Mappings, Counted, Resident) {
     .unwrap();
     let baseline = vec![17; surface.bytes as usize];
     let resident = Resident {
+        input_epoch: None,
         imported: None,
         result: None,
         ctx: fixture::CTX,

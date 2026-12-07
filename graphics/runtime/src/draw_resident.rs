@@ -243,8 +243,175 @@ impl Entry {
 pub(super) struct Store {
     // Oldest validated version first; successful reuse becomes the newest version.
     entries: Vec<Entry>,
+    published_colour: Option<PublishedColour>,
     depths: Vec<PlannedDepth>,
     depth_rejections: Vec<(DepthKey, &'static str)>,
+}
+// A submit-local eager producer. The interval owns its token through status
+// resolution; this lookup never extends token lifetime or postpones publication.
+struct PublishedColour {
+    input: ColourInput,
+    output: opgpu_vulkan::SurfaceResult,
+}
+struct ColourInput {
+    target: Resident,
+    table: std::sync::Arc<Vec<crate::Map>>,
+    spans: Spans,
+}
+
+pub(super) fn colour_input_unchanged(
+    target: &Resident,
+    maps: &Mappings,
+    backing: &impl Backing,
+) -> Result<bool, Fault> {
+    let spans = maps.read_segments(
+        target.ctx,
+        target.surface.base,
+        target.surface.bytes as usize,
+    )?;
+    Ok(target
+        .input_epoch
+        .is_some_and(|epoch| backing.gpu_input_unchanged(epoch, &spans) == Some(true)))
+}
+// Attachment switches already know the next LOAD is incompatible. Completion
+// boundaries have no submit-local follower. Other ordering boundaries can reload
+// the same surface, and the tracker/identity proof remains mandatory there.
+pub(super) fn colour_retention_boundary(
+    reason: &str,
+    target: &Resident,
+    depth_writes: &Spans,
+    maps: &Mappings,
+    backing: &impl Backing,
+) -> Result<bool, Fault> {
+    if matches!(
+        reason,
+        "acquire_mem"
+            | "surface_sync"
+            | "pfp_sync_me"
+            | "eop_without_label"
+            | "depth_switch_or_cpu_change"
+    ) {
+        colour_output_retainable(target, depth_writes, maps, backing)
+    } else {
+        Ok(false)
+    }
+}
+
+pub(super) fn colour_output_retainable(
+    target: &Resident,
+    depth_writes: &Spans,
+    maps: &Mappings,
+    backing: &impl Backing,
+) -> Result<bool, Fault> {
+    let colour = maps.read_segments(
+        target.ctx,
+        target.surface.base,
+        target.surface.bytes as usize,
+    )?;
+    // DB publishes first. Colour's CPU-wins merge preserves aliased DB bytes,
+    // so the published RAM may differ from the native colour output even when
+    // this runtime's GPU writes leave the external-writer epoch unchanged.
+    Ok(!overlap(&colour, depth_writes) && colour_input_unchanged(target, maps, backing)?)
+}
+impl ColourInput {
+    fn reusable(
+        &self,
+        maps: &Mappings,
+        backing: &impl Backing,
+        ctx: u32,
+        surface: &opgpu_surface::resolve::Resolved,
+        swap: u32,
+    ) -> Result<bool, Fault> {
+        Ok(self.target.reusable(ctx, surface, swap, true, true)
+            && self.table == maps.shared_entries(ctx)?
+            && self.spans == maps.read_segments(ctx, surface.base, surface.bytes as usize)?
+            && colour_input_unchanged(&self.target, maps, backing)?)
+    }
+}
+impl Store {
+    pub(super) fn clear_published_colour(&mut self) {
+        self.published_colour = None;
+    }
+    pub(super) fn index_published_colour(
+        &mut self,
+        target: &Resident,
+        output: Option<opgpu_vulkan::SurfaceResult>,
+        writes: &Spans,
+        depth_writes: &Spans,
+        maps: &Mappings,
+        backing: &impl Backing,
+    ) -> Result<(), Fault> {
+        if self
+            .published_colour
+            .as_ref()
+            .is_some_and(|c| overlap(&c.input.spans, writes))
+        {
+            self.published_colour = None;
+        }
+        if let Some(output) = output.filter(|_| target.colour && target.imported.is_some()) {
+            if colour_output_retainable(target, depth_writes, maps, backing)? {
+                self.published_colour = Some(PublishedColour {
+                    input: ColourInput {
+                        target: target.clone(),
+                        table: maps.shared_entries(target.ctx)?,
+                        spans: maps.read_segments(
+                            target.ctx,
+                            target.surface.base,
+                            target.surface.bytes as usize,
+                        )?,
+                    },
+                    output,
+                });
+            }
+        }
+        Ok(())
+    }
+}
+impl DrawEngine {
+    pub(super) fn restore_published_colour(
+        &mut self,
+        maps: &Mappings,
+        backing: &impl Backing,
+        ctx: u32,
+        surface: &opgpu_surface::resolve::Resolved,
+        swap: Option<u32>,
+    ) -> Result<(), Fault> {
+        let Some(swap) = swap.filter(|_| self.resident.is_none()) else {
+            return Ok(());
+        };
+        let Some(cached) = &self.residency.published_colour else {
+            return Ok(());
+        };
+        if !cached.input.reusable(maps, backing, ctx, surface, swap)? {
+            return Ok(());
+        }
+        let level = &surface.levels[0];
+        let mut plan = opgpu_vulkan::TransferPlan::new(level.layout, level.pitch, level.height, 1)
+            .map_err(|e| Fault::packet(0, e))?;
+        // RAM is snapshotted after the predecessor's eager publication, while
+        // pixels come from its immutable native image. CPU-wins and valid-prefix
+        // replay retain their original ordered raw baseline.
+        plan.source = cached
+            .input
+            .target
+            .imported
+            .map(opgpu_vulkan::SurfaceSource::Imported);
+        plan.attachment = Some(cached.output);
+        plan.swap_rb = swap == 0;
+        let aliases = maps.read_aliases(ctx, surface.base, surface.bytes as usize)?;
+        let gpu = self.gpu.as_ref().unwrap();
+        gpu.set_deferred(true);
+        gpu.load_target_tiled(&plan, &[])
+            .map_err(|e| Fault::packet(0, e))?;
+        let mut target = cached.input.target.clone();
+        target.aliases = aliases;
+        target.colour_alias_count = target.aliases.len();
+        target.dirty = false;
+        target.result = None;
+        self.resident = Some(target);
+        self.resident_stats.hits += 1;
+        Ok(())
+    }
 }
 impl Store {
     // Publication destinations, not the LOAD addresses captured by Check.
@@ -293,6 +460,13 @@ impl Store {
         planes_overlap(&planes)
     }
     fn retire_context(&mut self, ctx: u32) -> Vec<Entry> {
+        if self
+            .published_colour
+            .as_ref()
+            .is_some_and(|c| c.input.target.ctx == ctx)
+        {
+            self.clear_published_colour();
+        }
         self.depths.retain(|entry| entry.depth.ctx != ctx);
         self.depth_rejections.retain(|(key, _)| key.ctx != ctx);
         let (retired, retained) = std::mem::take(&mut self.entries)
@@ -2161,6 +2335,182 @@ mod tests {
         }
     }
     #[test]
+    fn dp1_retains_five_reload_boundaries_and_skips_four_unused_versions() {
+        let maps = keyed_maps();
+        let backing = PendingEpoch {
+            pages: keyed_pages(),
+            epoch: std::cell::Cell::new(Some((7, 0))),
+            leased: std::cell::Cell::new(true),
+        };
+        let mut target = super::super::host_tests::resident_fixture(1);
+        target.ctx = 1;
+        target.surface.base = 0x4000;
+        target.surface.bytes = 4096;
+        target.input_epoch = Some((7, 0));
+        let boundaries = [
+            "acquire_mem",
+            "depth_switch_or_cpu_change",
+            "attachment_switch",
+            "acquire_mem",
+            "attachment_switch",
+            "acquire_mem",
+            "attachment_switch",
+            "acquire_mem",
+            "eop_label",
+        ];
+        let retained = || {
+            boundaries
+                .iter()
+                .filter(|reason| {
+                    colour_retention_boundary(reason, &target, &vec![], &maps, &backing).unwrap()
+                })
+                .count()
+        };
+        assert_eq!(
+            retained(),
+            5,
+            "five same-surface followers can use native colour"
+        );
+        backing.epoch.set(None);
+        assert_eq!(
+            retained(),
+            0,
+            "stale or absent harvest cannot authorize retention"
+        );
+        backing.epoch.set(Some((7, 1)));
+        assert_eq!(
+            retained(),
+            0,
+            "a guest store after LOAD revokes every candidate"
+        );
+        for reason in [
+            "attachment_switch",
+            "eop_label",
+            "submit_end",
+            "context_destroy",
+            "mapping_change",
+        ] {
+            // No map lookup or provenance query for an unused version. Even
+            // unavailable input mapping must leave ordinary publication alone.
+            assert!(!colour_retention_boundary(
+                reason,
+                &target,
+                &vec![],
+                &Mappings::default(),
+                &backing
+            )
+            .unwrap());
+        }
+    }
+
+    #[test]
+    fn published_colour_reuse_requires_exact_identity_and_unchanged_tracker() {
+        let mut maps = keyed_maps();
+        let mut backing = PendingEpoch {
+            pages: keyed_pages(),
+            epoch: std::cell::Cell::new(Some((7, 0))),
+            leased: std::cell::Cell::new(false),
+        };
+        let mut target = super::super::host_tests::resident_fixture(1);
+        target.ctx = 1;
+        target.surface.base = 0x4000;
+        target.surface.bytes = 4096;
+        target.deferred = true;
+        target.input_epoch = backing.gpu_input_epoch(&[(3, 0, 4096)]);
+        let input = ColourInput {
+            table: maps.shared_entries(1).unwrap(),
+            spans: maps.read_segments(1, 0x4000, 4096).unwrap(),
+            target,
+        };
+        let surface = input.target.surface.clone();
+        let hit = |maps: &Mappings, backing: &PendingEpoch, ctx, surface: &_, swap| {
+            input.reusable(maps, backing, ctx, surface, swap).unwrap()
+        };
+        assert!(hit(&maps, &backing, 1, &surface, 1));
+        // Outstanding eager publication makes byte generations unknown; the
+        // submit-local external-writer proof still permits ordered native reuse.
+        backing.leased.set(true);
+        assert!(hit(&maps, &backing, 1, &surface, 1));
+        assert!(!hit(&maps, &backing, 1, &surface, 0));
+        assert!(!hit(&maps, &backing, 2, &surface, 1));
+        let mut changed = surface.clone();
+        changed.levels[0].height += 1;
+        assert!(!hit(&maps, &backing, 1, &changed, 1));
+        // An equal-value guest store is still a mutation, including via aliases.
+        maps.write(&mut backing, 1, 0x8000, &[0]).unwrap();
+        assert!(!hit(&maps, &backing, 1, &surface, 1));
+        backing.epoch.set(Some((8, 0))); // CPU acquire revokes the old input epoch.
+        assert!(!hit(&maps, &backing, 1, &surface, 1));
+        backing.epoch.set(None); // off/check/incomplete tracking
+        assert!(!hit(&maps, &backing, 1, &surface, 1));
+        backing.epoch.set(Some((7, 0)));
+        maps.attr(1, 0x4000, 4096, GPU_READ).unwrap();
+        assert!(!hit(&maps, &backing, 1, &surface, 1));
+        maps.attr(1, 0x4000, 4096, GPU_READ | GPU_WRITE).unwrap();
+        assert!(hit(&maps, &backing, 1, &surface, 1));
+        let mut unknown_input = input.target.clone();
+        unknown_input.input_epoch = None;
+        assert!(!colour_input_unchanged(&unknown_input, &maps, &backing).unwrap());
+        maps.unmap(1, 0x4000, 4096).unwrap();
+        maps.map(
+            1,
+            Map {
+                va: 0x4000,
+                size: 4096,
+                backing: 4,
+                backing_offset: 0,
+                attr: GPU_READ | GPU_WRITE,
+            },
+        )
+        .unwrap();
+        assert!(!hit(&maps, &backing, 1, &surface, 1));
+    }
+    #[test]
+    fn published_colour_rejects_producer_db_write_aliases_despite_unchanged_epoch() {
+        let maps = keyed_maps();
+        let backing = PendingEpoch {
+            pages: keyed_pages(),
+            epoch: std::cell::Cell::new(Some((7, 0))),
+            leased: std::cell::Cell::new(true),
+        };
+        let mut target = super::super::host_tests::resident_fixture(1);
+        target.ctx = 1;
+        target.surface.base = 0x4000;
+        target.surface.bytes = 256;
+        target.input_epoch = backing.gpu_input_epoch(&[(3, 0, 256)]);
+        for z_alias in [false, true] {
+            for stencil_alias in [false, true] {
+                // Distinct VAs can partially overlap the colour's physical
+                // storage. No HTILE is needed to reproduce the DB/CB hazard.
+                let mut depth = keyed_depth(if z_alias { 0x8080 } else { 0xc000 });
+                depth.frame.surface.bytes = 128;
+                let mut stencil = depth.frame.surface.clone();
+                stencil.base = if stencil_alias { 0x8080 } else { 0x10000 };
+                stencil.bytes = 64;
+                depth.frame.stencil = Some(StencilFrame {
+                    read_base: stencil.base,
+                    surface: stencil,
+                    tiled: Vec::new(),
+                });
+                // LOAD flags may be read-only even when later pending draws
+                // write. Use the interval's effective writes, as sealing does.
+                depth.frame.write_depth = false;
+                depth.frame.write_stencil = false;
+                for (z_write, stencil_write) in
+                    [(false, false), (true, false), (false, true), (true, true)]
+                {
+                    let writes = depth_write_spans(&maps, &depth, z_write, stencil_write).unwrap();
+                    assert!(colour_input_unchanged(&target, &maps, &backing).unwrap());
+                    assert_eq!(
+                        colour_output_retainable(&target, &writes, &maps, &backing).unwrap(),
+                        !(z_alias && z_write || stencil_alias && stencil_write),
+                        "Z alias={z_alias} write={z_write}; S8 alias={stencil_alias} write={stencil_write}"
+                    );
+                }
+            }
+        }
+    }
+    #[test]
     fn raw_d32_following_draws_validate_metadata_provenance_without_host_alias_join() {
         let (maps, pages, draw, mut producer, h) = res3_depth_sequence();
         let mut backing = PendingEpoch {
@@ -3532,6 +3882,7 @@ mod tests {
         let c = super::super::host_tests::resident_fixture(1);
         b.ctx = 9;
         let mut store = Store {
+            published_colour: None,
             depths: Vec::new(),
             depth_rejections: Vec::new(),
             entries: vec![

@@ -1630,12 +1630,13 @@ unsafe extern "system" fn buffer_to_image(
 }
 unsafe extern "system" fn image_to_buffer(
     _: vk::CommandBuffer,
-    _: vk::Image,
+    image: vk::Image,
     _: vk::ImageLayout,
     _: vk::Buffer,
     _: u32,
     _: *const vk::BufferImageCopy,
 ) {
+    record(Event::Object("image_readback", image.as_raw()));
 }
 unsafe extern "system" fn begin_pass(
     _: vk::CommandBuffer,

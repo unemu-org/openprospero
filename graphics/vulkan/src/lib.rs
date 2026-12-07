@@ -91,6 +91,7 @@ pub struct Device {
     staging_pool: std::sync::Arc<Mutex<reuse::Pool<reuse::BufferKey, CachedBuffer>>>,
     buffer_storage: std::sync::Arc<Mutex<reuse::BufferStorage>>,
     depth_image_pool: std::sync::Arc<Mutex<depth_image_pool::Pool>>,
+    native_colour_image_pool: std::sync::Arc<Mutex<depth_image_pool::Pool>>,
     descriptor_pool: std::sync::Arc<Mutex<reuse::Pool<u32, vk::DescriptorPool>>>,
     command_cache: command_reuse::Shared,
     pipelines: Mutex<PipelineStore>,
@@ -217,7 +218,8 @@ impl Device {
         let mut buffers: Vec<_> = self.buffer_pool.lock().unwrap().drain().collect();
         buffers.extend(self.staging_pool.lock().unwrap().drain());
         let pools: Vec<_> = self.descriptor_pool.lock().unwrap().drain().collect();
-        let images: Vec<_> = self.depth_image_pool.lock().unwrap().drain().collect();
+        let mut images: Vec<_> = self.depth_image_pool.lock().unwrap().drain().collect();
+        images.extend(self.native_colour_image_pool.lock().unwrap().drain());
         unsafe {
             for buffer in buffers {
                 buffer.destroy(&self.device);
@@ -357,7 +359,7 @@ impl Vk {
             .preparation_profile
             .count_buffer_pool_trims(staging_before, staging_after);
         let descriptors = self.descriptor_pool.lock().unwrap().end_submit();
-        let images = {
+        let mut images = {
             let mut pool = self.depth_image_pool.lock().unwrap();
             let images = pool.end_submit();
             if self.lane.preparation_profile.enabled() {
@@ -366,6 +368,14 @@ impl Vk {
             }
             images
         };
+        {
+            let mut pool = self.native_colour_image_pool.lock().unwrap();
+            images.extend(pool.end_submit());
+            if self.lane.preparation_profile.enabled() {
+                crate::profile_eprintln!("opgpu: phase=native_colour_image_pool idle_bytes={} idle_count={} hits_total={} misses_total={} trims_total={}",
+                    pool.stats.bytes, pool.len(), pool.stats.hits, pool.stats.misses, pool.stats.trims);
+            }
+        }
         unsafe {
             for buffer in buffers.into_iter().chain(staging) {
                 buffer.trace_pool(&self.lane.preparation_profile, "age");
@@ -823,6 +833,7 @@ impl Vk {
                     buffer_storage: Default::default(),
                     descriptor_pool: std::sync::Arc::new(Mutex::new(reuse::Pool::new(0, 128))),
                     depth_image_pool: depth_image_pool::new(),
+                    native_colour_image_pool: depth_image_pool::new(),
                     command_cache: command_reuse::new(),
                     textures: Mutex::new(texture::Textures::default()),
                     compute: Default::default(),
@@ -1267,6 +1278,7 @@ impl Vk {
                         vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
                     )?;
                     batch.commands.push(Command::DepthLoad {
+                        publication_required: true,
                         image: objects.image,
                         format: depth.format,
                         pixels: depth.pixels.to_vec(),
@@ -2090,8 +2102,9 @@ impl Vk {
     ) -> Result<Objects, String> {
         let d = &self.device;
         let mut objects = Objects::new(self);
-        // Only depth attachment storage is pooled. Every caller establishes its
-        // contents with a LOAD or a full native-image copy before use. Reuse
+        // Depth and retained colour attachment storage use separate bounded
+        // pools. Each caller establishes contents with a LOAD or a full native
+        // copy before use. Target pairs have their own lane-local cache. Reuse
         // preserves no guest data and the existing UNDEFINED transition discards
         // the previous layout, just as for a fresh allocation.
         let key = depth_image_pool::Key {
@@ -2101,9 +2114,23 @@ impl Vk {
             aspect,
             usage,
         };
-        let pooled = usage == vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT;
-        if pooled {
-            let image = self.depth_image_pool.lock().unwrap().take(key);
+        let pool = if usage == vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT {
+            Some(&self.depth_image_pool)
+        } else if usage == vk::ImageUsageFlags::COLOR_ATTACHMENT {
+            Some(&self.native_colour_image_pool)
+        } else {
+            None
+        };
+        if let Some(pool) = pool {
+            let image = pool.lock().unwrap().take(key);
+            self.lane.preparation_profile.count(
+                if image.is_some() {
+                    PrepCounter::AttachmentImagePoolHits
+                } else {
+                    PrepCounter::AttachmentImagePoolMisses
+                },
+                1,
+            );
             if let Some(image) = image {
                 objects.image = image.image;
                 objects.memory = image.memory;
@@ -2111,7 +2138,7 @@ impl Vk {
                 objects.view = image.view;
                 objects.depth_allocation = Some(depth_image_pool::Allocation {
                     key,
-                    pool: std::sync::Arc::downgrade(&self.depth_image_pool),
+                    pool: std::sync::Arc::downgrade(pool),
                 });
                 return Ok(objects);
             }
@@ -2173,10 +2200,10 @@ impl Vk {
         }
         // Partial creation failures destroy their handles directly, never pool
         // an unbound image or one without a view.
-        if pooled {
+        if let Some(pool) = pool {
             objects.depth_allocation = Some(depth_image_pool::Allocation {
                 key,
-                pool: std::sync::Arc::downgrade(&self.depth_image_pool),
+                pool: std::sync::Arc::downgrade(pool),
             });
         }
         Ok(objects)
@@ -3445,6 +3472,7 @@ mod tests {
                     buffer_storage: Default::default(),
                     descriptor_pool: std::sync::Arc::new(Mutex::new(reuse::Pool::new(0, 128))),
                     depth_image_pool: depth_image_pool::new(),
+                    native_colour_image_pool: depth_image_pool::new(),
                     command_cache: command_reuse::new(),
                     textures: Default::default(),
                     compute: Default::default(),

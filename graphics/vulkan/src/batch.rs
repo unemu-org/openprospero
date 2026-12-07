@@ -663,6 +663,7 @@ pub(super) enum Command {
         tiling: Option<TransferPlan>,
     },
     DepthLoad {
+        publication_required: bool,
         image: vk::Image,
         format: DepthFormat,
         pixels: Vec<u8>,
@@ -1096,6 +1097,28 @@ impl Vk {
         retaining: bool,
         retain_depth: bool,
     ) -> Result<usize, String> {
+        self.seal_interval_with_attachments(
+            pixels,
+            destinations,
+            depth_planes,
+            held_depth,
+            retaining,
+            false,
+            retain_depth,
+        )
+    }
+
+    /// Keep immutable native preimages alongside eager guest publication.
+    pub fn seal_interval_with_attachments(
+        &self,
+        pixels: usize,
+        destinations: [Option<ImportedRange>; 2],
+        depth_planes: Vec<(usize, ImportedRange, bool)>,
+        held_depth: Option<(SurfaceResult, ImportedRange)>,
+        retaining: bool,
+        retain_colour: bool,
+        retain_depth: bool,
+    ) -> Result<usize, String> {
         let batch = self.lane.batch.lock().map_err(|_| "batch poisoned")?;
         if batch.commands.is_empty() {
             return Ok(batch.sealed.len());
@@ -1104,19 +1127,19 @@ impl Vk {
             return Err("interval recording budget requires completion".into());
         }
         let ordinal = batch.sealed.len();
-        let plans: Vec<_> = if retaining || retain_depth {
+        let plans: Vec<_> = if retaining || retain_colour || retain_depth {
             batch
                 .commands
                 .iter()
                 .filter_map(|c| match c {
                     Command::Load {
                         tiling: Some(p), ..
-                    } if retaining => Some((0, p.clone(), None)),
+                    } if retaining || retain_colour => Some((0, p.clone(), None)),
                     Command::DepthLoad {
                         tiling: Some(p),
                         format,
                         ..
-                    } => Some((1, p.clone(), Some(*format))),
+                    } if retaining || retain_depth => Some((1, p.clone(), Some(*format))),
                     _ => None,
                 })
                 .collect()
@@ -1127,11 +1150,20 @@ impl Vk {
         let mut native = [None, None];
         let mut native_estimate = 0usize;
         for (plane, plan, format) in plans {
+            let profile = &self.lane.preparation_profile;
+            let started = profile.enabled().then(std::time::Instant::now);
             let reservation = if plane == 1 && !retaining {
                 self.reserve_rendered_depth(&plan, format.unwrap())
             } else {
                 self.reserve_native_surface(&plan, format)
             };
+            if let Some(started) = started {
+                profile.count(PrepCounter::NativeSurfaceReservations, 1);
+                profile.count(
+                    PrepCounter::NativeSurfaceReservationNs,
+                    started.elapsed().as_nanos() as u64,
+                );
+            }
             match reservation {
                 Ok(token) => {
                     native[plane] = Some(token);
@@ -1199,7 +1231,20 @@ impl Vk {
             batch.recording.attachment_image_bytes,
         ];
         batch.recording.active = ActiveCharge::default();
-        let commands = std::mem::take(&mut batch.commands);
+        let mut commands = std::mem::take(&mut batch.commands);
+        if destinations[1].is_some() || !depth_planes.is_empty() {
+            // Prefix replay drops speculative destinations. Preserve their
+            // publication obligation in the immutable LOAD through recovery.
+            for command in &mut commands {
+                if let Command::DepthLoad {
+                    publication_required,
+                    ..
+                } = command
+                {
+                    *publication_required = true;
+                }
+            }
+        }
         if let Some(depth) = batch.depth.take() {
             batch.owners.push(depth);
         }
@@ -1546,6 +1591,7 @@ impl Vk {
                     width,
                     height,
                     format,
+                    ..
                 } => {
                     let linear = *width as usize * *height as usize * format.bytes();
                     let images = seen.image(*image, linear);
@@ -1824,6 +1870,21 @@ impl Vk {
         };
         pixels.copy_from_slice(&completed.pixels);
         Ok(completed.result)
+    }
+    /// The caller has proved that the interval has no unpublished Z/S/metadata
+    /// writes. Keep LOAD, status and prefix recovery, but omit the depth STORE.
+    /// Explicit publication destinations always override this hint.
+    pub fn omit_unchanged_depth_publication(&self) {
+        let mut batch = self.lane.batch.lock().expect("batch poisoned");
+        for command in &mut batch.commands {
+            if let Command::DepthLoad {
+                publication_required,
+                ..
+            } = command
+            {
+                *publication_required = false;
+            }
+        }
     }
     /// Complete and validate a prefix, retaining its native attachment versions.
     /// None means admission was refused before consuming any commands. The
@@ -2966,8 +3027,20 @@ impl Vk {
             }
         });
         let depth_format = depth.map(|(_, _, _, f)| f);
+        let depth_readback_required = !retaining
+            && (destinations[1].is_some()
+                || !depth_planes.is_empty()
+                || commands.iter().any(|c| {
+                    matches!(
+                        c,
+                        Command::DepthLoad {
+                            publication_required: true,
+                            ..
+                        }
+                    )
+                }));
         let mut depth_readback = depth
-            .filter(|_| !retaining)
+            .filter(|_| depth_readback_required)
             .map(|(_, w, h, format)| {
                 Buffer::scratch(
                     self,
@@ -3085,7 +3158,7 @@ impl Vk {
             })
             .transpose()?;
         let depth_store = depth_output
-            .filter(|(i, _)| !retaining && load_linear[*i].is_none())
+            .filter(|(i, _)| depth_readback_required && load_linear[*i].is_none())
             .map(|(_, p)| {
                 Buffer::scratch(
                     self,
@@ -3095,10 +3168,10 @@ impl Vk {
             })
             .transpose()?;
         let depth_linear = depth_output
-            .filter(|_| !retaining)
+            .filter(|_| depth_readback_required)
             .and_then(|(i, _)| load_linear[i].as_ref().or(depth_store.as_ref()));
         // The host-visible output contains guest-layout bytes, including padding.
-        if let Some((_, p)) = depth_output.filter(|_| !retaining) {
+        if let Some((_, p)) = depth_output.filter(|_| depth_readback_required) {
             depth_readback = Some(Buffer::scratch(
                 self,
                 p.tiled_bytes().next_multiple_of(4),
@@ -3108,7 +3181,7 @@ impl Vk {
             )?);
         }
         let depth_tile = depth_output
-            .filter(|_| !retaining)
+            .filter(|_| depth_readback_required)
             .map(|(_, p)| {
                 self.surface_dispatch(
                     p,
@@ -4299,7 +4372,7 @@ impl Vk {
         let imported_depth =
             depth_output.is_some_and(|(_, p)| p.source.is_some() || !p.plane_sources.is_empty());
         let depth_pixels = depth
-            .filter(|_| !imported_depth && !retaining)
+            .filter(|_| !imported_depth && depth_readback_required)
             .map(|(_, w, h, f)| {
                 depth_output.map_or(w as usize * h as usize * f.bytes(), |(_, p)| {
                     p.tiled_bytes()
@@ -4530,6 +4603,216 @@ mod tests {
     use super::*;
     use ash::vk::Handle;
     #[test]
+    fn unchanged_depth_omits_store_for_tiled_linear_and_replayed_loads() {
+        use crate::lifetime_tests::{events, Event};
+        for format in [DepthFormat::D16, DepthFormat::D32, DepthFormat::D32S8] {
+            for tiled in [false, true] {
+                for required in [false, true] {
+                    let gpu = crate::lifetime_tests::gpu();
+                    let tables = opgpu_tiling::Tables::liverpool(opgpu_tiling::RowSize::Kib2);
+                    let layout = |bytes| {
+                        opgpu_tiling::Layout::new(
+                            &tables,
+                            opgpu_tiling::Surface {
+                                tile_index: 5,
+                                element_bytes: bytes,
+                                pitch: 64,
+                                height: 64,
+                            },
+                        )
+                        .unwrap()
+                    };
+                    let plan = TransferPlan::depth_planes(
+                        layout(if format == DepthFormat::D16 { 2 } else { 4 }),
+                        (format == DepthFormat::D32S8).then(|| layout(1)),
+                        16,
+                        16,
+                    )
+                    .unwrap();
+                    let bytes = if tiled {
+                        plan.tiled_bytes()
+                    } else {
+                        16 * 16 * format.bytes()
+                    };
+                    let usage = vk::BufferUsageFlags::STORAGE_BUFFER
+                        | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
+                        | vk::BufferUsageFlags::TRANSFER_SRC
+                        | vk::BufferUsageFlags::TRANSFER_DST;
+                    let backup = Buffer::scratch(&gpu, 4, usage).unwrap();
+                    let snapshots = vec![
+                        None,
+                        tiled.then(|| {
+                            SnapshotBuffer::Owned(Buffer::scratch(&gpu, bytes, usage).unwrap())
+                        }),
+                    ];
+                    let commands = vec![
+                        Command::Load {
+                            front: vk::Image::from_raw(10),
+                            scratch: vk::Image::from_raw(11),
+                            initialized: true,
+                            clear: false,
+                            width: 16,
+                            height: 16,
+                            pixels: vec![0; 16 * 16 * 4],
+                            tiling: None,
+                        },
+                        Command::DepthLoad {
+                            publication_required: required,
+                            image: vk::Image::from_raw(12),
+                            format,
+                            width: 16,
+                            height: 16,
+                            pixels: vec![0; bytes],
+                            tiling: tiled.then_some(plan),
+                        },
+                    ];
+                    for prefix in [None, Some(0)] {
+                        let before = events().len();
+                        let tile_before = gpu.surface_stats().depth_tile_bytes;
+                        let result = gpu
+                            .execute_batch(
+                                &commands,
+                                prefix,
+                                &mut [0; 16 * 16 * 4],
+                                &backup,
+                                &[],
+                                &snapshots,
+                                [None, None],
+                                None,
+                                false,
+                                &[],
+                                [None, None],
+                                None,
+                            )
+                            .unwrap();
+                        assert_eq!(result.depth.is_some(), required);
+                        assert_eq!(
+                            events()[before..]
+                                .iter()
+                                .any(|e| *e == Event::Object("image_readback", 12)),
+                            required
+                        );
+                        assert!(events()[before..].contains(&Event::FenceComplete));
+                        let tile_bytes = gpu.surface_stats().depth_tile_bytes - tile_before;
+                        assert_eq!(tile_bytes != 0, required && tiled);
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    fn explicit_depth_destination_overrides_unchanged_hint() {
+        use crate::lifetime_tests::{events, Event};
+        let gpu = crate::lifetime_tests::gpu();
+        let layout = opgpu_tiling::Layout::new(
+            &opgpu_tiling::Tables::liverpool(opgpu_tiling::RowSize::Kib2),
+            opgpu_tiling::Surface {
+                tile_index: 5,
+                element_bytes: 4,
+                pitch: 16,
+                height: 16,
+            },
+        )
+        .unwrap();
+        let mut plan = TransferPlan::depth_planes(layout, None, 1, 1).unwrap();
+        let usage = vk::BufferUsageFlags::TRANSFER_SRC
+            | vk::BufferUsageFlags::TRANSFER_DST
+            | vk::BufferUsageFlags::STORAGE_BUFFER
+            | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
+        let bytes = plan.tiled_bytes();
+        let mut baseline = Buffer::scratch(&gpu, bytes, usage).unwrap();
+        let mut raw = Buffer::scratch(&gpu, bytes, usage).unwrap();
+        baseline.write(0, &vec![0; bytes]).unwrap();
+        raw.write(0, &vec![0; bytes]).unwrap();
+        let source = gpu.retain_surface(&mut baseline, &mut raw);
+        plan.source = Some(SurfaceSource::Retained(source));
+        let backup = Buffer::scratch(&gpu, 4, usage).unwrap();
+        let commands = || {
+            vec![
+                Command::Load {
+                    front: vk::Image::from_raw(10),
+                    scratch: vk::Image::from_raw(11),
+                    initialized: true,
+                    clear: false,
+                    width: 1,
+                    height: 1,
+                    pixels: vec![0; 4],
+                    tiling: None,
+                },
+                Command::DepthLoad {
+                    publication_required: false,
+                    image: vk::Image::from_raw(12),
+                    format: DepthFormat::D32,
+                    width: 1,
+                    height: 1,
+                    pixels: vec![],
+                    tiling: Some(plan.clone()),
+                },
+            ]
+        };
+        let destination = host_import::admission_test_range(&gpu, bytes);
+        let snapshots = vec![
+            None,
+            Some(SnapshotBuffer::Owned(
+                Buffer::scratch(&gpu, bytes, usage).unwrap(),
+            )),
+        ];
+        for separate_planes in [false, true] {
+            let before = events().len();
+            let destinations = [None, (!separate_planes).then_some(destination)];
+            let planes = if separate_planes {
+                vec![(0, destination, false)]
+            } else {
+                vec![]
+            };
+            let result = gpu
+                .execute_batch(
+                    &commands(),
+                    None,
+                    &mut [0; 4],
+                    &backup,
+                    &[],
+                    &snapshots,
+                    destinations,
+                    None,
+                    false,
+                    &planes,
+                    [None, None],
+                    None,
+                )
+                .unwrap();
+            assert!(result.depth_gpu.is_some());
+            assert!(events()[before..].contains(&Event::Object("image_readback", 12)));
+            gpu.lane.batch.lock().unwrap().commands.extend(commands());
+            let ordinal = gpu
+                .seal_interval_planes(4, destinations, planes, None, false)
+                .unwrap();
+            let sealed = gpu.lane.batch.lock().unwrap().sealed[ordinal].clone();
+            // Recovery removes speculative destinations, but the explicit
+            // request still requires a private result for ordered publication.
+            let replay = gpu
+                .execute_batch(
+                    &sealed.commands,
+                    Some(0),
+                    &mut [0; 4],
+                    &backup,
+                    &[],
+                    &snapshots,
+                    [None, None],
+                    None,
+                    false,
+                    &[],
+                    [None, None],
+                    None,
+                )
+                .unwrap();
+            assert!(replay.depth_gpu.is_some());
+            gpu.discard_batch();
+        }
+        gpu.discard_surface(source);
+    }
+
+    #[test]
     fn fast_clear_detiles_logical_input_and_replays_from_the_raw_snapshot() {
         use crate::lifetime_tests::{events, Event};
         let gpu = crate::lifetime_tests::gpu();
@@ -4573,6 +4856,7 @@ mod tests {
                 tiling: None,
             },
             Command::DepthLoad {
+                publication_required: true,
                 image: vk::Image::from_raw(12),
                 format: DepthFormat::D32,
                 pixels: raw.clone(),

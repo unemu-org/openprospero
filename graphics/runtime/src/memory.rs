@@ -72,6 +72,7 @@ pub trait Backing {
     /// Submit-local producer provenance, independent of pending GPU RAM writes.
     /// Revalidation proves no CPU acquire or overlapping host mutation since LOAD.
     /// Never certifies RAM contents; unknown/off/check sources return None.
+    /// Capturing an optional retention proof must not force a tracker harvest.
     fn gpu_input_epoch(&self, _spans: &[(u32, u64, usize)]) -> Option<(u64, u64)> {
         None
     }

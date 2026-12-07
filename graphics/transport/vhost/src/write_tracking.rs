@@ -403,6 +403,17 @@ impl Client {
                 }),
         )
     }
+    fn capture_gpu_input_epoch(&mut self, spans: &[(u32, u64, usize)]) -> Option<(u64, u64)> {
+        // LOAD is not a consumer of a freshness proof. Subscribe for later
+        // queries, but never undo lazy harvest skipping just to retain pixels.
+        for &(id, off, len) in spans {
+            if id != 0 {
+                return None;
+            }
+            self.subscribe(off, len);
+        }
+        self.gpu_input_epoch(spans)
+    }
     fn gpu_input_epoch(&self, spans: &[(u32, u64, usize)]) -> Option<(u64, u64)> {
         if self.failed
             || self.word(3).load(Ordering::Acquire) != 1
@@ -697,16 +708,7 @@ pub fn gpu_input_epoch(spans: &[(u32, u64, usize)]) -> Option<(u64, u64)> {
     let source = client()?;
     let _profile = ProfileScope::new(Cost::Metadata);
     let mut c = source.lock().unwrap();
-    // Subscribe the complete input before the ordinary lazy CPU rendezvous.
-    // Newly subscribed, unharvested bytes remain unknown until that rendezvous.
-    for &(id, off, len) in spans {
-        if id != 0 {
-            return None;
-        }
-        c.subscribe(off, len);
-    }
-    c.ensure_harvest();
-    c.gpu_input_epoch(spans)
+    c.capture_gpu_input_epoch(spans)
 }
 /// This is exclusively an ordered-producer proof, never a RAM generation.
 /// Missing/truncated mutation history and every new CPU acquire revoke reuse.
@@ -1161,6 +1163,73 @@ mod qualification_tests {
         io::{Seek, SeekFrom},
         os::fd::IntoRawFd,
     };
+
+    #[test]
+    fn load_epoch_capture_skips_harvest_and_stale_proofs_never_restore() {
+        let dir = std::env::temp_dir().join(format!("wt-load-epoch-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let mut bitmap = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(dir.join("bitmap"))
+            .unwrap();
+        bitmap.set_len(SIZE as u64).unwrap();
+        for word in [MAGIC, 4096, PAGES as u64, 1] {
+            bitmap.write_all(&word.to_ne_bytes()).unwrap();
+        }
+        bitmap.seek(SeekFrom::Start(88)).unwrap();
+        bitmap.write_all(&1u64.to_ne_bytes()).unwrap();
+        let (socket, mut peer) = UnixStream::pair().unwrap();
+        let mut c = Client::from_file(bitmap, socket).unwrap();
+        // Bound failure time if LOAD accidentally sends a harvest again.
+        c.stream
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        peer.set_nonblocking(true).unwrap();
+        c.table = vec![(0, 16384, 5, 6, 0)];
+        for (i, value) in [0, 16384, 5, 6, 0, 1].into_iter().enumerate() {
+            c.word(64 + i).store(value, Ordering::Release);
+        }
+        c.word(16).store(1, Ordering::Release);
+        let spans = [(0, 0, 4096)];
+        c.advance_sync();
+        for _ in 0..3 {
+            assert_eq!(c.capture_gpu_input_epoch(&spans), None);
+            let mut request = [0];
+            assert_eq!(
+                peer.read(&mut request).unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+            assert!(!c.failed);
+            assert_ne!(c.harvested_serial, c.sync_serial);
+        }
+        // A genuine consumer's completed harvest makes the optional proof usable.
+        c.ledger.harvest(|_| false);
+        c.harvested_serial = c.sync_serial;
+        let epoch = c.capture_gpu_input_epoch(&spans).unwrap();
+        c.ledger.begin_gpu_write(0, 1);
+        assert_eq!(c.gpu_input_unchanged(epoch, &spans), Some(true));
+        c.note_host_write(0, 1); // Equal-value guest/host writes still revoke reuse.
+        assert_eq!(c.gpu_input_unchanged(epoch, &spans), Some(false));
+        let epoch = c.capture_gpu_input_epoch(&spans).unwrap();
+        c.word(512 + 2 * WORDS).store(1, Ordering::Release);
+        assert_eq!(c.gpu_input_unchanged(epoch, &spans), None, "live CPU write");
+        c.word(512 + 2 * WORDS).store(0, Ordering::Release);
+        c.advance_sync();
+        assert_eq!(c.capture_gpu_input_epoch(&spans), None);
+        assert_eq!(
+            c.gpu_input_unchanged(epoch, &spans),
+            None,
+            "no restore across unharvested ingress"
+        );
+        assert_eq!(
+            peer.read(&mut [0]).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        drop(c);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn native_input_provenance_survives_own_leases_but_never_certifies_pending_ram() {

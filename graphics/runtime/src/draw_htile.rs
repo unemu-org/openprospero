@@ -815,6 +815,7 @@ mod deferred_host_tests {
         let mut engine = DrawEngine::default();
         engine.batching = true;
         engine.resident = Some(Resident {
+            input_epoch: None,
             imported: None,
             result: None,
             colour: true,
@@ -968,6 +969,7 @@ mod deferred_host_tests {
         aliases.extend(frame.publication_aliases(&maps, fixture::CTX).unwrap());
         let mut engine = DrawEngine::default();
         engine.resident = Some(Resident {
+            input_epoch: None,
             imported: None,
             result: None,
             colour: true,

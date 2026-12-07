@@ -9,8 +9,8 @@ pub struct TransferPlan {
     pub layout: Layout,
     /// Optional retained GPU source for attachment LOAD. No CPU pixel snapshot.
     pub source: Option<SurfaceSource>,
-    /// Immutable depth image for reattachment. Raw source/plane_sources still
-    /// snapshot current RAM on the queue for eager publication and recovery.
+    /// Immutable colour/depth image for reattachment. Raw source/plane_sources
+    /// still snapshot RAM on the queue for eager publication and recovery.
     pub attachment: Option<SurfaceResult>,
     /// Complete independent imported planes, copied at the ordered LOAD point.
     /// Offsets concatenate Z, S8 and metadata in the private snapshot.
@@ -155,11 +155,17 @@ impl TransferPlan {
     pub(super) fn key(&self, direction: u32) -> Result<[u32; 19], String> {
         Self::new(self.layout, self.width, self.height, self.slices)?;
         if self.attachment.is_some()
-            && (self.role != TransferRole::Depth
-                || self.depth_clear.is_some()
-                || (self.source.is_none() && self.plane_sources.is_empty()))
+            && (self.depth_clear.is_some()
+                || (self.source.is_none() && self.plane_sources.is_empty())
+                || (self.role != TransferRole::Depth
+                    && (self.role != TransferRole::Other
+                        || self.layout.surface().element_bytes != 4
+                        || self.slices != 1
+                        || self.conversion.is_some()
+                        || self.stencil_layout.is_some()
+                        || self.htile_bytes != 0)))
         {
-            return Err("native depth attachment baseline profile".into());
+            return Err("native attachment baseline profile".into());
         }
         let s = self.layout.surface();
         if !self.plane_sources.is_empty() {

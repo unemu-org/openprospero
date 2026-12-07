@@ -156,6 +156,7 @@ mod residency_budget_tests {
             .unwrap()
             .commands
             .push(Command::DepthLoad {
+                publication_required: true,
                 image: rendered_image,
                 format: DepthFormat::D32,
                 pixels: vec![],
