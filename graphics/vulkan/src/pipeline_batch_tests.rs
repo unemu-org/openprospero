@@ -617,6 +617,13 @@ fn dynamic_blend_collapses_blend_variants_and_static_fallback_keeps_them_distinc
 fn pipeline_key_diagnostics_are_opt_in_and_name_the_nearest_same_module_split() {
     const CHILD: &str = "OPGPU_TEST_PIPELINE_KEY_PROFILE";
     if std::env::var_os(CHILD).is_some() {
+        crate::Vk::log_dynamic_blend(
+            true,
+            &vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT::default()
+                .extended_dynamic_state3_color_blend_enable(true)
+                .extended_dynamic_state3_color_write_mask(true),
+            false,
+        );
         let d = Driver::default();
         let device = device(&d);
         let mut store = store();
@@ -674,6 +681,14 @@ fn pipeline_key_diagnostics_are_opt_in_and_name_the_nearest_same_module_split() 
         let output = command.output().unwrap();
         assert!(output.status.success(), "{output:?}");
         let stderr = String::from_utf8(output.stderr).unwrap();
+        let blend_lines: Vec<_> = stderr
+            .lines()
+            .filter(|l| l.starts_with("opgpu: dynamic_blend "))
+            .collect();
+        assert_eq!(blend_lines.len(), usize::from(enabled), "{stderr}");
+        if enabled {
+            assert_eq!(blend_lines[0], "opgpu: dynamic_blend extension=true color_blend_enable=true color_blend_equation=false color_write_mask=true enabled=false");
+        }
         let lines: Vec<_> = stderr
             .lines()
             .filter(|l| l.contains("phase=pipeline_key "))

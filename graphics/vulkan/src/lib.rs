@@ -423,6 +423,21 @@ impl Vk {
             .map_err(|_| "pipeline cache poisoned")?
             .save(&self.device)
     }
+    fn log_dynamic_blend(
+        blend_extension: bool,
+        blend_features: &vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT<'_>,
+        dynamic_blend_enabled: bool,
+    ) {
+        if std::env::var_os("OPGPU_PROFILE_SYNC").is_some() {
+            crate::profile_eprintln!(
+                "opgpu: dynamic_blend extension={blend_extension} color_blend_enable={} color_blend_equation={} color_write_mask={} enabled={dynamic_blend_enabled}",
+                blend_features.extended_dynamic_state3_color_blend_enable != 0,
+                blend_features.extended_dynamic_state3_color_blend_equation != 0,
+                blend_features.extended_dynamic_state3_color_write_mask != 0,
+            );
+        }
+    }
+
     pub fn new() -> Result<Self, String> {
         Self::new_with_import_probe(true)
     }
@@ -558,12 +573,7 @@ impl Vk {
             if dynamic_blend_enabled {
                 dext.push(c"VK_EXT_extended_dynamic_state3".as_ptr());
             }
-            crate::profile_eprintln!(
-                "opgpu: dynamic_blend extension={blend_extension} color_blend_enable={} color_blend_equation={} color_write_mask={} enabled={dynamic_blend_enabled}",
-                blend_features.extended_dynamic_state3_color_blend_enable != 0,
-                blend_features.extended_dynamic_state3_color_blend_equation != 0,
-                blend_features.extended_dynamic_state3_color_write_mask != 0,
-            );
+            Self::log_dynamic_blend(blend_extension, &blend_features, dynamic_blend_enabled);
             // Port 8d: guest memory through buffer device addresses (MAP table).
             if !dexts.iter().any(|e| e == "VK_KHR_buffer_device_address") {
                 return Err(format!("{name}: no VK_KHR_buffer_device_address"));
