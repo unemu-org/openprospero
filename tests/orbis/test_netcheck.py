@@ -263,6 +263,51 @@ class NetcheckTests(unittest.TestCase):
             self.assertEqual(self.k.stored(1, word),
                              int.from_bytes(request[word*4:word*4+4], 'little'))
 
+    def test_cloud_policy_is_exact_input_only_and_replaces_policy_one(self):
+        # OBSERVED original NPXS21010 on OpenProspero, cn1/co1, not retail.
+        cloud = {1: 0x100, 2: 1, 9: 0x100000, 25: 0xf00000}
+        for values in ({1: 0x100, 2: 1, 9: 0x40000000, 25: 0x40000000},
+                       cloud, cloud, {1: 0x100, 2: 1, 9: 0x00c00000}, cloud):
+            self.words(values, 160)
+            before = bytes(self.b)
+            self.k.fail_output(1)
+            self.assertEqual(self.k.control(-1, 0x20000012, 160), 0)
+            self.assertEqual(bytes(self.b), before)
+            for word in range(40):
+                self.assertEqual(self.k.stored(1, word), values.get(word, 0))
+
+    def test_cloud_policy_rejects_mutations_and_faults_without_storing(self):
+        cloud = {1: 0x100, 2: 1, 9: 0x100000, 25: 0xf00000}
+        self.words(cloud, 160)
+        request = bytes(self.b)
+        self.assertEqual(self.k.control(-1, 0x20000012, 160), 0)
+
+        def rejected(error, size=160, index=-1):
+            before = bytes(self.b)
+            self.assertEqual(self.k.control(index, 0x20000012, size), error)
+            self.assertEqual(bytes(self.b), before)
+            for word in range(40):
+                self.assertEqual(self.k.stored(1, word), cloud.get(word, 0))
+
+        for offset in range(160):
+            with self.subTest(offset=offset):
+                self.b[:] = request
+                self.b[offset] ^= 1
+                rejected(45)
+        for first, second in ((0x100000, 0), (0x100000, 0x100000),
+                              (0xf00000, 0xf00000), (0xf00000, 0x100000),
+                              (0x00c00000, 0xf00000), (0x40000000, 0xf00000)):
+            self.words({**cloud, 9: first, 25: second}, 160)
+            rejected(45)
+        self.b[:] = request
+        for size in (0, 159, 161):
+            rejected(22, size=size)
+        rejected(22, index=7)
+        # A readable prefix is insufficient; no partial policy replacement.
+        self.words({1: 0x100, 2: 1, 9: 0x00c00000}, 160)
+        self.k.limit(159)
+        rejected(14)
+
     def test_traffic_is_from_ifnet_and_copyout_is_bounded(self):
         self.words({0: 0xffff00}, 64)
         guard = bytes(self.b[64:])

@@ -645,6 +645,10 @@ class = "sony"
 # READ argument layouts: docs/research/t2-net-init.md (11.00 libSceNet).
 # S27 reached event, bandwidth and DNS-info blocks: s27-netcheck.md; types.toml marks
 # ASSUMED bit assignments/resource policy. Other operations remain ENOSYS.
+# 0x20000012 also admits the exact NPXS21010 selector-1 input OBSERVED from
+# the original daemon on OpenProspero (not retail): s37-cloud-loop.md.
+# Input-only storage/success remains ASSUMED; no bandwidth shaper/data plane.
+# Regression: tests/orbis/images/netcheck.c#99 Cloud bandwidth policy accepts exact input and rejects unsourced variants
 proto = "int orbis_netcontrol(int fd, int op, _Out_ void *buf, unsigned int size);"
 status = "partial"
 test = "tests/orbis/images/net_init.c#99 netcontrol init seed writes four bytes and rejects unknown operations"

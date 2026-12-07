@@ -4,6 +4,7 @@ static struct prison prisons[4];
 void setup(void) {
  fatal_option=0;copy_fault_address=0;diag_fired=0;diag_pid=0;diag_kid=0;diag_size=0;
  memset(diag_record,0,sizeof(diag_record));
+ connect_failure_count=0;
  memset(actors,0,sizeof(actors));memset(prisons,0,sizeof(prisons));memset(&prison0,0,sizeof(prison0));
  mtx_init(&prison0.pr_mtx,"",0,0);
  for(int i=0;i<4;i++){mtx_init(&prisons[i].pr_mtx,"",0,0);prisons[i].pr_parent=&prison0;}
@@ -26,6 +27,14 @@ int probe(int actor,uint32_t op,uint32_t kid,void *arg,size_t n,int32_t *result)
 }
 void detach(int actor) {
  struct actor *a=&actors[actor];struct sce_ipmi_owner *o=a->sp.ipmi;a->sp.ipmi=0;sce_ipmi_detach(o);
+}
+int connect_failure(int *pid,uint32_t *kid,char *name,int *error) {
+ pthread_mutex_lock(&connect_failure_lock);
+ *pid=connect_failure_pid;*kid=connect_failure_kid;*error=connect_failure_errno;
+ memcpy(name,connect_failure_name,sizeof(connect_failure_name));
+ int count=connect_failure_count;
+ pthread_mutex_unlock(&connect_failure_lock);
+ return count;
 }
 int teardown(void) {
  for(int i=0;i<8;i++)detach(i);

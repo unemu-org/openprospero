@@ -282,6 +282,37 @@ class IPMI(unittest.TestCase):
         self.assertEqual(hs.value,0)
         return server,client,session
 
+    def test_connect_failure_probe_names_endpoint_and_preserves_results(self):
+        def event():
+            pid, kid, error = C.c_int(), U32(), C.c_int()
+            name = C.create_string_buffer(256)
+            count = self.lib.connect_failure(C.byref(pid), C.byref(kid), name,
+                                             C.byref(error))
+            return count, pid.value, kid.value, name.value, error.value
+
+        for count, name in enumerate((b'S37MissingA', b'S37MissingB'), 1):
+            client = self.create(1, False, name=name)
+            future, hs, timeout = self.start_connect(client, timeout_us=0,
+                                                      error=errno.ESRCH)
+            self.assertEqual(future.result(2), -1)
+            self.assertEqual((hs.value, timeout.value), (0x76543210, 0))
+            self.assertEqual(event(), (count, 101, client, name, errno.ESRCH))
+            self.call(1, 3, client)
+
+        server, client, session = self.connected()
+        self.assertEqual(event()[0], 2, 'successful connect must not fire')
+        self.call(0, 5, session)
+        self.call(1, 3, client)
+        # Client teardown during acceptance yields reset; its name stays pinned.
+        client = self.create(1, False)
+        future, _, _ = self.start_connect(client, timeout_us=None,
+                                          error=errno.ECONNRESET)
+        self.receive(server)
+        self.lib.detach(1)
+        future.result(2)
+        self.assertEqual(event(), (3, 101, client, b'OpStep1IPMI', errno.ECONNRESET))
+        self.call(0, 1, server)
+
     def start_invoke(self, client, inputs=(b'hello',), outputs=(10,), method=0x22550001, error=0, mode=1,
                      prefill=None, tid=None):
         data = [C.create_string_buffer(x) for x in inputs]

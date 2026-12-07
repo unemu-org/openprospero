@@ -28,6 +28,11 @@
 # coalescing/retained-mask semantics, socket backend and RX/TX total order are
 # ASSUMED. Setter layouts are READ at SceShellCore+609227..6093e8; storage-only
 # policy while carrier is down is ASSUMED (no bandwidth shaper/data plane).
+# Additional selector-1 inputs: READ NPXS21006 (t6-library-census.md), and
+# OBSERVED original NPXS21010 on OpenProspero, 2026-12-07 captures cn1/co1
+# (s37-cloud-loop.md): 40 words, word1=0x100, word2=1, word9=0x100000,
+# word25=0xf00000, rest zero. This last layout is not a retail measurement;
+# input-only per-VNET storage and success use the same ASSUMED policy above.
 # READ SceShellCore+2d85ae..2d85db waits for UP completion and +2dbbbb..2dbc51
 # consumes configuration-success/stopped groups 0x20000000/0x40000000.
 # INFERRED/ASSUMED producer mapping: native admin-UP/IPv4 add -> 0x20000000,

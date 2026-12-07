@@ -181,8 +181,20 @@ static void host_diag(int pid,uint32_t kid,size_t size,const uint64_t *record) {
  diag_pid=pid;diag_kid=kid;diag_size=size;memcpy(diag_record,record,sizeof(diag_record));diag_fired++;
 }
 #define SDT_PROVIDER_DECLARE(p)
+#define SDT_PROBE_DEFINE4(p,m,f,n,...)
+#define SDT_PROBE4(p,m,f,n,a0,a1,a2,a3) host_connect_failure(a0,a1,a2,a3)
 #define SDT_PROBE_DEFINE6(p,m,f,n,...)
 #define SDT_PROBE6(p,m,f,n,a0,a1,a2,a3,a4,a5) host_diag(a0,a1,a2,a5)
+static pthread_mutex_t connect_failure_lock = PTHREAD_MUTEX_INITIALIZER;
+static int connect_failure_count,connect_failure_pid,connect_failure_errno;
+static uint32_t connect_failure_kid;
+static char connect_failure_name[256];
+static void host_connect_failure(int pid,uint32_t kid,const char *name,int error) {
+ pthread_mutex_lock(&connect_failure_lock);
+ connect_failure_pid=pid;connect_failure_kid=kid;connect_failure_errno=error;
+ memcpy(connect_failure_name,name,sizeof(connect_failure_name));connect_failure_count++;
+ pthread_mutex_unlock(&connect_failure_lock);
+}
 struct orbis_ipmimgr_call_args { uint32_t op,kid;int32_t *result;const void *args;size_t args_size;uint64_t cookie; };
 
 static _Thread_local jmp_buf fatal_jump;

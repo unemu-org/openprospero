@@ -38,6 +38,12 @@ static MALLOC_DEFINE(M_IPMI, "sce_ipmi", "Sony IPMI transport");
 /* ASSUMED abandonment grace, not a method execution timeout (op-hdt.24). */
 #define IPMI_RETAIN_GRACE SBT_1S
 
+/* Opt-in transport diagnostics; endpoint memory is pinned for the probe.
+ * No kernel log on the retry path. Enable sce:::ipmi-connect-failed. */
+SDT_PROVIDER_DECLARE(sce);
+SDT_PROBE_DEFINE4(sce, , , ipmi__connect__failed, "pid_t", "uint32_t",
+    "char *", "int");
+
 enum ipmi_type { IPMI_SERVER, IPMI_CLIENT, IPMI_SESSION };
 enum ipmi_state { IPMI_QUEUED, IPMI_DELIVERING, IPMI_DELIVERED,
     IPMI_DONE, IPMI_CANCELLED };
@@ -2170,7 +2176,6 @@ out:
  * record has no decoded meaning, so it is traced through SDT, never modelled:
  * no object lookup, no owner/domain, no state. arg5 points at a kernel copy
  * that is valid only for the probe's duration. */
-SDT_PROVIDER_DECLARE(sce);
 SDT_PROBE_DEFINE6(sce, , , ipmi__diag, "pid_t", "uint32_t", "size_t", "uint64_t",
     "uint64_t", "uint64_t *");
 static int
@@ -2297,7 +2302,12 @@ sys_orbis_ipmimgr_call(struct thread *td, struct orbis_ipmimgr_call_args *uap)
 				error = copy_error;
 		}
 		break;
-	case 0x400: error = ipmi_connect(o, v, arg, result); break;
+	case 0x400:
+		error = ipmi_connect(o, v, arg, result);
+		if (error != 0)
+			SDT_PROBE4(sce, , , ipmi__connect__failed,
+			    td->td_proc->p_pid, v->kid, v->name, error);
+		break;
 	case 0x201: error = ipmi_receive(td, v, arg, result); break;
 	case 0x212: case 0x222:
 		error = ipmi_handshake(o, v, op, arg, result); break;

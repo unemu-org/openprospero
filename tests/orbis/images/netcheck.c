@@ -345,6 +345,37 @@ int main(long *ap)
     rpd.policy[9]=rpd.policy[25]=0x40000000;
     ok &= success(C(99,-1,0x20000012,rpd.policy,160,0,0));
     check(ok,"99 Remote Play bandwidth policy accepts exact input and rejects unsourced variants");
+    /* OBSERVED original NPXS21010 on OpenProspero, cn1/co1 (2026-12-07),
+     * not a retail measurement. All 40 input words, no output. */
+    const unsigned int cloud_policy[40]={
+        0,0x100,1,0,0,0,0,0,0,0x100000,
+        0,0,0,0,0,0,0,0,0,0,
+        0,0,0,0,0,0xf00000,0,0,0,0,
+        0,0,0,0,0,0,0,0,0,0
+    };
+    for (int i=0;i<40;i++) rpd.policy[i]=cloud_policy[i];
+    ok=success(C(99,-1,0x20000012,rpd.policy,160,0,0));
+    ok &= success(C(99,-1,0x20000012,rpd.policy,160,0,0));
+    ok &= same(rpd.policy,cloud_policy,sizeof(cloud_policy));
+    for (int i=0;i<4;i++) ok &= rpd.before[i]==0xa5a5a5a5 && rpd.after[i]==0xa5a5a5a5;
+    for (int i=0;i<40;i++) {
+        rpd.policy[i]^=1;
+        ok &= error(C(99,-1,0x20000012,rpd.policy,160,0,0),45);
+        rpd.policy[i]^=1;
+    }
+    rpd.policy[25]=0x100000; /* Unsourced symmetric/mixed layouts. */
+    ok &= error(C(99,-1,0x20000012,rpd.policy,160,0,0),45);
+    rpd.policy[25]=0;
+    ok &= error(C(99,-1,0x20000012,rpd.policy,160,0,0),45);
+    rpd.policy[25]=0xf00000;
+    ok &= error(C(99,-1,0x20000012,rpd.policy,159,0,0),22);
+    ok &= error(C(99,-1,0x20000012,rpd.policy,161,0,0),22);
+    ok &= error(C(99,list.row.index,0x20000012,rpd.policy,160,0,0),22);
+    ok &= error(C(99,-1,0x20000012,(void *)1,160,0,0),14);
+    ok &= same(rpd.policy,cloud_policy,sizeof(cloud_policy));
+    rpd.policy[9]=rpd.policy[25]=0x40000000;
+    ok &= success(C(99,-1,0x20000012,rpd.policy,160,0,0));
+    check(ok,"99 Cloud bandwidth policy accepts exact input and rejects unsourced variants");
     close_fd(global);close_fd(q);close_fd(cb);close_fd(query);
     check(error(C(99,list.row.index,0x10000002,&b,32,0,0),9),"114 final close releases callback state");
     return failures;

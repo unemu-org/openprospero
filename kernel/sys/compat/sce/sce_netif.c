@@ -608,6 +608,17 @@ sce_netif_control(struct thread *td, int index, unsigned int op,
 			bcopy(words, expected + 36, 4);
 			bzero(expected + 100, 4);
 		}
+		/* OBSERVED: original NPXS21010 on OpenProspero, captures cn1/co1
+		 * (2026-12-07): policy 1, +36 = 0x100000, +100 = 0xf00000,
+		 * all other words as above. Not a retail measurement. Admit only
+		 * this exact third layout; the same ASSUMED storage-only success
+		 * applies. Evidence/limits: s37-cloud-loop.md (op-1y2.48). */
+		if (selector == 1 && memcmp(bytes, expected, 160) != 0) {
+			words[0] = 0x100000;
+			bcopy(words, expected + 36, 4);
+			words[0] = 0xf00000;
+			bcopy(words, expected + 100, 4);
+		}
 		if (memcmp(bytes, expected, 160) != 0)
 			error = EOPNOTSUPP;
 		else {
