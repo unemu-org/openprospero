@@ -11,7 +11,7 @@ use rspirv::spirv::FunctionControl;
 
 struct Eval {
     module: Module,
-    constants: Vec<u32>,
+    constants: Vec<Vec<u32>>,
 }
 
 impl Eval {
@@ -36,21 +36,39 @@ impl Eval {
             m: Mode::of(0xc0),
             nan: NanMode::Gcn,
         };
+        let mut args = p.clone();
+        if mask & 8 != 0 {
+            args[1] = s.u32c(1f32.to_bits());
+        }
+        if mask & 16 != 0 {
+            args[0] = s.u32c(1f32.to_bits());
+        }
         let r = match op {
             "flush" => flush(&mut s, p[0]).unwrap(),
-            "mad" => mad(&mut s, e, p[0], p[1], p[2]).unwrap(),
+            "mad" => mad(&mut s, e, args[0], args[1], args[2]).unwrap(),
             _ => binary(&mut s, e, op, p[0], p[1]).unwrap(),
         };
         s.b.ret_value(r).unwrap();
         s.b.end_function().unwrap();
         let module = s.b.module();
-        let mut constants = vec![0; module.header.as_ref().unwrap().bound as usize];
+        let mut constants = vec![vec![0]; module.header.as_ref().unwrap().bound as usize];
         for i in &module.types_global_values {
             if i.class.opcode == Op::Constant {
                 let Operand::LiteralBit32(x) = i.operands[0] else {
                     panic!("{i:?}")
                 };
-                constants[i.result_id.unwrap() as usize] = x;
+                constants[i.result_id.unwrap() as usize] = vec![x];
+            } else if i.class.opcode == Op::ConstantComposite {
+                constants[i.result_id.unwrap() as usize] = i
+                    .operands
+                    .iter()
+                    .flat_map(|o| {
+                        let Operand::IdRef(id) = o else {
+                            panic!("{i:?}")
+                        };
+                        constants[*id as usize].clone()
+                    })
+                    .collect();
             }
         }
         Self { module, constants }
@@ -65,54 +83,85 @@ impl Eval {
             .unwrap();
         let mut v = self.constants.clone();
         for (p, &x) in f.parameters.iter().zip(args) {
-            v[p.result_id.unwrap() as usize] = x;
+            v[p.result_id.unwrap() as usize] = vec![x];
         }
         assert_eq!(f.blocks.len(), 1);
         for i in &f.blocks[0].instructions {
-            let a = |k| match i.operands[k] {
-                Operand::IdRef(id) => v[id as usize],
+            let arg = |k: usize| match i.operands[k] {
+                Operand::IdRef(id) => v[id as usize].clone(),
                 _ => panic!("{i:?}"),
             };
-            let x = match i.class.opcode {
-                Op::ReturnValue => return a(0),
-                Op::Bitcast => a(0),
-                Op::BitwiseAnd => a(0) & a(1),
-                Op::BitwiseOr => a(0) | a(1),
-                Op::BitwiseXor => a(0) ^ a(1),
-                Op::IEqual => u32::from(a(0) == a(1)),
-                Op::UGreaterThan => u32::from(a(0) > a(1)),
-                Op::Select => {
-                    if a(0) != 0 {
-                        a(1)
-                    } else {
-                        a(2)
+            if i.class.opcode == Op::CompositeConstruct {
+                v[i.result_id.unwrap() as usize] = (0..i.operands.len()).flat_map(arg).collect();
+                continue;
+            }
+            if i.class.opcode == Op::CompositeExtract {
+                let Operand::LiteralBit32(k) = i.operands[1] else {
+                    panic!("{i:?}")
+                };
+                v[i.result_id.unwrap() as usize] = vec![arg(0)[k as usize]];
+                continue;
+            }
+            let lanes = i
+                .operands
+                .iter()
+                .filter_map(|o| match o {
+                    Operand::IdRef(id) => Some(v[*id as usize].len()),
+                    _ => None,
+                })
+                .max()
+                .unwrap_or(1);
+            let mut values = Vec::new();
+            for lane in 0..lanes {
+                let a = |k| {
+                    let value = arg(k);
+                    value[if value.len() == 1 { 0 } else { lane }]
+                };
+                let x = match i.class.opcode {
+                    Op::ReturnValue => return a(0),
+                    Op::Bitcast => a(0),
+                    Op::BitwiseAnd => a(0) & a(1),
+                    Op::BitwiseOr => a(0) | a(1),
+                    Op::BitwiseXor => a(0) ^ a(1),
+                    Op::IEqual => u32::from(a(0) == a(1)),
+                    Op::UGreaterThan => u32::from(a(0) > a(1)),
+                    Op::ULessThan => u32::from(a(0) < a(1)),
+                    Op::Select => {
+                        if a(0) != 0 {
+                            a(1)
+                        } else {
+                            a(2)
+                        }
                     }
-                }
-                Op::FunctionCall => {
-                    let Operand::IdRef(id) = i.operands[0] else {
-                        panic!("{i:?}")
-                    };
-                    self.call(id, &(1..i.operands.len()).map(a).collect::<Vec<_>>())
-                }
-                Op::FAdd | Op::FMul => {
-                    let (a, b) = (f32::from_bits(a(0)), f32::from_bits(a(1)));
-                    let x = if i.class.opcode == Op::FAdd {
-                        a + b
-                    } else {
-                        a * b
-                    };
-                    // S21: host FTZ, wrong zero sign, canonicalized NaNs.
-                    if x.is_nan() {
-                        0x7fc0_0000
-                    } else if x.to_bits() & INF == 0 {
-                        0
-                    } else {
-                        x.to_bits()
+                    Op::FunctionCall => {
+                        let Operand::IdRef(id) = i.operands[0] else {
+                            panic!("{i:?}")
+                        };
+                        self.call(id, &(1..i.operands.len()).map(a).collect::<Vec<_>>())
                     }
-                }
-                op => panic!("unexpected repair instruction {op:?}"),
-            };
-            v[i.result_id.unwrap() as usize] = x;
+                    Op::FNegate => a(0) ^ SIGN,
+                    Op::FOrdLessThan => u32::from(f32::from_bits(a(0)) < f32::from_bits(a(1))),
+                    Op::FAdd | Op::FMul => {
+                        let (a, b) = (f32::from_bits(a(0)), f32::from_bits(a(1)));
+                        let x = if i.class.opcode == Op::FAdd {
+                            a + b
+                        } else {
+                            a * b
+                        };
+                        // S21: host FTZ, wrong zero sign, canonicalized NaNs.
+                        if x.is_nan() {
+                            0x7fc0_0000
+                        } else if x.to_bits() & INF == 0 {
+                            0
+                        } else {
+                            x.to_bits()
+                        }
+                    }
+                    op => panic!("unexpected repair instruction {op:?}"),
+                };
+                values.push(x);
+            }
+            v[i.result_id.unwrap() as usize] = values;
         }
         panic!("missing return")
     }
@@ -228,13 +277,13 @@ fn mad_plain_operations_require_positive_normal_product_and_sum_proofs() {
                 Operand::Decoration(Decoration::NoContraction)
             ]));
     }
-    let mut constants = vec![0; module.header.as_ref().unwrap().bound as usize];
+    let mut constants = vec![vec![0]; module.header.as_ref().unwrap().bound as usize];
     for i in &module.types_global_values {
         if i.class.opcode == Op::Constant {
             let Operand::LiteralBit32(x) = i.operands[0] else {
                 panic!("constant")
             };
-            constants[i.result_id.unwrap() as usize] = x;
+            constants[i.result_id.unwrap() as usize] = vec![x];
         }
     }
     let emitted = Eval { module, constants };
@@ -366,6 +415,64 @@ fn emitted_flush_and_native_repairs_match_exact_oracle_without_gpu() {
             check(a, b, seed.rotate_right(7));
             // Dense cancellation/underflow neighbours, both signs and zeros.
             check(a, (a ^ SIGN).wrapping_add(1), 0x0080_0000);
+        }
+    }
+}
+
+#[test]
+fn mad_unit_multiplier_and_unknown_operands_keep_exact_bits_and_small_bodies() {
+    let generic = Eval::new("mad");
+    let body = &generic.module.functions[1];
+    assert!(body.blocks.iter().flat_map(|b| &b.instructions).count() <= 46);
+    for mask in [8, 16] {
+        let emitted = Eval::known("mad", mask);
+        let body = &emitted.module.functions[1];
+        assert!(body.blocks.iter().flat_map(|b| &b.instructions).count() <= 35);
+        let mut values = vec![
+            0,
+            SIGN,
+            1,
+            SIGN | 1,
+            INF,
+            INF | SIGN,
+            0x7fa12345,
+            0xffc23456,
+        ];
+        for exponent in 0..=255 {
+            for mantissa in [0, 1, 0x3fffff, 0x7fffff] {
+                values.extend([exponent << 23 | mantissa, SIGN | exponent << 23 | mantissa]);
+            }
+        }
+        let mut seed = 0x20261207u32;
+        for x in values {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            for z in [
+                0,
+                SIGN,
+                1,
+                SIGN | 1,
+                INF,
+                INF | SIGN,
+                0x7fa12345,
+                0xffc23456,
+                x ^ SIGN,
+                (x ^ SIGN).wrapping_add(1),
+                (x ^ SIGN).wrapping_sub(1),
+                seed,
+            ] {
+                let (a, b) = if mask == 8 {
+                    (x, 1f32.to_bits())
+                } else {
+                    (1f32.to_bits(), x)
+                };
+                assert_eq!(
+                    emitted.run(&[x, x, z]),
+                    reference("mad", a, b, z),
+                    "unit mask={mask}: {a:08x} {b:08x} {z:08x}"
+                );
+            }
         }
     }
 }

@@ -9611,6 +9611,7 @@ fn resolved_buffer_modules_share_walk_and_conversion_and_one_fault_publication_s
                         if name.starts_with("scalar_words_")
                             || name.starts_with("buffer_components_")
                             || name.starts_with("buffer_raw_")
+                            || name.starts_with("image_components_")
                             || name == "graphics_triangle_corners"
                             || name == "graphics_precompute_vertices" =>
                     {

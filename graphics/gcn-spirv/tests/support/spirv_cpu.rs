@@ -70,6 +70,23 @@ fn float_binary(op: Op, a: Value, b: Value) -> Value {
         _ => panic!("float operand shape"),
     }
 }
+fn integer_lanes(op: Op, a: Value, b: Value) -> Value {
+    match (a, b) {
+        (Value::Composite(a), Value::Composite(b)) => Value::Composite(
+            a.into_iter()
+                .zip(b)
+                .map(|(a, b)| integer_lanes(op, a, b))
+                .collect(),
+        ),
+        (Value::Int(a), Value::Int(b)) => Value::Int(match op {
+            Op::BitwiseAnd => a & b,
+            Op::UGreaterThan => u64::from(a > b),
+            Op::ULessThan => u64::from(a < b),
+            _ => panic!("unsupported integer lane operation {op:?}"),
+        }),
+        _ => panic!("integer operand shape"),
+    }
+}
 fn select(condition: Value, yes: Value, no: Value) -> Value {
     match (condition, yes, no) {
         (Value::Composite(c), Value::Composite(y), Value::Composite(n)) => Value::Composite(
@@ -400,6 +417,10 @@ impl Cpu {
                     }
                     Op::ConvertUToF => int(u64::from((a(0) as u32 as f32).to_bits())),
                     Op::ConvertSToF => int(u64::from((a(0) as u32 as i32 as f32).to_bits())),
+                    Op::FNegate => int(a(0) ^ 0x8000_0000),
+                    Op::FOrdLessThan => int(u64::from(
+                        f32::from_bits(a(0) as u32) < f32::from_bits(a(1) as u32),
+                    )),
                     Op::FAdd | Op::FSub | Op::FMul | Op::FDiv => {
                         Some(float_binary(i.class.opcode, val(0), val(1)))
                     }
@@ -427,7 +448,8 @@ impl Cpu {
                         op => panic!("unsupported GLSL instruction {op}"),
                     }),
                     Op::BitwiseXor => int(a(0) ^ a(1)),
-                    Op::BitwiseAnd | Op::LogicalAnd => int(a(0) & a(1)),
+                    Op::BitwiseAnd => Some(integer_lanes(i.class.opcode, val(0), val(1))),
+                    Op::LogicalAnd => int(a(0) & a(1)),
                     Op::BitwiseOr | Op::LogicalOr => int(a(0) | a(1)),
                     Op::Not => int(!a(0)),
                     Op::LogicalNot => int(u64::from(a(0) == 0)),
@@ -435,9 +457,9 @@ impl Cpu {
                     Op::ShiftLeftLogical => int(a(0).checked_shl(a(1) as u32).unwrap()),
                     Op::IEqual => int(u64::from(a(0) == a(1))),
                     Op::INotEqual => int(u64::from(a(0) != a(1))),
-                    Op::UGreaterThan => int(u64::from(a(0) > a(1))),
+                    Op::UGreaterThan => Some(integer_lanes(i.class.opcode, val(0), val(1))),
                     Op::UGreaterThanEqual => int(u64::from(a(0) >= a(1))),
-                    Op::ULessThan => int(u64::from(a(0) < a(1))),
+                    Op::ULessThan => Some(integer_lanes(i.class.opcode, val(0), val(1))),
                     Op::ULessThanEqual => int(u64::from(a(0) <= a(1))),
                     Op::Select => Some(select(val(0), val(1), val(2))),
                     op => panic!("unsupported emitted instruction {op:?}: {i:?}"),

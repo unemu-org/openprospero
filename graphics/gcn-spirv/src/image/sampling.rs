@@ -594,15 +594,7 @@ fn texel(
         let wide = c.s.u64();
         let base = r.parameter64(c, o, at + 2)?;
         let va = c.s.add(wide, base, offset)?;
-        let mut raw = [z, z, z, one];
-        for k in 0..r.components {
-            let off = c.s.u64c(u64::from(k * r.bits / 8));
-            let addr = c.s.add(wide, va, off)?;
-            let bits = c.s.u32c(r.bits);
-            let value = mem::read_bits(c, o, addr, bits, read)?;
-            raw[k as usize] = mem::image_to_reg(&mut c.s, value, r.bits, r.desc.num_format())?;
-        }
-        raw
+        mem::image_components(c, o, va, r.bits, r.components, r.desc.num_format(), read)?
     };
     for (k, v) in raw.iter_mut().enumerate() {
         let b = if border == 2 || (border == 1 && k == 3) {

@@ -329,6 +329,11 @@ impl Spv {
         )
     }
 
+    pub(crate) fn known_u32(&self, id: Word) -> Option<u32> {
+        let (ones, zeros) = self.bits(id);
+        (ones | zeros == u32::MAX).then_some(ones)
+    }
+
     /// Bounds on positive, finite normal f32 bit patterns. Unknown SSA values
     /// have no facts; constants and integer masks need no control-flow inference.
     pub(crate) fn positive_range(&self, id: Word) -> Option<(f32, f32)> {

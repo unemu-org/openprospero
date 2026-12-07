@@ -1573,26 +1573,14 @@ impl GraphicsAbi {
             return Ok(s.u64c(0));
         }
         let root = self.address(s, 0)?;
-        let address = opgpu_gcn_spirv::mem::map_walk_4k(s, root, va, false)?;
+        let (address, l2, off2) = opgpu_gcn_spirv::mem::map_walk_4k_details(s, root, va)?;
         let wide = s.u64();
         let zero = s.u64c(0);
-        let shift26 = s.u64c(26);
-        let i1 = s.shr(wide, va, shift26)?;
-        let mask = s.u64c(16383);
-        let i1 = s.and(wide, i1, mask)?;
-        let eight = s.u64c(8);
-        let offset = s.op2(Op::IMul, wide, i1, eight)?;
-        let entry = s.add(wide, root, offset)?;
-        let l2 = s.load_u64_at(entry)?;
         let present = s.nz64(l2)?;
         let l2 = s.select(wide, present, l2, root)?;
-        let shift12 = s.u64c(12);
-        let i2 = s.shr(wide, va, shift12)?;
-        let i2 = s.and(wide, i2, mask)?;
-        let offset = s.op2(Op::IMul, wide, i2, eight)?;
         let coverage = s.u64c(crate::mirror::COVERAGE_OFFSET as u64);
         let entry = s.add(wide, l2, coverage)?;
-        let entry = s.add(wide, entry, offset)?;
+        let entry = s.add(wide, entry, off2)?;
         let coverage = s.load_u64_at(entry)?;
         let full = s.cmp(Op::IEqual, coverage, zero)?;
         let low = s.u64c(4095);
@@ -1610,28 +1598,15 @@ impl GraphicsAbi {
     /// accesses, and the caller retains its existing fault-stop behavior.
     fn mem_read_body(&self, s: &mut Spv, va: Word) -> R<Word> {
         let root = self.address(s, 0)?;
-        let addr = opgpu_gcn_spirv::mem::map_walk_4k(s, root, va, false)?;
+        let (addr, l2, off2) = opgpu_gcn_spirv::mem::map_walk_4k_details(s, root, va)?;
         // Extended L2 second half: per-byte coverage bitmap for partial pages.
         // The ordinary 8d walk is necessary but not sufficient: its READ bit
         // means *some* bytes on this page are readable, not the whole page.
         let u64 = s.u64();
         let zero = s.u64c(0);
-        let shift26 = s.u64c(26);
-        let i1 = s.shr(u64, va, shift26)?;
-        let root_mask = s.u64c(16383);
-        let i1 = s.and(u64, i1, root_mask)?;
-        let eight = s.u64c(8);
-        let off1 = s.op2(Op::IMul, u64, i1, eight)?;
-        let entry1 = s.add(u64, root, off1)?;
-        let l2 = s.load_u64_at(entry1)?;
         let has_l2 = s.cmp(Op::INotEqual, l2, zero)?;
-        // root is 256 KiB: every speculative fallback lookup below is safe.
+        // The root also provides safe storage for absent coverage metadata.
         let l2 = s.select(u64, has_l2, l2, root)?;
-        let shift12 = s.u64c(12);
-        let i2 = s.shr(u64, va, shift12)?;
-        let mask2 = s.u64c(16383);
-        let i2 = s.and(u64, i2, mask2)?;
-        let off2 = s.op2(Op::IMul, u64, i2, eight)?;
         let coverage = s.u64c(crate::mirror::COVERAGE_OFFSET as u64);
         let entry2 = s.add(u64, l2, coverage)?;
         let entry2 = s.add(u64, entry2, off2)?;

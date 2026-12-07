@@ -1394,3 +1394,367 @@ fn image_weight_complements_are_shared_and_interpolation_bits_are_exact() {
         );
     }
 }
+
+#[test]
+fn software_texel_channels_preserve_bits_read_order_and_first_fault() {
+    use opgpu_gcn_spirv::{abi::Fault, rspirv::spirv::StorageClass};
+    use spirv_cpu::{Cpu, Value};
+    const ROOT: u64 = 0x1000_0000;
+    const L2: u64 = 0x2000_0000;
+    const DATA: u64 = 0x3000_0000;
+    const USER: u64 = 0x4000_0000;
+    const FAULT: u64 = 0x5000_0000;
+    const PARAM: u64 = 0x6000_0000;
+    const FEEDBACK: u64 = 0x7000_0000;
+    const COVERAGE: u64 = 0x8000_0000;
+    fn put(words: &mut [u32], byte: usize, value: u64) {
+        words[byte / 4] = value as u32;
+        words[byte / 4 + 1] = (value >> 32) as u32;
+    }
+    for (dfmt, nf, bits, components) in [
+        (10, 0, 8, 4),
+        (12, 7, 16, 4),
+        (14, 7, 32, 4),
+        (11, 4, 32, 2),
+    ] {
+        for (missing, partial, dirty, outside) in [
+            (false, false, false, false),
+            (true, false, false, false),
+            (false, true, false, false),
+            (false, false, true, false),
+            (false, true, true, false),
+            (true, false, true, false),
+            (true, true, true, true),
+        ] {
+            let mut b = binding(0, false);
+            let mut raw = b.resources[0].words().to_vec();
+            raw[1] = dfmt << 20 | nf << 26;
+            b.resources[0] = Resource::new(&raw).unwrap();
+            let mut code = mov(0, if outside { 64 } else { 0 }).to_vec();
+            code.extend(mov(1, 0));
+            let site = code.len();
+            let opcode = opcodes::MIMG
+                .iter()
+                .find(|(_, n)| *n == "image_load")
+                .unwrap()
+                .0 as u32;
+            code.extend([0xf000_0000 | opcode << 18 | 15 << 8, 4 << 8]);
+            let mut a = abi().with_images(BTreeMap::from([(site, b)]));
+            let c = build(&finish(code), &mut a);
+            let mut root = vec![0; crate::mirror::ROOT_BYTES / 4];
+            put(&mut root, 0, L2);
+            let mut l2 = vec![0; crate::mirror::L2_BYTES / 4];
+            if !missing {
+                put(&mut l2, 16 * 8, DATA | 1);
+            }
+            if partial {
+                put(&mut l2, crate::mirror::COVERAGE_OFFSET + 16 * 8, COVERAGE);
+            }
+            let mut coverage = vec![u32::MAX; 4096 / 8 / 4];
+            coverage[0] &= !(1 << 4); // second word is missing one byte
+            let data = vec![0x80003c00, 0x00017d45, 0x7fa12345, 0xffc23456];
+            let mut feedback =
+                crate::feedback::Table::new(if dirty { &[(0x10004, 0x10008)] } else { &[] });
+            feedback.relocate(FEEDBACK);
+            let feedback = feedback
+                .bytes
+                .chunks_exact(4)
+                .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+                .collect();
+            let mut user = vec![0; 13];
+            user[..8].copy_from_slice(&raw);
+            let mut push = vec![0; 24];
+            for (at, address) in [
+                (0, ROOT),
+                (8, FAULT),
+                (24, USER),
+                (48, if dirty { FEEDBACK } else { 0 }),
+                (88, PARAM),
+            ] {
+                put(&mut push, at, address);
+            }
+            let mut cpu = Cpu::new(&c.words);
+            cpu.storage(StorageClass::PushConstant, Value::words(&push));
+            cpu.memory = vec![
+                (ROOT, root),
+                (L2, l2),
+                (DATA, data.clone()),
+                (USER, user),
+                (FAULT, vec![0]),
+                (PARAM, a.runtime_words()),
+                (FEEDBACK, feedback),
+                (COVERAGE, coverage),
+            ];
+            cpu.run();
+            let reaches_second = components * bits / 8 > 4;
+            let fails = !outside && (missing || (partial || dirty) && reaches_second);
+            let want_fault = if fails {
+                1 << (Fault::Memory as u32)
+            } else {
+                0
+            } | if !outside && dirty && reaches_second && !missing {
+                crate::shader::RESIDENT_FEEDBACK
+            } else {
+                0
+            };
+            assert_eq!(
+                cpu.read32(FAULT),
+                want_fault,
+                "dfmt={dfmt} missing={missing} partial={partial} dirty={dirty} outside={outside}"
+            );
+            assert_eq!(
+                cpu.atomics,
+                if want_fault == 0 {
+                    vec![]
+                } else {
+                    vec![(FAULT, want_fault)]
+                }
+            );
+            let read_components = if outside || missing {
+                0
+            } else if fails {
+                32 / bits
+            } else {
+                components
+            };
+            let reads: Vec<_> = cpu
+                .reads
+                .iter()
+                .copied()
+                .filter(|a| (DATA..DATA + 16).contains(a))
+                .collect();
+            assert_eq!(
+                reads,
+                (0..read_components)
+                    .map(|k| DATA + u64::from(k * bits / 8 / 4 * 4))
+                    .collect::<Vec<_>>()
+            );
+            if !outside && !fails {
+                let output = cpu
+                    .module
+                    .types_global_values
+                    .iter()
+                    .find(|i| {
+                        i.class.opcode == opgpu_gcn_spirv::rspirv::spirv::Op::Variable
+                            && i.operands.first()
+                                == Some(&opgpu_gcn_spirv::rspirv::dr::Operand::StorageClass(
+                                    StorageClass::Output,
+                                ))
+                    })
+                    .unwrap()
+                    .result_id
+                    .unwrap();
+                let bytes: Vec<_> = data.iter().flat_map(|x| x.to_le_bytes()).collect();
+                let mut expected = [
+                    0,
+                    0,
+                    0,
+                    if matches!(nf, 4 | 5) {
+                        1
+                    } else {
+                        1f32.to_bits()
+                    },
+                ];
+                for k in 0..components as usize {
+                    let mut raw = [0; 4];
+                    let n = bits as usize / 8;
+                    raw[..n].copy_from_slice(&bytes[k * n..(k + 1) * n]);
+                    expected[k] = opgpu_gcn::interp::texture::component(
+                        u32::from_le_bytes(raw),
+                        bits,
+                        nf as u8,
+                    )
+                    .unwrap();
+                }
+                assert_eq!(cpu.variables[&output], Value::words(&expected));
+            }
+        }
+    }
+}
+
+#[test]
+fn real_pattern_instruction_counts_for_independent_runtime_fetches_and_mads() {
+    // Authored operation shapes from the SPIR-V diagnosis: independent runtime
+    // index/offset pairs, no positive float-class assumption, no captured ISA.
+    let mut code = Vec::new();
+    for r in 0..122 {
+        code.push(0x7e00_020c | r << 17); // v_mov_b32 vR, s12
+    }
+    let word = opcodes::MUBUF
+        .iter()
+        .find(|(_, n)| *n == "buffer_load_dword")
+        .unwrap()
+        .0 as u32;
+    for k in 0..17 {
+        code.extend([
+            0xe000_0000 | word << 18 | 3 << 12,
+            0x8000_0000 | 124 << 8 | k * 2,
+        ]);
+    }
+    for k in 0..44 {
+        code.extend([
+            0xe800_0000 | 2 << 16 | 13 << 19 | 7 << 23 | 3 << 12,
+            0x8001_0000 | (124 + k * 3) << 8 | (17 + k) * 2,
+        ]);
+    }
+    for _ in 0..141 {
+        code.extend([0xd282_007c, 380 | 12 << 9 | 11 << 18]); // arbitrary runtime operands
+    }
+    for k in 0..4 {
+        code.push(0x7e00_0200 | k << 17 | (256 + 124 + k));
+    }
+    code.extend([0xf800_00cf, 0x0302_0100, END]);
+    for prepass in [false, true] {
+        let mut a = vertex_abi();
+        a.shader.rsrc1 = a.shader.rsrc1 & !63 | 63;
+        a.launch = launch::vertex(a.shader.rsrc1, a.shader.rsrc2, Some(0)).unwrap();
+        if prepass {
+            a = a.with_vertex_mode(crate::shader::VertexMode::Precompute);
+        }
+        let c = build(&code, &mut a);
+        let expanded = expanded_instructions(&c.words);
+        let module = opgpu_gcn_spirv::rspirv::dr::load_words(&c.words).unwrap();
+        let tables = module.debug_names.iter().filter(|i| matches!(i.operands.as_slice(),
+            [_, opgpu_gcn_spirv::rspirv::dr::Operand::LiteralString(n)] if n == "buffer_fetch_table")).count();
+        assert_eq!(
+            tables, 2,
+            "one shared loop for 17 raw and one for 44 typed runtime-address reads"
+        );
+        assert_eq!(c.shape.lowering.buffer_sites, 61);
+
+        assert!(
+            expanded < 11_500,
+            "runtime-address fetches expanded to {expanded}"
+        );
+        let name = if prepass {
+            "runtime_addresses_prepass"
+        } else {
+            "runtime_addresses_vertex"
+        };
+        eprintln!("{name} expanded_body_instructions={expanded}");
+        report(name, &c);
+        if let Some(dir) = std::env::var_os("OPGPU_REAL_PATTERN_DUMP") {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                std::path::Path::new(&dir).join(format!("{name}.spv")),
+                c.words
+                    .iter()
+                    .flat_map(|w| w.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+        }
+    }
+    // One genuinely arbitrary operand and addend; multiplying by +1 is the
+    // real fragment's frequent exact specialization, independent of classes.
+    let mut code = initial();
+    for _ in 0..146 {
+        code.extend([0xd282_0005, 261 | 242 << 9 | 12 << 18]);
+    }
+    let c = build(&finish(code), &mut abi());
+    assert!(expanded_instructions(&c.words) < 6_000);
+    eprintln!(
+        "runtime_unit_fragment expanded_body_instructions={}",
+        expanded_instructions(&c.words)
+    );
+    if let Some(dir) = std::env::var_os("OPGPU_REAL_PATTERN_DUMP") {
+        std::fs::write(
+            std::path::Path::new(&dir).join("runtime_unit_fragment.spv"),
+            c.words
+                .iter()
+                .flat_map(|w| w.to_le_bytes())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn real_pattern_instruction_counts_for_segmented_runtime_fetches() {
+    // The real dump interleaves math and address changes: it cannot collapse
+    // all 61 fetches into two batches. These authored groups exercise that limit.
+    let mut code = Vec::new();
+    for r in 0..122 {
+        code.push(0x7e00_020c | r << 17);
+    }
+    let word = opcodes::MUBUF
+        .iter()
+        .find(|(_, n)| *n == "buffer_load_dword")
+        .unwrap()
+        .0 as u32;
+    let mut address = 0;
+    let mut dst = 124;
+    let mut mads = 0;
+    for (typed, groups) in [
+        (false, &[4, 4, 4, 3, 1, 1][..]),
+        (true, &[4, 4, 4, 4, 4, 4, 3, 3, 4, 4, 6][..]),
+    ] {
+        for &count in groups {
+            for _ in 0..count {
+                code.extend(if typed {
+                    [
+                        0xe800_0000 | 2 << 16 | 13 << 19 | 7 << 23 | 3 << 12,
+                        0x8001_0000 | dst << 8 | address,
+                    ]
+                } else {
+                    [
+                        0xe000_0000 | word << 18 | 3 << 12,
+                        0x8000_0000 | 124 << 8 | address,
+                    ]
+                });
+                address += 2;
+                if typed {
+                    dst += 3;
+                }
+            }
+            // Math is a batching barrier, even when it cannot fault in this MODE.
+            for _ in 0..8 {
+                code.extend([0xd282_007c, 380 | 12 << 9 | 11 << 18]);
+                mads += 1;
+            }
+        }
+    }
+    for _ in mads..141 {
+        code.extend([0xd282_007c, 380 | 12 << 9 | 11 << 18]);
+    }
+    for k in 0..4 {
+        code.push(0x7e00_0200 | k << 17 | (256 + 124 + k));
+    }
+    code.extend([0xf800_00cf, 0x0302_0100, END]);
+    for prepass in [false, true] {
+        let mut a = vertex_abi();
+        a.shader.rsrc1 = a.shader.rsrc1 & !63 | 63;
+        a.launch = launch::vertex(a.shader.rsrc1, a.shader.rsrc2, Some(0)).unwrap();
+        if prepass {
+            a = a.with_vertex_mode(crate::shader::VertexMode::Precompute);
+        }
+        let c = build(&code, &mut a);
+        let expanded = expanded_instructions(&c.words);
+        assert!(
+            expanded < 25_000,
+            "segmented runtime fetches expanded to {expanded}"
+        );
+        let module = opgpu_gcn_spirv::rspirv::dr::load_words(&c.words).unwrap();
+        let tables = module.debug_names.iter().filter(|i| matches!(i.operands.as_slice(),
+            [_, opgpu_gcn_spirv::rspirv::dr::Operand::LiteralString(n)] if n == "buffer_fetch_table")).count();
+        assert_eq!(tables, 15);
+        let name = if prepass {
+            "runtime_segmented_prepass"
+        } else {
+            "runtime_segmented_vertex"
+        };
+        eprintln!("{name} expanded_body_instructions={expanded}");
+        report(name, &c);
+        if let Some(dir) = std::env::var_os("OPGPU_REAL_PATTERN_DUMP") {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                std::path::Path::new(&dir).join(format!("{name}.spv")),
+                c.words
+                    .iter()
+                    .flat_map(|w| w.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+        }
+    }
+}

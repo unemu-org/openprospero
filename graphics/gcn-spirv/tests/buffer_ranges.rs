@@ -715,3 +715,74 @@ fn skipped_fetch_proofs_do_not_escape_the_vskip_arm() {
         assert_eq!(out[slot(StateReg::Vgpr(8)) as usize], 0x1234);
     }
 }
+
+#[test]
+fn runtime_address_tables_snapshot_independent_families_and_stop_on_dependencies() {
+    for mixed in [false, true] {
+        for change in 0..3 {
+            for hole in [false, true] {
+                let mut w = Wave {
+                    exec: u64::MAX,
+                    ..Wave::default()
+                };
+                for slot in [4usize, 12] {
+                    w.sgpr[slot] = 0x10000;
+                    w.sgpr[slot + 1] = 20 << 16;
+                    w.sgpr[slot + 2] = 8;
+                    w.sgpr[slot + 3] = 4 | 5 << 3 | 6 << 6 | 7 << 9 | 14 << 15;
+                }
+                if hole {
+                    w.sgpr[12] = 0x20000;
+                }
+                for k in 0..4 {
+                    w.vgpr[k * 2].fill(k as u32);
+                    // Per-component stride clamp, plus different register identities.
+                    w.vgpr[k * 2 + 1].fill(if k == 1 { 16 } else { 0 });
+                    w.sgpr[20 + k] = k as u32 * 4;
+                }
+                let mut code = Vec::new();
+                for k in 0..4 {
+                    if change == 1 && k == 1 {
+                        code.push(0x7e04_0200 | 21); // v_mov_b32 v2, s21: new address
+                    }
+                    let mut fetch = load(4, 0); // typed RGBA32
+                    fetch[0] |= 1 << 12; // IDXEN + OFFEN
+                    let address = if change == 2 && k == 1 { 32 } else { k * 2 };
+                    let slot = if mixed && k % 2 == 1 { 12 } else { 4 };
+                    fetch[1] = (20 + k) << 24 | (slot / 4) << 16 | (32 + k * 4) << 8 | address;
+                    code.extend(fetch);
+                }
+                code.push(0xbf81_0000);
+                let mut mem = Regions::default();
+                mem.map(0x10000, support::PAGE);
+                for k in 0..128 {
+                    mem.write(0x10000 + k * 4, &(k as u32 * 331).to_le_bytes())
+                        .unwrap();
+                }
+                for hints in [false, true] {
+                    let (want, reads) = run_reads(&code, &w, &mem, hints, 0, false);
+                    let (got, actual) = run_reads(&code, &w, &mem, hints, 0, true);
+                    assert_eq!(got[FAULTS as usize], want[FAULTS as usize]);
+                    assert_eq!(
+                        actual, reads,
+                        "mixed={mixed} change={change} hole={hole} hints={hints}"
+                    );
+                    if got[FAULTS as usize] == 0 {
+                        assert_eq!(got, want);
+                    }
+                }
+                let p = Program::build(&code, Kind::Shader).unwrap();
+                let (want, result) = support::run_interp(w.clone(), mem.clone(), &p);
+                if result.is_ok() {
+                    let (got, _) = run_reads(&code, &w, &mem, true, 0, true);
+                    for r in 32..48 {
+                        assert_eq!(
+                            got[slot(StateReg::Vgpr(r)) as usize],
+                            want.vgpr[r as usize][0]
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

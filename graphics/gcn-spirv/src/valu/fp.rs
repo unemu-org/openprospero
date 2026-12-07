@@ -267,19 +267,23 @@ pub(crate) fn mul_flushed(s: &mut Spv, a: Word, b: Word) -> R<Word> {
 /// given IEEE's sign (`x + -x = +0` in round-to-nearest, `-0 + -0 = -0`, an underflow the
 /// sign of the larger operand) and flushed.
 pub(crate) fn add_flushed(s: &mut Spv, a: Word, b: Word) -> R<Word> {
-    let r = native2(s, Op::FAdd, a, b)?;
+    let (fa, fb) = (to_f(s, a)?, to_f(s, b)?);
+    let sum = s.op2(Op::FAdd, s.t.f32, fa, fb)?;
+    s.b.decorate(sum, Decoration::NoContraction, []);
+    let r = to_u(s, sum)?;
     let t = is_tiny(s, r)?;
-    let aa = and(s, a, ABS)?;
-    let ab_ = and(s, b, ABS)?;
-    let a_big = s.cmp(Op::UGreaterThan, aa, ab_)?;
-    let b_big = s.cmp(Op::UGreaterThan, ab_, aa)?;
+    // Both operands are normal or zero. Comparing a with -b determines the
+    // exact sum's sign even when host FTZ loses it. Equal opposite magnitudes
+    // cancel to +0; a&b supplies the remaining -0 + -0 case. No denormal or
+    // NaN ordering is inferred from host comparisons. NaN results are repaired
+    // by the caller, including opposite infinities.
+    let neg_b = s.op1(Op::FNegate, s.t.f32, fb)?;
+    let negative = s.op2(Op::FOrdLessThan, s.t.bool, fa, neg_b)?;
+    let (sg, zero) = (s.u32c(SIGN), s.u32c(0));
+    let sg = sel(s, negative, sg, zero)?;
     let ab = s.and(s.t.u32, a, b)?;
-    // Unequal magnitudes take the larger operand's sign. Equal magnitudes
-    // take a&b: opposite signs cancel to +0, and -0 + -0 remains -0. This
-    // includes both zero inputs without separate zero/cancellation predicates.
-    let smaller = sel(s, b_big, b, ab)?;
-    let larger = sel(s, a_big, a, smaller)?;
-    let v = sign(s, larger)?;
+    let both_negative = sign(s, ab)?;
+    let v = s.or(s.t.u32, sg, both_negative)?;
     sel(s, t, v, r)
 }
 
@@ -353,6 +357,23 @@ pub(crate) fn mad(s: &mut Spv, e: Env, a: Word, b: Word, c: Word) -> R<Word> {
             }
         });
     }
+    if e.m.native()
+        && (s.known_u32(a) == Some(1f32.to_bits()) || s.known_u32(b) == Some(1f32.to_bits()))
+    {
+        // Multiplication by +1 is exact for every flushed input, including
+        // signed zero and infinity. Keep the original order of NaN operands:
+        // the omitted operand is a non-NaN constant, never a runtime assumption.
+        let x = if s.known_u32(b) == Some(1f32.to_bits()) {
+            a
+        } else {
+            b
+        };
+        return s.u32_helper(&format!("fp_mad_unit_{e:?}"), &[x, c], |s, p| {
+            let (x, z) = (input(s, e, p[0])?, input(s, e, p[1])?);
+            let r = add_flushed(s, x, z)?;
+            nan_out(s, e, r, r, p)
+        });
+    }
     s.u32_helper(&format!("fp_mad_{e:?}"), &[a, b, c], |s, p| {
         mad_body(s, e, p[0], p[1], p[2])
     })
@@ -388,6 +409,44 @@ fn positive_mad_range(s: &Spv, a: Word, b: Word, c: Word) -> Option<(f32, f32)> 
 }
 
 fn mad_body(s: &mut Spv, e: Env, a: Word, b: Word, c: Word) -> R<Word> {
+    if e.m.native() {
+        // Classify all three arbitrary inputs together. Vector integer selects
+        // express FTZ exactly while sharing the absolute values with NaN repair.
+        let ty = s.b.type_vector(s.t.u32, 3);
+        let bt = s.b.type_vector(s.t.bool, 3);
+        let splat = |s: &mut Spv, x| {
+            let x = s.u32c(x);
+            s.b.constant_composite(ty, [x; 3])
+        };
+        let raw = s.b.composite_construct(ty, None, [a, b, c])?;
+        let abs = splat(s, ABS);
+        let abs = s.and(ty, raw, abs)?;
+        let minimum = splat(s, 0x0080_0000);
+        let tiny = s.op2(Op::ULessThan, bt, abs, minimum)?;
+        let sign = splat(s, SIGN);
+        let sign = s.and(ty, raw, sign)?;
+        let flushed = s.select(ty, tiny, sign, raw)?;
+        let mut inputs = [0; 3];
+        for (k, x) in inputs.iter_mut().enumerate() {
+            *x = s.b.composite_extract(s.t.u32, None, flushed, [k as u32])?;
+        }
+        let product = mul_flushed(s, inputs[0], inputs[1])?;
+        let r = add_flushed(s, product, inputs[2])?;
+        if e.nan == NanMode::Host {
+            return Ok(r);
+        }
+        let infinity = splat(s, INF);
+        let nan = s.op2(Op::UGreaterThan, bt, abs, infinity)?;
+        let rn = is_nan(s, r)?;
+        let default = s.u32c(DEFAULT_NAN);
+        let mut result = sel(s, rn, default, r)?;
+        for (k, x) in [a, b, c].into_iter().enumerate().rev() {
+            let n = s.b.composite_extract(s.t.bool, None, nan, [k as u32])?;
+            let q = quiet(s, x)?;
+            result = sel(s, n, q, result)?;
+        }
+        return Ok(result);
+    }
     let (x, y, z) = (input(s, e, a)?, input(s, e, b)?, input(s, e, c)?);
     let p = mul_body(s, e, x, y)?;
     // The native core already flushes its result with the correct sign.

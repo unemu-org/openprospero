@@ -91,7 +91,23 @@ pub fn map_walk_4k(s: &mut Spv, root: Word, va: Word, write: bool) -> R<Word> {
     walk(s, root, va, write, 12)
 }
 
+/// The same walk, retaining its raw L1 entry and L2 byte offset for metadata
+/// stored alongside the page entries. Consumers need not walk L1 a second time.
+pub fn map_walk_4k_details(s: &mut Spv, root: Word, va: Word) -> R<(Word, Word, Word)> {
+    walk_details(s, root, va, false, 12)
+}
+
 fn walk(s: &mut Spv, root: Word, va: Word, write: bool, page_bits: u32) -> R<Word> {
+    Ok(walk_details(s, root, va, write, page_bits)?.0)
+}
+
+fn walk_details(
+    s: &mut Spv,
+    root: Word,
+    va: Word,
+    write: bool,
+    page_bits: u32,
+) -> R<(Word, Word, Word)> {
     let u64 = s.u64();
     let k = |s: &mut Spv, v: u64| s.u64c(v);
     let k40 = k(s, u64::from(VA_BITS));
@@ -106,6 +122,7 @@ fn walk(s: &mut Spv, root: Word, va: Word, write: bool, page_bits: u32) -> R<Wor
     let o1 = s.shl(u64, i1, k3)?;
     let a1 = s.add(u64, root, o1)?;
     let e1 = s.load_u64_at(a1)?;
+    let raw_l1 = e1;
     // Level-1 entries carry no flag bits (the contract: low 3 bits zero); masked anyway
     // (review A5), and the test is of the masked entry (review round 2, B3): an entry with
     // only flag bits is no table, not a table at device address 0.
@@ -140,7 +157,7 @@ fn walk(s: &mut Spv, root: Word, va: Word, write: bool, page_bits: u32) -> R<Wor
     let mo = k(s, (1 << page_bits) - 1);
     let off = s.and(u64, va, mo)?;
     let addr = s.add(u64, page, off)?;
-    s.select(u64, ok, addr, z)
+    Ok((s.select(u64, ok, addr, z)?, raw_l1, o2))
 }
 
 /// Address identity of a read family. Writes of any input end its proof; joining
@@ -210,8 +227,12 @@ pub(crate) struct FetchProof {
 
 struct FetchInput {
     offset: Word,
+    raw_index: Word,
+    voff: Word,
+    soff: Word,
     words: [Word; 4],
     proof: FetchProof,
+    dynamic_proof: bool,
 }
 
 pub(crate) fn plan_fetches(c: &mut Ctx, p: &opgpu_gcn::cfg::Program) {
@@ -247,6 +268,24 @@ fn fetch_proof(
         }
     }
     let bytes = c.fetch_plans.get(&key).copied().unwrap_or(20);
+    let proof = make_fetch_proof(c, o, key, v, index, voff, soff, bytes)?;
+    if !c.vskip_possible {
+        c.flow.fetch_proofs.insert(key, proof);
+    }
+    Ok(proof)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_fetch_proof(
+    c: &mut Ctx,
+    o: usize,
+    key: FetchKey,
+    v: &VSharp,
+    index: Word,
+    voff: Word,
+    soff: Word,
+    bytes: u32,
+) -> CResult<FetchProof> {
     let s = &mut c.s;
     let t = s.t.u32;
     let wide = s.u64();
@@ -279,15 +318,11 @@ fn fetch_proof(
     } else {
         s.u64c(0)
     };
-    let proof = FetchProof { va, address, bytes };
-    if !c.vskip_possible {
-        c.flow.fetch_proofs.insert(key, proof);
-    }
-    Ok(proof)
+    Ok(FetchProof { va, address, bytes })
 }
 
 /// A fetch table has one real helper call site, even when a driver ignores
-/// DontInline. It batches equal-opcode reads with stable address inputs. Waits,
+/// DontInline. It snapshots independently addressed equal-opcode reads. Waits,
 /// nops and total integer VALU operations may separate them; register writes are
 /// replayed in source order. No access crosses a branch, call, possible fault,
 /// export or store. Descriptor/format/feedback checks retain their original order.
@@ -305,6 +340,7 @@ pub(crate) fn fetch_batch(c: &mut Ctx, insts: &[(usize, Instruction)]) -> CResul
     // destinations may overlap: scatter below preserves the last write.
     let mut count = 0;
     let mut keys = std::collections::HashSet::new();
+    let mut writes = std::collections::HashSet::new();
     let mut selected = Vec::new();
     let mut consumed = 0;
     for entry @ (_, i) in insts {
@@ -332,15 +368,22 @@ pub(crate) fn fetch_batch(c: &mut Ctx, insts: &[(usize, Instruction)]) -> CResul
                 } => Some(StateReg::Vgpr(r)),
                 _ => None,
             };
-            if dest.is_some_and(|r| !key.depends(r)) {
+            if dest.is_some_and(|r| {
+                !key.depends(r) && keys.iter().all(|key: &FetchKey| !key.depends(r))
+            }) {
+                writes.insert(dest.unwrap());
                 consumed += 1;
                 continue;
             }
         }
         let Some(other) = FetchKey::of(i) else { break };
-        let mut address = other;
-        address.slot = key.slot;
-        if address != key || i.name() != first.name() {
+        // Each runtime address family gets its own snapshot. No earlier
+        // destination or delayed ALU write may feed a later row's address.
+        if other.idxen != key.idxen
+            || other.offen != key.offen
+            || i.name() != first.name()
+            || writes.iter().any(|&r| other.depends(r))
+        {
             break;
         }
         keys.insert(other);
@@ -367,6 +410,9 @@ pub(crate) fn fetch_batch(c: &mut Ctx, insts: &[(usize, Instruction)]) -> CResul
         }) {
             break;
         }
+        for k in 0..width {
+            writes.insert(StateReg::Vgpr((u32::from(vdata) + k) as u8));
+        }
         count += 1;
         consumed += 1;
         selected.push(*entry);
@@ -376,26 +422,41 @@ pub(crate) fn fetch_batch(c: &mut Ctx, insts: &[(usize, Instruction)]) -> CResul
     }
     c.at(*o, first);
     no_load_after_store(c, *o, first)?;
-    // Emit the shared proof before entering the fetch loop, so inlining cannot
-    // copy it into the component fallback or one copy per table row.
-    let mut descriptors = std::collections::BTreeMap::new();
-    let mut bytes = 20;
+    // Stable families share a dominating proof. Independent families using
+    // one descriptor slot prove their dynamic range inside the table loop,
+    // keeping one static proof and fallback site for the whole batch.
+    let dynamic_proof = keys.len() > 1 && keys.iter().all(|k| k.slot == key.slot);
+    let mut word_snapshots = std::collections::BTreeMap::new();
+    let mut descriptors: Vec<(FetchKey, [Word; 4], FetchProof, Word, Word, Word)> = Vec::new();
+    let mut bytes = selected
+        .iter()
+        .map(|(_, i)| match i.body {
+            Body::Buffer { offset, .. } => u32::from(offset) + 20,
+            _ => unreachable!(),
+        })
+        .max()
+        .unwrap();
     for (_, i) in &selected {
         let key = FetchKey::of(i).unwrap();
-        if descriptors.contains_key(&key.slot) {
+        if descriptors.iter().any(|(k, ..)| *k == key) {
             continue;
         }
-        let v = VSharp::read(c, key.slot)?;
+        let words = if let Some(&words) = word_snapshots.get(&key.slot) {
+            words
+        } else {
+            let mut words = [0; 4];
+            for (k, word) in words.iter_mut().enumerate() {
+                *word = c.get(StateReg::Sgpr(key.slot + k as u8))?;
+            }
+            word_snapshots.insert(key.slot, words);
+            words
+        };
         let raw_index = if key.idxen {
             c.get(StateReg::Vgpr(key.vaddr))?
         } else {
             c.s.u32c(0)
         };
-        let lane = c.lane(*o)?;
-        let tid = c.s.nz(v.add_tid)?;
         let z = c.s.u32c(0);
-        let lane = c.s.select(c.s.t.u32, tid, lane, z)?;
-        let index = c.s.add(c.s.t.u32, raw_index, lane)?;
         let voff = if key.offen {
             c.get(StateReg::Vgpr(
                 key.vaddr
@@ -406,25 +467,36 @@ pub(crate) fn fetch_batch(c: &mut Ctx, insts: &[(usize, Instruction)]) -> CResul
             z
         };
         let soff = c.src(*o, first, key.soffset)?;
-        let proof = fetch_proof(c, *o, i, &v, index, voff, soff)?;
+        let proof = if dynamic_proof {
+            FetchProof {
+                va: c.s.u64c(0),
+                address: c.s.u64c(0),
+                bytes,
+            }
+        } else {
+            let v = VSharp::from_words(&mut c.s, words)?;
+            let lane = c.lane(*o)?;
+            let tid = c.s.nz(v.add_tid)?;
+            let lane = c.s.select(c.s.t.u32, tid, lane, z)?;
+            let index = c.s.add(c.s.t.u32, raw_index, lane)?;
+            fetch_proof(c, *o, i, &v, index, voff, soff)?
+        };
         bytes = bytes.max(proof.bytes);
-        descriptors.insert(key.slot, (v.words, proof));
+        descriptors.push((key, words, proof, raw_index, voff, soff));
     }
     let s = &mut c.s;
     let t = s.t.u32;
     let wide = s.u64();
     let n = s.u32c(count as u32);
-    // Dynamic descriptor/proof snapshots occur once per descriptor. Static rows
-    // contain only a packed descriptor index + 12-bit instruction offset.
-    let row_ty = s.b.type_struct([t, t, t, t, wide, wide, t]);
+    // Snapshot each independent address family, sharing descriptor word loads.
+    // Static rows contain a packed family index + 12-bit instruction offset.
+    let row_ty = s.b.type_struct([t, t, t, t, wide, wide, t, t, t, t]);
     let descriptor_count = s.u32c(descriptors.len() as u32);
     let descriptors_ty = s.b.type_array(row_ty, descriptor_count);
     let descriptor_table = s.global(descriptors_ty, StorageClass::Private);
     s.b.name(descriptor_table, "buffer_fetch_table_descriptors");
     let ptr_row = s.b.type_pointer(None, StorageClass::Private, row_ty);
-    let mut descriptor_indices = std::collections::BTreeMap::new();
-    for (row, (&slot, &(words, proof))) in descriptors.iter().enumerate() {
-        descriptor_indices.insert(slot, row as u32);
+    for (row, &(_, words, proof, raw_index, voff, soff)) in descriptors.iter().enumerate() {
         let size = s.u32c(proof.bytes);
         let value = s.b.composite_construct(
             row_ty,
@@ -437,6 +509,9 @@ pub(crate) fn fetch_batch(c: &mut Ctx, insts: &[(usize, Instruction)]) -> CResul
                 proof.va,
                 proof.address,
                 size,
+                raw_index,
+                voff,
+                soff,
             ],
         )?;
         let row = s.u32c(row as u32);
@@ -446,10 +521,12 @@ pub(crate) fn fetch_batch(c: &mut Ctx, insts: &[(usize, Instruction)]) -> CResul
     let table_ty = s.b.type_array(t, n);
     let mut rows = Vec::with_capacity(selected.len());
     for (_, i) in &selected {
-        let Body::Buffer { offset, srsrc, .. } = i.body else {
+        let Body::Buffer { offset, .. } = i.body else {
             unreachable!()
         };
-        rows.push(s.u32c(u32::from(offset) | descriptor_indices[&srsrc] << 12));
+        let key = FetchKey::of(i).unwrap();
+        let family = descriptors.iter().position(|(k, ..)| *k == key).unwrap() as u32;
+        rows.push(s.u32c(u32::from(offset) | family << 12));
     }
     let initializer = s.b.constant_composite(table_ty, rows);
     let table = s.global_init(table_ty, StorageClass::Private, initializer);
@@ -486,6 +563,9 @@ pub(crate) fn fetch_batch(c: &mut Ctx, insts: &[(usize, Instruction)]) -> CResul
     let va = s.b.composite_extract(wide, None, input, [4])?;
     let address = s.b.composite_extract(wide, None, input, [5])?;
     let size = s.b.composite_extract(t, None, input, [6])?;
+    let raw_index = s.b.composite_extract(t, None, input, [7])?;
+    let voff = s.b.composite_extract(t, None, input, [8])?;
+    let soff = s.b.composite_extract(t, None, input, [9])?;
     // A row's proof may be shorter than the common helper's static bound.
     // Range checks use this row's actual size, never the family's maximum.
     let proof = FetchProof { va, address, bytes };
@@ -495,8 +575,12 @@ pub(crate) fn fetch_batch(c: &mut Ctx, insts: &[(usize, Instruction)]) -> CResul
         first,
         Some(FetchInput {
             offset,
+            raw_index,
+            voff,
+            soff,
             words,
             proof,
+            dynamic_proof,
         }),
         Some(size),
     )?;
@@ -846,6 +930,120 @@ fn span(s: &mut Spv, va: Word, bits: Word) -> R<Span> {
 /// interpreter).
 pub(crate) fn read_bits(c: &mut Ctx, o: usize, va: Word, bits: Word, guard: Word) -> CResult<Word> {
     read_buffer_bits(c, o, va, bits, guard, None)
+}
+
+/// A software texel's channels in source order. The address is runtime data;
+/// no constant-offset family or descriptor-range proof is needed. Stop at the
+/// first failed component, resolving both words before either narrow load.
+pub(crate) fn image_components(
+    c: &mut Ctx,
+    o: usize,
+    va: Word,
+    bits: u32,
+    components: u32,
+    nfmt: u32,
+    guard: Word,
+) -> CResult<[Word; 4]> {
+    if components == 1 {
+        let width = c.s.u32c(bits);
+        let raw = read_bits(c, o, va, width, guard)?;
+        let value = image_to_reg(&mut c.s, raw, bits, nfmt)?;
+        let zero = c.s.u32c(0);
+        let one = c.s.u32c(if matches!(nfmt, 4 | 5) {
+            1
+        } else {
+            1f32.to_bits()
+        });
+        return Ok([value, zero, zero, one]);
+    }
+    use rspirv::spirv::{LoopControl, SelectionControl, StorageClass};
+    let (s, host) = (&mut c.s, &mut c.abi);
+    let t = s.t.u32;
+    let wide = s.u64();
+    let four = s.u32c(4);
+    let array = s.b.type_array(t, four);
+    let result_ty = s.b.type_struct([array, s.t.bool]);
+    let result = s
+        .helper(
+            &format!("image_components_{bits}_{components}_{nfmt}"),
+            result_ty,
+            &[(wide, va), (s.t.bool, guard)],
+            |s, p| {
+                let zero = s.u32c(0);
+                let one = s.u32c(1);
+                let alpha = s.u32c(if matches!(nfmt, 4 | 5) {
+                    1
+                } else {
+                    1f32.to_bits()
+                });
+                let initial = s.b.constant_composite(array, [zero, zero, zero, alpha]);
+                let ptr_array = s.b.type_pointer(None, StorageClass::Function, array);
+                let ptr = s.b.type_pointer(None, StorageClass::Function, t);
+                let values =
+                    s.b.variable(ptr_array, None, StorageClass::Function, Some(initial));
+                let pre = s.label();
+                let (header, body, cont, done) = (s.b.id(), s.b.id(), s.b.id(), s.b.id());
+                let next = s.b.id();
+                s.b.branch(header)?;
+                s.b.begin_block(Some(header))?;
+                let k = s.b.phi(t, None, [(zero, pre), (next, cont)])?;
+                let count = s.u32c(components);
+                let more = s.cmp(Op::ULessThan, k, count)?;
+                s.b.loop_merge(done, cont, LoopControl::DONT_UNROLL, [])?;
+                s.b.branch_conditional(more, body, done, [])?;
+                s.b.begin_block(Some(body))?;
+                let k64 = s.op1(Op::UConvert, wide, k)?;
+                let stride = s.u64c(u64::from(bits / 8));
+                let offset = s.op2(Op::IMul, wide, k64, stride)?;
+                let address = s.add(wide, p[0], offset)?;
+                let bits_id = s.u32c(bits);
+                let no_range = s.u64c(0);
+                let raw = buffer_raw(
+                    s,
+                    *host,
+                    address,
+                    bits_id,
+                    p[1],
+                    no_range,
+                    no_range,
+                    None,
+                    bits == 32,
+                    zero,
+                )?;
+                let bad = s.b.composite_extract(s.t.bool, None, raw, [1])?;
+                let (fail, ok) = (s.b.id(), s.b.id());
+                s.b.selection_merge(ok, SelectionControl::NONE)?;
+                s.b.branch_conditional(bad, fail, ok, [])?;
+                s.b.begin_block(Some(fail))?;
+                let failed = s.b.composite_construct(result_ty, None, [initial, bad])?;
+                s.b.ret_value(failed)?;
+                s.b.begin_block(Some(ok))?;
+                let raw = s.b.composite_extract(t, None, raw, [0])?;
+                let value = image_to_reg(s, raw, bits, nfmt)?;
+                let at = s.chain(ptr, values, &[k])?;
+                s.store(at, value)?;
+                s.b.branch(cont)?;
+                s.b.begin_block(Some(cont))?;
+                s.b.i_add(t, Some(next), k, one)?;
+                s.b.branch(header)?;
+                s.b.begin_block(Some(done))?;
+                let values = s.load(array, values)?;
+                let no = s.boolc(false);
+                Ok::<_, crate::abi::AbiError>(s.b.composite_construct(
+                    result_ty,
+                    None,
+                    [values, no],
+                )?)
+            },
+        )
+        .map_err(abi(Some(o)))?;
+    let bad = c.s.b.composite_extract(c.s.t.bool, None, result, [1])?;
+    c.fault_stop(Fault::Memory, o, bad)?;
+    let mut values = [0; 4];
+    for (k, value) in values.iter_mut().enumerate() {
+        *value = c.s.b.composite_extract(t, None, result, [0, k as u32])?;
+    }
+    Ok(values)
 }
 fn read_buffer_bits(
     c: &mut Ctx,
@@ -1642,11 +1840,12 @@ fn buffer_raw(
     range_bytes: Word,
 ) -> Result<Word, crate::abi::AbiError> {
     use rspirv::spirv::{LoopControl, SelectionControl, StorageClass};
+    let has_range = s.known_u32(range_bytes) != Some(0);
     let t = s.t.u32;
     let wide = s.u64();
     let result_ty = s.b.type_struct([t, s.t.bool]);
     s.helper(
-        &format!("buffer_raw_{slot:?}_{only32}"),
+        &format!("buffer_raw_{slot:?}_{only32}_{has_range}"),
         result_ty,
         &[
             (wide, va),
@@ -1678,28 +1877,32 @@ fn buffer_raw(
             if only32 {
                 // A fixed dword has exactly one aligned word. Avoid the narrow
                 // split/translation loop, including its second-word bookkeeping.
-                let delta = s.sub(wide, p[0], p[3])?;
-                let size = s.op1(Op::UConvert, wide, p[5])?;
-                let three = s.u64c(3);
-                let limit = s.sub(wide, size, three)?;
-                let inside = s.cmp(Op::ULessThan, delta, limit)?;
-                let mapped = s.nz64(p[4])?;
-                let fast = and(s, inside, mapped)?;
-                let direct = s.add(wide, p[4], delta)?;
-                let head = s.label();
-                let (walk, merge) = (s.b.id(), s.b.id());
-                s.b.selection_merge(merge, SelectionControl::NONE)?;
-                s.b.branch_conditional(fast, merge, walk, [])?;
-                s.b.begin_block(Some(walk))?;
-                let fallback = if let Some(slot) = slot {
-                    host.buffer_word(s, p[0], Access::Read, slot)?
+                let address = if has_range {
+                    let delta = s.sub(wide, p[0], p[3])?;
+                    let size = s.op1(Op::UConvert, wide, p[5])?;
+                    let three = s.u64c(3);
+                    let limit = s.sub(wide, size, three)?;
+                    let inside = s.cmp(Op::ULessThan, delta, limit)?;
+                    let mapped = s.nz64(p[4])?;
+                    let fast = and(s, inside, mapped)?;
+                    let direct = s.add(wide, p[4], delta)?;
+                    let head = s.label();
+                    let (walk, merge) = (s.b.id(), s.b.id());
+                    s.b.selection_merge(merge, SelectionControl::NONE)?;
+                    s.b.branch_conditional(fast, merge, walk, [])?;
+                    s.b.begin_block(Some(walk))?;
+                    let fallback = if let Some(slot) = slot {
+                        host.buffer_word(s, p[0], Access::Read, slot)?
+                    } else {
+                        host.mem_word(s, p[0], Access::Read)?
+                    };
+                    let tail = s.label();
+                    s.b.branch(merge)?;
+                    s.b.begin_block(Some(merge))?;
+                    s.b.phi(wide, None, [(direct, head), (fallback, tail)])?
                 } else {
                     host.mem_word(s, p[0], Access::Read)?
                 };
-                let tail = s.label();
-                s.b.branch(merge)?;
-                s.b.begin_block(Some(merge))?;
-                let address = s.b.phi(wide, None, [(direct, head), (fallback, tail)])?;
                 let mapped = s.nz64(address)?;
                 let head = s.label();
                 let (load, merge) = (s.b.id(), s.b.id());
@@ -1736,29 +1939,33 @@ fn buffer_raw(
             s.b.begin_block(Some(body))?;
             let first = s.cmp(Op::IEqual, k, zero)?;
             let word = s.select(wide, first, sp.w0, sp.w1)?;
-            let delta = s.sub(wide, word, p[3])?;
-            let size = s.op1(Op::UConvert, wide, p[5])?;
-            let three = s.u64c(3);
-            let limit = s.sub(wide, size, three)?; // covering 20 bytes: last word starts at +16
-            let inside = s.cmp(Op::ULessThan, delta, limit)?;
-            let mapped = s.nz64(p[4])?;
-            let fast = and(s, mapped, inside)?;
-            let direct = s.add(wide, p[4], delta)?;
-            let slow = not(s, fast)?;
-            let head = s.label();
-            let (walk, merge) = (s.b.id(), s.b.id());
-            s.b.selection_merge(merge, SelectionControl::NONE)?;
-            s.b.branch_conditional(slow, walk, merge, [])?;
-            s.b.begin_block(Some(walk))?;
-            let fallback = if let Some(slot) = slot {
-                host.buffer_word(s, word, Access::Read, slot)?
+            let address = if has_range {
+                let delta = s.sub(wide, word, p[3])?;
+                let size = s.op1(Op::UConvert, wide, p[5])?;
+                let three = s.u64c(3);
+                let limit = s.sub(wide, size, three)?; // covering 20 bytes: last word starts at +16
+                let inside = s.cmp(Op::ULessThan, delta, limit)?;
+                let mapped = s.nz64(p[4])?;
+                let fast = and(s, mapped, inside)?;
+                let direct = s.add(wide, p[4], delta)?;
+                let slow = not(s, fast)?;
+                let head = s.label();
+                let (walk, merge) = (s.b.id(), s.b.id());
+                s.b.selection_merge(merge, SelectionControl::NONE)?;
+                s.b.branch_conditional(slow, walk, merge, [])?;
+                s.b.begin_block(Some(walk))?;
+                let fallback = if let Some(slot) = slot {
+                    host.buffer_word(s, word, Access::Read, slot)?
+                } else {
+                    host.mem_word(s, word, Access::Read)?
+                };
+                let tail = s.label();
+                s.b.branch(merge)?;
+                s.b.begin_block(Some(merge))?;
+                s.b.phi(wide, None, [(fallback, tail), (direct, head)])?
             } else {
                 host.mem_word(s, word, Access::Read)?
             };
-            let tail = s.label();
-            s.b.branch(merge)?;
-            s.b.begin_block(Some(merge))?;
-            let address = s.b.phi(wide, None, [(fallback, tail), (direct, head)])?;
             let absent = s.cmp(Op::IEqual, address, zero64)?;
             let absent = or(s, missing, absent)?;
             let at = s.chain(ptr_word, addresses, &[k])?;
@@ -2266,7 +2473,11 @@ fn buffer_inner(
         .map_err(abi(Some(o)))?;
     // Every buffer access may stop some lanes (rule R-M7).
     c.flow.lane_fault = true;
-    let soff = c.src(o, i, soffset)?;
+    let soff = if let Some(input) = &table_input {
+        input.soff
+    } else {
+        c.src(o, i, soffset)?
+    };
     let s = &mut c.s;
     let u32 = s.t.u32;
     let z = s.u32c(0);
@@ -2300,13 +2511,19 @@ fn buffer_inner(
     let lane = c.lane(o)?;
     let mut index = c.s.u32c(0);
     if idxen {
-        index = c.get(StateReg::Vgpr(vaddr))?;
+        index = if let Some(input) = &table_input {
+            input.raw_index
+        } else {
+            c.get(StateReg::Vgpr(vaddr))?
+        };
     }
     let s = &mut c.s;
     let tid = s.nz(v.add_tid)?;
     let lane_t = s.select(u32, tid, lane, z)?;
     let index = s.add(u32, index, lane_t)?;
-    let voff = if offen {
+    let voff = if let Some(input) = &table_input {
+        input.voff
+    } else if offen {
         let r = vaddr
             .checked_add(u8::from(idxen))
             .ok_or_else(|| unsupported(o, i, "VGPR outside the wave's allocation"))?;
@@ -2321,7 +2538,22 @@ fn buffer_inner(
     let off = s.add(u32, voff, imm)?;
     let proof = if !store {
         Some(if let Some(input) = &table_input {
-            input.proof
+            if input.dynamic_proof {
+                // This SSA proof belongs to the table iteration. Never cache it
+                // in the guest flow: it does not dominate the loop's exit.
+                make_fetch_proof(
+                    c,
+                    o,
+                    FetchKey::of(i).unwrap(),
+                    &v,
+                    index,
+                    voff,
+                    soff,
+                    input.proof.bytes,
+                )?
+            } else {
+                input.proof
+            }
         } else {
             fetch_proof(c, o, i, &v, index, voff, soff)?
         })
