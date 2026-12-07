@@ -106,6 +106,17 @@ compile workers, not on scanout or background threads. It changes nothing outsid
 system setting. `OPGPU_UCLAMP_MIN` overrides the value (`0`..`1024`, or `off`); on other hosts the
 call is a no-op. Measured on the board: frame path 22.65 -> 21.60 ms, p90 24.36 -> 22.31 ms.
 
+
+**Idle-aware submission (S37, 2026-12-07).** Under the bounded policy the ring worker used to record
+a whole pending group before it submitted any of it, so the GPU sat idle while the CPU recorded work
+that was already sealed. After each sealed interval's command buffer is recorded, the worker now asks
+the newest earlier submission's fence once, without waiting (`vkGetFenceStatus`). If it has signalled,
+the queue is empty and the recorded prefix goes to the GPU at once; if not, recordings keep coalescing
+under the existing two-submission bound. Queue order covers every earlier submission, so one fence is
+enough. No new waits, threads or per-draw calls; submission order, semaphores, publication and fence
+labels keep their paths. The `phase=draw_batch` profile line counts these flushes as `idle_submits`.
+On the BC-250 this closed the GPU idle gaps inside the frame: the frame path fell from 21.4 ms to
+20.6 ms.
 ## Transport: facts from S09
 
 - vhost-user on macOS works: the backend maps the regions from `SET_MEM_TABLE` through `mmap(MAP_SHARED)`,

@@ -28,6 +28,7 @@ struct FenceTracking {
     completed: usize,
     waits: Vec<u64>,
     peak: usize,
+    drain_after_recordings: Option<usize>,
 }
 thread_local! {
     static FENCES: RefCell<Option<FenceTracking>> = const { RefCell::new(None) };
@@ -41,6 +42,10 @@ pub(super) fn complete_oldest_fence() {
         let f = f.as_mut().unwrap();
         f.completed = (f.completed + 1).min(f.submitted.len());
     });
+}
+pub(super) fn drain_after_recordings(count: usize) {
+    assert!(count > 0);
+    FENCES.with(|f| f.borrow_mut().as_mut().unwrap().drain_after_recordings = Some(count));
 }
 pub(super) fn fence_tracking() -> (Vec<u64>, Vec<u64>, usize) {
     FENCES.with(|f| {
@@ -1532,10 +1537,22 @@ unsafe extern "system" fn fence_status(_: vk::Device, fence: vk::Fence) -> vk::R
     }
     vk::Result::SUCCESS
 }
-unsafe extern "system" fn end_command(_: vk::CommandBuffer) -> vk::Result {
+unsafe extern "system" fn end_command(command: vk::CommandBuffer) -> vk::Result {
     if take_failure("end") {
         return vk::Result::ERROR_OUT_OF_DEVICE_MEMORY;
     }
+    FENCES.with(|f| {
+        if let Some(f) = f.borrow_mut().as_mut() {
+            record(Event::Object("recorded", command.as_raw()));
+            if let Some(left) = &mut f.drain_after_recordings {
+                *left -= 1;
+                if *left == 0 {
+                    f.completed = f.submitted.len();
+                    f.drain_after_recordings = None;
+                }
+            }
+        }
+    });
     vk::Result::SUCCESS
 }
 unsafe extern "system" fn create_fence(

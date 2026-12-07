@@ -1009,7 +1009,8 @@ fn idle_submits_only_after_the_queue_drains_and_keeps_a_prefix_without_reading_r
         IntervalState::Sealed
     ));
     assert_eq!(gpu.phase_stats().queue_submissions, 1);
-    // Once drained, the next seal submits every remaining interval together.
+    // Once drained, the next offer submits each ready buffer immediately.
+    // This shim reports every later fence signalled, so both seals see idle.
     gpu.lane
         .batch
         .lock()
@@ -1017,7 +1018,8 @@ fn idle_submits_only_after_the_queue_drains_and_keeps_a_prefix_without_reading_r
         .sealed
         .push(intervals[2].clone());
     assert_eq!(gpu.submit_sealed(EagerSubmit::Idle), 3);
-    assert_eq!(gpu.phase_stats().queue_submissions, 2);
+    assert_eq!(gpu.phase_stats().queue_submissions, 3);
+    assert_eq!(gpu.phase_stats().idle_submits, 3);
     assert_eq!(gpu.phase_stats().fence_waits, 0);
     assert!(!events().contains(&Event::StatusRead));
     assert!(intervals
@@ -1567,6 +1569,267 @@ fn another_lane_retains_heaps_without_evicting_an_eager_producers_heap() {
 }
 
 #[test]
+fn consumer_recording_uses_policy_without_an_eager_offer_and_reports_each_seal() {
+    use crate::lifetime_tests::{drain_after_recordings, fence_tracking, track_fences};
+    for policy in [
+        EagerSubmit::Off,
+        EagerSubmit::Idle,
+        EagerSubmit::Bounded,
+        EagerSubmit::All,
+    ] {
+        for profile in [false, true] {
+            for bad in [None, Some(0), Some(1), Some(2), Some(3), Some(6)] {
+                let gpu = gpu();
+                let mut heap = fixture_intervals(&gpu, bad, None, 7);
+                gpu.lane.preparation_profile.set_enabled(profile);
+                track_fences();
+                // No eager offer: the runtime can defer all recording to its
+                // consumer (cold compilation or resident intervals). Complete
+                // the first enqueue at the third vkEndCommandBuffer boundary.
+                assert!(gpu.lane.batch.lock().unwrap().join.is_none());
+                drain_after_recordings(3);
+                let results = gpu.complete_for_host_consumer_with_policy(policy).unwrap();
+                let split = matches!(policy, EagerSubmit::Idle | EagerSubmit::Bounded);
+                let stats = gpu.phase_stats();
+                assert_eq!(stats.idle_submits, if split { 2 } else { 0 });
+                assert_eq!(
+                    stats.seals_idle,
+                    u64::from(profile) * if split { 2 } else { 7 }
+                );
+                assert_eq!(stats.seals_busy, if profile && split { 5 } else { 0 });
+                let mut recorded = 0;
+                let enqueue_boundaries: Vec<_> = events()
+                    .iter()
+                    .filter_map(|event| match event {
+                        Event::Object("recorded", _) => {
+                            recorded += 1;
+                            None
+                        }
+                        Event::Submit => Some(recorded),
+                        Event::FenceComplete | Event::StatusRead => {
+                            assert!(recorded >= 7, "recording must not observe results");
+                            None
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                let expected: &[usize] = if split { &[1, 3, 7] } else { &[7] };
+                // Fault recovery may enqueue after the original prefix, which
+                // must still have escaped in exactly this recording order.
+                assert_eq!(&enqueue_boundaries[..expected.len()], expected);
+                if policy == EagerSubmit::Bounded {
+                    assert_eq!(fence_tracking().2, 2);
+                }
+                assert_eq!(results.len(), 7);
+                for (i, result) in results.iter().enumerate() {
+                    assert_eq!(result.cancelled, bad.is_some_and(|b| i > b));
+                    assert_eq!(result.result.first_bad, (bad == Some(i)).then_some(0));
+                }
+                let mut output = [0; 4];
+                heap.read(7 * 4, &mut output).unwrap();
+                assert_eq!(
+                    u32::from_le_bytes(output),
+                    bad.map_or(26, |i| 10 + i as u32)
+                );
+                drop(heap);
+                gpu.destroy_resource_pools();
+            }
+        }
+    }
+}
+
+#[test]
+fn consumer_idle_prefix_survives_later_recording_and_fence_allocation_failures() {
+    use crate::lifetime_tests::{drain_after_recordings, track_fences};
+    for failure in ["end", "fence"] {
+        for bad in [None, Some(0), Some(1), Some(2), Some(4)] {
+            let gpu = gpu();
+            let mut heap = fixture_intervals(&gpu, bad, None, 5);
+            track_fences();
+            drain_after_recordings(2);
+            failures(&[(failure, 1)]);
+            let results = gpu
+                .complete_for_host_consumer_with_policy(EagerSubmit::Bounded)
+                .unwrap();
+            assert_eq!(gpu.phase_stats().idle_submits, 1);
+            assert_eq!(results.len(), 5);
+            for (i, result) in results.iter().enumerate() {
+                assert_eq!(result.cancelled, bad.is_some_and(|b| i > b));
+                assert_eq!(result.result.first_bad, (bad == Some(i)).then_some(0));
+            }
+            let mut output = [0; 4];
+            heap.read(5 * 4, &mut output).unwrap();
+            assert_eq!(
+                u32::from_le_bytes(output),
+                bad.map_or(24, |i| 10 + i as u32)
+            );
+            drop(heap);
+            gpu.destroy_resource_pools();
+        }
+    }
+}
+
+#[test]
+fn bounded_flushes_ready_prefix_when_fences_drain_before_or_during_recording() {
+    use crate::lifetime_tests::{
+        complete_oldest_fence, drain_after_recordings, fence_tracking, track_fences,
+    };
+    // Busy: retain coalescing. Drained: send the first ready buffer. Draining
+    // during recording: send the already recorded prefix at that boundary.
+    for (drained, drain_during, first_tail_last) in
+        [(false, false, 6), (true, false, 2), (false, true, 3)]
+    {
+        for bad in [None, Some(0), Some(1), Some(2), Some(3), Some(4), Some(6)] {
+            let gpu = gpu();
+            let mut heap = fixture_intervals(&gpu, bad, None, 7);
+            track_fences();
+            eager_fixture(&gpu, EagerSubmit::Bounded);
+            assert_eq!(gpu.submitted_interval_count(), 2);
+            assert_eq!(gpu.phase_stats().idle_submits, 1);
+            complete_oldest_fence();
+            if drained {
+                complete_oldest_fence();
+            }
+            if drain_during {
+                drain_after_recordings(2);
+            }
+            let (status, joins) = {
+                let batch = gpu.lane.batch.lock().unwrap();
+                (
+                    batch.join.as_ref().unwrap().status.memory,
+                    gpu.join_origin_summary(),
+                )
+            };
+            watch_status(status);
+            let before = events().len();
+            assert_eq!(gpu.submit_sealed(EagerSubmit::Bounded), 7);
+            let ranges: Vec<_> = gpu
+                .lane
+                .batch
+                .lock()
+                .unwrap()
+                .join
+                .as_ref()
+                .unwrap()
+                .submissions
+                .iter()
+                .map(|s| (s.first, s.last))
+                .collect();
+            let mut expected = vec![(0, 0), (1, 1), (2, first_tail_last)];
+            if first_tail_last < 6 {
+                expected.push((first_tail_last + 1, 6));
+            }
+            assert_eq!(ranges, expected);
+            let ev = events();
+            let mut recorded = 0;
+            for event in &ev[before..] {
+                match event {
+                    Event::Object("recorded", _) => recorded += 1,
+                    Event::Submit => break,
+                    _ => (),
+                }
+            }
+            assert_eq!(recorded, first_tail_last - 1);
+            assert_eq!(
+                gpu.phase_stats().idle_submits,
+                1 + u64::from(drained || drain_during)
+            );
+            assert_eq!(fence_tracking().2, 2, "preserve the busy submission bound");
+            assert!(fence_tracking().1.is_empty());
+            assert_eq!(gpu.phase_stats().fence_waits, 0);
+            assert_eq!(gpu.phase_stats().resolved_intervals, 0);
+            assert_eq!(gpu.join_origin_summary(), joins);
+            assert!(!ev.contains(&Event::StatusRead));
+            let completed = gpu.complete_for_host_consumer().unwrap();
+            assert_eq!(completed.len(), 7);
+            for (i, result) in completed.iter().enumerate() {
+                assert_eq!(result.cancelled, bad.is_some_and(|b| i > b));
+                assert_eq!(result.result.first_bad, (bad == Some(i)).then_some(0));
+            }
+            let mut output = [0; 4];
+            heap.read(7 * 4, &mut output).unwrap();
+            assert_eq!(
+                u32::from_le_bytes(output),
+                bad.map_or(26, |i| 10 + i as u32)
+            );
+            drop(heap);
+            gpu.destroy_resource_pools();
+        }
+    }
+}
+
+#[test]
+fn bounded_idle_flush_accepts_already_observed_fence_owners() {
+    use crate::lifetime_tests::{complete_oldest_fence, track_fences};
+    let gpu = gpu();
+    let heap = fixture_intervals(&gpu, None, None, 5);
+    track_fences();
+    eager_fixture(&gpu, EagerSubmit::Bounded);
+    complete_oldest_fence();
+    complete_oldest_fence();
+    gpu.release_signalled_scratch();
+    let all_observed = {
+        let batch = gpu.lane.batch.lock().unwrap();
+        batch
+            .join
+            .as_ref()
+            .unwrap()
+            .submissions
+            .iter()
+            .all(|s| !s.objects.in_flight)
+    };
+    assert!(all_observed);
+    assert_eq!(gpu.submit_sealed(EagerSubmit::Bounded), 5);
+    assert_eq!(gpu.phase_stats().idle_submits, 2);
+    assert_eq!(gpu.phase_stats().queue_submissions, 4);
+    assert_eq!(gpu.phase_stats().fence_waits, 0);
+    assert!(!events().contains(&Event::StatusRead));
+    assert_eq!(gpu.complete_for_host_consumer().unwrap().len(), 5);
+    drop(heap);
+    gpu.destroy_resource_pools();
+}
+
+#[test]
+fn bounded_idle_flush_preserves_status_offsets_when_later_recording_or_fence_allocation_fails() {
+    use crate::lifetime_tests::track_fences;
+    for failure in ["end", "fence"] {
+        for bad in [None, Some(0), Some(1), Some(2), Some(4)] {
+            let gpu = gpu();
+            let mut heap = fixture_intervals(&gpu, bad, None, 5);
+            track_fences();
+            failures(&[(failure, 1)]);
+            assert_eq!(gpu.submit_sealed(EagerSubmit::Bounded), 1);
+            {
+                let batch = gpu.lane.batch.lock().unwrap();
+                let group = batch.join.as_ref().unwrap();
+                assert!(group.stopped);
+                assert_eq!(group.next_status, 1);
+                assert_eq!(group.submissions.len(), 1);
+                assert!(batch.sealed[1..]
+                    .iter()
+                    .all(|i| matches!(*i.state.lock().unwrap(), IntervalState::Sealed)));
+            }
+            assert_eq!(gpu.phase_stats().idle_submits, 1);
+            assert_eq!(gpu.phase_stats().fence_waits, 0);
+            let completed = gpu.complete_for_host_consumer().unwrap();
+            assert_eq!(completed.len(), 5);
+            for (i, result) in completed.iter().enumerate() {
+                assert_eq!(result.cancelled, bad.is_some_and(|b| i > b));
+                assert_eq!(result.result.first_bad, (bad == Some(i)).then_some(0));
+            }
+            let mut output = [0; 4];
+            heap.read(5 * 4, &mut output).unwrap();
+            assert_eq!(
+                u32::from_le_bytes(output),
+                bad.map_or(24, |i| 10 + i as u32)
+            );
+            drop(heap);
+            gpu.destroy_resource_pools();
+        }
+    }
+}
+
+#[test]
 fn bounded_eager_admits_two_busy_submissions_and_polls_without_observing_results() {
     use crate::lifetime_tests::{complete_oldest_fence, fence_tracking, track_fences};
     let gpu = gpu();
@@ -1763,6 +2026,10 @@ fn overlap_ab_arms_keep_their_admission_behavior_with_busy_fences() {
         track_fences();
         eager_fixture(&gpu, policy);
         assert_eq!(gpu.phase_stats().queue_submissions, expected);
+        assert_eq!(
+            gpu.phase_stats().idle_submits,
+            u64::from(matches!(policy, EagerSubmit::Idle | EagerSubmit::Bounded))
+        );
         assert_eq!(gpu.outstanding_intervals() as u64, expected);
         assert_eq!(fence_tracking().2 as u64, expected);
         assert_eq!(gpu.phase_stats().fence_waits, 0);

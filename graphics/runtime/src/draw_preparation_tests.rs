@@ -4,6 +4,53 @@ use super::*;
 mod shared_ram;
 
 #[test]
+#[ignore = "requires headless Vulkan; resident consumer recording must apply the idle submission policy"]
+fn resident_consumer_submits_at_seal_without_an_eager_offer() {
+    let mut engine = DrawEngine {
+        mode: GpuMode::Resident,
+        batching: true,
+        eager_submit: opgpu_vulkan::EagerSubmit::Bounded,
+        profile_sync: true,
+        ..Default::default()
+    };
+    engine.preparation_profile.set_enabled(true);
+    let gpu = engine.create_gpu().unwrap_or_else(|error| match error {
+        DrawError::Fault(fault) => panic!("create GPU: {fault:?}"),
+        DrawError::Skip(reason) => panic!("create GPU: {reason}"),
+    });
+    gpu.set_deferred(true);
+    gpu.load_target(1, 1, &[19, 23, 29, 255]).unwrap();
+    gpu.seal_interval(0, [None, None], None, true).unwrap();
+    engine.gpu = Some(gpu);
+    engine.intervals.push(DrawInterval {
+        target: host_tests::resident_fixture(0),
+        depth: None,
+        pending: Vec::new(),
+        reason: "attachment_switch",
+        keep_native: true,
+        outputs: [None, None],
+        spans: Vec::new(),
+        submitted: false,
+        gpu_writes: None,
+    });
+    engine.try_submit_sealed();
+    assert_eq!(engine.phase_stats().queue_submissions, 0);
+    engine
+        .complete_intervals(
+            "submit_end",
+            &Mappings::default(),
+            &mut crate::PageImages::default(),
+        )
+        .unwrap();
+    let stats = engine.phase_stats();
+    assert_eq!(stats.queue_submissions, 1);
+    assert_eq!(stats.idle_submits, 1);
+    assert_eq!(stats.seals_idle, 1);
+    assert_eq!(stats.seals_busy, 0);
+    assert!(engine.intervals.is_empty());
+}
+
+#[test]
 #[ignore = "requires headless Vulkan; draw preparation retries a pending seal before another seal or join"]
 fn draw_preparation_submits_pending_sealed_work_without_publishing_it() {
     let mut engine = DrawEngine {

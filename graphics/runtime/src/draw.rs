@@ -1945,7 +1945,9 @@ impl DrawEngine {
                 return Err(Fault::packet(0, error));
             }
         }
-        let completed = match gpu.complete_for_host_consumer() {
+        // All tokens are pinned above, including resident intervals that never
+        // use the eager offer. Carry the policy into their recording loop too.
+        let completed = match gpu.complete_for_host_consumer_with_policy(self.eager_submit) {
             Ok(completed) => completed,
             Err(error) => {
                 let cancelled: Vec<_> = self

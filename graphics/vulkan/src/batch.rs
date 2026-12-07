@@ -49,6 +49,11 @@ pub struct PhaseStats {
     /// Host time inside vkQueueSubmit, separate from fence waiting.
     pub queue_submit_us: u64,
     pub queue_submissions: u64,
+    /// Bounded/Idle submissions flushed at a recording boundary to an idle queue.
+    pub idle_submits: u64,
+    /// Command-buffer seals seeing an idle/busy queue (OPGPU_PROFILE_SYNC only).
+    pub seals_idle: u64,
+    pub seals_busy: u64,
     /// Intervals resolved by joins, including already-signalled submissions.
     pub resolved_intervals: u64,
     /// GPU-only scratch returned after a signalled fence, without joining.
@@ -341,12 +346,15 @@ struct JoinGroup {
     submissions: Vec<Submission>,
     stopped: bool,
     eager: bool,
-    in_flight_limit: Option<usize>,
+    // None until an eager offer or a policy-aware consumer join selects it.
+    policy: Option<EagerSubmit>,
 }
 
 /// Selected once per draw engine. The default admits two outstanding queue
 /// submissions per join group (one executing, one queued). Pending intervals
-/// coalesce until a slot frees; `idle` and unbounded `all` remain A/B arms.
+/// coalesce until a slot frees. While recording a pending group, a drained
+/// queue receives each ready prefix immediately; `idle` and unbounded `all`
+/// remain A/B arms.
 /// All policies remain subject to the separate live-recording budget.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EagerSubmit {
@@ -1265,13 +1273,12 @@ impl Vk {
     }
 
     fn group_idle(&self, group: &JoinGroup) -> bool {
-        let Some(last) = group.submissions.last() else {
-            return true;
-        };
-        match unsafe { self.device.get_fence_status(last.objects.fence) } {
-            Ok(ready) => ready,
-            Err(error) => fatal_in_flight(error),
-        }
+        // All submissions use the same queue. Its newest fence covers the
+        // earlier prefix; an already observed owner needs no further poll.
+        group
+            .submissions
+            .last()
+            .is_none_or(|s| !self.submission_outstanding(s))
     }
 
     /// Eager recording is best effort. A failure stops this group until its
@@ -1286,8 +1293,7 @@ impl Vk {
             let mut batch = self.lane.batch.lock().unwrap();
             (batch.sealed.clone(), batch.join.take().unwrap_or_default())
         };
-        group.in_flight_limit = policy.in_flight_limit();
-        let offset = group.next_status;
+        group.policy = Some(policy);
         let recorded = (|| {
             self.prepare_group(&mut group)?;
             self.record_intervals(&intervals, &mut group)?;
@@ -1300,7 +1306,18 @@ impl Vk {
                     state.release(self);
                 }
             }
-            group.next_status = offset;
+            // Idle flushes may have submitted part of this offer already.
+            // Preserve its status slices; only unsubmitted recordings roll back.
+            group.next_status = intervals
+                .iter()
+                .take_while(|i| {
+                    matches!(
+                        *i.state.lock().unwrap(),
+                        IntervalState::Submitted(..) | IntervalState::Observed(_)
+                    )
+                })
+                .map(|i| interval_draws(i))
+                .sum();
             group.stopped = true;
         }
         group.eager |= !group.submissions.is_empty();
@@ -1861,6 +1878,22 @@ impl Vk {
     /// Observe the complete speculative group, read status once, then restore
     /// and recover in ONE backward pass. Runtime resolution remains forward.
     pub fn complete_for_host_consumer(&self) -> Result<Vec<CompletedInterval>, String> {
+        self.complete_for_host_consumer_inner(None)
+    }
+
+    /// Select recording-boundary submission even when no eager offer was
+    /// admitted. The caller must pin every interval's surfaces through the join.
+    pub fn complete_for_host_consumer_with_policy(
+        &self,
+        policy: EagerSubmit,
+    ) -> Result<Vec<CompletedInterval>, String> {
+        self.complete_for_host_consumer_inner(Some(policy))
+    }
+
+    fn complete_for_host_consumer_inner(
+        &self,
+        policy: Option<EagerSubmit>,
+    ) -> Result<Vec<CompletedInterval>, String> {
         let _queue = self.submission.lock().map_err(|_| "queue poisoned")?;
         self.lane.wait_attribution.lock().unwrap().join(
             self.submitted_interval_count(),
@@ -1886,6 +1919,9 @@ impl Vk {
                 batch.join.take().unwrap_or_default(),
             )
         };
+        if let Some(policy) = policy {
+            group.policy = Some(policy);
+        }
         let result = (|| {
             if intervals.is_empty() {
                 return Ok(vec![]);
@@ -2085,6 +2121,31 @@ impl Vk {
                     self.record_interval(interval, &group.status.view(self), group.next_status)?;
                 group.next_status += count;
                 *interval.state.lock().unwrap() = IntervalState::Recorded(recording);
+                // Logical sealing/admission precedes Vulkan recording, possibly
+                // until the consumer joins. Test after this buffer ends, before
+                // enqueueing it, so the fence still names the previous work.
+                // Feed the ready prefix before recording another buffer. This
+                // adds at most one non-blocking fence poll per command buffer,
+                // never a draw-time poll or an additional wait.
+                let submit_when_idle =
+                    matches!(group.policy, Some(EagerSubmit::Bounded | EagerSubmit::Idle));
+                let profile = self.lane.preparation_profile.enabled();
+                if submit_when_idle || profile {
+                    let idle = self.group_idle(group);
+                    if profile {
+                        let mut batch = self.lane.batch.lock().unwrap();
+                        if idle {
+                            batch.stats.seals_idle += 1;
+                        } else {
+                            batch.stats.seals_busy += 1;
+                        }
+                    }
+                    if submit_when_idle && idle {
+                        self.submit_recorded(intervals, group)?;
+                        group.eager = true;
+                        self.lane.batch.lock().unwrap().stats.idle_submits += 1;
+                    }
+                }
             }
         }
         Ok(())
@@ -2113,7 +2174,7 @@ impl Vk {
         // Observe only the oldest outstanding owner needed for a slot before
         // enqueueing it. Do not read status, recover, publish, or release group
         // resources here: those still require observation of the entire group.
-        if let Some(limit) = group.in_flight_limit {
+        if let Some(limit) = group.policy.and_then(EagerSubmit::in_flight_limit) {
             while self.outstanding_submissions(group) >= limit {
                 // Keep the oldest unobserved owner even if it has just
                 // signalled. Skipping it via a second poll could unnecessarily
