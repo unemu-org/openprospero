@@ -5,6 +5,7 @@ use std::{ffi::CStr, sync::Mutex};
 
 mod batch;
 mod command_reuse;
+mod environment;
 #[path = "../../float_mode.rs"]
 mod float_mode;
 pub use command_reuse::CommandLifecycleStats;
@@ -50,6 +51,11 @@ pub use texture::{
 pub use tiling::{SurfaceStats, TiledData, TransferConversion, TransferPlan, TransferRole};
 
 use ash::vk;
+
+/// Process startup control, sampled with the other engine environment settings.
+pub fn attachment_copy_reference_from_env() -> bool {
+    environment::settings().attachment_copy_reference
+}
 
 /// One execution lane on the existing worker. No second lane is admitted in S4a.
 /// Device caches are shared; every interval, heap and scratch target is lane-owned.
@@ -442,7 +448,7 @@ impl Vk {
         blend_features: &vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT<'_>,
         dynamic_blend_enabled: bool,
     ) {
-        if std::env::var_os("OPGPU_PROFILE_SYNC").is_some() {
+        if environment::settings().profile_sync {
             crate::profile_eprintln!(
                 "opgpu: dynamic_blend extension={blend_extension} color_blend_enable={} color_blend_equation={} color_write_mask={} enabled={dynamic_blend_enabled}",
                 blend_features.extended_dynamic_state3_color_blend_enable != 0,
@@ -457,6 +463,7 @@ impl Vk {
     }
 
     fn new_with_import_probe(probe: bool) -> Result<Self, String> {
+        let _ = environment::settings();
         let entry = load()?;
         let portability = c"VK_KHR_portability_enumeration";
         // SAFETY: plain Vulkan calls with valid create infos; every handle is destroyed in

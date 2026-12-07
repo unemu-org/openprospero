@@ -8,7 +8,7 @@ use opgpu_gcn::{
     decode::{Body, SmrdOffset},
     operand::Operand,
 };
-use opgpu_gcn_spirv::image::{AdmissionError, Bindings, Resource, Sampler};
+use opgpu_gcn_spirv::image::{AdmissionError, Bindings, Sampler};
 use std::collections::BTreeMap;
 
 #[derive(Debug)]
@@ -122,6 +122,28 @@ pub(crate) fn discover_resident(
     allow_surface_aliases: bool,
     inspect: &mut impl FnMut(usize, &[u32], Option<[u32; 4]>),
 ) -> Result<BTreeMap<usize, Bindings>, Error> {
+    discover_resident_plan(
+        maps,
+        backing,
+        ctx,
+        shader,
+        &crate::shader_analysis::Plan::new(p),
+        dirty_aliases,
+        allow_surface_aliases,
+        inspect,
+    )
+}
+
+pub(crate) fn discover_resident_plan(
+    maps: &Mappings,
+    backing: &impl Backing,
+    ctx: u32,
+    shader: &Shader,
+    p: &crate::shader_analysis::Plan,
+    dirty_aliases: &[(u64, u64)],
+    allow_surface_aliases: bool,
+    inspect: &mut impl FnMut(usize, &[u32], Option<[u32; 4]>),
+) -> Result<BTreeMap<usize, Bindings>, Error> {
     discover_with_read(
         shader,
         p,
@@ -134,12 +156,30 @@ pub(crate) fn discover_resident(
 
 /// Probe the same scalar loads used by descriptor discovery, without reading
 /// pending bytes or treating an image's GPU sampling range as a CPU read.
+#[cfg(test)]
 pub(crate) fn needs_host_read(
     maps: &Mappings,
     backing: &impl Backing,
     ctx: u32,
     shader: &Shader,
     p: &Program,
+    pending: &mut impl FnMut(u64, u64) -> bool,
+) -> bool {
+    needs_host_read_plan(
+        maps,
+        backing,
+        ctx,
+        shader,
+        &crate::shader_analysis::Plan::new(p),
+        pending,
+    )
+}
+pub(crate) fn needs_host_read_plan(
+    maps: &Mappings,
+    backing: &impl Backing,
+    ctx: u32,
+    shader: &Shader,
+    p: &crate::shader_analysis::Plan,
     pending: &mut impl FnMut(u64, u64) -> bool,
 ) -> bool {
     let mut blocked = false;
@@ -158,13 +198,13 @@ pub(crate) fn needs_host_read(
 
 fn discover_with_read(
     shader: &Shader,
-    p: &Program,
+    p: &crate::shader_analysis::Plan,
     dirty_aliases: &[(u64, u64)],
     allow_surface_aliases: bool,
     inspect: &mut impl FnMut(usize, &[u32], Option<[u32; 4]>),
     read: &mut impl FnMut(u64, &mut [u8]) -> Result<(), Fault>,
 ) -> Result<BTreeMap<usize, Bindings>, Error> {
-    if p.insts.iter().any(|(_, i)| i.name().contains("movrel")) {
+    if p.relative {
         return Err(Error::Unresolved(
             "skipped_image_descriptor_relative_register",
         ));
@@ -173,10 +213,7 @@ fn discover_with_read(
     if shader.user_sgprs() > 16 {
         return Err(Error::Unresolved("skipped_image_descriptor_launch"));
     }
-    if p.blocks
-        .iter()
-        .any(|b| matches!(b.term, opgpu_gcn::cfg::Terminator::Call { .. }))
-    {
+    if p.calls {
         return Err(Error::Unresolved("skipped_image_descriptor_call"));
     }
     for (dst, word) in initial
@@ -195,11 +232,9 @@ fn discover_with_read(
         let Some(mut r) = incoming[block_index] else {
             continue;
         };
-        for (offset, i) in p
-            .insts
-            .iter()
-            .filter(|(o, _)| *o >= block.start && *o < block.end)
-        {
+        for step in &block.steps {
+            let offset = step.offset;
+            let i = &step.instruction;
             match i.body {
                 Body::Mimg {
                     srsrc, ssamp, r128, ..
@@ -209,13 +244,13 @@ fn discover_with_read(
                     // Snapshot this instruction's pair before either admission
                     // can fail. Do not reuse a previous MIMG's sampler, and do
                     // not turn unknown SGPRs into zero-filled descriptor words.
-                    let sampler_raw = if i.name().starts_with("image_load") {
+                    let sampler_raw = if matches!(i.op, 0..=5) {
                         None
                     } else {
                         span(&r, ssamp, 4).map(|w| w.try_into().unwrap())
                     };
-                    inspect(*offset, &raw, sampler_raw);
-                    let resource = Resource::new(&raw)?;
+                    inspect(offset, &raw, sampler_raw);
+                    let resource = p.resource(&raw)?;
                     // The catalogue gives an exact admitted allocation, before
                     // any texel can be consumed. Drain/publish resident writes
                     // through every readable VA alias, then rebuild discovery.
@@ -228,7 +263,7 @@ fn discover_with_read(
                     {
                         return Err(Error::Resident);
                     }
-                    let samplers = if i.name().starts_with("image_load") {
+                    let samplers = if matches!(i.op, 0..=5) {
                         vec![]
                     } else {
                         let raw = sampler_raw
@@ -236,7 +271,7 @@ fn discover_with_read(
                         vec![Sampler::new(raw)?]
                     };
                     bindings.insert(
-                        *offset,
+                        offset,
                         Bindings {
                             resources: vec![resource],
                             samplers,
@@ -248,14 +283,10 @@ fn discover_with_read(
                     sbase,
                     offset,
                 } => {
-                    let count = opgpu_gcn::disasm::widths::mem_data(i.name()) as usize;
-                    if !i.name().starts_with("s_load_dword")
-                        && !i.name().starts_with("s_buffer_load_dword")
-                    {
-                        invalidate(&mut r, sdst, count.max(1));
+                    let Some((count, buffer)) = crate::shader_analysis::scalar_load(i.op) else {
+                        invalidate(&mut r, sdst, 1);
                         continue;
-                    }
-                    let buffer = i.name().starts_with("s_buffer");
+                    };
                     let base = span(&r, sbase, if buffer { 4 } else { 2 });
                     let off = match offset {
                         SmrdOffset::Imm(v) => Some(u64::from(v) * 4),
@@ -308,7 +339,7 @@ fn discover_with_read(
                     }
                 }
                 Body::Sop1 { sdst, ssrc0 } => {
-                    let count = opgpu_gcn::disasm::widths::alu(i.name())[0] as usize;
+                    let count = step.dst_words;
                     let wide = count == 2;
                     let a = value(&r, ssrc0);
                     let high = if wide {
@@ -320,9 +351,9 @@ fn discover_with_read(
                     } else {
                         None
                     };
-                    let out = match i.name() {
-                        "s_mov_b32" | "s_mov_b64" => a,
-                        "s_not_b32" => a.map(|x| !x),
+                    let out = match i.op {
+                        3 | 4 => a,
+                        7 => a.map(|x| !x),
                         _ => None,
                     };
                     invalidate(&mut r, sdst, count);
@@ -332,58 +363,44 @@ fn discover_with_read(
                             set(
                                 &mut r,
                                 Operand::Sgpr(n + 1),
-                                if i.name() == "s_mov_b64" { high } else { None },
+                                if i.op == 4 { high } else { None },
                             );
                         }
                     }
                 }
                 Body::Sop2 { sdst, ssrc0, ssrc1 } => {
                     let out = value(&r, ssrc0).zip(value(&r, ssrc1)).and_then(|(a, b)| {
-                        Some(match i.name() {
-                            "s_add_u32" | "s_add_i32" => a.wrapping_add(b),
-                            "s_sub_u32" | "s_sub_i32" => a.wrapping_sub(b),
-                            "s_mul_i32" => a.wrapping_mul(b),
-                            "s_and_b32" => a & b,
-                            "s_or_b32" => a | b,
-                            "s_xor_b32" => a ^ b,
-                            "s_lshl_b32" => a.wrapping_shl(b & 31),
-                            "s_lshr_b32" => a.wrapping_shr(b & 31),
+                        Some(match i.op {
+                            0 | 2 => a.wrapping_add(b),
+                            1 | 3 => a.wrapping_sub(b),
+                            38 => a.wrapping_mul(b),
+                            14 => a & b,
+                            16 => a | b,
+                            18 => a ^ b,
+                            30 => a.wrapping_shl(b & 31),
+                            32 => a.wrapping_shr(b & 31),
                             _ => return None,
                         })
                     });
                     // Destination width differs from both the type spelling
                     // and source width (e.g. s_bfe_u64, s_bcnt1_i32_b64).
-                    invalidate(
-                        &mut r,
-                        sdst,
-                        opgpu_gcn::disasm::widths::alu(i.name())[0] as usize,
-                    );
+                    invalidate(&mut r, sdst, step.dst_words);
                     set(&mut r, sdst, out);
                 }
                 Body::Sopk { sdst, simm16, .. } => {
-                    let out = if i.name() == "s_movk_i32" {
+                    let out = if i.op == 0 {
                         Some(simm16 as i16 as i32 as u32)
                     } else {
                         None
                     };
-                    invalidate(
-                        &mut r,
-                        sdst,
-                        opgpu_gcn::disasm::widths::alu(i.name())[0] as usize,
-                    );
+                    invalidate(&mut r, sdst, step.dst_words);
                     set(&mut r, sdst, out);
                 }
-                Body::Vop1 { vdst, .. } | Body::Vop2 { vdst, .. } => invalidate(
-                    &mut r,
-                    vdst,
-                    opgpu_gcn::disasm::widths::alu(i.name())[0] as usize,
-                ),
+                Body::Vop1 { vdst, .. } | Body::Vop2 { vdst, .. } => {
+                    invalidate(&mut r, vdst, step.dst_words)
+                }
                 Body::Vop3 { vdst, sdst, .. } => {
-                    invalidate(
-                        &mut r,
-                        vdst,
-                        opgpu_gcn::disasm::widths::alu(i.name())[0] as usize,
-                    );
+                    invalidate(&mut r, vdst, step.dst_words);
                     if let Some(d) = sdst {
                         invalidate(&mut r, d, 2);
                     }
@@ -545,6 +562,131 @@ pub(crate) fn validate_masks(p: &Program) -> Result<(), &'static str> {
 mod tests {
     use super::*;
     use opgpu_gcn::cfg::Kind;
+
+    #[test]
+    fn cached_discovery_rechecks_descriptor_bytes_pending_reads_aliases_and_permissions() {
+        use crate::{Map, PageImages, GPU_READ};
+        let mut maps = Mappings::default();
+        maps.create(1).unwrap();
+        maps.map(
+            1,
+            Map {
+                va: 0x10000,
+                size: 4096,
+                attr: GPU_READ,
+                backing: 1,
+                backing_offset: 0,
+            },
+        )
+        .unwrap();
+        let mut pages = PageImages::default();
+        pages.insert(1, 0, vec![0; 4096]).unwrap();
+        let program =
+            Program::build(&[0xc0c00900, 0xf0000f00, 0, 0xbf810000], Kind::Shader).unwrap();
+        let plan = crate::shader_analysis::Plan::new(&program);
+        let shader = Shader {
+            stage: opgpu_drawstate::state::Stage::Ps,
+            addr: 0x400,
+            rsrc1: 0x42,
+            rsrc2: 10 << 1,
+            user_data: vec![0, 0, 0, 0, 0, 0, 0, 0, 0x10000, 0],
+        };
+        for base in [0x1000u32, 0x2000, 0x1000] {
+            let words = [
+                base,
+                10 << 20,
+                63 | 63 << 14,
+                0xfac | 8 << 20 | 9 << 28,
+                63 << 13,
+                0,
+                0,
+                0,
+            ];
+            pages
+                .write(
+                    1,
+                    0,
+                    &words
+                        .into_iter()
+                        .flat_map(u32::to_le_bytes)
+                        .collect::<Vec<_>>(),
+                )
+                .unwrap();
+            let bindings = discover_resident_plan(
+                &maps,
+                &pages,
+                1,
+                &shader,
+                &plan,
+                &[],
+                false,
+                &mut |_, _, _| {},
+            )
+            .unwrap();
+            let resource = &bindings[&1].resources[0];
+            assert_eq!(resource.words(), words);
+            let range = resource.surface().range();
+            assert!(matches!(
+                discover_resident_plan(
+                    &maps,
+                    &pages,
+                    1,
+                    &shader,
+                    &plan,
+                    &[(range.start, range.end)],
+                    false,
+                    &mut |_, _, _| {}
+                ),
+                Err(Error::Resident)
+            ));
+            assert!(discover_resident_plan(
+                &maps,
+                &pages,
+                1,
+                &shader,
+                &plan,
+                &[(range.start, range.end)],
+                true,
+                &mut |_, _, _| {}
+            )
+            .is_ok());
+            let mut probes = Vec::new();
+            assert!(needs_host_read_plan(
+                &maps,
+                &pages,
+                1,
+                &shader,
+                &plan,
+                &mut |va, len| {
+                    probes.push((va, len));
+                    true
+                }
+            ));
+            assert_eq!(probes, [(0x10000, 4)]);
+            assert!(!needs_host_read_plan(
+                &maps,
+                &pages,
+                1,
+                &shader,
+                &plan,
+                &mut |_, _| false
+            ));
+        }
+        maps.unmap(1, 0x10000, 4096).unwrap();
+        assert!(matches!(
+            discover_resident_plan(
+                &maps,
+                &pages,
+                1,
+                &shader,
+                &plan,
+                &[],
+                false,
+                &mut |_, _, _| {}
+            ),
+            Err(Error::Memory(_))
+        ));
+    }
 
     #[test]
     fn admission_observer_keeps_each_raw_resource_sampler_pair_even_on_failure() {

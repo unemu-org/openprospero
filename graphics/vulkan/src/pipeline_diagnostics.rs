@@ -22,7 +22,7 @@ impl PipelineDiagnostics {
     pub fn from_env() -> Self {
         Self {
             // Same presence-based switch as runtime CPU/batch profiling.
-            enabled: std::env::var_os("OPGPU_PROFILE_SYNC").is_some(),
+            enabled: super::super::environment::settings().profile_sync,
             ..Default::default()
         }
     }

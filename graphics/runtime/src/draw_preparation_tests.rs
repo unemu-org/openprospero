@@ -17,6 +17,23 @@ fn deferred_launch_prefix_covers_status_and_both_sgpr_banks() {
 }
 
 #[test]
+fn draw_phase_marks_are_disabled_until_profiling_is_enabled() {
+    let mut engine = DrawEngine::default();
+    engine.begin_submit();
+    assert!(engine.prep_mark().is_none());
+    assert!(engine.other_mark().is_none());
+    assert_eq!(engine.phase_clock().elapsed(), std::time::Duration::ZERO);
+    engine.prep_finish(None, PrepPhase::State);
+    engine.finish_other(None, 0);
+    assert_eq!(engine.other_stats(), [0; 8]);
+    engine.profile_sync = true;
+    engine.profile_other = true;
+    engine.begin_submit();
+    assert!(engine.prep_mark().is_some());
+    assert!(engine.other_mark().is_some());
+}
+
+#[test]
 #[ignore = "requires headless Vulkan; resident consumer recording must apply the idle submission policy"]
 fn resident_consumer_submits_at_seal_without_an_eager_offer() {
     let mut engine = DrawEngine {

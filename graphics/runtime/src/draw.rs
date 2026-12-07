@@ -18,6 +18,8 @@ use opgpu_vulkan::profile_eprintln;
 mod cache;
 #[path = "draw_backing.rs"]
 mod draw_backing;
+#[path = "draw_clock.rs"]
+mod draw_clock;
 #[path = "draw_geometry.rs"]
 mod geometry;
 #[path = "draw_programs.rs"]
@@ -417,6 +419,12 @@ impl Resident {
     }
 }
 impl DrawEngine {
+    fn phase_clock(&self) -> draw_clock::PhaseClock {
+        draw_clock::PhaseClock::new(
+            self.profile_sync || self.profile_other || self.profile_draws || self.verbose,
+        )
+    }
+
     /// Select arithmetic explicitly; the library default uses exact reference lowering.
     pub fn with_float_mode(float_mode: opgpu_gcn_spirv::FloatMode) -> Self {
         let mut engine = Self::default();
@@ -552,8 +560,7 @@ impl DrawEngine {
         let mut gpu = opgpu_vulkan::Vk::new().map_err(gpu_fault)?;
         gpu.set_preparation_profile(self.preparation_profile.clone());
         gpu.set_attachment_copy_reference(
-            self.attachment_copy_reference
-                || std::env::var_os("OPGPU_ATTACHMENT_COPY_REFERENCE").is_some(),
+            self.attachment_copy_reference || opgpu_vulkan::attachment_copy_reference_from_env(),
         );
         gpu.prepare_wait_draw(self.serial);
         self.preparation_profile.finish(mark, PrepPhase::Device, 0);
@@ -978,13 +985,20 @@ impl DrawEngine {
         // data for CPU admission, so guard its exact loads. Image sampling ranges
         // are checked separately before native texture preparation.
         p.images
-            && crate::textures::needs_host_read(maps, backing, ctx, shader, &p, &mut |va, len| {
-                if self.mode == GpuMode::Resident {
-                    self.needs_memory_read(maps, ctx, va, len)
-                } else {
-                    self.needs_host_read(va, len)
-                }
-            })
+            && crate::textures::needs_host_read_plan(
+                maps,
+                backing,
+                ctx,
+                shader,
+                &p.analysis,
+                &mut |va, len| {
+                    if self.mode == GpuMode::Resident {
+                        self.needs_memory_read(maps, ctx, va, len)
+                    } else {
+                        self.needs_host_read(va, len)
+                    }
+                },
+            )
     }
     fn needs_draw_host_read(
         &self,
@@ -2405,7 +2419,7 @@ impl DrawEngine {
         // Do not defer publication past a label/interrupt. Prove the GPU made
         // no change instead: guest CPU changes are then already authoritative
         // and must not be overwritten, even if they equal a previous baseline.
-        let started = std::time::Instant::now();
+        let started = self.phase_clock();
         let unchanged = pixels == target.baseline_pixels;
         self.host.writeback_us += started.elapsed().as_micros() as u64;
         // Preserve the old read-before-write validation even when no data copy
@@ -2430,7 +2444,7 @@ impl DrawEngine {
         }
         let level = &target.surface.levels[0];
         let mut current = vec![0; target.baseline.len()];
-        let started = std::time::Instant::now();
+        let started = self.phase_clock();
         maps.read(backing, target.ctx, target.surface.base, &mut current)?;
         let elapsed = started.elapsed().as_micros() as u64;
         self.host.refresh_us += elapsed;
@@ -2438,7 +2452,7 @@ impl DrawEngine {
         let mut tiled = if target.gpu_tiled {
             pixels
         } else {
-            let started = std::time::Instant::now();
+            let started = self.phase_clock();
             convert_component_order(&mut pixels, target.comp_swap);
             let mut tiled = target.baseline.clone();
             level
@@ -2450,7 +2464,7 @@ impl DrawEngine {
             self.host.colour_tile_us += elapsed;
             tiled
         };
-        let started = std::time::Instant::now();
+        let started = self.phase_clock();
         for ((byte, &now), old) in tiled.iter_mut().zip(&current).zip(&target.baseline) {
             if now != *old {
                 *byte = now;
@@ -2627,7 +2641,7 @@ impl DrawEngine {
                     self.refusal_summary.report(signature);
                 }
                 if self.verbose && self.reported.len() < 256 {
-                    let log_started = std::time::Instant::now();
+                    let log_started = self.phase_clock();
                     let class = refusal_class(ctx, reason, regs, &d, maps);
                     if !self.reported.contains(&class) {
                         self.report_class(class, refusal_detail(ctx, reason, regs, &d, maps));
@@ -2973,7 +2987,7 @@ impl DrawEngine {
         let mut prep = self.prep_mark();
         let mut mark = self.other_mark();
         self.native_textures.gpu_tiling = !self.cpu_tiling && self.batching;
-        let started = std::time::Instant::now();
+        let started = self.phase_clock();
         let pending_limit = self.pending.len() >= 1024;
         if pending_limit
             || self
@@ -3027,7 +3041,7 @@ impl DrawEngine {
             self.flush_draw("host_read_alias", maps, backing, false)?;
         }
         if self.verbose {
-            let log_started = std::time::Instant::now();
+            let log_started = self.phase_clock();
             self.inventory(maps, backing, ctx, d);
             self.host.log_us += log_started.elapsed().as_micros() as u64;
         }
@@ -3221,19 +3235,19 @@ impl DrawEngine {
                 DrawError::Skip("skipped_shader_launch")
             })?;
             let texture_prep = self.prep_mark();
-            let image_bindings = if p.insts.iter().any(|(_, i)| i.format == Format::Mimg) {
+            let image_bindings = if p.images {
                 has_images = true;
                 if shader.stage != Stage::Ps {
                     return skip("skipped_images_vertex_stage");
                 }
                 let aliases = backing.aliases(maps, ctx)?;
                 let mut descriptor = None;
-                crate::textures::discover_resident(
+                crate::textures::discover_resident_plan(
                     maps,
                     backing,
                     ctx,
                     shader,
-                    p,
+                    &p.analysis,
                     &aliases,
                     self.mode == GpuMode::Resident
                         || (!self.separate_dependency_intervals && backing.gpu_publication()),
@@ -3595,7 +3609,7 @@ impl DrawEngine {
             self.flush_draw("immediate_or_cpu_tiling", maps, backing, false)?;
         }
         if self.verbose && self.reported_maps.len() < 128 {
-            let log_started = std::time::Instant::now();
+            let log_started = self.phase_clock();
             for m in maps.entries(ctx)?.iter() {
                 if m.va % 16384 != 0 || m.size % 16384 != 0 {
                     self.report_map(format!("shader mirror subpage ctx={ctx}{}", map_detail(m)));
@@ -3671,7 +3685,7 @@ impl DrawEngine {
                 let versions =
                     target_versions(maps, backing, ctx, surface.base, old.baseline.len())?;
                 if versions.iter().any(Option::is_none) || versions != old.versions {
-                    let refresh_started = std::time::Instant::now();
+                    let refresh_started = self.phase_clock();
                     let changed =
                         !backing.baseline_unchanged(maps, ctx, surface.base, &old.baseline)?;
                     let elapsed = refresh_started.elapsed().as_micros() as u64;
@@ -3745,7 +3759,7 @@ impl DrawEngine {
                         && (backing.revision().is_none() || backing.revision() != old.revision)
                         && (versions.iter().any(Option::is_none) || versions != old.versions)
                     {
-                        let refresh_started = std::time::Instant::now();
+                        let refresh_started = self.phase_clock();
                         changed =
                             !backing.baseline_unchanged(maps, ctx, read_base, &old.frame.tiled)?;
                         let elapsed = refresh_started.elapsed().as_micros() as u64;
@@ -3755,7 +3769,7 @@ impl DrawEngine {
                     if !changed && compare_cpu_planes {
                         if let Some(stencil) = &old.frame.stencil {
                             let stencil_check = self.prep_mark();
-                            let started = std::time::Instant::now();
+                            let started = self.phase_clock();
                             changed = !backing.baseline_unchanged(
                                 maps,
                                 ctx,
@@ -3768,7 +3782,7 @@ impl DrawEngine {
                     }
                     if !changed && old.frame.attachment.is_none() {
                         if old.frame.htile.is_some() {
-                            let started = std::time::Instant::now();
+                            let started = self.phase_clock();
                             changed =
                                 !residency::active_depth_metadata_unchanged(maps, backing, old)?;
                             let elapsed = started.elapsed().as_micros() as u64;
@@ -3940,7 +3954,7 @@ impl DrawEngine {
                         maps.read(backing, ctx, read_base, &mut frame.tiled)?;
                         if let Some(s) = &mut frame.stencil {
                             s.tiled.resize(s.surface.bytes as usize, 0);
-                            let started = std::time::Instant::now();
+                            let started = self.phase_clock();
                             maps.read(backing, ctx, s.read_base, &mut s.tiled)?;
                             self.host.stencil_read_us += started.elapsed().as_micros() as u64;
                         }
@@ -3995,7 +4009,7 @@ impl DrawEngine {
         self.prep_finish(prep, PrepPhase::Attachment);
         prep = self.prep_mark();
         mark = self.other_mark();
-        let translated = std::time::Instant::now();
+        let translated = self.phase_clock();
         let geometry_prep = self.prep_mark();
         let geometry = self
             .geometry
@@ -4006,9 +4020,9 @@ impl DrawEngine {
         let aliases = backing.aliases(maps, ctx)?;
         self.prep_finish(alias_prep, PrepPhase::VertexAliases);
         let read_prep = self.prep_mark();
-        let buffer_started = std::time::Instant::now();
+        let buffer_started = self.phase_clock();
         let host_aliases = self.pending_aliases(maps, ctx);
-        let (reads, discoveries, attachment_bytes) = read_set(
+        let (reads, discoveries, attachment_bytes) = read_set_impl(
             maps,
             backing,
             ctx,
@@ -4016,6 +4030,7 @@ impl DrawEngine {
             &programs.iter().map(|p| &p.program).collect::<Vec<_>>(),
             &subroutines,
             &host_aliases,
+            Some(&prepared),
         )?;
         self.read_set_bytes += reads.ranges.iter().map(|(lo, hi)| hi - lo).sum::<u64>();
         self.read_set_attachment_bytes += attachment_bytes;
@@ -4043,7 +4058,7 @@ impl DrawEngine {
         let launch_bytes = launch_prefix_bytes(defer)
             + ((vertices.len() * 4).next_multiple_of(8) + parameters_bytes).next_multiple_of(8)
             + feedback.bytes.len();
-        let refresh_started = std::time::Instant::now();
+        let refresh_started = self.phase_clock();
         // Check launch capacity before touching the coherent mirror cache.
         crate::mirror::heap_size(0, launch_bytes, defer)?;
         let certifications_before =
@@ -4112,7 +4127,7 @@ impl DrawEngine {
         prep = self.prep_mark();
         mark = self.other_mark();
         let capabilities = self.prep_mark();
-        let mirrored = std::time::Instant::now();
+        let mirrored = self.phase_clock();
         // A target change has already drained and published the old resident.
         // Allocate/LOAD its replacement before staging this draw's heap writes;
         // those writes must never be mistaken for users of the retired image.
@@ -4212,7 +4227,7 @@ impl DrawEngine {
                     }
                 ];
                 if !tiled.is_empty() {
-                    let refresh_started = std::time::Instant::now();
+                    let refresh_started = self.phase_clock();
                     maps.read(backing, ctx, surface.base, &mut tiled)?;
                     let elapsed = refresh_started.elapsed().as_micros() as u64;
                     self.host.refresh_us += elapsed;
@@ -4227,7 +4242,7 @@ impl DrawEngine {
                     tiled.clone()
                 } else {
                     let mut pixels = vec![0; width as usize * height as usize * 4];
-                    let tiling_started = std::time::Instant::now();
+                    let tiling_started = self.phase_clock();
                     level
                         .layout
                         .detile(&tiled, width, height, 1, &mut pixels)
@@ -4315,7 +4330,7 @@ impl DrawEngine {
         self.prep_finish(prep, PrepPhase::Device);
         prep = self.prep_mark();
         mark = self.other_mark();
-        let device_ready = std::time::Instant::now();
+        let device_ready = self.phase_clock();
         // Fixed capacity covers bounded metadata, all admitted copy slots and
         // launch storage, so new residency high-water marks never move BDAs.
         let heap_bytes = crate::mirror::heap_size(heap_extent, launch_bytes, defer)?;
@@ -4334,7 +4349,7 @@ impl DrawEngine {
             changed = vec![(0, mirror.bytes.len())];
         }
         changed.extend(mirror.relocate(base));
-        let buffer_started = std::time::Instant::now();
+        let buffer_started = self.phase_clock();
         for (index, bases) in discoveries.iter().enumerate() {
             let (table, cached) = mirror.cached_buffer_table(bases, &aliases);
             self.preparation_profile.count(
@@ -4364,7 +4379,7 @@ impl DrawEngine {
         }
         self.buffer_stats.host_us += buffer_started.elapsed().as_micros() as u64;
 
-        let switch_upload_started = switch.then(std::time::Instant::now);
+        let switch_upload_started = switch.then(|| self.phase_clock());
         for (off, len) in gpu.take_invalidated_uploads(&heap) {
             // Indices and SGPR/status uploads are regenerated separately. Only
             // invalidate the portion covered by the current mirror.
@@ -4512,12 +4527,12 @@ impl DrawEngine {
         self.prep_finish(prep, PrepPhase::Parameters);
         prep = self.prep_mark();
         mark = self.other_mark();
-        let uploaded = std::time::Instant::now();
+        let uploaded = self.phase_clock();
         let draw_state = self.prep_mark();
         let viewport = raster_viewport(regs, d)?;
         let (near, far) = d.viewport.depth_range();
         let scissor = effective_scissor(d);
-        let target_ready = std::time::Instant::now();
+        let target_ready = self.phase_clock();
         let mut depth_frame = if defer {
             None
         } else {
@@ -4682,7 +4697,7 @@ impl DrawEngine {
             let stats = gpu.pipeline_stats();
             stats.pipelines_created + stats.pipeline_failures
         });
-        let immediate_start = (!defer).then(std::time::Instant::now);
+        let immediate_start = (!defer).then(|| self.phase_clock());
         backing.ensure_current()?;
         if self.preparation_epoch.invalidated(preparation_epoch) {
             return skip("retry_preparation");
@@ -4761,10 +4776,10 @@ impl DrawEngine {
         self.finish_other(mark, 5);
         self.prep_finish(prep, PrepPhase::Draw);
         let draw_commit = self.prep_mark();
-        let rendered = std::time::Instant::now();
+        let rendered = self.phase_clock();
         let mut immediate_depth_aliases = Vec::new();
         if let Some(pixels) = depth_output {
-            let store_start = (!defer).then(std::time::Instant::now);
+            let store_start = (!defer).then(|| self.phase_clock());
             let frame = depth_frame.as_mut().unwrap();
             debug_assert_eq!(
                 gpu.submitted_interval_count(),
@@ -4802,7 +4817,7 @@ impl DrawEngine {
             }
         }
         if self.verbose && self.executed < 4 {
-            let log_started = std::time::Instant::now();
+            let log_started = self.phase_clock();
             profile_eprintln!(
                 "opgpu: draw phases ctx={ctx} cold_device={cold_device} translate_us={} mirror_us={} device_us={} upload_us={} target_read_detile_us={} vk_draw_us={} resident_commit_us={} pipelines={:?} translations={:?}",
                 (translated - started).as_micros(),
@@ -4836,7 +4851,7 @@ impl DrawEngine {
         drop(prepared);
         self.prep_finish(cleanup, PrepPhase::RunCleanup);
         if let Some(before) = detail_before {
-            let log = std::time::Instant::now();
+            let log = self.phase_clock();
             let fields = self.preparation_profile.stats().selected_fields_since(
                 before,
                 &[
@@ -4915,6 +4930,7 @@ fn target_freshness(
     Ok((versions, backing.revision()))
 }
 
+#[cfg(test)]
 pub(crate) fn read_set(
     maps: &Mappings,
     backing: &impl Backing,
@@ -4931,6 +4947,25 @@ pub(crate) fn read_set(
     ),
     DrawError,
 > {
+    read_set_impl(maps, backing, ctx, d, programs, subroutines, aliases, None)
+}
+fn read_set_impl(
+    maps: &Mappings,
+    backing: &impl Backing,
+    ctx: u32,
+    d: &DrawState,
+    programs: &[&Program],
+    subroutines: &[&BTreeMap<u64, Program>],
+    aliases: &[(u64, u64)],
+    prepared: Option<&[std::sync::Arc<program_cache::Prepared>]>,
+) -> Result<
+    (
+        crate::buffer_ranges::ReadSet,
+        Vec<[Option<u64>; crate::buffer_ranges::SLOTS]>,
+        u64,
+    ),
+    DrawError,
+> {
     let mut reads = crate::buffer_ranges::ReadSet::default();
     let bases = d
         .shaders
@@ -4938,15 +4973,28 @@ pub(crate) fn read_set(
         .zip(programs)
         .enumerate()
         .map(|(index, (shader, program))| {
-            let discovery = crate::buffer_ranges::analyze(
-                maps,
-                backing,
-                ctx,
-                shader,
-                program,
-                &subroutines[index],
-                aliases,
-            );
+            let discovery = if let Some(prepared) = prepared {
+                let p = &prepared[index];
+                crate::buffer_ranges::analyze_plan(
+                    maps,
+                    backing,
+                    ctx,
+                    shader,
+                    &p.main.analysis,
+                    &p.subanalyses,
+                    aliases,
+                )
+            } else {
+                crate::buffer_ranges::analyze(
+                    maps,
+                    backing,
+                    ctx,
+                    shader,
+                    program,
+                    &subroutines[index],
+                    aliases,
+                )
+            };
             reads.merge(discovery.reads);
             discovery.bases
         })

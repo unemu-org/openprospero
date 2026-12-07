@@ -46,6 +46,7 @@ mod mirror;
 mod mirror_budget;
 pub mod scanout;
 pub mod shader;
+mod shader_analysis;
 pub mod spill;
 pub mod textures;
 pub mod vhost;

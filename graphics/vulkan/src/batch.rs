@@ -441,7 +441,7 @@ impl EagerSubmit {
 }
 impl Default for EagerSubmit {
     fn default() -> Self {
-        Self::parse(std::env::var("OPGPU_EAGER_SUBMIT").ok().as_deref())
+        super::environment::settings().eager_submit
     }
 }
 impl JoinGroup {
@@ -3515,7 +3515,7 @@ impl Vk {
         }
         self.lane.batch.lock().unwrap().stats.staging_us +=
             stage_started.elapsed().as_micros() as u64;
-        let requested = std::env::var_os("OPGPU_GPU_TIMESTAMPS").is_some();
+        let requested = super::environment::settings().gpu_timestamps;
         if requested && self.timestamp_bits == 0 {
             return Err("GPU timestamps unavailable on graphics queue".into());
         }

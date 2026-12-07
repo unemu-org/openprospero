@@ -19,6 +19,7 @@ const CAPACITY: usize = 256;
 
 pub(super) struct Analyzed {
     pub program: Program,
+    pub analysis: Arc<crate::shader_analysis::Plan>,
     pub code: Arc<Code>,
     pub calls: Vec<u8>,
     pub images: bool,
@@ -53,6 +54,7 @@ impl Analyzed {
             }
         }
         Self {
+            analysis: Arc::new(crate::shader_analysis::Plan::new(&program)),
             conditional: program
                 .blocks
                 .iter()
@@ -111,6 +113,7 @@ pub(super) struct Prepared {
     pub main: Arc<Analyzed>,
     pub subroutines: BTreeMap<u64, Program>,
     pub subcodes: Vec<Arc<Code>>,
+    pub subanalyses: BTreeMap<u64, Arc<crate::shader_analysis::Plan>>,
 }
 impl Prepared {
     #[cfg(test)]
@@ -118,6 +121,10 @@ impl Prepared {
         Self {
             main: Arc::new(Analyzed::new(main.clone())),
             subroutines: subs.clone(),
+            subanalyses: subs
+                .iter()
+                .map(|(&va, p)| (va, Arc::new(crate::shader_analysis::Plan::new(p))))
+                .collect(),
             subcodes: subs.values().map(|p| Arc::new(Code::new(p))).collect(),
         }
     }
@@ -188,6 +195,10 @@ impl Programs {
             return p.clone();
         }
         let result = Arc::new(Prepared {
+            subanalyses: subs
+                .iter()
+                .map(|(&va, p)| (va, p.analysis.clone()))
+                .collect(),
             main,
             subroutines: subs
                 .iter()
@@ -342,6 +353,7 @@ mod tests {
         mem.reads.borrow_mut().clear();
         let same = read(&cache, &maps, &mem, 0x4000, Kind::Shader);
         assert!(Arc::ptr_eq(&first, &same));
+        assert!(Arc::ptr_eq(&first.analysis, &same.analysis));
         assert_eq!(*mem.reads.borrow(), [(0, 8)]);
         assert!(Arc::ptr_eq(
             &prepared,
@@ -352,6 +364,7 @@ mod tests {
         mem.write(1, 0, &[0x7e]).unwrap();
         let changed = read(&cache, &maps, &mem, 0x4000, Kind::Shader);
         assert!(!Arc::ptr_eq(&first, &changed));
+        assert!(!Arc::ptr_eq(&first.analysis, &changed.analysis));
         assert_ne!(first.insts, changed.insts);
         assert_eq!(changed.validation, Err("skipped_graphics_exec_read"));
         assert!(!Arc::ptr_eq(
@@ -369,6 +382,7 @@ mod tests {
         assert_eq!(main.calls, [4]);
         let sub = read(&cache, &maps, &mem, 0x4100, Kind::Subroutine);
         let first = cache.prepare(main.clone(), BTreeMap::from([(0x4100, sub.clone())]));
+        assert!(Arc::ptr_eq(&first.subanalyses[&0x4100], &sub.analysis));
         assert!(Arc::ptr_eq(
             &first,
             &cache.prepare(main.clone(), BTreeMap::from([(0x4100, sub.clone())]))

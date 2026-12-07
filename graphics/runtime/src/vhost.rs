@@ -682,7 +682,7 @@ impl<C: Clock> Session<C> {
         };
         if let Some(d) = &mut self.runtime.lane.draws {
             d.verbose = self.verbose;
-            d.profile_other = true;
+            d.profile_other = self.profile_sync;
             d.profile_sync = self.profile_sync;
             d.cpu_depth_stencil_tiling = self.cpu_depth_stencil_tiling;
             d.immediate_htile = self.immediate_htile;
@@ -692,41 +692,57 @@ impl<C: Clock> Session<C> {
                 d.mirror_normalized_ranges_per_draw.clear();
             }
         }
-        let draw_before = self.runtime.lane.draws.as_ref().map(|d| {
-            (
-                d.phase_stats(),
-                d.heap_stats,
-                d.pipeline_stats(),
-                d.mirror_stats,
-                d.sync_points,
-                d.mirror_uploaded_bytes,
-                d.resource_drains,
-                d.executed,
-                d.host_stats(),
-                d.other_stats(),
-                self.profile_sync.then(|| d.prep_stats()),
-                d.host_import_stats(),
-                d.sync_reasons.clone(),
-                d.surface_stats(),
-                [
-                    d.clean_drops,
-                    d.immediate_draws,
-                    d.reloads_same_surface,
-                    d.feedback_retries,
-                    d.target_loads,
-                    d.target_readbacks,
-                    d.read_set_bytes,
-                    d.read_set_attachment_bytes,
-                    d.deferred_htile_draws,
-                ],
-                d.overlap_us,
-            )
-        });
+        let normal_before = (!self.profile_sync && h.ty == proto::SUBMIT)
+            .then(|| {
+                self.runtime
+                    .lane
+                    .draws
+                    .as_ref()
+                    .map(|d| (d.executed, d.pipeline_stats()))
+            })
+            .flatten();
+        let draw_before = self
+            .runtime
+            .lane
+            .draws
+            .as_ref()
+            .filter(|_| self.profile_sync && h.ty == proto::SUBMIT)
+            .map(|d| {
+                (
+                    d.phase_stats(),
+                    d.heap_stats,
+                    d.pipeline_stats(),
+                    d.mirror_stats,
+                    d.sync_points,
+                    d.mirror_uploaded_bytes,
+                    d.resource_drains,
+                    d.executed,
+                    d.host_stats(),
+                    d.other_stats(),
+                    self.profile_sync.then(|| d.prep_stats()),
+                    d.host_import_stats(),
+                    d.sync_reasons.clone(),
+                    d.surface_stats(),
+                    [
+                        d.clean_drops,
+                        d.immediate_draws,
+                        d.reloads_same_surface,
+                        d.feedback_retries,
+                        d.target_loads,
+                        d.target_readbacks,
+                        d.read_set_bytes,
+                        d.read_set_attachment_bytes,
+                        d.deferred_htile_draws,
+                    ],
+                    d.overlap_us,
+                )
+            });
         let old_residency = self
             .runtime
             .lane
             .draws
             .as_ref()
+            .filter(|_| self.profile_sync && h.ty == proto::SUBMIT)
             .map(|d| d.resident_stats.clone());
         let execute_start = std::time::Instant::now();
         let labels_before = self.runtime.flip_label_stats();
@@ -853,7 +869,7 @@ impl<C: Clock> Session<C> {
         if h.ty == 0x30 {
             self.diagnostics.execution(execute_us);
         }
-        let summary_log_started = std::time::Instant::now();
+        let summary_log_started = self.profile_sync.then(std::time::Instant::now);
         // Bounded startup proof at normal verbosity. These events were produced
         // in packet order after their fenced work; frame delivery is still done
         // by the ordinary pending/receive path below, never a draw-specific ACK.
@@ -1082,7 +1098,7 @@ impl<C: Clock> Session<C> {
                 let tracker = opgpu_vhost::write_tracking::profile_fields();
                 let command_lifecycle =
                     phases.command_lifecycle.fields_since(old.command_lifecycle);
-                let summary_log_us = summary_log_started.elapsed().as_micros();
+                let summary_log_us = summary_log_started.unwrap().elapsed().as_micros();
                 let signalled_scratch_bytes =
                     phases.signalled_scratch_bytes - old.signalled_scratch_bytes;
                 let idle_submits = phases.idle_submits - old.idle_submits;
@@ -1137,6 +1153,20 @@ impl<C: Clock> Session<C> {
                     host.unchanged_publications - old_host.unchanged_publications
                 );
             }
+        }
+        if let (Some((old_draws, old_p)), Some(d)) =
+            (normal_before, self.runtime.lane.draws.as_ref())
+        {
+            // Readiness and cadence consumers need one draw_batch marker per
+            // submit in normal mode. Detailed fields belong to --profile-sync.
+            let created = d.pipeline_stats().pipelines_created - old_p.pipelines_created;
+            if created > PIPELINE_COMPILE_WARN_THRESHOLD {
+                profile_eprintln!("opgpu: warning: submit compiles many pipelines ctx={ctx} submit={submit_id} created={created} threshold={PIPELINE_COMPILE_WARN_THRESHOLD} compile_us={}", d.pipeline_stats().compile_us-old_p.compile_us);
+            }
+            profile_println!(
+                "opgpu: phase=draw_batch ctx={ctx} submit={submit_id} draws={}",
+                d.executed - old_draws
+            );
         }
         if self.verbose && h.ty == 0x30 {
             profile_println!(
@@ -1937,6 +1967,75 @@ mod tests {
             flip_profile_line(&dump::message(0x31, 126, &body), 36684, 1, false).unwrap(),
             "opgpu: phase=flip ctx=7 port=2 index=4294967295 mode=1 submit=0 t_us=36684 flip_us=1 result=error"
         );
+    }
+
+    #[test]
+    fn draw_batch_readiness_survives_without_detailed_profile_formatting() {
+        const CHILD: &str = "OPGPU_TEST_DRAW_BATCH_MODE_CHILD";
+        if let Ok(arm) = std::env::var(CHILD) {
+            let enabled = arm.starts_with("sync");
+            let (ram, mut session, submit) =
+                event_budget_fixture(&[opgpu_pm4::header::PKT2_NOP_PAD]);
+            session.profile_sync = enabled;
+            session.verbose = arm.ends_with("verbose");
+            session.runtime.lane.draws = Some(Default::default());
+            let frames = session.command(&ram, &submit);
+            let engine = session.runtime.lane.draws.as_ref().unwrap();
+            assert_eq!(engine.profile_other, enabled);
+            assert_eq!(engine.profile_sync, enabled);
+            assert_eq!(frames.len(), 1);
+            assert_eq!(Header::parse(&frames[0]).unwrap().ty, 0x51);
+            // Replay emits no second draw_batch marker or profile detail.
+            assert_eq!(session.command(&ram, &submit), frames);
+            return;
+        }
+        for arm in ["normal", "normal_verbose", "sync", "sync_verbose"] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "vhost::tests::draw_batch_readiness_survives_without_detailed_profile_formatting", "--nocapture"])
+                .env(CHILD, arm).env_remove("OPGPU_PROFILE_SYNC").output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            let lines: Vec<_> = stdout
+                .lines()
+                .filter(|l| l.starts_with("opgpu: phase=draw_batch "))
+                .collect();
+            assert_eq!(lines.len(), 1, "{stdout}");
+            let detailed = arm.starts_with("sync");
+            if detailed {
+                assert!(
+                    lines[0].starts_with(
+                        "opgpu: phase=draw_batch ctx=1 submit=1 draws=0 pipelines_created="
+                    ),
+                    "{stdout}"
+                );
+                for field in [
+                    "wait_origins=",
+                    "wait_origin_us=",
+                    "join_origins=",
+                    "eager_submit=",
+                    "other_us=",
+                    "summary_log_us=",
+                    "prep_",
+                    "mirror_normalized_ranges_per_draw=",
+                    "cmd_",
+                ] {
+                    assert!(lines[0].contains(field), "missing {field}: {stdout}");
+                }
+            } else {
+                assert_eq!(lines[0], "opgpu: phase=draw_batch ctx=1 submit=1 draws=0");
+            }
+            for phase in ["draw_cpu", "textures", "seal_queue"] {
+                assert_eq!(
+                    stdout.contains(&format!("opgpu: phase={phase} ")),
+                    detailed,
+                    "{stdout}"
+                );
+            }
+            assert!(
+                stdout.contains("opgpu: phase=submit ctx=1 submit=1 "),
+                "{stdout}"
+            );
+        }
     }
 
     #[test]

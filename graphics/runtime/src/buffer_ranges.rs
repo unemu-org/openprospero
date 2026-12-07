@@ -91,6 +91,27 @@ pub fn analyze(
     subs: &BTreeMap<u64, Program>,
     aliases: &[(u64, u64)],
 ) -> Discovery {
+    let plan = crate::shader_analysis::Plan::new(p);
+    let subs = subs
+        .iter()
+        .map(|(&va, p)| {
+            (
+                va,
+                std::sync::Arc::new(crate::shader_analysis::Plan::new(p)),
+            )
+        })
+        .collect();
+    analyze_plan(maps, backing, ctx, shader, &plan, &subs, aliases)
+}
+pub(crate) fn analyze_plan(
+    maps: &Mappings,
+    backing: &impl Backing,
+    ctx: u32,
+    shader: &Shader,
+    p: &crate::shader_analysis::Plan,
+    subs: &BTreeMap<u64, std::sync::Arc<crate::shader_analysis::Plan>>,
+    aliases: &[(u64, u64)],
+) -> Discovery {
     let mut r = [None; SLOTS];
     for (d, v) in r
         .iter_mut()
@@ -140,26 +161,27 @@ struct Analysis<'a, B> {
     maps: &'a Mappings,
     backing: &'a B,
     ctx: u32,
-    subs: &'a BTreeMap<u64, Program>,
+    subs: &'a BTreeMap<u64, std::sync::Arc<crate::shader_analysis::Plan>>,
     aliases: &'a [(u64, u64)],
     bases: [Option<u64>; SLOTS],
     budget: usize,
     reads: ReadSet,
 }
 impl<B: Backing> Analysis<'_, B> {
-    fn run(&mut self, p: &Program, initial: Regs, depth: usize, code_va: u64) -> Regs {
+    fn run(
+        &mut self,
+        p: &crate::shader_analysis::Plan,
+        initial: Regs,
+        depth: usize,
+        code_va: u64,
+    ) -> Regs {
         if depth > 8 {
             self.reads.wide_reasons.insert("call_depth");
             return [None; SLOTS];
         }
-        self.reads.add(code_va, p.extent() as u64 * 4);
+        self.reads.add(code_va, p.extent as u64 * 4);
         // Loops and relative SGPR addressing can invalidate arbitrary facts.
-        if p.insts.iter().any(|(_, i)| i.name().contains("movrel"))
-            || p.blocks
-                .iter()
-                .enumerate()
-                .any(|(b, v)| v.term.successors().iter().any(|&s| s <= b))
-        {
+        if p.relative || p.loops {
             self.reads.wide_reasons.insert("relative_register_or_loop");
             return [None; SLOTS];
         }
@@ -172,14 +194,19 @@ impl<B: Backing> Analysis<'_, B> {
             // Only adjacent add/addc chains are inferred. An intervening
             // instruction or CFG edge discards the SCC fact; never guess carry.
             let mut carry = None;
-            for (instruction_offset, i) in &p.insts[block.insts.clone()] {
+            for step in &block.steps {
+                let instruction_offset = step.offset;
+                let i = &step.instruction;
+                if step.cost > 1 {
+                    carry = None;
+                }
                 let carry_in = carry.take();
-                if self.budget == 0 {
+                if self.budget < step.cost {
                     self.reads.wide_reasons.insert("analysis_budget");
                     return [None; SLOTS];
                 }
-                self.budget -= 1;
-                if i.name() == "s_swappc_b64" {
+                self.budget -= step.cost;
+                if i.format == opgpu_gcn::decode::Format::Sop1 && i.op == 33 {
                     // The target may alias the return pair. Capture it before
                     // invalidating the destination, just as the CP reads it.
                     if let Terminator::Call { target, .. } = block.term {
@@ -206,7 +233,7 @@ impl<B: Backing> Analysis<'_, B> {
                         let resource = r
                             .get(srsrc as usize..srsrc as usize + if r128 { 4 } else { 8 })
                             .and_then(|r| r.iter().copied().collect::<Option<Vec<_>>>())
-                            .and_then(|w| opgpu_gcn_spirv::image::Resource::new(&w).ok());
+                            .and_then(|w| p.resource(&w).ok());
                         if let Some(resource) = resource {
                             let s = resource.surface();
                             self.reads.add(s.base, s.bytes);
@@ -218,11 +245,8 @@ impl<B: Backing> Analysis<'_, B> {
                         sdst,
                         sbase,
                         offset,
-                    } if i.name().starts_with("s_load_dword")
-                        || i.name().starts_with("s_buffer_load_dword") =>
-                    {
-                        let n = opgpu_gcn::disasm::widths::mem_data(i.name()) as usize;
-                        let buffer = i.name().starts_with("s_buffer");
+                    } if crate::shader_analysis::scalar_load(i.op).is_some() => {
+                        let (n, buffer) = crate::shader_analysis::scalar_load(i.op).unwrap();
                         let b = base(&r, sbase, buffer);
                         let off = match offset {
                             SmrdOffset::Imm(v) => Some(u64::from(v) * 4),
@@ -283,19 +307,19 @@ impl<B: Backing> Analysis<'_, B> {
                         }
                     }
                     Body::Sop1 { sdst, ssrc0 } => {
-                        let n = opgpu_gcn::disasm::widths::alu(i.name())[0] as usize;
-                        let lo = if i.name() == "s_getpc_b64" {
+                        let n = step.dst_words;
+                        let lo = if i.op == 31 {
                             code_va
-                                .checked_add((*instruction_offset as u64 + u64::from(i.dwords)) * 4)
+                                .checked_add((instruction_offset as u64 + u64::from(i.dwords)) * 4)
                                 .map(|v| v as u32)
                         } else {
                             value(&r, ssrc0)
                         };
                         let hi = if n == 2 {
-                            if i.name() == "s_getpc_b64" {
+                            if i.op == 31 {
                                 code_va
                                     .checked_add(
-                                        (*instruction_offset as u64 + u64::from(i.dwords)) * 4,
+                                        (instruction_offset as u64 + u64::from(i.dwords)) * 4,
                                     )
                                     .map(|v| (v >> 32) as u32)
                             } else {
@@ -312,7 +336,7 @@ impl<B: Backing> Analysis<'_, B> {
                             None
                         };
                         forget(&mut r, sdst, n);
-                        if matches!(i.name(), "s_mov_b32" | "s_mov_b64" | "s_getpc_b64") {
+                        if matches!(i.op, 3 | 4 | 31) {
                             if let Operand::Sgpr(d) = sdst {
                                 if let Some(v) = r.get_mut(d as usize) {
                                     *v = lo;
@@ -327,33 +351,29 @@ impl<B: Backing> Analysis<'_, B> {
                     }
                     Body::Sop2 { sdst, ssrc0, ssrc1 } => {
                         let v = value(&r, ssrc0).zip(value(&r, ssrc1)).and_then(|(a, b)| {
-                            Some(match i.name() {
-                                "s_add_u32" => {
+                            Some(match i.op {
+                                0 => {
                                     let (v, overflow) = a.overflowing_add(b);
                                     carry = Some(overflow);
                                     v
                                 }
-                                "s_addc_u32" => {
+                                4 => {
                                     let v = u64::from(a) + u64::from(b) + u64::from(carry_in?);
                                     carry = Some(v > u64::from(u32::MAX));
                                     v as u32
                                 }
-                                "s_add_i32" => a.wrapping_add(b),
-                                "s_sub_u32" | "s_sub_i32" => a.wrapping_sub(b),
-                                "s_mul_i32" => a.wrapping_mul(b),
-                                "s_and_b32" => a & b,
-                                "s_or_b32" => a | b,
-                                "s_xor_b32" => a ^ b,
-                                "s_lshl_b32" => a.wrapping_shl(b & 31),
-                                "s_lshr_b32" => a.wrapping_shr(b & 31),
+                                2 => a.wrapping_add(b),
+                                1 | 3 => a.wrapping_sub(b),
+                                38 => a.wrapping_mul(b),
+                                14 => a & b,
+                                16 => a | b,
+                                18 => a ^ b,
+                                30 => a.wrapping_shl(b & 31),
+                                32 => a.wrapping_shr(b & 31),
                                 _ => return None,
                             })
                         });
-                        forget(
-                            &mut r,
-                            sdst,
-                            opgpu_gcn::disasm::widths::alu(i.name())[0] as usize,
-                        );
+                        forget(&mut r, sdst, step.dst_words);
                         if let Operand::Sgpr(d) = sdst {
                             if let Some(dst) = r.get_mut(d as usize) {
                                 *dst = v;
@@ -361,12 +381,8 @@ impl<B: Backing> Analysis<'_, B> {
                         }
                     }
                     Body::Sopk { sdst, simm16, .. } => {
-                        forget(
-                            &mut r,
-                            sdst,
-                            opgpu_gcn::disasm::widths::alu(i.name())[0] as usize,
-                        );
-                        if i.name() == "s_movk_i32" {
+                        forget(&mut r, sdst, step.dst_words);
+                        if i.op == 0 {
                             if let Operand::Sgpr(d) = sdst {
                                 if let Some(dst) = r.get_mut(d as usize) {
                                     *dst = Some(simm16 as i16 as i32 as u32);
@@ -391,6 +407,11 @@ impl<B: Backing> Analysis<'_, B> {
                     _ => (),
                 }
             }
+            if self.budget < block.trailing {
+                self.reads.wide_reasons.insert("analysis_budget");
+                return [None; SLOTS];
+            }
+            self.budget -= block.trailing;
             if let Terminator::Call { target, .. } = block.term {
                 r = if let Some((address, sub)) = call_address
                     .or_else(|| base(&r, target, false))

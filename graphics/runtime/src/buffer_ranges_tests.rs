@@ -143,15 +143,16 @@ fn descriptor_pointer_addc_and_movk_keep_exact_carry_and_neighbour_words() {
     ];
     let mut maps = Mappings::default();
     maps.create(1).unwrap();
+    let p = Program::build(&code, Kind::Shader).unwrap();
+    let plan = crate::shader_analysis::Plan::new(&p);
     for lo in [0xffff_fff0u32, 0x1000] {
         let s = shader(vec![0, 0, 0, 0, lo, 1]);
-        let p = Program::build(&code, Kind::Shader).unwrap();
-        let found = analyze(
+        let found = analyze_plan(
             &maps,
             &PageImages::default(),
             1,
             &s,
-            &p,
+            &plan,
             &BTreeMap::new(),
             &[],
         );
@@ -226,6 +227,7 @@ fn descriptor_memory_is_read_again_before_selecting_the_next_draws_pages() {
         Kind::Shader,
     )
     .unwrap();
+    let plan = crate::shader_analysis::Plan::new(&p);
     for address in [0x20000u32, 0x30000] {
         let descriptor = [address, 16 << 16, 4, (4 << 15) | (4 << 12) | 0xfac];
         pages
@@ -238,7 +240,7 @@ fn descriptor_memory_is_read_again_before_selecting_the_next_draws_pages() {
                     .collect::<Vec<_>>(),
             )
             .unwrap();
-        let d = analyze(&maps, &pages, 1, &s, &p, &BTreeMap::new(), &[]);
+        let d = analyze_plan(&maps, &pages, 1, &s, &plan, &BTreeMap::new(), &[]);
         assert!(d.reads.wide_reasons.is_empty());
         assert_eq!(d.bases[0], Some(u64::from(address)));
         assert!(
@@ -257,6 +259,31 @@ fn descriptor_memory_is_read_again_before_selecting_the_next_draws_pages() {
         assert!(
             !d.reads.ranges.iter().any(|&(lo, hi)| lo <= old && old < hi),
             "stale descriptor catalogue"
+        );
+    }
+}
+
+#[test]
+fn omitted_vector_instructions_still_spend_the_read_analysis_budget() {
+    let mut maps = Mappings::default();
+    maps.create(1).unwrap();
+    for vector_count in [8191, 8192] {
+        let mut words = vec![0x7e0002f0; vector_count];
+        words.push(0xbf810000);
+        let p = Program::build(&words, Kind::Shader).unwrap();
+        let plan = crate::shader_analysis::Plan::new(&p);
+        let discovery = analyze_plan(
+            &maps,
+            &PageImages::default(),
+            1,
+            &shader(vec![]),
+            &plan,
+            &BTreeMap::new(),
+            &[],
+        );
+        assert_eq!(
+            discovery.reads.wide_reasons.contains("analysis_budget"),
+            vector_count == 8192
         );
     }
 }
