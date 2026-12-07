@@ -246,7 +246,7 @@ struct ResidencyPlan {
 pub(crate) struct BufferTable {
     bases: [Option<u64>; crate::buffer_ranges::SLOTS],
     aliases: Vec<(u64, u64)>,
-    pub words: Vec<u32>,
+    pub words: [u32; crate::buffer_ranges::TABLE_WORDS],
     pub bytes: Arc<[u8]>,
 }
 
@@ -351,51 +351,50 @@ impl Mirror {
         &self,
         bases: &[Option<u64>; crate::buffer_ranges::SLOTS],
         aliases: &[(u64, u64)],
-    ) -> Vec<u32> {
-        bases
-            .iter()
-            .flat_map(|base| {
-                let range = base.and_then(|base| {
-                    self.spans
-                        .range(..=base)
-                        .next_back()
-                        .map(|(_, span)| span)
-                        .filter(|s| base < s.1)
-                });
-                let range = range.and_then(|&(mut lo, mut hi, mut offset, mut imported)| {
-                    let base = base.unwrap();
-                    let original = lo;
-                    for &(a, b) in aliases {
-                        if a >= hi || b <= lo {
-                            continue;
-                        }
-                        if b <= base {
-                            lo = lo.max(b);
-                        } else if a > base {
-                            hi = hi.min(a);
-                        } else {
-                            return None;
-                        }
+    ) -> [u32; crate::buffer_ranges::TABLE_WORDS] {
+        let mut words = [0; crate::buffer_ranges::TABLE_WORDS];
+        for (out, base) in words.chunks_exact_mut(6).zip(bases) {
+            let range = base.and_then(|base| {
+                self.spans
+                    .range(..=base)
+                    .next_back()
+                    .map(|(_, span)| span)
+                    .filter(|s| base < s.1)
+            });
+            let range = range.and_then(|&(mut lo, mut hi, mut offset, mut imported)| {
+                let base = base.unwrap();
+                let original = lo;
+                for &(a, b) in aliases {
+                    if a >= hi || b <= lo {
+                        continue;
                     }
-                    offset += (lo - original) as usize;
-                    imported = imported.map(|address| address + lo - original);
-                    (hi <= 1u64 << 40).then_some((lo, hi, offset, imported))
+                    if b <= base {
+                        lo = lo.max(b);
+                    } else if a > base {
+                        hi = hi.min(a);
+                    } else {
+                        return None;
+                    }
+                }
+                offset += (lo - original) as usize;
+                imported = imported.map(|address| address + lo - original);
+                (hi <= 1u64 << 40).then_some((lo, hi, offset, imported))
+            });
+            let values = if let Some((lo, hi, offset, imported)) = range {
+                // The shader adds the root heap address. Wrapping subtraction
+                // retains that ABI for imported, absolute device addresses.
+                let value = imported.map_or(offset as u64, |address| {
+                    address.wrapping_sub(self.base.unwrap_or(0))
                 });
-                let values = if let Some((lo, hi, offset, imported)) = range {
-                    // The shader adds the root heap address. Wrapping subtraction
-                    // retains that ABI for imported, absolute device addresses.
-                    let value = imported.map_or(offset as u64, |address| {
-                        address.wrapping_sub(self.base.unwrap_or(0))
-                    });
-                    [lo, (hi - lo).saturating_sub(3), value]
-                } else {
-                    [0; 3]
-                };
-                values
-                    .into_iter()
-                    .flat_map(|v| [v as u32, (v >> 32) as u32])
-            })
-            .collect()
+                [lo, (hi - lo).saturating_sub(3), value]
+            } else {
+                [0; 3]
+            };
+            for (pair, value) in out.chunks_exact_mut(2).zip(values) {
+                pair.copy_from_slice(&[value as u32, (value >> 32) as u32]);
+            }
+        }
+        words
     }
     #[cfg(test)]
     pub fn refresh(
@@ -2274,6 +2273,12 @@ mod tests {
         };
         check(&mut mirror, &bases, &[], false);
         check(&mut mirror, &bases, &[], true);
+        let retained = mirror.cached_buffer_table(&bases, &[]).0.bytes.clone();
+        assert!(Arc::ptr_eq(
+            &retained,
+            &mirror.cached_buffer_table(&bases, &[]).0.bytes
+        ));
+        let retained_words = mirror.buffer_table(&bases, &[]);
         // Exact alias changes cannot reuse an earlier writable span hint.
         check(&mut mirror, &bases, &[(0x4000, 0x4020)], false);
         assert_eq!(
@@ -2301,10 +2306,19 @@ mod tests {
         // Reused copy slots / changed import BDAs invalidate the same cache.
         mirror.insert_span((0x4000, 0x5000, 0, Some(0x800000)));
         check(&mut mirror, &bases, &[], false);
-        let old = mirror.cached_buffer_table(&bases, &[]).0.words.clone();
+        let old = mirror.cached_buffer_table(&bases, &[]).0.words;
         mirror.relocate(0x200000);
         check(&mut mirror, &bases, &[], false);
         assert_ne!(mirror.cached_buffer_table(&bases, &[]).0.words, old);
+        let encoded: Vec<_> = retained_words
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        assert_eq!(
+            retained.as_ref(),
+            encoded,
+            "pending uploads keep their original table after invalidation"
+        );
         // New MAP authority constructs a new mirror with no inherited tables.
         maps.unmap(1, 0x4000, PAGE as u64).unwrap();
         let mut replacement = Mirror::build(&maps, &pages, 1).ok().unwrap();

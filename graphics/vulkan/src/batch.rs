@@ -128,6 +128,66 @@ pub(super) struct SealedInterval {
     native: [Option<SurfaceResult>; 2],
     state: Mutex<IntervalState>,
 }
+// Empty command capacity is reusable only after the interval's last replay
+// owner drops. Never move a pending command or its publication sources to idle.
+fn command_storage() -> &'static Mutex<reuse::Pool<(), Vec<Command>>> {
+    static POOL: std::sync::OnceLock<Mutex<reuse::Pool<(), Vec<Command>>>> =
+        std::sync::OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(reuse::Pool::new(16 * 1024 * 1024, 64)))
+}
+fn recycle_commands(mut commands: Vec<Command>) {
+    commands.clear();
+    let bytes = commands.capacity() * std::mem::size_of::<Command>();
+    if bytes != 0 {
+        let mut pool = command_storage().lock().unwrap();
+        drop(pool.put((), commands, bytes as u64));
+        drop(pool.end_submit());
+    }
+}
+impl Drop for SealedInterval {
+    fn drop(&mut self) {
+        recycle_commands(std::mem::take(&mut self.commands));
+    }
+}
+
+#[derive(Default)]
+struct RecordingScratch {
+    pushes: Vec<[u8; 96]>,
+    offsets: Vec<usize>,
+    group_at: Vec<Option<usize>>,
+}
+fn recording_storage() -> &'static Mutex<reuse::Pool<(), RecordingScratch>> {
+    static POOL: std::sync::OnceLock<Mutex<reuse::Pool<(), RecordingScratch>>> =
+        std::sync::OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(reuse::Pool::new(4 * 1024 * 1024, 8)))
+}
+struct ScratchLease(RecordingScratch);
+impl ScratchLease {
+    fn new() -> Self {
+        Self(
+            recording_storage()
+                .lock()
+                .unwrap()
+                .take(())
+                .unwrap_or_default(),
+        )
+    }
+}
+impl Drop for ScratchLease {
+    fn drop(&mut self) {
+        let mut scratch = std::mem::take(&mut self.0);
+        scratch.pushes.clear();
+        scratch.offsets.clear();
+        scratch.group_at.clear();
+        let bytes = scratch.pushes.capacity() * 96
+            + scratch.offsets.capacity() * std::mem::size_of::<usize>()
+            + scratch.group_at.capacity() * std::mem::size_of::<Option<usize>>();
+        let mut pool = recording_storage().lock().unwrap();
+        drop(pool.put((), scratch, bytes as u64));
+        drop(pool.end_submit());
+    }
+}
+
 pub struct BatchResult {
     pub flags: Vec<u32>,
     pub first_bad: Option<usize>,
@@ -408,28 +468,46 @@ struct Execution<'a> {
     native_colour: Option<guest_surface::NativeSnapshot>,
     native_depth: Option<guest_surface::NativeSnapshot>,
 }
-/// Immutable private launch data for one queued draw. Guest translation remains
-/// rooted in the MAP mirror; only compiler-owned pointers are relocated here.
-pub struct LaunchSnapshot {
-    pub bytes: Vec<u8>,
-    pub address: u64,
-    /// (pointer word offset, target byte offset), both relative to bytes.
-    pub fixups: Vec<(usize, usize)>,
+type LaunchWrites = Vec<(usize, LaunchSource)>;
+enum LaunchSource {
+    Shared(std::sync::Arc<[u8]>),
+    Inline { bytes: [u8; 64], len: usize },
 }
-fn launch_storage() -> &'static Mutex<reuse::Pool<usize, Vec<u8>>> {
-    static POOL: std::sync::OnceLock<Mutex<reuse::Pool<usize, Vec<u8>>>> =
+impl LaunchSource {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Shared(bytes) => bytes,
+            Self::Inline { bytes, len } => &bytes[..*len],
+        }
+    }
+}
+/// Immutable launch recipe for one queued draw. Shared canonical payloads are
+/// written directly to batch staging; only compiler-owned pointers are fixed up.
+pub struct LaunchSnapshot {
+    size: usize,
+    pub address: u64,
+    /// (pointer word offset, target byte offset), relative to the launch.
+    pub fixups: Vec<(usize, usize)>,
+    writes: LaunchWrites,
+}
+fn launch_storage() -> &'static Mutex<reuse::Pool<(), LaunchWrites>> {
+    static POOL: std::sync::OnceLock<Mutex<reuse::Pool<(), LaunchWrites>>> =
         std::sync::OnceLock::new();
-    POOL.get_or_init(|| Mutex::new(reuse::Pool::new(16 * 1024 * 1024, 64)))
+    POOL.get_or_init(|| Mutex::new(reuse::Pool::new(1024 * 1024, 64)))
 }
 impl Drop for LaunchSnapshot {
     fn drop(&mut self) {
-        let bytes = std::mem::take(&mut self.bytes);
-        let capacity = bytes.capacity();
+        let mut writes = std::mem::take(&mut self.writes);
+        writes.clear();
+        let capacity = writes.capacity();
         if capacity != 0 {
-            // Commands own these bytes through valid-prefix replay. Only their
-            // final drop returns CPU storage; pending snapshots never enter idle.
+            // Replay still owns every source until the final command drop.
             let mut pool = launch_storage().lock().unwrap();
-            drop(pool.put(capacity, bytes, capacity as u64));
+            drop(pool.put(
+                (),
+                writes,
+                (capacity * std::mem::size_of::<(usize, LaunchSource)>()) as u64,
+            ));
             drop(pool.end_submit());
         }
     }
@@ -441,8 +519,7 @@ impl LaunchSnapshot {
         fixups: Vec<(usize, usize)>,
         profile: &PreparationProfile,
     ) -> Self {
-        let capacity = reuse::capacity(size).unwrap_or(size);
-        let reused = launch_storage().lock().unwrap().take(capacity);
+        let reused = launch_storage().lock().unwrap().take(());
         profile.count(
             if reused.is_some() {
                 PrepCounter::LaunchStorageHits
@@ -451,15 +528,69 @@ impl LaunchSnapshot {
             },
             1,
         );
-        let mut bytes = reused.unwrap_or_else(|| Vec::with_capacity(capacity));
-        bytes.resize(size, 0);
-        // Status words, padding and SGPR slots must never inherit prior data.
-        bytes.fill(0);
         Self {
-            bytes,
+            size,
             address,
             fixups,
+            writes: reused.unwrap_or_default(),
         }
+    }
+
+    pub fn len(&self) -> usize {
+        self.size
+    }
+    pub fn is_empty(&self) -> bool {
+        self.size == 0
+    }
+
+    /// Retain the immutable source, with no private copy or zeroed launch image.
+    pub fn write(&mut self, offset: usize, bytes: std::sync::Arc<[u8]>) {
+        if !bytes.is_empty() {
+            self.insert(offset, LaunchSource::Shared(bytes));
+        }
+    }
+
+    /// Small per-draw SGPR/prefix values live in the reused recipe allocation.
+    pub fn write_bytes(&mut self, offset: usize, source: &[u8]) {
+        if source.len() <= 64 {
+            if !source.is_empty() {
+                let mut bytes = [0; 64];
+                bytes[..source.len()].copy_from_slice(source);
+                self.insert(
+                    offset,
+                    LaunchSource::Inline {
+                        bytes,
+                        len: source.len(),
+                    },
+                );
+            }
+        } else {
+            self.write(offset, source.into());
+        }
+    }
+
+    pub fn write_words(&mut self, offset: usize, words: &[u32]) {
+        if words.len() <= 16 {
+            let mut bytes = [0; 64];
+            for (dst, word) in bytes.chunks_exact_mut(4).zip(words) {
+                dst.copy_from_slice(&word.to_le_bytes());
+            }
+            self.write_bytes(offset, &bytes[..words.len() * 4]);
+        } else {
+            self.write(offset, words.iter().flat_map(|w| w.to_le_bytes()).collect());
+        }
+    }
+
+    fn insert(&mut self, offset: usize, source: LaunchSource) {
+        let at = self.writes.partition_point(|(off, _)| *off < offset);
+        self.writes.insert(at, (offset, source));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_bytes(bytes: Vec<u8>, address: u64, fixups: Vec<(usize, usize)>) -> Self {
+        let mut launch = Self::new(bytes.len(), address, fixups, &PreparationProfile::default());
+        launch.write(0, bytes.into());
+        launch
     }
 
     fn relocate_into(
@@ -468,10 +599,25 @@ impl LaunchSnapshot {
         address: u64,
         push: &mut [u8; 96],
     ) -> Result<(), String> {
-        if bytes.len() != self.bytes.len() {
+        if bytes.len() != self.size {
             return Err("draw launch destination extent".into());
         }
-        bytes.copy_from_slice(&self.bytes);
+        let mut end = 0;
+        for (at, source) in &self.writes {
+            let source = source.bytes();
+            let next = at
+                .checked_add(source.len())
+                .filter(|&n| n <= bytes.len())
+                .ok_or("draw launch source extent")?;
+            if *at < end {
+                return Err("draw launch overlapping sources".into());
+            }
+            // Only status, unwritten SGPRs and alignment gaps need zeroing.
+            bytes[end..*at].fill(0);
+            bytes[*at..next].copy_from_slice(source);
+            end = next;
+        }
+        bytes[end..].fill(0);
         for &(at, target) in &self.fixups {
             if at.checked_add(8).is_none_or(|n| n > bytes.len()) || target >= bytes.len() {
                 return Err("draw launch relocation extent".into());
@@ -1231,7 +1377,14 @@ impl Vk {
             batch.recording.attachment_image_bytes,
         ];
         batch.recording.active = ActiveCharge::default();
-        let mut commands = std::mem::take(&mut batch.commands);
+        let mut commands = std::mem::replace(
+            &mut batch.commands,
+            command_storage()
+                .lock()
+                .unwrap()
+                .take(())
+                .unwrap_or_default(),
+        );
         if destinations[1].is_some() || !depth_planes.is_empty() {
             // Prefix replay drops speculative destinations. Preserve their
             // publication obligation in the immutable LOAD through recovery.
@@ -1610,10 +1763,9 @@ impl Vk {
                 }
                 Command::Draw { prepared, .. } => {
                     if let Some(l) = &prepared.launch {
-                        active.bytes = active.bytes.saturating_add(l.bytes.len());
-                        active.launches = active
-                            .launches
-                            .saturating_add(l.bytes.len().next_multiple_of(8));
+                        active.bytes = active.bytes.saturating_add(l.len());
+                        active.launches =
+                            active.launches.saturating_add(l.len().next_multiple_of(8));
                     }
                     if let Some(p) = &prepared.vertex_prepass {
                         if seen.buffers.insert(p.output.buffer) {
@@ -2865,7 +3017,13 @@ impl Vk {
             _ => (u, z),
         });
         let groups = render_groups(commands, &redundant);
-        let mut group_at = vec![None; commands.len()];
+        let mut scratch = ScratchLease::new();
+        let RecordingScratch {
+            pushes,
+            offsets,
+            group_at,
+        } = &mut scratch.0;
+        group_at.resize(commands.len(), None);
         for (g, draws) in groups.iter().enumerate() {
             group_at[draws[0]] = Some(g);
         }
@@ -2877,7 +3035,7 @@ impl Vk {
                 Command::Draw { prepared, .. } => prepared
                     .launch
                     .as_ref()
-                    .map(|l| l.bytes.len().next_multiple_of(8)),
+                    .map(|l| l.len().next_multiple_of(8)),
                 _ => None,
             })
             .sum();
@@ -2934,9 +3092,9 @@ impl Vk {
             vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST | compute_usage;
         let (mut staging, replay, copy_staging) =
             self.batch_staging(staging_size, usage, prefix.is_none() && count != 0, replay)?;
-        let mut pushes = vec![[0; 96]; commands.len()];
+        pushes.resize(commands.len(), [0; 96]);
         let staging_address = staging.address;
-        let mut offsets = Vec::with_capacity(commands.len());
+        offsets.reserve(commands.len());
         staging.initialize_scratch(|mapped| {
             let mut launch_at = launch_start;
             let mut at = 0usize;
@@ -2947,7 +3105,7 @@ impl Vk {
                     Command::Draw { prepared, .. } => {
                         pushes[i] = prepared.push;
                         if let Some(launch) = &prepared.launch {
-                            let end = launch_at + launch.bytes.len();
+                            let end = launch_at + launch.len();
                             launch.relocate_into(
                                 &mut mapped[launch_at..end],
                                 staging_address + launch_at as u64,
@@ -4946,11 +5104,7 @@ mod tests {
             ..
         } = &mut c
         {
-            prepared.launch = Some(LaunchSnapshot {
-                bytes: vec![0; 160],
-                address: 1024,
-                fixups: vec![],
-            });
+            prepared.launch = Some(LaunchSnapshot::from_bytes(vec![0; 160], 1024, vec![]));
             *source = vk::Image::from_raw(if reverse { 2 } else { 1 });
             *image = vk::Image::from_raw(if reverse { 1 } else { 2 });
             *depth_image = depth.then(|| vk::Image::from_raw(3));
@@ -5129,28 +5283,170 @@ mod tests {
     }
 
     #[test]
-    fn owned_launch_storage_is_disjoint_and_reset() {
+    fn cpu_recording_scratch_is_disjoint_and_returns_empty() {
+        let mut first = ScratchLease::new();
+        first.0.pushes.resize(32, [0xa5; 96]);
+        first.0.offsets.extend([4, 8, 12]);
+        first.0.group_at.extend([Some(7), None]);
+        let mut pending = ScratchLease::new();
+        pending.0.pushes.resize(32, [0x59; 96]);
+        assert_ne!(first.0.pushes.as_ptr(), pending.0.pushes.as_ptr());
+        drop(first);
+        let reused = ScratchLease::new();
+        assert!(reused.0.pushes.is_empty());
+        assert!(reused.0.offsets.is_empty());
+        assert!(reused.0.group_at.is_empty());
+        assert!(pending.0.pushes.iter().all(|p| *p == [0x59; 96]));
+    }
+
+    #[test]
+    fn final_interval_owner_recycles_empty_command_capacity() {
+        let source: std::sync::Arc<[u8]> = vec![0xa5; 16].into();
+        let mut command = private_draw(false, false);
+        if let Command::Draw { prepared, .. } = &mut command {
+            let mut launch = LaunchSnapshot::new(160, 1024, vec![], &PreparationProfile::default());
+            launch.write(64, source.clone());
+            prepared.launch = Some(launch);
+        }
+        let interval = std::sync::Arc::new(SealedInterval {
+            commands: vec![command],
+            cold_pipelines: false,
+            pixels: 0,
+            destinations: [None, None],
+            depth_planes: vec![],
+            held_depth: None,
+            retaining: false,
+            native: [None, None],
+            state: Mutex::new(IntervalState::Sealed),
+        });
+        let replay = interval.clone();
+        drop(interval);
+        assert_eq!(std::sync::Arc::strong_count(&source), 2);
+        drop(replay);
+        assert_eq!(std::sync::Arc::strong_count(&source), 1);
+        if let Some(recycled) = command_storage().lock().unwrap().take(()) {
+            assert!(recycled.is_empty());
+            assert!(recycled.capacity() >= 1);
+        }
+    }
+
+    #[test]
+    fn launch_sources_are_shared_and_replayed_with_clean_gaps() {
         let profile = PreparationProfile::default();
-        let mut a = LaunchSnapshot::new(12345, 1024, vec![], &profile);
-        let mut b = LaunchSnapshot::new(12345, 2048, vec![], &profile);
-        assert_ne!(a.bytes.as_ptr(), b.bytes.as_ptr());
-        a.bytes.fill(0xa5);
-        b.bytes.fill(0x59);
-        drop(a);
-        let c = LaunchSnapshot::new(12000, 4096, vec![(16, 24)], &profile);
-        assert!(c.bytes.iter().all(|&b| b == 0));
-        assert!(b.bytes.iter().all(|&b| b == 0x59));
-        assert_eq!(c.address, 4096);
-        assert_eq!(c.fixups, [(16, 24)]);
+        let source: std::sync::Arc<[u8]> = vec![0xa5; 32].into();
+        let mut launch = LaunchSnapshot::new(160, 1024, vec![(144, 152)], &profile);
+        launch.write(64, source.clone());
+        let LaunchSource::Shared(shared) = &launch.writes[0].1 else {
+            panic!("shared source")
+        };
+        assert!(std::sync::Arc::ptr_eq(&source, shared));
+        for base in [8192u64, 16384, 8192] {
+            let mut push = [0; 96];
+            for at in [8, 16, 24, 40, 80, 88] {
+                push[at..at + 8].copy_from_slice(&1024u64.to_le_bytes());
+            }
+            let mut mapped = vec![0x59; 160];
+            launch.relocate_into(&mut mapped, base, &mut push).unwrap();
+            let mut expected = vec![0; 160];
+            expected[64..96].copy_from_slice(&source);
+            expected[144..152].copy_from_slice(&(base + 152).to_le_bytes());
+            assert_eq!(mapped, expected);
+        }
+        drop(launch);
+        let empty = LaunchSnapshot::new(160, 1024, vec![], &profile);
+        assert!(empty.writes.is_empty());
+        assert_eq!(std::sync::Arc::strong_count(&source), 1);
+    }
+
+    #[test]
+    fn launch_recipe_matches_dense_image_for_sgprs_tables_feedback_and_replay() {
+        let profile = PreparationProfile::default();
+        let indices: std::sync::Arc<[u8]> = (0..24).collect();
+        let table: std::sync::Arc<[u8]> = vec![0x31; 2496].into();
+        // A 128 KiB root plus two 32 KiB L2 tables, as in a typical launch.
+        let feedback: std::sync::Arc<[u8]> = vec![0; 196608].into();
+        for prefix_words in [4, 20] {
+            let words: Vec<_> = (0..prefix_words).map(|n| 0x12340000 + n).collect();
+            let parameters = 168;
+            let parameter_len = words.len() * 4 + table.len();
+            let feedback_at = (parameters + parameter_len * 2).next_multiple_of(8);
+            let len = feedback_at + feedback.len();
+            let fixups = vec![
+                (feedback_at, feedback_at + 131072),
+                (feedback_at + 131072, feedback_at + 196000),
+            ];
+            let mut launch = LaunchSnapshot::new(len, 1024, fixups.clone(), &profile);
+            // Deliberately write out of order. Adjacent shared/inline sources
+            // have no overlap; unwritten SGPR slots and alignment stay zero.
+            launch.write(feedback_at, feedback.clone());
+            launch.write_words(80, &[13, 14]);
+            launch.write(144, indices.clone());
+            launch.write_bytes(16, &[0x59; 64]);
+            let mut dense = vec![0; len];
+            dense[16..80].fill(0x59);
+            dense[80..84].copy_from_slice(&13u32.to_le_bytes());
+            dense[84..88].copy_from_slice(&14u32.to_le_bytes());
+            dense[144..168].copy_from_slice(&indices);
+            for stage in 0..2 {
+                let at = parameters + stage * parameter_len;
+                launch.write_words(at, &words);
+                launch.write(at + words.len() * 4, table.clone());
+                for (dst, word) in dense[at..at + words.len() * 4]
+                    .chunks_exact_mut(4)
+                    .zip(&words)
+                {
+                    dst.copy_from_slice(&word.to_le_bytes());
+                }
+                dense[at + words.len() * 4..at + parameter_len].copy_from_slice(&table);
+            }
+            for address in [8192u64, 0x100000, 8192] {
+                let mut push = [0; 96];
+                push[..8].copy_from_slice(&777u64.to_le_bytes());
+                for (at, offset) in [
+                    (8, 0),
+                    (16, 16),
+                    (24, 80),
+                    (40, 144),
+                    (48, feedback_at),
+                    (80, parameters),
+                    (88, parameters + parameter_len),
+                ] {
+                    push[at..at + 8].copy_from_slice(&(1024 + offset as u64).to_le_bytes());
+                }
+                let mut mapped = vec![0xa5; len];
+                launch
+                    .relocate_into(&mut mapped, address, &mut push)
+                    .unwrap();
+                let mut expected = dense.clone();
+                for &(at, target) in &fixups {
+                    expected[at..at + 8].copy_from_slice(&(address + target as u64).to_le_bytes());
+                }
+                assert_eq!(mapped, expected);
+                assert_eq!(&push[..8], &777u64.to_le_bytes());
+            }
+            assert!(
+                feedback.iter().all(|&b| b == 0),
+                "canonical metadata never receives host pointers"
+            );
+        }
+        let mut malformed = LaunchSnapshot::new(32, 1024, vec![], &profile);
+        malformed.write_bytes(0, &[1; 16]);
+        malformed.write_bytes(8, &[2; 16]);
+        assert!(malformed
+            .relocate_into(&mut [0; 32], 8192, &mut [0; 96])
+            .unwrap_err()
+            .contains("overlapping"));
+        let mut overflow = LaunchSnapshot::new(32, 1024, vec![], &profile);
+        overflow.write_bytes(usize::MAX, &[1]);
+        assert!(overflow
+            .relocate_into(&mut [0; 32], 8192, &mut [0; 96])
+            .unwrap_err()
+            .contains("source extent"));
     }
 
     #[test]
     fn launch_relocation_only_changes_private_pointers() {
-        let launch = LaunchSnapshot {
-            bytes: vec![0; 160],
-            address: 1024,
-            fixups: vec![(144, 152)],
-        };
+        let launch = LaunchSnapshot::from_bytes(vec![0; 160], 1024, vec![(144, 152)]);
         let mut push = [0; 96];
         for at in [8, 16, 24, 40, 48, 80, 88] {
             push[at..at + 8].copy_from_slice(&(1024u64 + at as u64).to_le_bytes());
@@ -5158,7 +5454,7 @@ mod tests {
         for at in [0, 56, 64, 72] {
             push[at..at + 8].copy_from_slice(&777u64.to_le_bytes());
         }
-        let mut relocated = vec![0; launch.bytes.len()];
+        let mut relocated = vec![0; launch.len()];
         launch
             .relocate_into(&mut relocated, 8192, &mut push)
             .unwrap();
@@ -5172,16 +5468,12 @@ mod tests {
             assert_eq!(&push[at..at + 8], &777u64.to_le_bytes());
         }
         assert_eq!(&relocated[144..152], &8344u64.to_le_bytes());
-        assert!(launch.bytes.iter().all(|v| *v == 0));
+        assert!(launch.writes[0].1.bytes().iter().all(|v| *v == 0));
         push[8..16].copy_from_slice(&999u64.to_le_bytes());
         assert!(launch
             .relocate_into(&mut relocated, 8192, &mut push)
             .is_err());
-        let malformed = LaunchSnapshot {
-            bytes: vec![0; 16],
-            address: 1024,
-            fixups: vec![(12, 0)],
-        };
+        let malformed = LaunchSnapshot::from_bytes(vec![0; 16], 1024, vec![(12, 0)]);
         assert!(malformed
             .relocate_into(&mut [0; 16], 8192, &mut push)
             .is_err());

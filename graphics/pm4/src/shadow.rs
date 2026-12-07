@@ -19,6 +19,7 @@
 use crate::packet::Op;
 use crate::walk::Item;
 use crate::window::Window;
+use std::sync::Arc;
 
 /// Why a register write was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,8 +112,8 @@ impl Bank {
 /// The four register windows with a written flag per register.
 #[derive(Debug, Clone)]
 pub struct ShadowRegs {
-    banks: [Bank; 4],
-    clear_state: Vec<(u32, u32)>,
+    banks: [Arc<Bank>; 4],
+    clear_state: Arc<[(u32, u32)]>,
 }
 
 impl Default for ShadowRegs {
@@ -125,8 +126,8 @@ impl ShadowRegs {
     /// Every register unwritten, no clear-state image.
     pub fn new() -> Self {
         Self {
-            banks: Window::ALL.map(Bank::new),
-            clear_state: Vec::new(),
+            banks: Window::ALL.map(|w| Arc::new(Bank::new(w))),
+            clear_state: Arc::from([]),
         }
     }
 
@@ -160,7 +161,7 @@ impl ShadowRegs {
                 count: 1,
             });
         }
-        self.clear_state = image.to_vec();
+        self.clear_state = image.into();
         Ok(())
     }
 
@@ -203,7 +204,14 @@ impl ShadowRegs {
                 count: values.len(),
             });
         }
-        let bank = &mut self.banks[window.slot()];
+        if values
+            .iter()
+            .enumerate()
+            .all(|(i, &v)| self.banks[window.slot()].get(start + i) == Some(v))
+        {
+            return Ok(values.len());
+        }
+        let bank = Arc::make_mut(&mut self.banks[window.slot()]);
         for (i, &v) in values.iter().enumerate() {
             bank.set(start + i, v);
         }
@@ -212,9 +220,9 @@ impl ShadowRegs {
 
     /// Run `CLEAR_STATE`: the context window becomes the clear-state image.
     pub fn clear_state(&mut self) {
-        let bank = &mut self.banks[Window::Context.slot()];
+        let bank = Arc::make_mut(&mut self.banks[Window::Context.slot()]);
         bank.forget_all();
-        for &(off, v) in &self.clear_state {
+        for &(off, v) in self.clear_state.iter() {
             bank.set(off as usize, v);
         }
     }
@@ -268,6 +276,46 @@ mod tests {
     fn run(regs: &mut ShadowRegs, words: &[u32]) -> Vec<Result<Applied, RegError>> {
         let b = to_bytes(words);
         Walker::new(&b, 0).map(|it| regs.apply(&it)).collect()
+    }
+
+    #[test]
+    fn snapshots_share_banks_and_isolate_writes_and_clear_state() {
+        let mut live = ShadowRegs::with_ps4_clear_state();
+        live.write_in(Window::Sh, 0, &[7]).unwrap();
+        live.write_in(Window::Context, 0, &[9]).unwrap();
+        let checkpoint = live.clone();
+        let pending = checkpoint.clone();
+        for i in 0..4 {
+            assert!(Arc::ptr_eq(&live.banks[i], &pending.banks[i]));
+        }
+        assert!(Arc::ptr_eq(&live.clear_state, &pending.clear_state));
+        live.write_in(Window::Sh, 0, &[7]).unwrap();
+        assert!(Arc::ptr_eq(
+            &live.banks[Window::Sh.slot()],
+            &pending.banks[Window::Sh.slot()]
+        ));
+        live.write_in(Window::Sh, 0, &[11]).unwrap();
+        assert_eq!(pending.get_in(Window::Sh, 0), Some(7));
+        assert_eq!(live.get_in(Window::Sh, 0), Some(11));
+        assert!(!Arc::ptr_eq(
+            &live.banks[Window::Sh.slot()],
+            &pending.banks[Window::Sh.slot()]
+        ));
+        for window in [Window::Context, Window::Config, Window::Uconfig] {
+            assert!(Arc::ptr_eq(
+                &live.banks[window.slot()],
+                &pending.banks[window.slot()]
+            ));
+        }
+        live.set_clear_state(&[(1, 123)]).unwrap();
+        live.clear_state();
+        assert_eq!(live.get_in(Window::Context, 0), None);
+        assert_eq!(live.get_in(Window::Context, 1), Some(123));
+        assert_eq!(checkpoint.get_in(Window::Context, 0), Some(9));
+        assert_eq!(checkpoint.get_in(Window::Context, 1), None);
+        let mut replay = checkpoint;
+        replay.write_in(Window::Config, 0, &[42]).unwrap();
+        assert_eq!(pending.get_in(Window::Config, 0), None);
     }
 
     #[test]

@@ -4,6 +4,19 @@ use super::*;
 mod shared_ram;
 
 #[test]
+fn deferred_launch_prefix_covers_status_and_both_sgpr_banks() {
+    // Status uses bytes 0..4; shader push pointers locate VS at 16 and PS at 80.
+    // The final SGPR ends at byte 144, with no page-table use of this prefix.
+    assert_eq!(launch_prefix_bytes(true), 144);
+    assert_eq!(launch_prefix_bytes(false), 16384);
+    assert_eq!(launch_prefix_bytes(true) % 8, 0);
+    assert_eq!(
+        launch_prefix_bytes(false) - launch_prefix_bytes(true),
+        16240
+    );
+}
+
+#[test]
 #[ignore = "requires headless Vulkan; resident consumer recording must apply the idle submission policy"]
 fn resident_consumer_submits_at_seal_without_an_eager_offer() {
     let mut engine = DrawEngine {

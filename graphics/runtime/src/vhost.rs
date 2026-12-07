@@ -1390,11 +1390,12 @@ impl<C: Clock> Session<C> {
             if capacity < frame.len() || !valid {
                 // A short receive loses neither the frame nor its event seq.
                 q.push(head, 0);
+                q.recycle_buffers(bufs);
                 completed += 1;
                 continue;
             }
             let mut at = 0;
-            for b in bufs {
+            for b in &bufs {
                 let n = (frame.len() - at).min(b.len as usize);
                 ram.write(b.gpa, &frame[at..at + n])
                     .expect("prevalidated RAM under memory-table lock");
@@ -1403,6 +1404,7 @@ impl<C: Clock> Session<C> {
                     break;
                 }
             }
+            q.recycle_buffers(bufs);
             fence(Ordering::Release);
             q.push(head, frame.len() as u32);
             if let Some(r) = &self.pending_trace {
@@ -1466,17 +1468,20 @@ impl<C: Clock + Send> Backend for Session<C> {
                 || self.commands.iter().any(|c| c.head == head)
                 || self.flips.values().any(|f| f.head == head)
             {
+                q.recycle_buffers(bufs);
                 continue;
             }
             if bufs.iter().all(|b| b.write) {
                 self.receives.push_back((head, bufs));
             } else if bufs.iter().any(|b| b.write) {
                 let n = opgpu_vhost::test_request(ram, &self.admission, &bufs);
+                q.recycle_buffers(bufs);
                 q.push(head, n);
                 completed += 1;
             } else {
                 let n: usize = bufs.iter().map(|b| b.len as usize).sum();
                 if !(16..=MAX_COMMAND).contains(&n) {
+                    q.recycle_buffers(bufs);
                     q.push(head, 0);
                     completed += 1;
                     continue;
@@ -1484,7 +1489,7 @@ impl<C: Clock + Send> Backend for Session<C> {
                 let mut bytes = vec![0; n];
                 let mut at = 0;
                 let mut valid = true;
-                for b in bufs {
+                for b in &bufs {
                     let n = b.len as usize;
                     if ram.read(b.gpa, &mut bytes[at..at + n]).is_err() {
                         valid = false;
@@ -1492,6 +1497,7 @@ impl<C: Clock + Send> Backend for Session<C> {
                     }
                     at += n;
                 }
+                q.recycle_buffers(bufs);
                 if valid {
                     let request = self.lifecycle.as_ref().and_then(|c| c.request(&bytes));
                     if let Some(r) = &request {

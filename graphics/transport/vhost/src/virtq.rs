@@ -33,6 +33,7 @@ pub struct Queue {
     avail: *mut u8,
     used: *mut u8,
     used_gpa: u64,
+    buffers: Vec<Vec<Buf>>,
 }
 
 unsafe impl Send for Queue {}
@@ -80,6 +81,7 @@ impl Queue {
         let used_idx = u16::from_le(unsafe { std::ptr::read_volatile(used.add(2) as *const u16) });
         Ok(Queue {
             num,
+            buffers: Vec::new(),
             last_avail: base,
             used_idx,
             desc,
@@ -152,6 +154,34 @@ impl Queue {
 
     /// The next available chain: (head index, buffers), or None when the ring is empty.
     pub fn pop(&mut self) -> Option<Result<(u16, Vec<Buf>), String>> {
+        let mut bufs = self.buffers.pop().unwrap_or_default();
+        match self.pop_into(&mut bufs) {
+            Some(Ok(head)) => Some(Ok((head, bufs))),
+            Some(Err(error)) => {
+                self.recycle_buffers(bufs);
+                Some(Err(error))
+            }
+            None => {
+                self.recycle_buffers(bufs);
+                None
+            }
+        }
+    }
+
+    /// Return only a chain whose consumer has finished. Posted receives retain
+    /// their list until delivery, even across process calls.
+    pub fn recycle_buffers(&mut self, mut bufs: Vec<Buf>) {
+        bufs.clear();
+        // Bound idle retention independently of an adversarial queue history.
+        if bufs.capacity() != 0 && bufs.capacity() <= 256 && self.buffers.len() < 64 {
+            self.buffers.push(bufs);
+        }
+    }
+
+    /// Parse into caller-owned scratch. Clear even on empty/error, so no prior
+    /// descriptor can escape in a short chain or a malformed retry.
+    pub fn pop_into(&mut self, bufs: &mut Vec<Buf>) -> Option<Result<u16, String>> {
+        bufs.clear();
         if self.last_avail == self.avail_idx() {
             return None;
         }
@@ -160,10 +190,10 @@ impl Queue {
             std::ptr::read_volatile(self.avail.add(4 + 2 * slot) as *const u16)
         });
         self.last_avail = self.last_avail.wrapping_add(1);
-        let mut bufs = Vec::new();
         let mut i = head;
         for _ in 0..self.num {
             if i >= self.num {
+                bufs.clear();
                 return Some(Err(format!("descriptor index {i} out of range")));
             }
             let d = unsafe { self.desc.add(16 * i as usize) };
@@ -176,6 +206,7 @@ impl Queue {
                 )
             };
             if flags & DESC_F_INDIRECT != 0 {
+                bufs.clear();
                 return Some(Err(format!("descriptor {i} is indirect (not offered)")));
             }
             bufs.push(Buf {
@@ -184,10 +215,11 @@ impl Queue {
                 write: flags & DESC_F_WRITE != 0,
             });
             if flags & DESC_F_NEXT == 0 {
-                return Some(Ok((head, bufs)));
+                return Some(Ok(head));
             }
             i = next;
         }
+        bufs.clear();
         Some(Err("descriptor chain loops".into()))
     }
 
@@ -316,6 +348,42 @@ mod tests {
             0
         )
         .is_ok());
+    }
+
+    #[test]
+    fn recycled_chains_keep_capacity_without_reusing_pending_receives() {
+        let (mut b, ram, addr) = ring();
+        let mut q = Queue::new(&ram, 8, addr, 0).unwrap();
+        put_desc(&mut b.0, 0, 0x3000, 32, DESC_F_WRITE, 0);
+        put_desc(&mut b.0, 1, 0x3020, 16, 0, 0);
+        publish(&mut b.0, 0, 0, 1);
+        let (_, receive) = q.pop().unwrap().unwrap();
+        let receive_ptr = receive.as_ptr();
+        publish(&mut b.0, 1, 1, 2);
+        let (_, command) = q.pop().unwrap().unwrap();
+        let command_ptr = command.as_ptr();
+        assert_ne!(receive_ptr, command_ptr);
+        q.recycle_buffers(command);
+        publish(&mut b.0, 2, 1, 3);
+        let (_, reused) = q.pop().unwrap().unwrap();
+        assert_eq!(reused.as_ptr(), command_ptr);
+        assert_eq!(reused.len(), 1);
+        assert_eq!(reused[0].gpa, 0x3020);
+        assert_eq!(receive[0].gpa, 0x3000);
+        assert!(receive[0].write);
+        q.recycle_buffers(reused);
+        // A malformed partial chain must not leave descriptors in idle storage.
+        put_desc(&mut b.0, 1, 0x3020, 16, DESC_F_NEXT, 9);
+        publish(&mut b.0, 3, 1, 4);
+        assert!(q.pop().unwrap().is_err());
+        assert!(q.buffers.iter().all(Vec::is_empty));
+        // Empty polls also retain scratch rather than allocating next time.
+        assert!(q.pop().is_none());
+        assert_eq!(q.buffers.len(), 1);
+        q.recycle_buffers(receive);
+        assert_eq!(q.buffers.len(), 2);
+        q.recycle_buffers(Vec::with_capacity(257));
+        assert_eq!(q.buffers.len(), 2);
     }
 
     #[test]

@@ -36,6 +36,16 @@ mod refusal_summary;
 #[cfg(test)]
 #[path = "draw_write_tracking_tests.rs"]
 mod write_tracking_tests;
+// Deferred launches need one status word, alignment, and two 16-SGPR banks.
+// The immediate heap keeps the mirror's page-sized private tail for compatibility.
+fn launch_prefix_bytes(deferred: bool) -> usize {
+    if deferred {
+        16 + 2 * 64
+    } else {
+        16384
+    }
+}
+
 pub use cache::{KeyHistogramStats, TranslationStats};
 use opgpu_tiling::{RowSize, Tables};
 use opgpu_vulkan::{PrepMark, PrepPhase, PrepStats};
@@ -4028,9 +4038,9 @@ impl DrawEngine {
             .filter(|_| !self.cpu_tiling && !self.disable_host_import);
         let parameters_bytes: usize = self.runtime_parameters.iter().map(|v| v.len() * 4).sum();
         let feedback_prep = self.prep_mark();
-        let mut feedback = self.feedback_cache.get(&aliases, &self.preparation_profile);
+        let feedback = self.feedback_cache.get(&aliases, &self.preparation_profile);
         self.prep_finish(feedback_prep, PrepPhase::VertexFeedback);
-        let launch_bytes = 16384
+        let launch_bytes = launch_prefix_bytes(defer)
             + ((vertices.len() * 4).next_multiple_of(8) + parameters_bytes).next_multiple_of(8)
             + feedback.bytes.len();
         let refresh_started = std::time::Instant::now();
@@ -4089,7 +4099,7 @@ impl DrawEngine {
         self.host.refresh_us += elapsed;
         self.host.mirror_refresh_us += elapsed;
         let fault_offset = mirror.bytes.len() - 16384;
-        let indices_offset = mirror.bytes.len();
+        let indices_offset = fault_offset + launch_prefix_bytes(defer);
         let parameters_offset = (indices_offset + vertices.len() * 4).next_multiple_of(8);
         let feedback_offset = (parameters_offset + parameters_bytes).next_multiple_of(8);
 
@@ -4364,9 +4374,11 @@ impl DrawEngine {
                 changed.push((lo - aligned, hi - lo));
             }
         }
-        // The private tail is mutated by launch/status writes, so it is never
-        // eligible for canonical-mirror reuse, including after a shrinking MAP.
-        changed.push((fault_offset, 16384));
+        // Immediate status/SGPR writes mutate the heap tail. Deferred launches
+        // live entirely in batch staging and leave the canonical mirror intact.
+        if !defer {
+            changed.push((fault_offset, 16384));
+        }
         let changed = upload_ranges(changed, mirror.bytes.len());
         let (uploads, clears) = if defer {
             sparse_mirror_ranges(&mirror.bytes, &changed)
@@ -4419,18 +4431,20 @@ impl DrawEngine {
                 &self.preparation_profile,
             )
         });
-        let mut write_launch = |off: usize, bytes: &[u8]| -> Result<(), DrawError> {
+        let mut write_launch = |off: usize, bytes: std::sync::Arc<[u8]>| -> Result<(), DrawError> {
             if let Some(launch) = &mut launch {
                 let at = off - fault_offset;
-                launch.bytes[at..at + bytes.len()].copy_from_slice(bytes);
+                launch.write(at, bytes);
                 Ok(())
             } else {
-                heap.write(aligned + off, bytes).map_err(gpu_fault)
+                heap.write(aligned + off, &bytes).map_err(gpu_fault)
             }
         };
-        write_launch(indices_offset, &geometry.bytes)?;
+        write_launch(indices_offset, geometry.bytes.clone())?;
         // Reset status for this draw, independently of the cached mirror prefix.
-        write_launch(fault_offset, &[0; 4])?;
+        if !defer {
+            write_launch(fault_offset, std::sync::Arc::from([0; 4]))?;
+        }
 
         let mut push = [0; 96];
         for (i, stage) in [Stage::Vs, Stage::Ps].into_iter().enumerate() {
@@ -4439,8 +4453,13 @@ impl DrawEngine {
         }
         if !feedback.bytes.is_empty() {
             let root = base + feedback_offset as u64;
-            feedback.relocate(root);
-            write_launch(feedback_offset, &feedback.bytes)?;
+            if defer {
+                write_launch(feedback_offset, feedback.bytes.clone())?;
+            } else {
+                let mut relocated = (*feedback).clone();
+                relocated.relocate(root);
+                write_launch(feedback_offset, relocated.bytes)?;
+            }
             push[48..56].copy_from_slice(&root.to_le_bytes());
         }
         // Push bytes 56..60 are reserved; feedback uses the sparse root at 48.
@@ -4454,7 +4473,12 @@ impl DrawEngine {
             for (dst, word) in values.chunks_exact_mut(4).zip(s.user_data.iter()) {
                 dst.copy_from_slice(&word.to_le_bytes());
             }
-            write_launch(off, &values[..s.user_data.len() * 4])?;
+            let values = &values[..s.user_data.len() * 4];
+            if let Some(launch) = &mut launch {
+                launch.write_bytes(off - fault_offset, values);
+            } else {
+                heap.write(aligned + off, values).map_err(gpu_fault)?;
+            }
             push[16 + i * 8..24 + i * 8].copy_from_slice(&(base + off as u64).to_le_bytes());
         }
         let mut at = parameters_offset;
@@ -4465,17 +4489,9 @@ impl DrawEngine {
             let table = self.parameter_tables[i].as_ref();
             if let Some(launch) = &mut launch {
                 let offset = at - fault_offset;
-                for (dst, word) in launch.bytes[offset..offset + prefix_bytes]
-                    .chunks_exact_mut(4)
-                    .zip(prefix)
-                {
-                    dst.copy_from_slice(&word.to_le_bytes());
-                }
-                let tail = &mut launch.bytes[offset + prefix_bytes..offset + len];
-                if self.page_walk_buffers {
-                    tail.fill(0);
-                } else {
-                    tail.copy_from_slice(table);
+                launch.write_words(offset, prefix);
+                if !self.page_walk_buffers {
+                    launch.write(offset + prefix_bytes, self.parameter_tables[i].clone());
                 }
             } else {
                 self.parameter_bytes.clear();

@@ -1286,11 +1286,7 @@ fn over_128_mib_interval_uses_copy_staging_including_serial_retry_and_prefix_rep
             {
                 let mut bytes = vec![0; 160];
                 bytes[..4].copy_from_slice(&u32::from(bad == Some(i)).to_le_bytes());
-                prepared.launch = Some(LaunchSnapshot {
-                    bytes,
-                    address: 1024,
-                    fixups: vec![(144, 152)],
-                });
+                prepared.launch = Some(LaunchSnapshot::from_bytes(bytes, 1024, vec![(144, 152)]));
                 for at in [8, 16, 24, 40, 48, 80, 88] {
                     prepared.push[at..at + 8].copy_from_slice(&1024u64.to_le_bytes());
                 }

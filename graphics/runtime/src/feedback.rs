@@ -4,7 +4,7 @@
 //! Metal LICM was superlinear in the caller's live scalar register state.
 use opgpu_gcn_spirv::rspirv::spirv::Word;
 use opgpu_gcn_spirv::{rspirv::spirv::Op, Spv};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 // Feedback is independent of the shader translation granule.
 const PAGE: u64 = 16384;
@@ -18,14 +18,14 @@ const MASK_BYTES: usize = PAGE as usize / 4 / 8;
 /// coverage check still decide whether the read is allowed.
 #[derive(Clone)]
 pub(crate) struct Table {
-    pub bytes: Vec<u8>,
+    pub bytes: Arc<[u8]>,
     fixups: Vec<(usize, usize)>,
 }
 /// Canonical, unrelocated address metadata. Exact alias-union equality is its
 /// complete proof: neither guest bytes nor a shader result are retained.
 #[derive(Default)]
 pub(crate) struct Cache {
-    entries: std::collections::VecDeque<(Vec<(u64, u64)>, Table)>,
+    entries: std::collections::VecDeque<(Vec<(u64, u64)>, Arc<Table>)>,
     bytes: usize,
 }
 impl Cache {
@@ -33,13 +33,13 @@ impl Cache {
         &mut self,
         aliases: &[(u64, u64)],
         profile: &opgpu_vulkan::PreparationProfile,
-    ) -> Table {
+    ) -> Arc<Table> {
         if let Some((_, table)) = self.entries.iter().find(|(a, _)| a == aliases) {
             profile.count(opgpu_vulkan::PrepCounter::FeedbackHits, 1);
             return table.clone();
         }
         profile.count(opgpu_vulkan::PrepCounter::FeedbackMisses, 1);
-        let table = Table::new(aliases);
+        let table = Arc::new(Table::new(aliases));
         const BUDGET: usize = 8 * 1024 * 1024;
         if table.bytes.len()
             + table.fixups.len() * std::mem::size_of::<(usize, usize)>()
@@ -50,13 +50,13 @@ impl Cache {
         }
         let cached = table.clone();
         let key = aliases.to_vec();
-        let size = cached.bytes.capacity()
+        let size = cached.bytes.len()
             + cached.fixups.capacity() * std::mem::size_of::<(usize, usize)>()
             + key.capacity() * std::mem::size_of::<(u64, u64)>();
         if size <= BUDGET {
             while self.entries.len() >= 64 || self.bytes + size > BUDGET {
                 let (a, t) = self.entries.pop_front().unwrap();
-                self.bytes -= t.bytes.capacity()
+                self.bytes -= t.bytes.len()
                     + t.fixups.capacity() * std::mem::size_of::<(usize, usize)>()
                     + a.capacity() * std::mem::size_of::<(u64, u64)>();
             }
@@ -86,7 +86,7 @@ impl Table {
         }
         if pages.is_empty() {
             return Self {
-                bytes: Vec::new(),
+                bytes: Arc::from([]),
                 fixups: Vec::new(),
             };
         }
@@ -128,7 +128,10 @@ impl Table {
                 bytes.extend_from_slice(&mask);
             }
         }
-        Self { bytes, fixups }
+        Self {
+            bytes: bytes.into(),
+            fixups,
+        }
     }
     pub fn fixups(&self) -> &[(usize, usize)] {
         &self.fixups
@@ -136,7 +139,8 @@ impl Table {
     /// Resolve only private metadata pointers, after the host heap is allocated.
     pub fn relocate(&mut self, base: u64) {
         for &(at, offset) in &self.fixups {
-            self.bytes[at..at + 8].copy_from_slice(&(base + offset as u64).to_le_bytes());
+            Arc::make_mut(&mut self.bytes)[at..at + 8]
+                .copy_from_slice(&(base + offset as u64).to_le_bytes());
         }
     }
 }
@@ -263,7 +267,9 @@ mod tests {
         let profile = opgpu_vulkan::PreparationProfile::default();
         let aliases = [(0x4001, 0x4002), (0x10000, 0x14000)];
         for base in [0x800000, 0x1000000, 0x800000] {
-            let mut cached = cache.get(&aliases, &profile);
+            let shared = cache.get(&aliases, &profile);
+            assert!(Arc::ptr_eq(&shared, &cache.get(&aliases, &profile)));
+            let mut cached = (*shared).clone();
             let mut fresh = Table::new(&aliases);
             cached.relocate(base);
             fresh.relocate(base);

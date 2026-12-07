@@ -15,11 +15,11 @@ struct Key {
 }
 pub(super) struct Geometry {
     pub vertices: Vec<u32>,
-    pub bytes: Vec<u8>,
+    pub bytes: Arc<[u8]>,
 }
 impl Geometry {
     fn storage_bytes(&self) -> usize {
-        self.vertices.capacity() * std::mem::size_of::<u32>() + self.bytes.capacity()
+        self.vertices.capacity() * std::mem::size_of::<u32>() + self.bytes.len()
     }
 }
 struct Entry {
@@ -324,7 +324,7 @@ mod tests {
             let first = get(&mut cache, &maps, &pages);
             assert_eq!(first.vertices, [1, 2, 3, 2, 4, 3]);
             assert_eq!(
-                first.bytes,
+                first.bytes.as_ref(),
                 [1u32, 2, 3, 2, 4, 3]
                     .into_iter()
                     .flat_map(u32::to_le_bytes)

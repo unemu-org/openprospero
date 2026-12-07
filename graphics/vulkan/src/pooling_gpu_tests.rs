@@ -246,11 +246,11 @@ fn run(recovery: bool, poison: Option<u8>, large: bool) -> (Vec<u8>, Vec<u32>, O
         gpu.draw_resident_launch(
             &info,
             None,
-            Some(LaunchSnapshot {
-                bytes: vec![0; launch_sizes[draw as usize]],
-                address: heap.address(),
-                fixups: vec![],
-            }),
+            Some(LaunchSnapshot::from_bytes(
+                vec![0; launch_sizes[draw as usize]],
+                heap.address(),
+                vec![],
+            )),
         )
         .unwrap();
         gpu.commit_target().unwrap();
