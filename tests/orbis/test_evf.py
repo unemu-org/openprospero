@@ -31,6 +31,24 @@ class Evf(unittest.TestCase):
                             'return atomic_exchange(&host_interrupt,0);')
         shim = shim.replace('int sig=atomic_exchange(&current->interrupt,0);',
                             'int sig=atomic_exchange(&host_interrupt,0);')
+        # Track the registry interlock separately: positive waits may sample
+        # time under their object mutex, but never under the shared table lock.
+        shim = shim.replace('struct mtx { pthread_mutex_t m; };',
+                            'static _Thread_local int table_locks;\nstruct mtx { pthread_mutex_t m;const char *name; };')
+        shim = shim.replace('(void)n;(void)p;(void)f;assert(!pthread_mutex_init',
+                            'm->name=n;(void)p;(void)f;assert(!pthread_mutex_init')
+        shim = shim.replace('locks++; }\nstatic void mtx_unlock',
+                            'locks++;if(!strcmp(m->name,"sce_evf_table"))table_locks++; }\nstatic void mtx_unlock')
+        shim = shim.replace('assert(locks>0);locks--;',
+                            'assert(locks>0);if(!strcmp(m->name,"sce_evf_table"))table_locks--;locks--;')
+        shim = shim.replace('sbinuptime(', 'host_sbinuptime(')
+        shim += '''
+static _Atomic unsigned clock_reads;
+static sbintime_t sbinuptime(void) {assert(!table_locks);clock_reads++;return host_sbinuptime();}
+void reset_clock_reads(void) {clock_reads=0;}
+unsigned direct_clock_reads(void) {return clock_reads;}
+void pending_signal(int error) {host_interrupt=error;}
+'''
         shim += '\n#define nitems(a) (sizeof(a)/sizeof((a)[0]))\n#define thread_lock(td) ((void)(td))\n#define thread_unlock(td) ((void)(td))\n'
         shim += '''
 static pthread_mutex_t trace_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -78,6 +96,7 @@ struct orbis_evf_cancel_args {uint32_t id;uint64_t bits;int *count;};
         cls.lib.next_id.argtypes = [C.c_int,U32]
         cls.lib.clock_at_us.argtypes = [C.c_int64]
         cls.lib.deadline_sbt.restype = C.c_int64
+        cls.lib.hold_object.argtypes = [C.c_int, U32]
         cls.lib.trace_phase.restype = C.c_char_p
         cls.lib.trace_name.restype = C.c_char_p
         cls.lib.trace_word.restype = U64
@@ -92,6 +111,7 @@ struct orbis_evf_cancel_args {uint32_t id;uint64_t bits;int *count;};
         self.pool = concurrent.futures.ThreadPoolExecutor(max_workers=8)
 
     def tearDown(self):
+        self.lib.release_object()
         self.lib.release_gate()
         for i in range(8):
             self.lib.detach(i)
@@ -215,6 +235,99 @@ struct orbis_evf_cancel_args {uint32_t id;uint64_t bits;int *count;};
         self.blocked();self.call(544,id,1)
         rc,out,left = future.result(2)
         self.assertEqual((rc,out),(0,1));self.assertTrue(0<left<1000000)
+
+    def await_pins(self, count):
+        end = time.monotonic() + 2
+        while time.monotonic() < end:
+            if self.lib.object_pins() == count:
+                return
+            time.sleep(.001)
+        self.fail(f'expected {count} handle references')
+
+    def test_zero_timeout_never_reads_timecounter(self):
+        id = self.create(bits=1)
+        self.lib.reset_clock_reads()
+        self.assertEqual(self.wait(id, us=0), (0, 1, 0))
+        self.assertEqual(self.wait(id, bits=2, us=0), (-errno.ETIMEDOUT, 1, 0))
+        self.assertEqual(self.wait(id, bits=2, poll=True)[:2], (-errno.EBUSY, 1))
+        self.assertEqual(self.lib.direct_clock_reads(), 0)
+        self.wait(id, us=1000000)
+        self.assertEqual(self.lib.direct_clock_reads(), 2)
+
+    def test_stalled_object_does_not_hold_table_or_block_other_object(self):
+        first = self.create()
+        second = self.create(who=1)
+        self.lib.hold_object(0, first)
+        try:
+            blocked = self.pool.submit(self.call, 544, first, 1)
+            self.await_pins(3)  # table, held lock, setter past table lookup
+            progress = self.pool.submit(self.call, 544, second, 2, who=1)
+            self.assertEqual(progress.result(2), 0)
+            self.assertFalse(blocked.done())
+            # Publication/deletion also progress while first's lock is held.
+            fresh = self.pool.submit(self.create, who=2).result(2)
+            self.assertEqual(self.pool.submit(self.call, 539, fresh, who=2).result(2), 0)
+        finally:
+            self.lib.release_object()
+        self.assertEqual(blocked.result(2), 0)
+
+    def test_detach_waits_for_object_without_holding_table(self):
+        first = self.create()
+        second = self.create(who=1)
+        self.lib.hold_object(0, first)
+        try:
+            detaching = self.pool.submit(self.lib.detach, 0)
+            self.await_pins(3)
+            self.assertEqual(self.pool.submit(self.call, 544, second, 2, who=1).result(2), 0)
+            self.assertFalse(detaching.done())
+        finally:
+            self.lib.release_object()
+        detaching.result(2)
+        self.assertEqual(self.call(544, first, 1), -errno.ESRCH)
+
+    def test_expired_deadline_after_lookup_wins_over_pending_signal(self):
+        self.lib.clock_at_us(10000000)
+        id = self.create()
+        self.lib.hold_object(0, id)
+        try:
+            future = self.pool.submit(self.wait, id, 1, 2, 1000)
+            self.await_pins(3)
+            self.lib.clock_at_us(10002000)
+            self.lib.pending_signal(errno.EINTR)
+        finally:
+            self.lib.release_object()
+        try:
+            self.assertEqual(future.result(2), (-errno.ETIMEDOUT, 0, 0))
+        finally:
+            self.lib.pending_signal(0)
+
+    def test_lookup_pin_survives_delete_before_object_lock_acquisition(self):
+        # A queued lookup already owns a handle reference but has not read any
+        # object state. Delete must invalidate it without freeing either lock.
+        for operation in (542, 544, 546, 539):
+            with self.subTest(operation=operation):
+                id = self.create()
+                self.lib.hold_object(0, id)
+                try:
+                    future = self.pool.submit(self.call, operation, id, 1, 2)
+                    self.await_pins(3)
+                    self.lib.delete_held()
+                finally:
+                    self.lib.release_object()
+                self.assertEqual(future.result(2), -errno.ESRCH)
+
+    def test_last_opener_close_races_creator_delete_with_sleepers(self):
+        for _ in range(40):
+            creator = self.create(attr=0x121)
+            opener = self.opened(who=1, name=b'OpEvf')
+            # Use explicit owner for the shared-handle wait.
+            pending = self.pool.submit(self.call, 542, opener, 1, 2, who=1)
+            self.blocked()
+            delete = self.pool.submit(self.call, 539, creator)
+            close = self.pool.submit(self.call, 541, opener, who=1)
+            self.assertEqual(delete.result(2), 0)
+            self.assertEqual(close.result(2), 0)
+            self.assertEqual(pending.result(2), -errno.EIDRM)
 
     def test_uint32_max_timeout_uses_full_precision_deadline(self):
         start, budget = 10000000, 0xffffffff

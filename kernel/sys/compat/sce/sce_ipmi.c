@@ -644,6 +644,8 @@ ipmi_wait(struct sce_ipmi_domain *d, sbintime_t deadline)
 {
 	int error;
 	if (deadline != 0) {
+		/* Keep expiry before signal precedence; moving this read outside
+		 * the mutex needs revalidation of the caller's wait predicate. */
 		if (sbinuptime() >= deadline)
 			return (EAGAIN);
 		error = cv_timedwait_sig_sbt(&d->changed, &d->lock, deadline,
@@ -1237,7 +1239,7 @@ ipmi_invoke(struct thread *td, struct sce_ipmi_owner *o,
 	struct ipmi_connection *c;
 	struct ipmi_request *r, *pending, *next, *resume = NULL;
 	struct ipmi_caller *caller;
-	sbintime_t deadline;
+	sbintime_t deadline, retained_until;
 	size_t input = 0, output = 0, pos;
 	bool claimed = false, slot = false;
 	uint32_t i, kind;
@@ -1432,6 +1434,10 @@ ipmi_invoke(struct thread *td, struct sce_ipmi_owner *o,
 			error = ipmi_out(&zero, result, 4);
 	}
 cleanup:
+	/* Start the internal abandonment grace at cleanup entry. Sampling before
+	 * locking avoids a timecounter access in the domain critical section. */
+	retained_until = claimed && error != 0 ?
+	    sbinuptime() + IPMI_RETAIN_GRACE : 0;
 	mtx_lock(&d->lock);
 	if (claimed) {
 		r->invoke_busy = false;
@@ -1439,7 +1445,7 @@ cleanup:
 			ipmi_unpublish_request(r);
 		else if (r->registered) {
 			r->resumable = true; /* also retain reply on client copy fault */
-			r->retained_until = sbinuptime() + IPMI_RETAIN_GRACE;
+			r->retained_until = retained_until;
 		}
 		cv_broadcast(&d->changed);
 	}

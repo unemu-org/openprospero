@@ -49,20 +49,47 @@ int teardown(void) {
  for(int i=0;i<3;i++)mtx_destroy(&prisons[i].pr_mtx);
  mtx_destroy(&prison0.pr_mtx);return allocations;
 }
-int waiters(int who) {
+/* Snapshot/pin under the registry lock; never take an object lock under it. */
+static int object_cvs(int who,int action) {
  struct sce_evf_owner *o=actors[who].sp.evf;if(!o)return 0;
- struct evf_domain *d=o->domain;mtx_lock(&d->lock);
- unsigned n=d->changed.waiters;mtx_unlock(&d->lock);return n;
-}
-void interrupt_waiters(int who,int error) {
- struct evf_domain *d=actors[who].sp.evf->domain;
+ struct evf_domain *d=o->domain;struct evf_object *v,*objects[EVF_DOMAIN_MAX];
+ unsigned n=0,total=0;
  mtx_lock(&d->lock);
- /* Host CV double observes this at return, including ERESTART. */
- host_interrupt=error;cv_broadcast(&d->changed);mtx_unlock(&d->lock);
+ TAILQ_FOREACH(v,&d->objects,link){v->refs++;objects[n++]=v;}
+ mtx_unlock(&d->lock);
+ for(unsigned i=0;i<n;i++) {
+  v=objects[i];mtx_lock(&v->lock);total+=v->changed.waiters;
+  if(action)cv_broadcast(&v->changed);
+  mtx_unlock(&v->lock);
+ }
+ mtx_lock(&d->lock);
+ for(unsigned i=0;i<n;i++)evf_drop(objects[i]);
+ mtx_unlock(&d->lock);evf_gc(d);return total;
 }
-void spurious(int who) {
- struct evf_domain *d=actors[who].sp.evf->domain;
- mtx_lock(&d->lock);cv_broadcast(&d->changed);mtx_unlock(&d->lock);
+int waiters(int who) {return object_cvs(who,0);}
+void interrupt_waiters(int who,int error) {
+ /* Host CV double observes this at return, including ERESTART. */
+ host_interrupt=error;object_cvs(who,1);
+}
+void spurious(int who) {object_cvs(who,1);}
+/* Deliberately stall one object's state lock to test independent progress.
+ * These helpers run on the same host thread and own a real syscall pin. */
+static _Thread_local struct evf_handle *held_handle;
+void hold_object(int who,uint32_t id) {
+ struct sce_evf_owner *o=actors[who].sp.evf;
+ assert(!held_handle);refcount_acquire(&o->refs);
+ held_handle=evf_get(o,id);assert(held_handle);
+}
+unsigned object_pins(void) {return __atomic_load_n(&held_handle->refs,__ATOMIC_SEQ_CST);}
+void delete_held(void) {
+ assert(held_handle && held_handle->creator);
+ evf_kill(held_handle->object);evf_remove_handle(held_handle);
+}
+void release_object(void) {
+ if(!held_handle)return;
+ struct evf_handle *h=held_handle;held_handle=0;
+ struct sce_evf_owner *o=h->owner;
+ mtx_unlock(&h->object->lock);evf_handle_drop(h);evf_owner_drop(o);
 }
 void native(int who) { actors[who].p.p_sysent=0; }
 void system_profile(int who,int ptype) { actors[who].sp.title=false;actors[who].sp.ptype=ptype; }

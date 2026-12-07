@@ -2,8 +2,11 @@
  * SPDX-License-Identifier: BSD-2-Clause
  * Orbis 538-546. See docs/research/m3-evf.md for evidence vs provisional
  * policy and t2-evf-named.md for measured named-handle semantics.
- * One jail-tree mutex protects registry, credits and waiter transitions.
- * No allocation, user access or final destructor runs under that mutex.
+ * The jail-tree mutex protects registry, credits and object references.
+ * Each object has its own mutex/CV for bits and waiter transitions. Never
+ * acquire an object mutex with the registry mutex held: lookup pins a handle
+ * first, then drops the registry mutex before taking the object mutex.
+ * No allocation, user access or final destructor runs under either mutex.
  */
 #include <sys/param.h>
 #include <sys/systm.h>
@@ -58,7 +61,6 @@ TAILQ_HEAD(evf_objects, evf_object);
 TAILQ_HEAD(evf_handles, evf_handle);
 struct evf_domain {
 	struct mtx lock;
-	struct cv changed;
 	u_int refs, count;
 	uint32_t next_id;
 	struct evf_objects objects, garbage;
@@ -79,7 +81,10 @@ struct evf_waiter {
 struct evf_object {
 	TAILQ_ENTRY(evf_object) link;
 	struct evf_domain *domain;
-	u_int refs, nwaiters, handles;
+	struct mtx lock;
+	struct cv changed;
+	u_int refs, handles; /* domain mutex; syscall pins are on the handle */
+	u_int nwaiters; /* object mutex, like bits/live/waiters below */
 	uint32_t attr;
 	uint64_t bits;
 	bool live, boot, observed;
@@ -91,7 +96,8 @@ struct evf_handle {
 	struct sce_evf_owner *owner;
 	struct evf_object *object;
 	uint32_t id;
-	bool creator;
+	u_int refs; /* table plus syscalls; each handle owns one object ref */
+	bool creator, closed; /* closed is protected by the object mutex */
 };
 /* ASSUMED fallback for direct service launches: domain-owned, undeletable,
  * FIFO/multiple. READ mini-syscore +0x1365 creates the real flag (0x121, 0).
@@ -118,6 +124,8 @@ evf_domain_drop(void *arg)
 		KASSERT(v->boot && v->refs == 1 && v->handles == 0 &&
 		    v->nwaiters == 0, ("EVF boot object leak"));
 		TAILQ_REMOVE(&d->objects, v, link);
+		cv_destroy(&v->changed);
+		mtx_destroy(&v->lock);
 		free(v, M_EVF);
 		d->count--;
 	}
@@ -125,7 +133,6 @@ evf_domain_drop(void *arg)
 	    ("EVF handle leak"));
 	KASSERT(d->count == 0 && TAILQ_EMPTY(&d->objects) &&
 	    TAILQ_EMPTY(&d->garbage), ("EVF domain leak"));
-	cv_destroy(&d->changed);
 	mtx_destroy(&d->lock);
 	free(d, M_EVF);
 }
@@ -148,8 +155,7 @@ evf_domain(struct thread *td)
 	void **rsv;
 
 	fresh = malloc(sizeof(*fresh), M_EVF, M_WAITOK | M_ZERO);
-	mtx_init(&fresh->lock, "sce_evf", NULL, MTX_DEF);
-	cv_init(&fresh->changed, "sceevf");
+	mtx_init(&fresh->lock, "sce_evf_table", NULL, MTX_DEF);
 	refcount_init(&fresh->refs, 1); /* OSD */
 	fresh->next_id = 1;
 	TAILQ_INIT(&fresh->objects);
@@ -159,6 +165,8 @@ evf_domain(struct thread *td)
 	for (i = 0; i < nitems(evf_boot); i++) {
 		v = malloc(sizeof(*v), M_EVF, M_WAITOK | M_ZERO);
 		v->domain = fresh;
+		mtx_init(&v->lock, "sce_evf", NULL, MTX_DEF);
+		cv_init(&v->changed, "sceevf");
 		v->refs = 1; /* boot registry; no domain ref cycle */
 		v->attr = evf_boot[i].attr;
 		v->bits = evf_boot[i].bits;
@@ -227,6 +235,7 @@ evf_owner(struct thread *td)
 static void
 evf_drop(struct evf_object *v)
 {
+	mtx_assert(&v->domain->lock, MA_OWNED);
 	if (--v->refs == 0)
 		TAILQ_INSERT_TAIL(&v->domain->garbage, v, link);
 }
@@ -260,6 +269,10 @@ evf_gc(struct evf_domain *d)
 	}
 	while ((v = TAILQ_FIRST(&garbage)) != NULL) {
 		TAILQ_REMOVE(&garbage, v, link);
+		KASSERT(v->refs == 0 && v->handles == 0 && v->nwaiters == 0,
+		    ("EVF object still in use"));
+		cv_destroy(&v->changed);
+		mtx_destroy(&v->lock);
 		free(v, M_EVF);
 		mtx_lock(&d->lock);
 		d->count--;
@@ -279,6 +292,46 @@ evf_find(struct sce_evf_owner *o, uint32_t id)
 	return (NULL);
 }
 
+/* A syscall pin keeps both the handle and its object alive, even across a
+ * sleep or unlocked copyout. The syscall's owner reference pins the domain. */
+static struct evf_handle *
+evf_get(struct sce_evf_owner *o, uint32_t id)
+{
+	struct evf_handle *h;
+	mtx_lock(&o->domain->lock);
+	h = evf_find(o, id);
+	if (h != NULL)
+		refcount_acquire(&h->refs);
+	mtx_unlock(&o->domain->lock);
+	if (h != NULL)
+		mtx_lock(&h->object->lock);
+	return (h);
+}
+
+/* d->lock held. Only the last handle reference releases its object ref. */
+static void
+evf_handle_retire(struct evf_handle *h)
+{
+	struct evf_domain *d = h->owner->domain;
+	mtx_assert(&d->lock, MA_OWNED);
+	KASSERT(h->closed, ("EVF live handle retired"));
+	evf_drop(h->object);
+	TAILQ_INSERT_TAIL(&d->dead_handles, h, link);
+}
+
+/* Called without either mutex; final destruction stays outside both. */
+static void
+evf_handle_drop(struct evf_handle *h)
+{
+	struct evf_domain *d = h->owner->domain;
+	if (!refcount_release(&h->refs))
+		return;
+	mtx_lock(&d->lock);
+	evf_handle_retire(h);
+	mtx_unlock(&d->lock);
+	evf_gc(d);
+}
+
 static struct evf_object *
 evf_named(struct evf_domain *d, const char *name)
 {
@@ -295,22 +348,26 @@ static void
 evf_abort(struct evf_object *v, int error)
 {
 	struct evf_waiter *w;
+	mtx_assert(&v->lock, MA_OWNED);
 	TAILQ_FOREACH(w, &v->waiters, link) {
 		if (!w->done) {
 			w->done = true;
 			w->error = error;
 		}
 	}
-	cv_broadcast(&v->domain->changed);
+	cv_broadcast(&v->changed);
 }
 
 static void
 evf_kill(struct evf_object *v)
 {
+	mtx_assert(&v->lock, MA_OWNED);
 	if (!v->live)
 		return;
+	mtx_lock(&v->domain->lock);
 	v->live = false;
 	TAILQ_REMOVE(&v->domain->objects, v, link);
+	mtx_unlock(&v->domain->lock);
 	evf_abort(v, EIDRM); /* ASSUMED: delete/exit with pending waiters */
 }
 
@@ -321,37 +378,53 @@ evf_remove_handle(struct evf_handle *h)
 	struct evf_domain *d = v->domain;
 	struct evf_waiter *w;
 
+	mtx_assert(&v->lock, MA_OWNED);
+	if (h->closed)
+		return;
+	h->closed = true;
 	/* ASSUMED: closing a handle aborts only its uncommitted waits. */
 	TAILQ_FOREACH(w, &v->waiters, link)
 		if (!w->done && w->handle_id == h->id) {
 			w->done = true;
 			w->error = EIDRM;
 		}
-	cv_broadcast(&d->changed);
+	cv_broadcast(&v->changed);
+	mtx_lock(&d->lock);
 	TAILQ_REMOVE(&d->handles, h, link);
 	v->handles--;
-	evf_drop(v);
-	TAILQ_INSERT_TAIL(&d->dead_handles, h, link);
+	if (refcount_release(&h->refs)) /* table reference */
+		evf_handle_retire(h);
+	mtx_unlock(&d->lock);
 }
 
 void
 sce_evf_detach(struct sce_evf_owner *o)
 {
-	struct evf_handle *h, *next;
+	struct evf_handle *h;
 	struct evf_domain *d;
 	if (o == NULL)
 		return;
 	d = o->domain;
 	mtx_lock(&d->lock);
 	o->dead = true;
-	TAILQ_FOREACH_SAFE(h, &d->handles, link, next)
-		if (h->owner == o) {
-			/* ASSUMED: creator exit/exec unpublishes and invalidates
-			 * openers. They can still close their stale handles. */
-			if (h->creator)
-				evf_kill(h->object);
-			evf_remove_handle(h);
-		}
+	for (;;) {
+		TAILQ_FOREACH(h, &d->handles, link)
+			if (h->owner == o)
+				break;
+		if (h == NULL)
+			break;
+		refcount_acquire(&h->refs);
+		mtx_unlock(&d->lock);
+		mtx_lock(&h->object->lock);
+		/* ASSUMED: creator exit/exec unpublishes and invalidates
+		 * openers. They can still close their stale handles. */
+		if (h->creator)
+			evf_kill(h->object);
+		evf_remove_handle(h);
+		mtx_unlock(&h->object->lock);
+		evf_handle_drop(h);
+		mtx_lock(&d->lock);
+	}
 	mtx_unlock(&d->lock);
 	evf_gc(d);
 	evf_owner_drop(o);
@@ -422,6 +495,7 @@ evf_publish(struct thread *td, struct evf_handle *h, struct sce_evf_owner *o,
 	h->object = v;
 	h->creator = creator;
 	h->id = o->domain->next_id++;
+	refcount_init(&h->refs, 1); /* table */
 	v->handles++;
 	v->refs++;
 	v->observed = true;
@@ -463,6 +537,8 @@ sys_orbis_evf_create(struct thread *td, struct orbis_evf_create_args *uap)
 	v = malloc(sizeof(*v), M_EVF, M_WAITOK | M_ZERO);
 	h = malloc(sizeof(*h), M_EVF, M_WAITOK | M_ZERO);
 	v->domain = d;
+	mtx_init(&v->lock, "sce_evf", NULL, MTX_DEF);
+	cv_init(&v->changed, "sceevf");
 	v->attr = uap->attr;
 	v->bits = uap->bits;
 	strcpy(v->name, name);
@@ -481,7 +557,10 @@ sys_orbis_evf_create(struct thread *td, struct orbis_evf_create_args *uap)
 	    !fallback->observed &&
 	    fallback->refs == 1 && fallback->handles == 0 &&
 	    fallback->nwaiters == 0 && fallback->bits == 0) {
-		evf_kill(fallback);
+		/* Never observed means no handle/syscall can reach this boot
+		 * object. d->lock alone excludes its first publication. */
+		fallback->live = false;
+		TAILQ_REMOVE(&d->objects, fallback, link);
 		evf_drop(fallback);
 	}
 	/* Revalidate after sleeping, serialize duplicate-name publication. */
@@ -500,6 +579,8 @@ sys_orbis_evf_create(struct thread *td, struct orbis_evf_create_args *uap)
 	evf_gc(d);
 	if (error != 0) {
 		free(h, M_EVF);
+		cv_destroy(&v->changed);
+		mtx_destroy(&v->lock);
 		free(v, M_EVF);
 		mtx_lock(&d->lock);
 		o->count--;
@@ -560,6 +641,7 @@ static bool
 evf_satisfy(struct evf_object *v, struct evf_waiter *w)
 {
 	uint64_t matched = v->bits & w->bits;
+	mtx_assert(&v->lock, MA_OWNED);
 	if ((w->mode & 3) == 1 ? matched != w->bits : matched == 0)
 		return (false);
 	w->result = v->bits;
@@ -578,7 +660,6 @@ evf_operation(struct thread *td, uint32_t id, int op, uint64_t bits,
     int *count)
 {
 	struct sce_evf_owner *o;
-	struct evf_domain *d;
 	struct evf_object *v;
 	struct evf_handle *h;
 	struct evf_waiter *w;
@@ -589,11 +670,9 @@ evf_operation(struct thread *td, uint32_t id, int op, uint64_t bits,
 	if (td->td_proc->p_sysent != sce_exec_sysvec)
 		return (ENOSYS);
 	o = evf_owner(td);
-	d = o->domain;
-	mtx_lock(&d->lock);
-	h = evf_find(o, id);
+	h = evf_get(o, id);
 	v = h != NULL ? h->object : NULL;
-	if (h == NULL)
+	if (h == NULL || h->closed)
 		error = ESRCH;
 	else if (op == 541) {
 		if (h->creator)
@@ -632,10 +711,12 @@ evf_operation(struct thread *td, uint32_t id, int op, uint64_t bits,
 		TAILQ_FOREACH(w, &v->waiters, link)
 			if (!w->done)
 				(void)evf_satisfy(v, w);
-		cv_broadcast(&d->changed);
+		cv_broadcast(&v->changed);
 	}
-	mtx_unlock(&d->lock);
-	evf_gc(d);
+	if (h != NULL) {
+		mtx_unlock(&v->lock);
+		evf_handle_drop(h);
+	}
 	evf_owner_drop(o);
 	if (error == 0)
 		td->td_retval[0] = 0;
@@ -677,7 +758,6 @@ evf_wait(struct thread *td, uint32_t id, uint64_t bits, uint32_t mode,
     uint64_t *result, uint32_t *timeout, bool poll)
 {
 	struct sce_evf_owner *o;
-	struct evf_domain *d;
 	struct evf_object *v;
 	struct evf_handle *h;
 	struct evf_waiter w = { .bits = bits, .mode = mode,
@@ -700,21 +780,21 @@ evf_wait(struct thread *td, uint32_t id, uint64_t bits, uint32_t mode,
 		error = copyin(timeout, &us, sizeof(us));
 		if (error != 0)
 			goto done;
-		deadline = sbinuptime() + ustosbt(us);
+		/* Zero is an immediate poll, with no remaining budget to measure. */
+		if (us != 0)
+			deadline = sbinuptime() + ustosbt(us);
 	}
 	/* Access to td_priority is synchronized by the thread lock. */
 	thread_lock(td);
 	w.priority = td->td_priority;
 	thread_unlock(td);
 	o = evf_owner(td);
-	d = o->domain;
-	mtx_lock(&d->lock);
-	h = evf_find(o, id);
-	if (h == NULL || !h->object->live) {
+	h = evf_get(o, id);
+	v = h != NULL ? h->object : NULL;
+	if (h == NULL || h->closed || !v->live) {
 		error = ESRCH;
 		goto unlock;
 	}
-	v = h->object;
 	strcpy(trace.name, v->name);
 	trace.before = trace.after = v->bits;
 	trace.state_valid = 1;
@@ -740,11 +820,11 @@ evf_wait(struct thread *td, uint32_t id, uint64_t bits, uint32_t mode,
 		error = EBUSY;
 		goto unlock;
 	}
-	if (deadline != 0 && sbinuptime() >= deadline) {
+	if (timeout != NULL && deadline == 0) {
 		error = ETIMEDOUT;
 		goto unlock;
 	}
-	v->refs++; /* sleeper: handles may disappear while CV drops the lock */
+	/* The syscall's handle pin survives removal of every table handle. */
 	v->nwaiters++;
 	next = NULL;
 	if ((v->attr & 3) == 2)
@@ -757,14 +837,16 @@ evf_wait(struct thread *td, uint32_t id, uint64_t bits, uint32_t mode,
 		TAILQ_INSERT_TAIL(&v->waiters, &w, link);
 	while (!w.done) {
 		if (deadline != 0) {
+			/* Preserve expiry before signal precedence. This read holds
+			 * only this object's mutex, never the registry mutex. */
 			if (sbinuptime() >= deadline) {
 				error = ETIMEDOUT;
 				break;
 			}
-			error = cv_timedwait_sig_sbt(&d->changed, &d->lock,
+			error = cv_timedwait_sig_sbt(&v->changed, &v->lock,
 			    deadline, 0, C_ABSOLUTE);
 		} else
-			error = cv_wait_sig(&d->changed, &d->lock);
+			error = cv_wait_sig(&v->changed, &v->lock);
 		if (w.done)
 			break;
 		if (error == EWOULDBLOCK)
@@ -778,10 +860,9 @@ evf_wait(struct thread *td, uint32_t id, uint64_t bits, uint32_t mode,
 		error = w.error;
 	TAILQ_REMOVE(&v->waiters, &w, link);
 	v->nwaiters--;
-	evf_drop(v);
 unlock:
 	/* MEASURED: unsatisfied poll/wait returns the current snapshot too.
-	 * Even a last sleeper's drop only queues GC until this lock is released. */
+	 * The handle pin keeps the object alive through unlocked copyout. */
 	if (error == ETIMEDOUT || error == EBUSY)
 		w.result = v->bits;
 	if (trace.state_valid) {
@@ -790,12 +871,17 @@ unlock:
 		trace.before = w.done && w.error == 0 ? w.before : v->bits;
 		trace.after = w.done && w.error == 0 ? w.after : v->bits;
 	}
-	mtx_unlock(&d->lock);
+	if (h != NULL)
+		mtx_unlock(&v->lock);
 	/* Timeout is updated on success and every terminal wait outcome, including
 	 * EINTR: libkernel retries with this remaining budget, not a fresh one. */
 	if (timeout != NULL) {
-		left = deadline - sbinuptime();
-		us = error == ETIMEDOUT || left <= 0 ? 0 : sbttous(left);
+		if (deadline == 0)
+			us = 0;
+		else {
+			left = deadline - sbinuptime();
+			us = error == ETIMEDOUT || left <= 0 ? 0 : sbttous(left);
+		}
 		copy_error = copyout(&us, timeout, sizeof(us));
 		if (copy_error != 0)
 			error = copy_error;
@@ -808,7 +894,8 @@ unlock:
 		else
 			trace.result_valid = 1;
 	}
-	evf_gc(d);
+	if (h != NULL)
+		evf_handle_drop(h);
 	evf_owner_drop(o);
 done:
 	if (!entered)
