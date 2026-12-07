@@ -1160,6 +1160,22 @@ fact = "read:libScePad.sprx@11.00#0x1b54"
 # Exact key2 only; absent/unknown ENODEV untouched; nested fault EFAULT.
 
 [[device.ioctl]]
+name = "read_disconnected_keyboard"
+command = 0x80204814
+direction = "in"
+size = 32
+payload = "handle:u32@0 padding@4 samples:u64@8 count:u32@16 padding@20 device_key:u64@24"
+fact = "read:libSceKeyboard.sprx@11.00#0xb05"
+# READ +0xa30..+0xb05 count1..16, optional bit31; nested device key is u32.
+# ASSUMED disconnected logical keyboard only: own-fd selector1 registration,
+# zero samples (no sample writes), device key=0, syscall retval0. Original
+# library constructs its neutral public state. No physical keyboard invented.
+# Wrong family/stale/foreign fd EBADF, cross-jail EXDEV, bad count EINVAL,
+# key copyout fault EFAULT. Samples are untouched because count is zero.
+# Retail public opens succeed; raw detached semantics OPEN.
+# Sources and verification limits: docs/research/s37-guest-clock.md.
+
+[[device.ioctl]]
 name = "read_pad_internal_samples"
 command = 0x8030482e
 direction = "in"
@@ -1267,7 +1283,11 @@ fact = "read:libScePad.sprx@11.00#0x836"
 # READ ordinary input {-1,3,0}; nonnegative return is a handle. The older note
 # and round2 probe swapped its first two words; that malformed tuple returned
 # MEASURED subsystem status0x803b000a, CF0/errno0, not a valid-handle capture.
-# ASSUMED only exact ordinary form admitted (else EINVAL), 16 fd-owned slots,
+# READ Keyboard +0x451..0x47e registers {-1,1,0}; public user/port/index
+# go to sceMbusAddHandleByUserId, not this request. Admit that form too.
+# MEASURED public Keyboard opens return positive handles on retail
+# (orbdata measured/ps4/hardware/libSceKeyboard.json); presence not measured.
+# ASSUMED only these exact forms admitted (else EINVAL), 16 fd-owned slots,
 # positive never-reused module-lifetime u32 handles starting above0x10000,
 # bounded at INT32_MAX (exhaustion EMFILE); registration allowed while absent.
 # dup shares; independent opens do not. Exec/exit/final close revoke; handles
@@ -1280,7 +1300,8 @@ direction = "in"
 size = 8
 payload = "selector:u32@0 handle:u32@4"
 fact = "read:libScePad.sprx@11.00#0x94d"
-# ASSUMED selector3 only EINVAL otherwise; unknown/stale/foreign handle EBADF.
+# ASSUMED selector1/3 only EINVAL otherwise; family must match registration;
+# unknown/stale/foreign handle EBADF. Keyboard uses selector1 at +0x620.
 
 [[device.ioctl]]
 name = "controller_info"
@@ -1292,6 +1313,10 @@ fact = "read:libScePad.sprx@11.00#0x374c"
 # MEASURED 40 captures: same64 bytes as device-info, +4 is logical key, not
 # input handle. ASSUMED own live registration only; EBADF before nested copy
 # for stale/unknown/foreign handles; absent ENODEV, bad output EFAULT.
+# READ libSceKeyboard +0x10bf shares this ioctl for GetConnection and treats
+# CF0 status0x803b0003 as disconnected. ASSUMED headless selector1 policy:
+# own live Keyboard registration returns that status without nested copy,
+# regardless of Pad presence; stale/unknown/foreign handles still EBADF.
 # 0x8030482e uses the separate ASSUMED virtual report contract above;
 # metadata success alone does not establish raw/report or PS/login semantics.
 

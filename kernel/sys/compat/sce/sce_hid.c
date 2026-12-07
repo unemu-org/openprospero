@@ -36,7 +36,7 @@ static struct cdev *sce_hid_dev;
 static u_int sce_hid_refs;
 static struct mtx sce_hid_lock;
 struct sce_hid_registration_state {
-	uint32_t handle, port, state;
+	uint32_t handle, port, state, selector;
 	uint64_t generation, cursor, binding_revision;
 	bool reading;
 };
@@ -577,6 +577,13 @@ sce_hid_handle_control(void *data, void *arg)
 			break;
 	if (i == 16)
 		return (0);
+	/* The authored physical device is a Pad. A logical keyboard must never
+	 * receive its reports through an accidentally reused numeric handle. */
+	if (control->cmd == SCE_HID_CONNECT_HANDLE &&
+	    target->registrations[i].selector != 3) {
+		control->error = ENODEV;
+		return (1);
+	}
 	control->error = 0;
 	mtx_lock(&domain->lock);
 	if (control->cmd == SCE_HID_CONNECT_HANDLE) {
@@ -641,7 +648,7 @@ sce_hid_read_pad(struct sce_hid_file *file,
 		    file->registrations[i].handle == request->handle)
 			break;
 	error = EBADF;
-	if (i == 16)
+	if (i == 16 || file->registrations[i].selector != 3)
 		goto unlock;
 	registration = &file->registrations[i];
 	if (registration->reading) {
@@ -824,13 +831,42 @@ sce_hid_ioctl(struct cdev *dev __unused, u_long cmd, caddr_t data,
 		mtx_unlock(&domain->lock);
 		return (error);
 	}
+	if (cmd == SCE_HID_READ_KEYBOARD) {
+		const struct sce_hid_keyboard_read_request *read = (const void *)data;
+		uint32_t count = read->count & 0x7fffffffU, device_key = 0;
+
+		/* READ libSceKeyboard +0xa30: count 1..16, optional bit31.
+		 * ASSUMED headless policy: logical opens succeed without hardware,
+		 * reads report no samples and no physical device key.
+		 * The original library constructs its neutral state from this. */
+		if (count == 0 || count > 16)
+			return (EINVAL);
+		mtx_lock(&sce_hid_lock);
+		for (i = 0; i < 16; i++)
+			if (file->registrations[i].handle != 0 &&
+			    file->registrations[i].handle == read->handle &&
+			    file->registrations[i].selector == 1)
+				break;
+		mtx_unlock(&sce_hid_lock);
+		if (i == 16)
+			return (EBADF);
+		error = copyout(&device_key, (void *)(uintptr_t)read->device_key,
+		    sizeof(device_key));
+		if (error == 0)
+			td->td_retval[0] = 0;
+		return (error);
+	}
 	if (cmd == SCE_HID_REGISTER) {
 		registration = (const void *)data;
 		/* READ Pad +0x836/+0x83c: {-1,3,0}, NOT {3,-1,0}.
-		 * Only the ordinary Pad form is admitted. Lifetime, capacity and
-		 * errno policy are ASSUMED; raw reads have a separate provisional layout. */
+		 * Keyboard +0x451..0x47e uses {-1,1,0}, independently of its
+		 * user/port/index arguments to Mbus. Retail public opens return
+		 * handles (orbdata hardware libSceKeyboard); admit while absent.
+		 * Lifetime, capacity and errno policy are ASSUMED; raw Pad reads
+		 * have a separate provisional layout. */
 		if (registration->device_id != UINT32_MAX ||
-		    registration->selector != 3 || registration->index != 0)
+		    (registration->selector != 3 && registration->selector != 1) ||
+		    registration->index != 0)
 			return (EINVAL);
 		mtx_lock(&sce_hid_lock);
 		for (i = 0; i < 16 && file->registrations[i].handle != 0; i++)
@@ -838,6 +874,7 @@ sce_hid_ioctl(struct cdev *dev __unused, u_long cmd, caddr_t data,
 		error = EMFILE;
 		if (i < 16 && sce_hid_next_registration < INT32_MAX) {
 			file->registrations[i].handle = ++sce_hid_next_registration;
+			file->registrations[i].selector = registration->selector;
 			td->td_retval[0] = file->registrations[i].handle;
 			error = 0;
 		}
@@ -845,16 +882,23 @@ sce_hid_ioctl(struct cdev *dev __unused, u_long cmd, caddr_t data,
 		return (error);
 	}
 	if (cmd == SCE_HID_UNREGISTER || cmd == SCE_HID_CONTROLLER_INFO) {
+		bool keyboard_query;
+
 		unregistration = (const void *)data;
 		query = (const void *)data;
-		if (cmd == SCE_HID_UNREGISTER && unregistration->selector != 3)
+		if (cmd == SCE_HID_UNREGISTER && unregistration->selector != 3 &&
+		    unregistration->selector != 1)
 			return (EINVAL);
 		mtx_lock(&sce_hid_lock);
 		for (i = 0; i < 16; i++)
 			if (file->registrations[i].handle != 0 &&
 			    file->registrations[i].handle == (cmd == SCE_HID_UNREGISTER ?
-			    unregistration->handle : query->device_id))
+			    unregistration->handle : query->device_id) &&
+			    (cmd != SCE_HID_UNREGISTER ||
+			    file->registrations[i].selector == unregistration->selector))
 				break;
+		keyboard_query = i < 16 && cmd == SCE_HID_CONTROLLER_INFO &&
+		    file->registrations[i].selector == 1;
 		if (i < 16 && cmd == SCE_HID_UNREGISTER)
 			sce_hid_registration_clear(&file->registrations[i]);
 		mtx_unlock(&sce_hid_lock);
@@ -862,6 +906,14 @@ sce_hid_ioctl(struct cdev *dev __unused, u_long cmd, caddr_t data,
 			return (EBADF);
 		if (cmd == SCE_HID_UNREGISTER)
 			return (0);
+		if (keyboard_query) {
+			/* READ libSceKeyboard +0x10bf shares this query; its wrapper
+			 * recognizes 0x803b0003 as disconnected. ASSUMED headless
+			 * policy: CF0 subsystem status, no nested metadata copy,
+			 * independent of Pad presence in the same jail. */
+			td->td_retval[0] = 0x803b0003U;
+			return (0);
+		}
 	}
 	if (cmd == SCE_HID_DEVICE_INFO || cmd == SCE_HID_CALIBRATION ||
 	    cmd == SCE_HID_CALIBRATION_RATIOS || cmd == SCE_HID_CONTROLLER_INFO) {

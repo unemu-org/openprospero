@@ -28,7 +28,7 @@ class Hid(unittest.TestCase):
                 "\nstatic void\nitimer_start", timing.index("int\neventratecheck("))]
             logging = (REPO / "kernel/sys/compat/sce/sce_mdbg.c").read_text()
             logger = logging[logging.index("bool\nsce_unsupported("):logging.index(
-                "\nint\nsce_mdbg_service(", logging.index("bool\nsce_unsupported("))]
+                "\nvoid\nsce_rdup_log_failure(", logging.index("bool\nsce_unsupported("))]
             source, exe = Path(tmp, "test.c"), Path(tmp, "test")
             source.write_text((REPO / "tests/orbis/host/hid_shim.h").read_text()
                               + limiter + logger + '#include <compat/sce/sce_hid.h>\n'

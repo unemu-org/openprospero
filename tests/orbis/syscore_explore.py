@@ -135,6 +135,7 @@ import build  # noqa: E402
 import pad_script  # noqa: E402
 import memory_xlate  # noqa: E402
 import time_xlate  # noqa: E402
+import vm_clock  # noqa: E402
 
 OBJ = os.environ.get("MAKEOBJDIRPREFIX", os.path.expanduser("~/src/orbkit-dev/obj"))
 LOCK = os.path.join(OBJ, "image.lock")
@@ -759,7 +760,7 @@ def prepare_module(img, iso, d, module, *, devfs_rules=False, dev_directory=None
                     "-b", str(img.resolve()), str(overlay)], check=True)
     with (d / "prepare-console.log").open("wb") as log:
         c = Console([os.path.join(REPO, "tools", "qemu", "run.sh"),
-                     *iso_args(iso)], log,
+                     *vm_clock.qemu_args(), *iso_args(iso)], log,
                     env=dict(os.environ, IMAGE=str(overlay), PERSIST="1"))
         try:
             if dev_directory:
@@ -1099,7 +1100,9 @@ def validate_arch(a):
 
 def vm_command(a, iso, storage=(), extras=()):
     arch = ['--arch', 'arm64'] if getattr(a, 'arch', 'amd64') == 'arm64' else []
-    return [str(Path(REPO, 'tools/qemu/run.sh')), *arch, *iso_args(iso), *storage, *extras]
+    return [str(Path(REPO, 'tools/qemu/run.sh')), *arch,
+            *vm_clock.qemu_args(arch=getattr(a, 'arch', 'amd64')),
+            *iso_args(iso), *storage, *extras]
 
 
 def guest_command(a):

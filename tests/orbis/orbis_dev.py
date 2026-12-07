@@ -192,7 +192,7 @@ def boot(directory):
     env.update(IMAGE=state['image'], PERSIST='1')
     env.pop('RESULTS_CONTROL', None)
     console = harness.Console([str(Path(harness.REPO, 'tools/qemu/run.sh')),
-                               *qemu_args(directory)], log, env=env)
+                               *harness.vm_clock.qemu_args(env), *qemu_args(directory)], log, env=env)
     update(directory, phase='booting', qemu_owner=f'{console.p.pid} {lstart(console.p.pid)}',
            boot_dir=str(generation))
     channel = harness.Channel(str(results), console)

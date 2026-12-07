@@ -159,7 +159,19 @@ console="comconsole"
 autoboot_delay="1"
 beastie_disable="YES"
 orbis_load="YES"
+product_vars="smbios.system.product"
 EOT
+# Stock loader product configuration, selected only by the KVM launcher.
+# Never put these tunables in the shared image's unconditional loader.conf:
+# TCG's per-vCPU TSCs are not synchronous.
+mkdir -p "$STAGE/boot/loader.conf.d/OpenProspero-KVM-TSC"
+echo './boot/loader.conf.d type=dir uname=root gname=wheel mode=0755' >> "$STAGE/METALOG"
+echo './boot/loader.conf.d/OpenProspero-KVM-TSC type=dir uname=root gname=wheel mode=0755' >> "$STAGE/METALOG"
+add boot/loader.conf.d/OpenProspero-KVM-TSC/clock.conf 0644 <<'EOT'
+kern.timecounter.invariant_tsc="1"
+kern.timecounter.smp_tsc="1"
+EOT
+add etc/rc.d/op_clock 0555 < "$REPO/tools/build/guest-clock.sh"
 else
 add boot/loader.conf 0644 <<'EOT'
 autoboot_delay="1"

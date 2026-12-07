@@ -12,6 +12,19 @@
 #define SCE_HID_DISCONNECT_HANDLE 0x800c480bUL
 #define SCE_HID_SET_HANDLE_STATE 0x800c480dUL
 #define SCE_HID_READ_PAD 0x8030482eUL
+#define SCE_HID_READ_KEYBOARD 0x80204814UL
+/* READ libSceKeyboard 11.00 +0xa30: count bit31 selects state reads.
+ * There are no raw reports when the logical keyboard is disconnected. */
+struct sce_hid_keyboard_read_request {
+	uint32_t handle, padding4;
+	uint64_t samples;
+	uint32_t count, padding20;
+	uint64_t device_key;
+};
+_Static_assert(sizeof(struct sce_hid_keyboard_read_request) == 32,
+    "HID keyboard read outer");
+_Static_assert(__builtin_offsetof(struct sce_hid_keyboard_read_request, device_key) == 24,
+    "HID keyboard device key pointer");
 /* READ libScePsm +0x29cd3: PS input, distinct from Intercepted bit31. */
 #define SCE_HID_RAW_PAD_PS 0x00010000U
 /* READ Pad +0xf96..+0xfdd. Padding is not an input field. */

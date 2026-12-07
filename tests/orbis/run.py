@@ -102,6 +102,7 @@ import m3t2_observer
 import m3t3_observer
 import m3t3_orbdata
 import capture_transport
+import vm_clock
 import c1
 
 # The ENOSYS probes the syscalls image calls, read by the same code that keeps them free of
@@ -2941,7 +2942,7 @@ def main():
         os.remove(results)  # never read a previous run's frames before QEMU truncates the file
     # Precreate QEMU's raw result channel with private permissions too.
     os.close(os.open(results, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
-    c = Console([os.path.join(REPO, "tools", "qemu", "run.sh")], log,
+    c = Console([os.path.join(REPO, "tools", "qemu", "run.sh"), *vm_clock.qemu_args()], log,
                 env=vm_environment(os.environ, manifest["title"]["staged"] and
                                    (selected is None or "title" in selected), results))
     ch = Channel(results, c)

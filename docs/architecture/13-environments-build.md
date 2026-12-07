@@ -217,3 +217,18 @@ The board remains the build and execution host; the Mac orchestrates.
 ## Sources
 
 - OpenProspero technical plan v3, section "Environments and hardware".
+
+## Amendment 2026-12-07 (op-1y2.49): TSC timecounter on the KVM host
+
+Under KVM every HPET read exits to QEMU user space; host traces counted 55,000-77,000 exits/s,
+which kept the guest's two system vCPUs busy. The shared CPU profile above stays unchanged
+(`kvm=off`, no invariant-TSC or x2APIC change), because it is tied to the translator reference.
+Instead the amd64 KVM dev and gate launchers mark the machine with
+`-smbios type=1,product=OpenProspero-KVM-TSC`. The image's `boot/loader.conf` sets
+`product_vars="smbios.system.product"`, so FreeBSD's loader reads
+`boot/loader.conf.d/OpenProspero-KVM-TSC/clock.conf`, which sets `kern.timecounter.invariant_tsc=1`
+and `kern.timecounter.smp_tsc=1`. The rc script `op_clock` (`tools/build/guest-clock.sh`, after
+sysctl, before the jails) then selects the registered `TSC`/`TSC-low` counter only if FreeBSD's own
+SMP synchronisation test admitted it with non-negative quality, and prints
+`op-clock: product=... timecounter=...` on every boot. Unmarked launches (Mac TCG, where vCPU TSCs are
+not synchronised) keep HPET. Gate batch16b: the KVM orbis VM booted with `timecounter=TSC-low`.

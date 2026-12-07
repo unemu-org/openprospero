@@ -70,7 +70,7 @@ elif name == "python3" and a[0].endswith("make.py"):
     kv = dict(s.split("=", 1) for s in a if "=" in s and not s.startswith("--"))
     if "DESTDIR" in kv:
         stage = Path(kv["DESTDIR"])
-        for d in ("etc/rc.conf.d", "boot", "root"):
+        for d in ("etc/rc.conf.d", "etc/rc.d", "boot", "root"):
             (stage / d).mkdir(parents=True, exist_ok=True)
         for n in ("pmbr", "gptboot", "loader.efi"):
             (stage / "boot" / n).write_text("boot fixture\n")
@@ -99,7 +99,7 @@ class ToolingTests(unittest.TestCase):
         self.repo = self.root / "repo"
         for name in (*SCRIPTS, "tools/qemu/amd64-cpu.txt", "tools/pins", "tools/build/jail.conf",
                      "tools/build/orbis-console.sh", "tools/build/orbis-jail.sh",
-                     "tools/build/orbis-identity.sh", "tools/build/sony-tree.sh",
+                     "tools/build/orbis-identity.sh", "tools/build/sony-tree.sh", "tools/build/guest-clock.sh",
                      "config/devfs.orbis.rules", "config/sony-tree.mtree"):
             dest = self.repo / name
             dest.parent.mkdir(parents=True, exist_ok=True)
@@ -187,11 +187,25 @@ class ToolingTests(unittest.TestCase):
         self.run_script(SCRIPTS[0], "--arch", "amd64")
         self.assertEqual(self.observed(), expected)
 
-    def test_amd64_image_unchanged(self):
+    def test_amd64_image_changes_only_host_clock_configuration(self):
         extra = self.root / "extra"
         (extra / "root").mkdir(parents=True)
         (extra / "root/test").write_text("fixture\n")
         expected = self.baseline(SCRIPTS[1], IMAGE_EXTRA=str(extra))
+        # S37 adds a product-selected loader profile and one native rc hook;
+        # retain the historical comparison for all other staged bytes/tools.
+        files = expected[1]
+        files['stage/boot/loader.conf'] += b'product_vars="smbios.system.product"\n'
+        files['stage/boot/loader.conf.d/OpenProspero-KVM-TSC/clock.conf'] = (
+            b'kern.timecounter.invariant_tsc="1"\nkern.timecounter.smp_tsc="1"\n')
+        files['stage/etc/rc.d/op_clock'] = (REPO / 'tools/build/guest-clock.sh').read_bytes()
+        additions = (
+            './boot/loader.conf.d type=dir uname=root gname=wheel mode=0755',
+            './boot/loader.conf.d/OpenProspero-KVM-TSC type=dir uname=root gname=wheel mode=0755',
+            './boot/loader.conf.d/OpenProspero-KVM-TSC/clock.conf type=file uname=root gname=wheel mode=0644',
+            './etc/rc.d/op_clock type=file uname=root gname=wheel mode=0555')
+        files['stage/METALOG'] = ('\n'.join(sorted(set(
+            files['stage/METALOG'].decode().splitlines()) | set(additions)))+'\n').encode()
         self.run_script(SCRIPTS[1], IMAGE_EXTRA=str(extra))
         self.assertEqual(self.observed(), expected)
         self.run_script(SCRIPTS[1], "--arch", "amd64", IMAGE_EXTRA=str(extra))

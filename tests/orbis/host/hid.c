@@ -590,6 +590,89 @@ static void metadata_cases(void) {
  assert(!sce_hid_ioctl(&node,SCE_HID_DEVICE_INFO,(void *)&q,0,&td));
  assert(!memcmp(arena,&expected,64));
 }
+static void keyboard_cases(void) {
+ struct sce_proc keyboard_image={0};
+ struct proc keyboard_proc={&vector,43,"IME",&keyboard_image};
+ struct thread td={.td_proc=&keyboard_proc,.td_ucred=&cred};
+ struct handle keyboard={0},foreign={0};
+ struct handle *original=current_file;
+ current_file=&keyboard;
+ assert(!sce_hid_open(&node,0,0,&td));
+ struct sce_hid_registration r={UINT32_MAX,1,0};
+ uint32_t handles[2];
+ for(unsigned i=0;i<2;i++) {
+  assert(!sce_hid_ioctl(&node,SCE_HID_REGISTER,(void *)&r,0,&td));
+  handles[i]=(uint32_t)td.td_retval[0];
+  assert(handles[i] && (i==0 || handles[0]!=handles[1]));
+ }
+ uint32_t device_key[3]={0xa5a5a5a5,0xa5a5a5a5,0xa5a5a5a5};
+ unsigned char samples[96];memset(samples,0xa5,sizeof(samples));
+ struct sce_hid_keyboard_read_request read={.handle=handles[0],
+  .samples=(uintptr_t)samples,.device_key=(uintptr_t)&device_key[1]};
+ for(unsigned state=0;state<2;state++) for(unsigned count=1;count<=16;count++) {
+  read.count=count|(state ? 0x80000000U : 0);
+  td.td_retval[0]=99;
+  assert(!sce_hid_ioctl(&node,SCE_HID_READ_KEYBOARD,(void *)&read,0,&td));
+  assert(td.td_retval[0]==0 && device_key[1]==0);
+  assert(device_key[0]==0xa5a5a5a5 && device_key[2]==0xa5a5a5a5);
+  for(unsigned i=0;i<sizeof(samples);i++) assert(samples[i]==0xa5);
+ }
+ read.count=0;assert(sce_hid_ioctl(&node,SCE_HID_READ_KEYBOARD,(void *)&read,0,&td)==EINVAL);
+ read.count=17;assert(sce_hid_ioctl(&node,SCE_HID_READ_KEYBOARD,(void *)&read,0,&td)==EINVAL);
+ read.count=1;read.device_key=1;
+ assert(sce_hid_ioctl(&node,SCE_HID_READ_KEYBOARD,(void *)&read,0,&td)==EFAULT);
+ read.device_key=(uintptr_t)&device_key[1];
+ struct sce_hid_read_request pad_read={.handle=handles[0],.count=1};
+ assert(sce_hid_ioctl(&node,SCE_HID_READ_PAD,(void *)&pad_read,0,&td)==EBADF);
+ struct sce_hid_device_request info={.device_id=handles[0],.address=(uintptr_t)samples};
+ /* GetConnection recognizes this CF0 subsystem result as disconnected.
+  * A live Pad in the same jail must never supply Keyboard metadata. */
+ for(unsigned attached=0;attached<2;attached++) {
+  assert(!sce_hid_pad_set(&jail_a,attached,0));
+  for(unsigned i=0;i<2;i++) {
+   info.device_id=handles[i];td.td_retval[0]=99;
+   assert(!sce_hid_ioctl(&node,SCE_HID_CONTROLLER_INFO,(void *)&info,0,&td));
+   assert(td.td_retval[0]==0x803b0003U);
+   for(unsigned j=0;j<sizeof(samples);j++) assert(samples[j]==0xa5);
+  }
+ }
+ info.device_id=handles[0];info.address=1;td.td_retval[0]=99;
+ assert(!sce_hid_ioctl(&node,SCE_HID_CONTROLLER_INFO,(void *)&info,0,&td));
+ assert(td.td_retval[0]==0x803b0003U); /* No nested output while absent. */
+ struct sce_hid_handle_request bind={43,handles[0],0x10020000};
+ assert(sce_hid_ioctl(&node,SCE_HID_CONNECT_HANDLE,(void *)&bind,0,&td)==ENODEV);
+ cred.cr_prison=&jail_b;
+ assert(sce_hid_ioctl(&node,SCE_HID_READ_KEYBOARD,(void *)&read,0,&td)==EXDEV);
+ assert(sce_hid_ioctl(&node,SCE_HID_CONTROLLER_INFO,(void *)&info,0,&td)==EXDEV);
+ cred.cr_prison=&jail_a;
+ struct sce_proc other_image={0};keyboard_proc.image=&other_image;
+ assert(sce_hid_ioctl(&node,SCE_HID_CONTROLLER_INFO,(void *)&info,0,&td)==EBADF);
+ keyboard_proc.image=&keyboard_image;
+ struct sce_hid_unregistration u={3,handles[0]};
+ assert(sce_hid_ioctl(&node,SCE_HID_UNREGISTER,(void *)&u,0,&td)==EBADF);
+ current_file=&foreign;assert(!sce_hid_open(&node,0,0,&td));
+ assert(sce_hid_ioctl(&node,SCE_HID_READ_KEYBOARD,(void *)&read,0,&td)==EBADF);
+ assert(sce_hid_ioctl(&node,SCE_HID_CONTROLLER_INFO,(void *)&info,0,&td)==EBADF);
+ r.selector=3;assert(!sce_hid_ioctl(&node,SCE_HID_REGISTER,(void *)&r,0,&td));
+ uint32_t pad_handle=td.td_retval[0];read.handle=pad_handle;
+ assert(sce_hid_ioctl(&node,SCE_HID_READ_KEYBOARD,(void *)&read,0,&td)==EBADF);
+ close_handle(&foreign);current_file=&keyboard;read.handle=handles[0];
+ u.selector=1;
+ assert(!sce_hid_ioctl(&node,SCE_HID_UNREGISTER,(void *)&u,0,&td));
+ assert(sce_hid_ioctl(&node,SCE_HID_READ_KEYBOARD,(void *)&read,0,&td)==EBADF);
+ assert(sce_hid_ioctl(&node,SCE_HID_CONTROLLER_INFO,(void *)&info,0,&td)==EBADF);
+ read.handle=handles[1];
+ assert(!sce_hid_ioctl(&node,SCE_HID_READ_KEYBOARD,(void *)&read,0,&td));
+ info.device_id=handles[1];td.td_retval[0]=99;
+ assert(!sce_hid_ioctl(&node,SCE_HID_CONTROLLER_INFO,(void *)&info,0,&td));
+ assert(td.td_retval[0]==0x803b0003U);
+ sce_hid_detach(&keyboard_image);
+ assert(sce_hid_ioctl(&node,SCE_HID_READ_KEYBOARD,(void *)&read,0,&td)==EBADF);
+ assert(sce_hid_ioctl(&node,SCE_HID_CONTROLLER_INFO,(void *)&info,0,&td)==EBADF);
+ close_handle(&keyboard);current_file=original;
+ puts("hid disconnected keyboard registrations, reads and connections PASS");
+}
+
 static void *produce(void *arg) {
  struct prison *pr=arg;
  for(unsigned i=0;i<2000;i++)
@@ -687,6 +770,7 @@ int main(void) {
  assert(!sce_hid_ioctl(&node,SCE_HID_IDLE,(void *)&idle,0,&td));
  assert(idle_output[0]==0xa5 && idle_output[1]==123456 && idle_output[2]==0xa5);
  metadata_cases();
+ keyboard_cases();
  control_cases();
  handle_cases();
  raw_cases(0x10020000);
