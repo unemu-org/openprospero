@@ -25,12 +25,13 @@ fn interval(gpu: &Vk, heap: &Buffer<'_>, flag: u32, payload: u32) {
     });
     batch.commands.push(Command::Draw {
         prepared: Prepared {
+            blend: Default::default(),
             blend_constants: [0.; 4],
             stencil_reference: [0; 2],
             profile_key: 0,
             guest_key: 0,
             textures: None,
-            pipeline: vk::Pipeline::null(),
+            pipeline: pipeline::PipelineRef::Ready(vk::Pipeline::null()),
             layout: vk::PipelineLayout::null(),
             viewport: Default::default(),
             scissor: Default::default(),
@@ -1423,5 +1424,65 @@ fn celeste_like_retained_depth_frame_has_zero_resource_budget_drains() {
         assert_eq!(gpu.native_surface_bytes(), 0);
         drop((textures, heap));
         crate::texture::tests::drain_descriptors(&gpu);
+    }
+}
+
+#[test]
+fn pipeline_compile_failure_recovers_prefix_and_cancels_later_intervals() {
+    for earlier_shader_fault in [false, true] {
+        let gpu = gpu();
+        target(&gpu);
+        let mut heap = Buffer::scratch(
+            &gpu,
+            16,
+            vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
+        )
+        .unwrap();
+        heap.write(0, &[0; 16]).unwrap();
+        gpu.set_deferred(true);
+        for (i, payload) in [11, 22, 33].into_iter().enumerate() {
+            interval(
+                &gpu,
+                &heap,
+                u32::from(earlier_shader_fault && i == 0),
+                payload,
+            );
+            if i == 1 {
+                let mut batch = gpu.lane.batch.lock().unwrap();
+                let Command::Draw { prepared, .. } = batch.commands.last_mut().unwrap() else {
+                    unreachable!()
+                };
+                prepared.pipeline = pipeline::PipelineRef::failed_for_test(
+                    "graphics pipeline: ERROR_OUT_OF_DEVICE_MEMORY",
+                );
+            }
+            gpu.seal_interval(4, [None, None], None, false).unwrap();
+        }
+        let completed = gpu.complete_for_host_consumer().unwrap();
+        assert_eq!(completed.len(), 3);
+        assert_eq!(
+            completed[0].result.first_bad,
+            earlier_shader_fault.then_some(0)
+        );
+        assert_eq!(completed[1].cancelled, earlier_shader_fault);
+        if !earlier_shader_fault {
+            assert_eq!(completed[1].result.first_bad, Some(0));
+            assert_eq!(completed[1].result.flags, [pipeline::COMPILE_FAILURE]);
+        }
+        assert_eq!(
+            completed[1].result.pipeline_error,
+            Some((0, "graphics pipeline: ERROR_OUT_OF_DEVICE_MEMORY".into()))
+        );
+        assert!(completed[2].cancelled);
+        let mut payload = [0; 4];
+        heap.read(4, &mut payload).unwrap();
+        // Recovery's valid prefix includes the upload before the rejected draw;
+        // the later interval's speculative upload must have been rolled back.
+        assert_eq!(
+            u32::from_le_bytes(payload),
+            if earlier_shader_fault { 11 } else { 22 }
+        );
+        drop(heap);
+        gpu.destroy_resource_pools();
     }
 }

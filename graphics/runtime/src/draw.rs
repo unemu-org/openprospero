@@ -1376,6 +1376,7 @@ impl DrawEngine {
         let mut depth_pixels = None;
         let mut depth_gpu = None;
         let mut depth_published = false;
+        let mut pipeline_error = None;
         let bad = if pending.is_empty() {
             // Immediate draws have already completed and stored their DB/HTILE
             // results. Private colour scratch has no guest destination or
@@ -1742,6 +1743,7 @@ impl DrawEngine {
                 // though the synchronous retry now reads freshly published RAM.
                 self.feedback_retries += 1;
             }
+            pipeline_error = result.pipeline_error;
             result.first_bad
         };
         // Prefix publication and synchronous suffix retries can submit their
@@ -1858,7 +1860,15 @@ impl DrawEngine {
             self.gpu.as_ref().unwrap().set_deferred(false);
             let result = (|| {
                 let mut previous = &pending[bad].refusals;
-                for p in &pending[bad..] {
+                for (index, p) in pending.iter().enumerate().skip(bad) {
+                    // Preserve earlier shader faults/refusals before reporting
+                    // the original compiler failure at its packet checkpoint.
+                    if let Some((failed, error)) = &pipeline_error {
+                        if index == *failed {
+                            self.fault_serial = Some(p.serial);
+                            return Err(Fault::packet(0, error.clone()));
+                        }
+                    }
                     for (&reason, &count) in &p.refusals {
                         *self.refusals.entry(reason).or_default() +=
                             count - previous.get(reason).copied().unwrap_or(0);
@@ -2025,7 +2035,13 @@ impl DrawEngine {
                     self.batching = false;
                     self.gpu.as_ref().unwrap().set_deferred(false);
                     let replay = (|| {
-                        for p in &interval.pending {
+                        for (index, p) in interval.pending.iter().enumerate() {
+                            if let Some((failed, error)) = &completed.result.pipeline_error {
+                                if index == *failed {
+                                    self.fault_serial = Some(p.serial);
+                                    return Err(Fault::packet(0, error.clone()));
+                                }
+                            }
                             self.execute(maps, backing, p.ctx, &p.regs, &p.packets, p.packet)
                                 .map_err(|e| {
                                     self.fault_serial = Some(p.serial);

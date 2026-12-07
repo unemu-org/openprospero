@@ -37,8 +37,8 @@ mod texture;
 mod tiling;
 use batch::{Batch, Command, Prepared, VertexPrepass};
 pub use batch::{BatchResult, CompletedInterval, EagerSubmit, LaunchSnapshot, PhaseStats};
+use pipeline::PipelineStore;
 pub use pipeline::{PipelineCompilation, PipelineKeyStats, PipelineShaderInput, PipelineStats};
-use pipeline::{PipelineKey, PipelineStore};
 pub use texture::{
     texture_format, TextureBinding, TextureData, TextureSampler, TextureStats,
     MAX_NATIVE_TEXTURE_BYTES,
@@ -98,6 +98,7 @@ pub struct Device {
     sampled_formats: std::collections::HashMap<i32, vk::FormatFeatureFlags>,
     bda: ash::khr::buffer_device_address::Device,
     external_host: Option<ash::ext::external_memory_host::Device>,
+    dynamic_blend: Option<ash::ext::extended_dynamic_state3::Device>,
     #[cfg(target_os = "linux")]
     dma_import: Option<udmabuf::Importer>,
     import_alignment: u64,
@@ -517,6 +518,15 @@ impl Vk {
                         .into_owned()
                 })
                 .collect();
+            let blend_extension = dexts.iter().any(|e| e == "VK_EXT_extended_dynamic_state3");
+            let mut blend_features = vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT::default();
+            if blend_extension {
+                let mut features =
+                    vk::PhysicalDeviceFeatures2::default().push_next(&mut blend_features);
+                instance.get_physical_device_features2(pd, &mut features);
+            }
+            let dynamic_blend_enabled =
+                pipeline::dynamic_blend_supported(blend_extension, &blend_features);
             let barycentric_extension = dexts
                 .iter()
                 .any(|e| e == "VK_KHR_fragment_shader_barycentric");
@@ -545,6 +555,15 @@ impl Vk {
             } else {
                 vec![]
             };
+            if dynamic_blend_enabled {
+                dext.push(c"VK_EXT_extended_dynamic_state3".as_ptr());
+            }
+            crate::profile_eprintln!(
+                "opgpu: dynamic_blend extension={blend_extension} color_blend_enable={} color_blend_equation={} color_write_mask={} enabled={dynamic_blend_enabled}",
+                blend_features.extended_dynamic_state3_color_blend_enable != 0,
+                blend_features.extended_dynamic_state3_color_blend_equation != 0,
+                blend_features.extended_dynamic_state3_color_write_mask != 0,
+            );
             // Port 8d: guest memory through buffer device addresses (MAP table).
             if !dexts.iter().any(|e| e == "VK_KHR_buffer_device_address") {
                 return Err(format!("{name}: no VK_KHR_buffer_device_address"));
@@ -682,16 +701,27 @@ impl Vk {
                 .vertex_pipeline_stores_and_atomics(true);
             let mut bda_features = vk::PhysicalDeviceBufferDeviceAddressFeatures::default()
                 .buffer_device_address(true);
-            let dci = vk::DeviceCreateInfo::default()
+            // Enable only the three queried blend features, not the other
+            // optional states reported in blend_features.
+            let mut enabled_blend = vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT::default()
+                .extended_dynamic_state3_color_blend_enable(true)
+                .extended_dynamic_state3_color_blend_equation(true)
+                .extended_dynamic_state3_color_write_mask(true);
+            let mut dci = vk::DeviceCreateInfo::default()
                 .queue_create_infos(&qci)
                 .enabled_extension_names(&dext)
                 .enabled_features(&enabled)
                 .push_next(&mut bda_features);
+            if dynamic_blend_enabled {
+                dci = dci.push_next(&mut enabled_blend);
+            }
             let device = instance
                 .create_device(pd, &dci, None)
                 .map_err(err("create device"))?;
             let external_host = has_external_host
                 .then(|| ash::ext::external_memory_host::Device::new(&instance, &device));
+            let dynamic_blend = dynamic_blend_enabled
+                .then(|| ash::ext::extended_dynamic_state3::Device::new(&instance, &device));
             let queue = device.get_device_queue(family, 0);
             let memory = instance.get_physical_device_memory_properties(pd);
             // Prefer the driver's current heap budget; heap size is the
@@ -788,6 +818,7 @@ impl Vk {
                     depth_renderpasses: Mutex::default(),
                     bda,
                     external_host,
+                    dynamic_blend,
                     #[cfg(target_os = "linux")]
                     dma_import,
                     import_alignment,
@@ -821,6 +852,7 @@ impl Vk {
         renderpass: vk::RenderPass,
         shader_owners: Option<&[std::sync::Arc<[u32]>]>,
         prepass: Option<(&[u32], usize)>,
+        defer: bool,
     ) -> Result<Prepared, String> {
         let mut prep = self.lane.preparation_profile.mark();
         let d = &self.device;
@@ -842,19 +874,9 @@ impl Vk {
                 .preparation_profile
                 .finish(prep, PrepPhase::ShaderModule, 0);
             prep = self.lane.preparation_profile.mark();
-            let stages = [
-                vk::PipelineShaderStageCreateInfo::default()
-                    .stage(vk::ShaderStageFlags::VERTEX)
-                    .module(modules[0])
-                    .name(c"main"),
-                vk::PipelineShaderStageCreateInfo::default()
-                    .stage(vk::ShaderStageFlags::FRAGMENT)
-                    .module(modules[1])
-                    .name(c"main"),
-            ];
-            let vertex = vk::PipelineVertexInputStateCreateInfo::default();
-            let assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
-                .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+            let stencil = info
+                .depth_buffer
+                .map_or(StencilState::default(), |d| d.stencil);
             let viewport = [vk::Viewport {
                 x: info.viewport[0],
                 y: info.viewport[1],
@@ -873,49 +895,6 @@ impl Vk {
                     height: info.scissor[3],
                 },
             }];
-            let vp = vk::PipelineViewportStateCreateInfo::default()
-                .viewports(&viewport)
-                .scissors(&scissor);
-            let raster = vk::PipelineRasterizationStateCreateInfo::default()
-                .rasterizer_discard_enable(info.raster_discard)
-                .polygon_mode(vk::PolygonMode::FILL)
-                .cull_mode(vk::CullModeFlags::from_raw(info.cull))
-                .front_face(if info.clockwise {
-                    vk::FrontFace::CLOCKWISE
-                } else {
-                    vk::FrontFace::COUNTER_CLOCKWISE
-                })
-                .line_width(1.0);
-            let ms = vk::PipelineMultisampleStateCreateInfo::default()
-                .rasterization_samples(vk::SampleCountFlags::TYPE_1);
-            let blend = [info
-                .blend
-                .0
-                .color_write_mask(vk::ColorComponentFlags::from_raw(info.write_mask))];
-            let cb = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend);
-            let stencil = info
-                .depth_buffer
-                .map_or(StencilState::default(), |d| d.stencil);
-            let depth = vk::PipelineDepthStencilStateCreateInfo::default()
-                .depth_test_enable(info.depth_buffer.is_some_and(|d| d.test))
-                .depth_write_enable(info.depth_buffer.is_some_and(|d| d.write))
-                .depth_compare_op(vk::CompareOp::from_raw(
-                    info.depth_buffer.map_or(7, |d| d.compare) as i32,
-                ))
-                .stencil_test_enable(stencil.enabled)
-                .front(stencil.front)
-                .back(stencil.back);
-            // Core Vulkan 1.0 dynamic states; no optional extended-dynamic-state
-            // feature is required on MoltenVK. Counts remain static (one each).
-            let dynamic_states = [
-                vk::DynamicState::VIEWPORT,
-                vk::DynamicState::SCISSOR,
-                vk::DynamicState::BLEND_CONSTANTS,
-                vk::DynamicState::STENCIL_REFERENCE,
-                vk::DynamicState::DEPTH_BIAS,
-            ];
-            let dynamic =
-                vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
             let counts = info.textures.map(|s| s.len() as u32);
             let (layout, set_layouts) = pipelines.texture_layout(d, counts)?;
             let mut push: [u8; 96] = info.push.try_into().map_err(|_| "draw ABI extent")?;
@@ -946,7 +925,7 @@ impl Vk {
                     PrepCounter::VertexBufferAllocs,
                 )?;
                 let pipeline =
-                    pipelines.vertex_compute_pipeline(d, words, layout, info.pipeline_fallback)?;
+                    pipelines.request_compute(d, words, layout, info.pipeline_fallback, defer)?;
                 push[36..40].copy_from_slice(&info.count.to_le_bytes());
                 push[56..64].copy_from_slice(&output.address.to_le_bytes());
                 Some(VertexPrepass {
@@ -973,44 +952,19 @@ impl Vk {
                 pipelines.stats.compile_us - compile_before,
             );
             prep = self.lane.preparation_profile.mark();
-            let mut key = PipelineKey::new(
-                &stages,
-                &vertex,
-                &assembly,
-                &vp,
-                &raster,
-                &ms,
-                &cb,
-                &depth,
-                &dynamic,
-                info.depth_buffer.map(|d| d.format.vk()),
+            let recipe = pipeline::GraphicsRecipe::new(
+                info,
+                modules,
+                layout,
+                renderpass,
+                self.dynamic_blend.is_some(),
             );
-            key.texture_counts(counts);
-            let pci = [vk::GraphicsPipelineCreateInfo::default()
-                .stages(&stages)
-                .vertex_input_state(&vertex)
-                .input_assembly_state(&assembly)
-                .viewport_state(&vp)
-                .rasterization_state(&raster)
-                .multisample_state(&ms)
-                .color_blend_state(&cb)
-                .depth_stencil_state(&depth)
-                .dynamic_state(&dynamic)
-                .layout(layout)
-                .render_pass(renderpass)
-                .subpass(0)];
             self.lane
                 .preparation_profile
                 .finish(prep, PrepPhase::PipelineKey, 0);
             prep = self.lane.preparation_profile.mark();
             let compile_before = pipelines.stats.compile_us;
-            let pipeline_result = pipelines.pipeline_with_fallback(
-                d,
-                key,
-                &pci,
-                [info.vs, info.ps],
-                info.pipeline_fallback,
-            );
+            let pipeline_result = pipelines.request_graphics(d, recipe, info, shader_owners, defer);
             self.lane.preparation_profile.finish(
                 prep,
                 PrepPhase::PipelineLookup,
@@ -1020,6 +974,10 @@ impl Vk {
             drop(pipelines);
             let textures = self.texture_descriptors(info.textures, set_layouts)?;
             Ok(Prepared {
+                blend: info
+                    .blend
+                    .0
+                    .color_write_mask(vk::ColorComponentFlags::from_raw(info.write_mask)),
                 blend_constants: info.blend_constants,
                 stencil_reference: [stencil.front.reference, stencil.back.reference],
                 profile_key: info.profile_key,
@@ -1323,7 +1281,7 @@ impl Vk {
             self.lane
                 .preparation_profile
                 .finish(prep, PrepPhase::DrawAttachment, 0);
-            let mut prepared = self.prepare(info, renderpass, shader_owners, prepass)?;
+            let mut prepared = self.prepare(info, renderpass, shader_owners, prepass, true)?;
             let enqueue = self.lane.preparation_profile.mark();
             prepared.launch = launch;
             let mut batch = self.lane.batch.lock().map_err(|_| "batch poisoned")?;
@@ -1448,7 +1406,7 @@ impl Vk {
                 PrepPhase::ImmediateAttachment,
                 0,
             );
-            let prepared = self.prepare(info, renderpass, shader_owners, prepass)?;
+            let prepared = self.prepare(info, renderpass, shader_owners, prepass, false)?;
             let immediate_record = self.lane.preparation_profile.mark();
             self.lane.batch.lock().unwrap().stats.command_buffers += 1;
             let cmd = objects.begin_commands(
@@ -1610,7 +1568,7 @@ impl Vk {
                     .render_area(area),
                 vk::SubpassContents::INLINE,
             );
-            prepared.record(d, cmd);
+            prepared.record(d, self.dynamic_blend.as_ref(), cmd);
             d.cmd_end_render_pass(cmd);
             if info
                 .depth_buffer
@@ -3482,6 +3440,7 @@ mod tests {
                     depth_renderpasses: Mutex::default(),
                     bda,
                     external_host: None,
+                    dynamic_blend: None,
                     #[cfg(target_os = "linux")]
                     dma_import: None,
                     import_alignment: 0,

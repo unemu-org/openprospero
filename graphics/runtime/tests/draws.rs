@@ -8061,7 +8061,7 @@ fn setup_pipeline_cache_runtime_resources_reuse_structural_classes() {
             .all(|m| m.shaders.len() == 2 && m.shaders.iter().all(|s| s.spirv_bytes > 0)));
         assert_eq!(
             measured.iter().map(|m| m.compile_us).sum::<u64>(),
-            d.pipeline_stats().compile_us
+            d.pipeline_stats().compile_sum_us
         );
         let mut pixels = vec![0; 16384];
         runtime

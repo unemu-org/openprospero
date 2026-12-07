@@ -822,12 +822,13 @@ fn draw_reference_alone_keeps_replaced_device_address_heap_alive() {
     let heap = buffer(&gpu, &mut bytes, 6, true);
     gpu.lane.batch.lock().unwrap().commands.push(Command::Draw {
         prepared: Prepared {
+            blend: Default::default(),
             blend_constants: [0.; 4],
             stencil_reference: [0; 2],
             profile_key: 0,
             guest_key: 0,
             textures: None,
-            pipeline: vk::Pipeline::null(),
+            pipeline: pipeline::PipelineRef::Ready(vk::Pipeline::null()),
             layout: vk::PipelineLayout::null(),
             viewport: Default::default(),
             scissor: Default::default(),
@@ -1359,7 +1360,7 @@ fn vertex_owner_returns_scratch_only_when_last_recorded_owner_is_released() {
     let vertex = VertexPrepass {
         device: gpu.device.clone(),
         output: raw(a),
-        pipeline: vk::Pipeline::null(),
+        pipeline: pipeline::PipelineRef::Ready(vk::Pipeline::null()),
         layout: vk::PipelineLayout::null(),
         groups: 1,
     };
@@ -1386,8 +1387,54 @@ unsafe extern "system" fn recovery_device_proc(
             )
         })
     } else {
-        None
+        let function = match unsafe { std::ffi::CStr::from_ptr(name) }.to_bytes() {
+            b"vkCmdSetColorBlendEnableEXT" => set_blend_enable as *const (),
+            b"vkCmdSetColorBlendEquationEXT" => set_blend_equation as *const (),
+            b"vkCmdSetColorWriteMaskEXT" => set_blend_write_mask as *const (),
+            _ => return None,
+        };
+        Some(unsafe { std::mem::transmute::<*const (), unsafe extern "system" fn()>(function) })
     }
+}
+unsafe extern "system" fn set_blend_enable(
+    _: vk::CommandBuffer,
+    first: u32,
+    count: u32,
+    values: *const vk::Bool32,
+) {
+    assert_eq!((first, count), (0, 1));
+    record(Event::Object("blend_enable", unsafe { *values } as u64));
+}
+unsafe extern "system" fn set_blend_equation(
+    _: vk::CommandBuffer,
+    first: u32,
+    count: u32,
+    values: *const vk::ColorBlendEquationEXT,
+) {
+    assert_eq!((first, count), (0, 1));
+    let b = unsafe { *values };
+    for (name, value) in [
+        ("blend_src_color", b.src_color_blend_factor.as_raw()),
+        ("blend_dst_color", b.dst_color_blend_factor.as_raw()),
+        ("blend_color_op", b.color_blend_op.as_raw()),
+        ("blend_src_alpha", b.src_alpha_blend_factor.as_raw()),
+        ("blend_dst_alpha", b.dst_alpha_blend_factor.as_raw()),
+        ("blend_alpha_op", b.alpha_blend_op.as_raw()),
+    ] {
+        record(Event::Object(name, value as u64));
+    }
+}
+unsafe extern "system" fn set_blend_write_mask(
+    _: vk::CommandBuffer,
+    first: u32,
+    count: u32,
+    values: *const vk::ColorComponentFlags,
+) {
+    assert_eq!((first, count), (0, 1));
+    record(Event::Object(
+        "blend_write_mask",
+        unsafe { (*values).as_raw() } as u64,
+    ));
 }
 unsafe extern "system" fn buffer_address(
     _: vk::Device,
@@ -1681,12 +1728,13 @@ fn recovery_ownership(context_eviction: bool) {
         protected_pools.push(pool);
         commands.push(Command::Draw {
             prepared: Prepared {
+                blend: Default::default(),
                 blend_constants: [0.; 4],
                 stencil_reference: [0; 2],
                 profile_key: 0,
                 guest_key: 0,
                 textures: Some(textures),
-                pipeline: vk::Pipeline::null(),
+                pipeline: pipeline::PipelineRef::Ready(vk::Pipeline::null()),
                 layout: vk::PipelineLayout::null(),
                 viewport: Default::default(),
                 scissor: Default::default(),
@@ -1696,7 +1744,7 @@ fn recovery_ownership(context_eviction: bool) {
                 vertex_prepass: Some(VertexPrepass {
                     device: gpu.device.clone(),
                     output: raw(output),
-                    pipeline: vk::Pipeline::null(),
+                    pipeline: pipeline::PipelineRef::Ready(vk::Pipeline::null()),
                     layout: vk::PipelineLayout::null(),
                     groups: 1,
                 }),
@@ -2363,4 +2411,98 @@ fn idle_command_pools_and_fences_drain_before_device_destruction() {
             .unwrap();
         assert!(destroyed < device);
     }
+}
+
+#[test]
+fn shared_dynamic_blend_pipeline_sets_exact_guest_state_on_every_draw_and_replay() {
+    let mut gpu = gpu();
+    let shared = std::sync::Arc::get_mut(&mut gpu.shared).unwrap();
+    shared.dynamic_blend = Some(ash::ext::extended_dynamic_state3::Device::new(
+        &shared.instance,
+        &shared.device,
+    ));
+    let a = vk::PipelineColorBlendAttachmentState::default()
+        .blend_enable(true)
+        .src_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
+        .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+        .color_blend_op(vk::BlendOp::ADD)
+        .src_alpha_blend_factor(vk::BlendFactor::ONE)
+        .dst_alpha_blend_factor(vk::BlendFactor::DST_ALPHA)
+        .alpha_blend_op(vk::BlendOp::REVERSE_SUBTRACT);
+    let b = vk::PipelineColorBlendAttachmentState::default()
+        .src_color_blend_factor(vk::BlendFactor::DST_COLOR)
+        .dst_color_blend_factor(vk::BlendFactor::SRC_COLOR)
+        .color_blend_op(vk::BlendOp::SUBTRACT)
+        .src_alpha_blend_factor(vk::BlendFactor::ZERO)
+        .dst_alpha_blend_factor(vk::BlendFactor::ONE)
+        .alpha_blend_op(vk::BlendOp::MAX);
+    let make = |blend, write_mask| {
+        gpu.prepare(
+            &Draw {
+                profile_key: 0,
+                guest_key: 0,
+                raster_discard: false,
+                pipeline_fallback: None,
+                vs: &[1],
+                ps: &[2],
+                push: &[0; 96],
+                width: 1,
+                height: 1,
+                viewport: [0., 0., 1., 1.],
+                depth: [0., 1.],
+                scissor: [0, 0, 1, 1],
+                cull: 0,
+                clockwise: false,
+                write_mask,
+                count: 3,
+                instances: 1,
+                blend: BlendState(blend),
+                blend_constants: [0.; 4],
+                depth_buffer: None,
+                textures: [&[], &[]],
+            },
+            vk::RenderPass::null(),
+            None,
+            None,
+            false,
+        )
+        .unwrap()
+    };
+    let (pa, pb) = (make(a, 15), make(b, 5));
+    assert_eq!(pa.pipeline.handle(), pb.pipeline.handle());
+    assert_eq!(gpu.pipelines.lock().unwrap().stats.pipelines_created, 1);
+    // Same-handle consecutive draws, a different state, and prefix replay.
+    for p in [&pa, &pa, &pb, &pa] {
+        unsafe {
+            p.record(
+                &gpu.device,
+                gpu.dynamic_blend.as_ref(),
+                vk::CommandBuffer::null(),
+            );
+        }
+    }
+    let observed: Vec<_> = events()
+        .into_iter()
+        .filter(|e| {
+            matches!(e,
+        Event::Object(name, _) if name.starts_with("blend_") || *name == "draw")
+        })
+        .collect();
+    let expected: Vec<_> = [(a, 15), (a, 15), (b, 5), (a, 15)]
+        .into_iter()
+        .flat_map(|(b, mask)| {
+            [
+                Event::Object("blend_enable", b.blend_enable as u64),
+                Event::Object("blend_src_color", b.src_color_blend_factor.as_raw() as u64),
+                Event::Object("blend_dst_color", b.dst_color_blend_factor.as_raw() as u64),
+                Event::Object("blend_color_op", b.color_blend_op.as_raw() as u64),
+                Event::Object("blend_src_alpha", b.src_alpha_blend_factor.as_raw() as u64),
+                Event::Object("blend_dst_alpha", b.dst_alpha_blend_factor.as_raw() as u64),
+                Event::Object("blend_alpha_op", b.alpha_blend_op.as_raw() as u64),
+                Event::Object("blend_write_mask", mask),
+                Event::Object("draw", 1),
+            ]
+        })
+        .collect();
+    assert_eq!(observed, expected);
 }

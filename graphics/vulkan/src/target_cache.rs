@@ -463,6 +463,8 @@ mod tests {
             load(&gpu, 2, 1, 10);
             let first = handles(&gpu);
             draw(&gpu, &heap, 2, 0);
+            gpu.compile_batch_pipelines(gpu.lane.batch.lock().unwrap().recorded_commands())
+                .unwrap();
             gpu.seal_interval(8, [None, None], None, false).unwrap();
             assert_eq!(gpu.submit_sealed(EagerSubmit::All), 1);
             load(&gpu, 3, 1, 20);
@@ -519,6 +521,8 @@ mod tests {
         assert_eq!(idle_widths(&gpu.lane.target_cache.lock().unwrap()), [64]);
         let first = handles(&gpu);
         draw(&gpu, &heap, 2, 0);
+        gpu.compile_batch_pipelines(gpu.lane.batch.lock().unwrap().recorded_commands())
+            .unwrap();
         gpu.seal_interval(8, [None, None], None, false).unwrap();
         assert_eq!(gpu.submit_sealed(EagerSubmit::All), 1);
         // No headroom: the new pair fits only once idle storage is released.

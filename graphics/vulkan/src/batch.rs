@@ -113,6 +113,8 @@ impl Batch {
 // even after the active recording interval has been replaced.
 pub(super) struct SealedInterval {
     commands: Vec<Command>,
+    // Admission polls are frequent; warm intervals never rescan their draws.
+    cold_pipelines: bool,
     pixels: usize,
     destinations: [Option<ImportedRange>; 2],
     depth_planes: Vec<(usize, ImportedRange, bool)>,
@@ -124,6 +126,9 @@ pub(super) struct SealedInterval {
 pub struct BatchResult {
     pub flags: Vec<u32>,
     pub first_bad: Option<usize>,
+    /// Original compiler error and its draw ordinal, retained through prefix
+    /// recovery so transient failures are never retried as another creation.
+    pub pipeline_error: Option<(usize, String)>,
     pub depth: Option<Vec<u8>>,
     pub colour_gpu: Option<SurfaceResult>,
     pub depth_gpu: Option<SurfaceResult>,
@@ -139,12 +144,29 @@ fn empty_result() -> BatchResult {
     BatchResult {
         flags: vec![],
         first_bad: None,
+        pipeline_error: None,
         depth: None,
         colour_gpu: None,
         depth_gpu: None,
         colour_published: false,
         depth_published: false,
     }
+}
+fn pipeline_error(commands: &[Command]) -> Option<(usize, String)> {
+    commands
+        .iter()
+        .filter_map(|c| match c {
+            Command::Draw { prepared, .. } => Some(prepared),
+            _ => None,
+        })
+        .enumerate()
+        .find_map(|(i, p)| {
+            p.vertex_prepass
+                .as_ref()
+                .and_then(|v| v.pipeline.error())
+                .or_else(|| p.pipeline.error())
+                .map(|error| (i, error.to_owned()))
+        })
 }
 enum SnapshotBuffer<'a> {
     Owned(Buffer<'a>),
@@ -227,6 +249,7 @@ struct Recording {
     surface_timer: Option<tiling::SurfaceTimer>,
     status_offset: usize,
     draw_count: usize,
+    pipeline_prefix: Option<usize>,
     imported_colour: bool,
     imported_depth: bool,
     depth_pixels: Option<usize>,
@@ -462,12 +485,13 @@ impl LaunchSnapshot {
     }
 }
 pub(super) struct Prepared {
+    pub blend: vk::PipelineColorBlendAttachmentState,
     pub blend_constants: [f32; 4],
     pub stencil_reference: [u32; 2],
     pub profile_key: u64,
     pub guest_key: u64,
     pub textures: Option<texture::Descriptors>,
-    pub pipeline: vk::Pipeline,
+    pub pipeline: pipeline::PipelineRef,
     pub layout: vk::PipelineLayout,
     pub viewport: vk::Viewport,
     pub scissor: vk::Rect2D,
@@ -480,7 +504,7 @@ pub(super) struct Prepared {
 pub(super) struct VertexPrepass {
     pub device: ash::Device,
     pub output: CachedBuffer,
-    pub pipeline: vk::Pipeline,
+    pub pipeline: pipeline::PipelineRef,
     pub layout: vk::PipelineLayout,
     pub groups: u32,
 }
@@ -519,7 +543,7 @@ impl Prepared {
                     &[],
                     &[],
                 );
-                d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, p.pipeline);
+                d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, p.pipeline.handle());
                 d.cmd_push_constants(
                     cmd,
                     p.layout,
@@ -545,17 +569,46 @@ impl Prepared {
             }
         }
     }
-    pub unsafe fn record(&self, d: &ash::Device, cmd: vk::CommandBuffer) {
+    pub unsafe fn record(
+        &self,
+        d: &ash::Device,
+        blend: Option<&ash::ext::extended_dynamic_state3::Device>,
+        cmd: vk::CommandBuffer,
+    ) {
         unsafe {
-            self.record_push(d, cmd, &self.push);
+            self.record_push(d, blend, cmd, &self.push);
         }
     }
-    unsafe fn record_push(&self, d: &ash::Device, cmd: vk::CommandBuffer, push: &[u8; 96]) {
+    unsafe fn record_push(
+        &self,
+        d: &ash::Device,
+        blend: Option<&ash::ext::extended_dynamic_state3::Device>,
+        cmd: vk::CommandBuffer,
+        push: &[u8; 96],
+    ) {
         unsafe {
             if let Some(textures) = &self.textures {
                 textures.bind(d, cmd, self.layout);
             }
-            d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.pipeline);
+            d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.pipeline.handle());
+            // Set all three states on EVERY draw, including replays and draws
+            // sharing a handle. Never inherit values from a preceding draw.
+            if let Some(blend) = blend {
+                let b = self.blend;
+                blend.cmd_set_color_blend_enable(cmd, 0, &[b.blend_enable]);
+                blend.cmd_set_color_blend_equation(
+                    cmd,
+                    0,
+                    &[vk::ColorBlendEquationEXT::default()
+                        .src_color_blend_factor(b.src_color_blend_factor)
+                        .dst_color_blend_factor(b.dst_color_blend_factor)
+                        .color_blend_op(b.color_blend_op)
+                        .src_alpha_blend_factor(b.src_alpha_blend_factor)
+                        .dst_alpha_blend_factor(b.dst_alpha_blend_factor)
+                        .alpha_blend_op(b.alpha_blend_op)],
+                );
+                blend.cmd_set_color_write_mask(cmd, 0, &[b.color_write_mask]);
+            }
             d.cmd_set_viewport(cmd, 0, &[self.viewport]);
             d.cmd_set_scissor(cmd, 0, &[self.scissor]);
             d.cmd_set_blend_constants(cmd, &self.blend_constants);
@@ -622,6 +675,18 @@ pub(super) enum Command {
     },
 }
 impl Command {
+    fn needs_pipeline_compile(&self) -> bool {
+        match self {
+            Self::Draw { prepared, .. } => {
+                prepared.pipeline.needs_compile()
+                    || prepared
+                        .vertex_prepass
+                        .as_ref()
+                        .is_some_and(|p| p.pipeline.needs_compile())
+            }
+            _ => false,
+        }
+    }
     fn references_buffer(&self, buffer: vk::Buffer) -> bool {
         match self {
             Self::Upload { buffer: used, .. } | Self::Clear { buffer: used, .. } => *used == buffer,
@@ -1132,6 +1197,7 @@ impl Vk {
         }
         batch.framebuffers.clear();
         batch.sealed.push(std::sync::Arc::new(SealedInterval {
+            cold_pipelines: commands.iter().any(Command::needs_pipeline_compile),
             commands,
             pixels,
             destinations,
@@ -1159,6 +1225,17 @@ impl Vk {
             .sealed
             .last()
             .is_some_and(|i| matches!(*i.state.lock().unwrap(), IntervalState::Sealed))
+        {
+            return false;
+        }
+        // A cold eager prefix would compile alone before later draws (and
+        // their vertex prepasses) are even prepared. Collect cold work until
+        // the ordinary consumer join can compile the whole group together.
+        // Warm intervals retain eager submission and overlap.
+        if batch
+            .sealed
+            .iter()
+            .any(|i| i.cold_pipelines && i.commands.iter().any(Command::needs_pipeline_compile))
         {
             return false;
         }
@@ -1860,7 +1937,10 @@ impl Vk {
                             .invalid_uploads
                             .extend(upload_ranges(&interval.commands));
                         completed.push(CompletedInterval {
-                            result: empty_result(),
+                            result: BatchResult {
+                                pipeline_error: pipeline_error(&interval.commands),
+                                ..empty_result()
+                            },
                             pixels: vec![],
                             cancelled: true,
                         });
@@ -1963,11 +2043,36 @@ impl Vk {
             .finish(release, PrepPhase::BatchRelease, 0);
         result
     }
+    pub(super) fn compile_batch_pipelines<'a>(
+        &self,
+        commands: impl Iterator<Item = &'a Command>,
+    ) -> Result<(), String> {
+        let refs = commands
+            .flat_map(|c| match c {
+                Command::Draw { prepared, .. } => [
+                    prepared.vertex_prepass.as_ref().map(|p| &p.pipeline),
+                    Some(&prepared.pipeline),
+                ],
+                _ => [None, None],
+            })
+            .flatten();
+        // SAFETY: all cache handles and recipes stay owned through the scoped
+        // joins. Compiler errors are retained for ordered prefix recovery.
+        unsafe {
+            let _ = self
+                .pipelines
+                .lock()
+                .map_err(|_| "pipeline cache poisoned")?
+                .compile_pending(&self.device, refs);
+            Ok(())
+        }
+    }
     fn record_intervals(
         &self,
         intervals: &[std::sync::Arc<SealedInterval>],
         group: &mut JoinGroup,
     ) -> Result<(), String> {
+        self.compile_batch_pipelines(intervals.iter().flat_map(|i| i.commands.iter()))?;
         for interval in intervals {
             if matches!(*interval.state.lock().unwrap(), IntervalState::Sealed) {
                 let count = interval_draws(interval);
@@ -2304,7 +2409,10 @@ impl Vk {
                     .extend(upload_ranges(commands));
                 completed.push(CompletedInterval {
                     pixels: std::mem::take(&mut pixels),
-                    result: empty_result(),
+                    result: BatchResult {
+                        pipeline_error: pipeline_error(commands),
+                        ..empty_result()
+                    },
                     cancelled: true,
                 });
                 return Ok(());
@@ -2442,6 +2550,7 @@ impl Vk {
                 result: BatchResult {
                     flags,
                     first_bad,
+                    pipeline_error: pipeline_error(commands),
                     depth: executed.depth.take(),
                     colour_gpu,
                     depth_gpu,
@@ -2593,8 +2702,19 @@ impl Vk {
         status_offset: usize,
         replay: Option<StagingReplay>,
     ) -> Result<Recording, String> {
+        self.compile_batch_pipelines(commands.iter())?;
+        let pipeline_prefix = if prefix.is_none() {
+            pipeline_error(commands).map(|(i, _)| i)
+        } else {
+            None
+        };
+        let total_count = commands
+            .iter()
+            .filter(|c| matches!(c, Command::Draw { .. }))
+            .count();
         let stage_started = std::time::Instant::now();
         let end = prefix
+            .or(pipeline_prefix)
             .and_then(|n| {
                 commands
                     .iter()
@@ -2609,6 +2729,11 @@ impl Vk {
             .iter()
             .filter(|c| matches!(c, Command::Draw { .. }))
             .count();
+        let status_count = if pipeline_prefix.is_some() {
+            total_count
+        } else {
+            count
+        };
         let redundant_started = std::time::Instant::now();
         let redundant = redundant_writes(commands);
         let redundant_writes_us = redundant_started.elapsed().as_micros() as u64;
@@ -3057,7 +3182,7 @@ impl Vk {
                             destination,
                             colour,
                             status_address,
-                            (status_offset + count) as u32,
+                            (status_offset + status_count) as u32,
                         )?,
                     ))
                 }
@@ -3088,7 +3213,7 @@ impl Vk {
                     destination,
                     false,
                     status_address,
-                    (status_offset + count) as u32,
+                    (status_offset + status_count) as u32,
                 )?;
                 p.word_merge = word_merge;
                 // Depth, stencil and metadata must precede colour.
@@ -3840,7 +3965,12 @@ impl Vk {
                                     ((draw + n) * 4 + 2) as u32,
                                 );
                             }
-                            prepared.record_push(d, cmd, &pushes[index]);
+                            prepared.record_push(
+                                d,
+                                self.dynamic_blend.as_ref(),
+                                cmd,
+                                &pushes[index],
+                            );
                             if timed && n + 1 != indices.len() {
                                 d.cmd_write_timestamp(
                                     cmd,
@@ -3916,6 +4046,27 @@ impl Vk {
                         extent = (*width, *height);
                     }
                 }
+            }
+            if let Some(bad) = pipeline_prefix {
+                // No failed pipeline is bound. Mark its private status so this
+                // and subsequent intervals suppress publication. Prefix recovery
+                // reports the retained error at the original draw ordinal.
+                if bad + 1 < total_count {
+                    d.cmd_fill_buffer(
+                        cmd,
+                        status_buffer,
+                        ((status_offset + bad + 1) * 4) as u64,
+                        ((total_count - bad - 1) * 4) as u64,
+                        0,
+                    );
+                }
+                d.cmd_fill_buffer(
+                    cmd,
+                    status_buffer,
+                    ((status_offset + bad) * 4) as u64,
+                    4,
+                    pipeline::COMPILE_FAILURE,
+                );
             }
             if let Some(t) = surface_timer.as_mut() {
                 t.command = None;
@@ -4122,7 +4273,8 @@ impl Vk {
             timing,
             surface_timer,
             status_offset,
-            draw_count: count,
+            draw_count: status_count,
+            pipeline_prefix,
             imported_colour: imported_colour.is_some(),
             imported_depth,
             depth_pixels,
@@ -4143,6 +4295,7 @@ impl Vk {
         earlier_failed: bool,
     ) -> Result<Execution<'a>, String> {
         let end = prefix
+            .or(recording.pipeline_prefix)
             .and_then(|n| {
                 commands
                     .iter()
@@ -4195,7 +4348,7 @@ impl Vk {
         }
         if let Some(timing) = &recording.timing {
             let queries = timing.pool;
-            let executed = recording.draw_count;
+            let executed = recording.pipeline_prefix.unwrap_or(recording.draw_count);
             let mut ticks = vec![0u64; executed * 4 + 2];
             if !ticks.is_empty() {
                 unsafe {
@@ -4412,12 +4565,13 @@ mod tests {
     pub(super) fn draw() -> Command {
         Command::Draw {
             prepared: Prepared {
+                blend: Default::default(),
                 blend_constants: [0.; 4],
                 stencil_reference: [0; 2],
                 profile_key: 0,
                 guest_key: 0,
                 textures: None,
-                pipeline: vk::Pipeline::null(),
+                pipeline: pipeline::PipelineRef::Ready(vk::Pipeline::null()),
                 layout: vk::PipelineLayout::null(),
                 viewport: vk::Viewport::default(),
                 scissor: vk::Rect2D::default(),

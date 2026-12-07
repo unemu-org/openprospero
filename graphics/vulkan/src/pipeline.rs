@@ -10,6 +10,13 @@ use std::{
     time::Instant,
 };
 
+#[path = "pipeline_batch.rs"]
+mod batch;
+use batch::Creation;
+pub(super) use batch::{GraphicsRecipe, PipelineRef, COMPILE_FAILURE};
+#[path = "pipeline_diagnostics.rs"]
+mod diagnostics;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PipelineStats {
     pub shader_modules_created: u64,
@@ -22,10 +29,10 @@ pub struct PipelineStats {
     pub pipeline_failures: u64,
     pub cached_failures: u64,
     pub spill_attempts: u64,
-    /// Wall time in vkCreateGraphicsPipelines, including driver cache lookup,
-    /// shader/library compilation and pipeline creation. A persisted blob need
-    /// not contain native GPU binaries (MoltenVK 1.4.2 serializes MSL source).
+    /// Elapsed creation time: serial calls plus wall time of parallel phases.
     pub compile_us: u64,
+    /// Sum of individual vkCreate*Pipelines durations, including failed attempts.
+    pub compile_sum_us: u64,
     pub persistent_bytes_loaded: u64,
     pub persistence_disabled_moltenvk: bool,
 }
@@ -403,11 +410,24 @@ impl PipelineKey {
     }
 }
 
+pub(super) fn dynamic_blend_supported(
+    extension: bool,
+    features: &vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT<'_>,
+) -> bool {
+    extension
+        && features.extended_dynamic_state3_color_blend_enable != 0
+        && features.extended_dynamic_state3_color_blend_equation != 0
+        && features.extended_dynamic_state3_color_write_mask != 0
+}
+
 pub(super) struct PipelineStore {
     pub layout: vk::PipelineLayout,
     texture_layouts: HashMap<[u32; 2], (vk::PipelineLayout, [vk::DescriptorSetLayout; 2])>,
     vertex_compute: HashMap<(vk::ShaderModule, vk::PipelineLayout), vk::Pipeline>,
+    pending_compute:
+        HashMap<(vk::ShaderModule, vk::PipelineLayout), std::sync::Weak<batch::Request>>,
     driver: vk::PipelineCache,
+    compile_threads: usize,
     shaders: HashMap<Vec<u32>, vk::ShaderModule>,
     pub(super) shader_identities:
         super::preparation::Cache<super::preparation::ShaderIdentity, vk::ShaderModule, 128>,
@@ -422,12 +442,14 @@ pub(super) struct PipelineStore {
     path: Option<PathBuf>,
     pub stats: PipelineStats,
     histogram: KeyHistogram,
+    diagnostics: diagnostics::PipelineDiagnostics,
 }
 impl PipelineStore {
     pub fn key_stats(&self) -> PipelineKeyStats {
         self.histogram.stats()
     }
     pub fn begin_submit(&mut self) {
+        self.pending_compute.retain(|_, r| r.strong_count() != 0);
         self.seen.clear();
         self.stats.distinct_keys = 0;
     }
@@ -442,7 +464,9 @@ impl PipelineStore {
             layout: vk::PipelineLayout::null(),
             texture_layouts: HashMap::new(),
             vertex_compute: HashMap::new(),
+            pending_compute: HashMap::new(),
             driver: vk::PipelineCache::null(),
+            compile_threads: batch::compile_threads(),
             shaders: HashMap::new(),
             shader_identities: Default::default(),
             shader_inputs: HashMap::new(),
@@ -454,6 +478,7 @@ impl PipelineStore {
             path: None,
             stats: PipelineStats::default(),
             histogram: KeyHistogram::default(),
+            diagnostics: Default::default(),
         }
     }
 
@@ -529,7 +554,9 @@ impl PipelineStore {
             layout,
             texture_layouts: HashMap::new(),
             vertex_compute: HashMap::new(),
+            pending_compute: HashMap::new(),
             driver,
+            compile_threads: batch::compile_threads(),
             shaders: HashMap::new(),
             shader_identities: Default::default(),
             shader_inputs: HashMap::new(),
@@ -540,6 +567,7 @@ impl PipelineStore {
             seen: HashSet::new(),
             path,
             histogram: KeyHistogram::default(),
+            diagnostics: diagnostics::PipelineDiagnostics::from_env(),
             stats: PipelineStats {
                 persistent_bytes_loaded: loaded,
                 persistence_disabled_moltenvk: moltenvk,
@@ -625,8 +653,39 @@ impl PipelineStore {
         layout: vk::PipelineLayout,
         fallback: Option<fn(&[u32]) -> Result<Vec<u32>, String>>,
     ) -> Result<vk::Pipeline, String> {
+        let module = unsafe { self.shader(device, words)? };
+        let primary = unsafe { self.vertex_compute_pipeline_primary(device, module, layout, None) };
+        unsafe { self.vertex_compute_fallback(device, words, layout, fallback, primary) }
+    }
+    unsafe fn vertex_compute_fallback(
+        &mut self,
+        device: &ash::Device,
+        words: &[u32],
+        layout: vk::PipelineLayout,
+        fallback: Option<fn(&[u32]) -> Result<Vec<u32>, String>>,
+        primary: Result<vk::Pipeline, String>,
+    ) -> Result<vk::Pipeline, String> {
+        match (primary, fallback) {
+            (Err(_), Some(fallback)) => {
+                self.stats.spill_attempts += 1;
+                let alternate = fallback(words)?;
+                let p = unsafe { self.vertex_compute_pipeline(device, &alternate, layout, None) }?;
+                let key = (self.shaders[words], layout);
+                self.vertex_compute.insert(key, p);
+                // Both shader keys alias the same owned pipeline; teardown deduplicates.
+                Ok(p)
+            }
+            (result, _) => result,
+        }
+    }
+    pub unsafe fn vertex_compute_pipeline_primary(
+        &mut self,
+        device: &ash::Device,
+        module: vk::ShaderModule,
+        layout: vk::PipelineLayout,
+        compiled: Option<(Creation, u64)>,
+    ) -> Result<vk::Pipeline, String> {
         unsafe {
-            let module = self.shader(device, words)?;
             let key = (module, layout);
             if let Some(&p) = self.vertex_compute.get(&key) {
                 self.stats.compute_pipeline_hits += 1;
@@ -636,16 +695,19 @@ impl PipelineStore {
                 .stage(vk::ShaderStageFlags::COMPUTE)
                 .module(module)
                 .name(c"main");
-            let started = Instant::now();
-            let result = device.create_compute_pipelines(
-                self.driver,
-                &[vk::ComputePipelineCreateInfo::default()
-                    .stage(stage)
-                    .layout(layout)],
-                None,
-            );
-            let compile_us = started.elapsed().as_micros() as u64;
+            let (result, compile_us) = compiled.unwrap_or_else(|| {
+                let started = Instant::now();
+                let result = device.create_compute_pipelines(
+                    self.driver,
+                    &[vk::ComputePipelineCreateInfo::default()
+                        .stage(stage)
+                        .layout(layout)],
+                    None,
+                );
+                (result, started.elapsed().as_micros() as u64)
+            });
             self.stats.compile_us += compile_us;
+            self.stats.compile_sum_us += compile_us;
             let (module_id, spirv_bytes, spirv_fingerprint) = self.shader_inputs[&module];
             let measurement = PipelineCompilation {
                 ordinal: self.compilations.len() as u64 + 1,
@@ -659,6 +721,7 @@ impl PipelineStore {
                 success: result.is_ok(),
             };
             crate::profile_eprintln!("opgpu: phase=pipeline_compile {measurement:?}");
+            self.diagnostics.compute(module, layout, &measurement);
             self.compilations.push(measurement);
             match result {
                 Ok(p) => {
@@ -671,17 +734,7 @@ impl PipelineStore {
                         device.destroy_pipeline(p, None);
                     }
                     self.stats.pipeline_failures += 1;
-                    if let Some(fallback) = fallback {
-                        self.stats.spill_attempts += 1;
-                        let alternate = fallback(words)?;
-                        let p = self.vertex_compute_pipeline(device, &alternate, layout, None)?;
-                        self.vertex_compute.insert(key, p);
-                        // Both shader keys alias the same owned pipeline.
-                        // destroy() deduplicates these aliases.
-                        Ok(p)
-                    } else {
-                        Err(format!("vertex prepass pipeline: {error:?}"))
-                    }
+                    Err(format!("vertex prepass pipeline: {error:?}"))
                 }
             }
         }
@@ -741,13 +794,26 @@ impl PipelineStore {
         words: [&[u32]; 2],
         fallback: Option<fn(&[u32]) -> Result<Vec<u32>, String>>,
     ) -> Result<vk::Pipeline, String> {
+        unsafe { self.pipeline_with_fallback_compiled(device, key, infos, words, fallback, None) }
+    }
+    pub unsafe fn pipeline_with_fallback_compiled(
+        &mut self,
+        device: &ash::Device,
+        key: PipelineKey,
+        infos: &[vk::GraphicsPipelineCreateInfo<'_>],
+        words: [&[u32]; 2],
+        fallback: Option<fn(&[u32]) -> Result<Vec<u32>, String>>,
+        primary: Option<Result<vk::Pipeline, String>>,
+    ) -> Result<vk::Pipeline, String> {
         if let Some(alternate) = self.alternates.get(&key).cloned() {
             // An alias is installed only for a cached success or deterministic
             // rejection, so this lookup cannot create using the scalar infos.
             return unsafe { self.pipeline(device, alternate, infos) }
                 .map_err(|e| format!("graphics pipeline spill failed: {e}"));
         }
-        let error = match unsafe { self.pipeline(device, key.clone(), infos) } {
+        let primary =
+            primary.unwrap_or_else(|| unsafe { self.pipeline(device, key.clone(), infos) });
+        let error = match primary {
             Ok(pipeline) => return Ok(pipeline),
             Err(e) => e,
         };
@@ -793,6 +859,15 @@ impl PipelineStore {
         key: PipelineKey,
         infos: &[vk::GraphicsPipelineCreateInfo<'_>],
     ) -> Result<vk::Pipeline, String> {
+        unsafe { self.pipeline_compiled(device, key, infos, None) }
+    }
+    pub unsafe fn pipeline_compiled(
+        &mut self,
+        device: &ash::Device,
+        key: PipelineKey,
+        infos: &[vk::GraphicsPipelineCreateInfo<'_>],
+        compiled: Option<(Creation, u64)>,
+    ) -> Result<vk::Pipeline, String> {
         if let Some(&pipeline) = self.pipelines.get(&key) {
             self.seen(&key);
             self.stats.pipeline_hits += 1;
@@ -802,10 +877,13 @@ impl PipelineStore {
             self.stats.cached_failures += 1;
             return Err(error.clone());
         }
-        let started = Instant::now();
-        let result = unsafe { device.create_graphics_pipelines(self.driver, infos, None) };
-        let compile_us = started.elapsed().as_micros() as u64;
+        let (result, compile_us) = compiled.unwrap_or_else(|| {
+            let started = Instant::now();
+            let result = unsafe { device.create_graphics_pipelines(self.driver, infos, None) };
+            (result, started.elapsed().as_micros() as u64)
+        });
         self.stats.compile_us += compile_us;
+        self.stats.compile_sum_us += compile_us;
         // SAFETY: as for vkCreateGraphicsPipelines, the caller keeps these
         // stage arrays live. Each graphics pipeline in this backend has stages.
         let shaders = infos
@@ -832,6 +910,7 @@ impl PipelineStore {
             success: result.is_ok(),
         };
         crate::profile_eprintln!("opgpu: phase=pipeline_compile {measurement:?}");
+        self.diagnostics.graphics(&key, &measurement);
         self.compilations.push(measurement);
         match result {
             Ok(pipelines) => {
