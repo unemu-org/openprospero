@@ -25,6 +25,10 @@ export LC_ALL=C.UTF-8
 export PATH=$HOME/.cargo/bin:/usr/bin/core_perl:$PATH
 export ACCEL=kvm
 export QEMU=/usr/bin/qemu-system-x86_64
+# Dev/play and gate vCPUs: 0 disables, 1..1024 sets the minimum (default 1024).
+# Existing env.sh files need no update; the board launchers supply the default.
+# Requires util-linux uclampset and cgroup v2; unavailable support is logged/skipped.
+# export OP_QEMU_UCLAMP_MIN=0
 CARGO=$(command -v cargo)
 export CARGO
 export CARGO_TARGET_DIR=$HOME/op-private/dev-target

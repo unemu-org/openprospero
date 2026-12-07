@@ -666,11 +666,31 @@ if mode in ('successor', 'replacement'):
                 'opgpu: phase=submit ctx=3 submit=1 flip_token=0 t_us=1000 execute_us=25 result=ok\n')
             for action, job in (('up', 'session'), ('backend', 'update'), ('reload-kernel', 'reload')):
                 a = SimpleNamespace(run=run, board=action, job=job)
-                with patch.object(dev.subprocess, 'run') as command, \
+                watching = False
+
+                @contextlib.contextmanager
+                def watch_launch(*args):
+                    nonlocal watching
+                    watching = True
+                    try:
+                        yield
+                    finally:
+                        watching = False
+
+                def invoke(cmd, **kwargs):
+                    if 'up' in cmd or 'reload-kernel' in cmd:
+                        self.assertTrue(watching, f'{action} VM launch must be watched')
+
+                with patch.object(dev.subprocess, 'run', side_effect=invoke) as command, \
+                     patch.object(gate.qemu_uclamp, 'watch') as watch, \
                      patch.object(dev, 'current', return_value={'run_dir': str(backend)}), \
                      patch.object(dev.time, 'sleep', side_effect=AssertionError('ready log was ignored')):
+                    watch.side_effect = watch_launch
                     self.assertEqual(dev.board(a), 0)
+                    self.assertFalse(watching)
                 calls = [[str(x) for x in c.args[0]] for c in command.call_args_list]
+                launch = command.call_args_list[0 if action == 'reload-kernel' else 1]
+                watch.assert_called_once_with(launch.kwargs['env'], f'op-dev-test-{job}.service')
                 if action == 'reload-kernel':
                     self.assertIn('reload-kernel', calls[0])
                     self.assertEqual(calls[0][-1], str(run/'inputs/reload.ko'))

@@ -158,6 +158,11 @@ class Inputs(unittest.TestCase):
             # This exercises existing history; preserve a configured environment
             # even if HEAD predates the new template under development.
             (run.parent/'env.sh').write_text('preserved configuration')
+            # HEAD deliberately excludes this uncommitted change. Model the
+            # already-installed per-run helper used on subsequent checkouts.
+            (run/'helper').mkdir()
+            for name in ('gate_remote.py', 'dev_remote.py', 'qemu_uclamp.py'):
+                shutil.copyfile(gate.REPO/'tools'/name, run/'helper'/name)
             gate.write_bundle(run/'source.bundle', commit)
             script = 'set -euo pipefail\nowner=test-checkout\nr="$HOME/op-gate/$owner"\n' + gate.checkout_script(commit)
             env = dict(os.environ, HOME=str(home))
@@ -179,11 +184,41 @@ class Inputs(unittest.TestCase):
             self.assertNotEqual(subprocess.run(['bash', '-c', script], env=env, capture_output=True).returncode, 0)
             self.assertTrue((repo/'leave-intact').exists())
 
+    def test_initial_checkout_installs_self_contained_launch_helpers(self):
+        # Exercise the generated shell with authored source files and a Git
+        # stand-in: no commit needed to test an uncommitted new helper module.
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            base = home/'op-gate'
+            run = base/'test'
+            repo = base/'src'
+            (base/'vm.lock').mkdir(parents=True)
+            (base/'vm.lock/owner').write_text('test')
+            (base/'env.sh').write_text('preserved')
+            run.mkdir()
+            (repo/'.git').mkdir(parents=True)
+            (repo/'tools').mkdir()
+            for name in ('gate_remote.py', 'dev_remote.py', 'qemu_uclamp.py'):
+                shutil.copyfile(gate.REPO/'tools'/name, repo/'tools'/name)
+            bindir = home/'bin'
+            bindir.mkdir()
+            git = bindir/'git'
+            git.write_text('#!/bin/sh\ncase "$*" in *rev-parse*) echo ' + 'a'*40 + ';; esac\n')
+            git.chmod(0o755)
+            script = 'set -euo pipefail\nowner=test\nr="$HOME/op-gate/test"\n' + gate.checkout_script('a'*40)
+            subprocess.run(['bash', '-c', script],
+                env=dict(os.environ, HOME=str(home), PATH=str(bindir) + ':' + os.environ['PATH']),
+                text=True, capture_output=True, check=True)
+            result = subprocess.run([os.sys.executable, '-B', '-c', 'import gate_remote, dev_remote'],
+                                    cwd=run/'helper', text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_environment_is_loaded_from_one_board_file_without_mac_overrides(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(Path, 'home', return_value=Path(tmp)):
             config = Path(tmp)/'op-gate/env.sh'
             config.parent.mkdir()
-            config.write_text('export ACCEL=kvm\nexport FREEBSD_SRC="$HOME/fixed-src"\nexport OPGPU_FLOAT=fast\n')
+            config.write_text('export ACCEL=kvm\nexport FREEBSD_SRC="$HOME/fixed-src"\nexport OPGPU_FLOAT=fast\n'
+                              'export OP_QEMU_UCLAMP_MIN=0\n')
             # Execute only a local Bash+Python environment probe, never the board.
             script = 'import json,os; print(json.dumps(dict(os.environ)))'
             original = gate.subprocess.check_output
@@ -194,6 +229,7 @@ class Inputs(unittest.TestCase):
                 env = gate.board_environment()
             self.assertEqual(env['ACCEL'], 'kvm')
             self.assertEqual(env['OPGPU_FLOAT'], 'fast')  # shared loader also serves dev_remote
+            self.assertEqual(env['OP_QEMU_UCLAMP_MIN'], '0')
             self.assertEqual(env['PYTHONDONTWRITEBYTECODE'], '1')
             config.write_text('export ACCEL=tcg\n')
             with patch.object(gate.subprocess, 'check_output', side_effect=probe), \
@@ -284,9 +320,11 @@ class Lifecycle(unittest.TestCase):
         process = MagicMock(pid=12345)
         process.__enter__.return_value = process
         process.wait.return_value = 4
-        with patch.object(gate, 'board_environment', return_value={'ACCEL':'kvm', 'MAKEOBJDIRPREFIX':'/fixed/obj', 'OPGPU_FLOAT':'fast'}), \
+        with patch.object(gate, 'board_environment', return_value={'ACCEL':'kvm', 'MAKEOBJDIRPREFIX':'/fixed/obj',
+                                                                 'OPGPU_FLOAT':'fast', 'OP_QEMU_UCLAMP_MIN':'512'}), \
              patch.object(gate, 'check_board', return_value='QEMU emulator version 11.1.4'), \
              patch.object(gate.subprocess, 'Popen', return_value=process) as launch, \
+             patch.object(gate.qemu_uclamp, 'watch') as watch, \
              patch.object(gate, 'cpu_profile', return_value=('model,enforce', '8')), \
              patch.object(gate, 'stop_vm'), patch.object(gate.signal, 'signal'):
             self.assertEqual(gate.worker(args), 4)
@@ -296,6 +334,10 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(env['OP_ALLOW_COLD'], '1')
         self.assertEqual(env['MAKEOBJDIRPREFIX'], '/fixed/obj')
         self.assertEqual(env['OP_TITLE_REQUIRED'], '1')
+        self.assertEqual(env['OP_QEMU_UCLAMP_MIN'], '512')
+        self.assertIs(watch.call_args.args[0], env)
+        self.assertEqual(watch.call_args.args[1], 'op-gate-test-run.service')
+        self.assertEqual(watch.call_args.args[2].name, str(self.run/'check.log'))
         self.assertEqual((self.run/'exit-status').read_text(), '4\n')
 
 

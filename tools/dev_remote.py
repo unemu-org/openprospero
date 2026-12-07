@@ -906,10 +906,12 @@ def board(a):
             subprocess.run([env['CARGO'], 'build', '--release'], cwd=repo/'graphics/runtime', env=env, check=True)
             label = options['label'] if a.board == 'up' else options['label'] + '-backend-' + secrets.token_hex(4)
             memory_preflight(repo, env)
-            subprocess.run(syscore(repo, out, *up_args(run, options, label)), cwd=repo, env=env, check=True)
+            with gate.qemu_uclamp.watch(env, f'op-{run.name}-{job}.service'):
+                subprocess.run(syscore(repo, out, *up_args(run, options, label)), cwd=repo, env=env, check=True)
         else:
-            subprocess.run(syscore(repo, out, 'dev', 'reload-kernel', run/'inputs/reload.ko'),
-                           cwd=repo, env=env, check=True)
+            with gate.qemu_uclamp.watch(env, f'op-{run.name}-{job}.service'):
+                subprocess.run(syscore(repo, out, 'dev', 'reload-kernel', run/'inputs/reload.ko'),
+                               cwd=repo, env=env, check=True)
             options['module'] = str(run/'inputs/reload.ko')
             (run/'options.json').write_text(json.dumps(options) + '\n')
         if options['celeste']:

@@ -23,6 +23,8 @@ import subprocess
 import sys
 import time
 
+import qemu_uclamp
+
 REPO = Path(__file__).resolve().parents[1]
 SSH = ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10',
        '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=2']
@@ -119,7 +121,7 @@ if test ! -e "$HOME/op-gate/env.sh"; then
 fi
 if test ! -d "$r/helper"; then
     mkdir "$r/helper"
-    cp -f "$repo/tools/gate_remote.py" "$repo/tools/dev_remote.py" "$r/helper/"
+    cp -f "$repo/tools/gate_remote.py" "$repo/tools/dev_remote.py" "$repo/tools/qemu_uclamp.py" "$r/helper/"
 fi
 printf '%s\\n' {commit} > "$r/source-commit"
 '''
@@ -364,7 +366,8 @@ def worker(a):
             cpu, smp = cpu_profile(repo)
             env.update(CPU=cpu, SMP=smp, OP_TITLE_REQUIRED=a.title_required,
                        OP_CHECK_LOGS=str(run/'inputs/check'))
-            with subprocess.Popen(['bash', str(repo/'tools/check.sh'), 'all'], cwd=repo,
+            with qemu_uclamp.watch(env, f'op-gate-{run.name}.service', log), \
+                 subprocess.Popen(['bash', str(repo/'tools/check.sh'), 'all'], cwd=repo,
                     env=env, start_new_session=True, stdin=subprocess.DEVNULL,
                     stdout=log, stderr=subprocess.STDOUT) as process:
                 (run/'vm.pgid').write_text(str(process.pid))

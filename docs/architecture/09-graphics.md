@@ -106,6 +106,8 @@ compile workers, not on scanout or background threads. It changes nothing outsid
 system setting. `OPGPU_UCLAMP_MIN` overrides the value (`0`..`1024`, or `off`); on other hosts the
 call is a no-op. Measured on the board: frame path 22.65 -> 21.60 ms, p90 24.36 -> 22.31 ms.
 
+The same clamp is applied to QEMU's vCPU threads (`CPU n/KVM`) on the Linux KVM host. The dev, play and gate launchers run a best-effort watcher in their existing supervisor that finds the QEMU process in the job's own systemd cgroup and calls util-linux `uclampset -m` once per vCPU thread, revalidating the thread just before the call. Failures are logged, never fatal; `OP_QEMU_UCLAMP_MIN=0` in `~/op-gate/env.sh` turns it off (default 1024). macOS and TCG are untouched.
+
 
 **Idle-aware submission (S37, 2026-12-07).** Under the bounded policy the ring worker used to record
 a whole pending group before it submitted any of it, so the GPU sat idle while the CPU recorded work
