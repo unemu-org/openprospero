@@ -282,7 +282,15 @@ fn scoped_map_with_spawn<T: Sync, R: Send + Sync>(
     std::thread::scope(|scope| {
         for worker in 0..threads.min(items.len()) {
             if admit(worker)
-                .and_then(|()| std::thread::Builder::new().spawn_scoped(scope, &work))
+                .and_then(|()| {
+                    std::thread::Builder::new()
+                        .name(format!("opgpu-compile-{worker}"))
+                        .spawn_scoped(scope, || {
+                            // Recording waits for every pipeline worker to join.
+                            crate::host_sched::latency_critical_thread();
+                            work();
+                        })
+                })
                 .is_err()
             {
                 // Already-started workers keep their slots. The caller drains

@@ -19,6 +19,8 @@
 //! vhost-user specification, docs/interop/vhost-user.rst).
 
 mod blk;
+#[path = "../../../host_sched.rs"]
+pub mod host_sched;
 pub mod mem;
 pub mod pad;
 mod ping;
@@ -419,7 +421,13 @@ fn start_worker(i: usize, v: &mut Vring, kick: RawFd, cx: Ctx) -> Result<(), Str
     let enabled = v.enabled.clone();
     let stop = Arc::new(AtomicBool::new(false));
     v.stop = stop.clone();
-    v.worker = Some(std::thread::spawn(move || {
+    let builder = std::thread::Builder::new().name(format!("opgpu-ring-{i}"));
+    let worker = builder.spawn(move || {
+        // Only runtime queue 0 executes submits and publishes completions.
+        // Input queues and the transport's diagnostic block device stay ordinary.
+        if i == 0 && matches!(&cx.dev, Device::Runtime(_)) {
+            host_sched::latency_critical_thread();
+        }
         let mut buf = [0u8; 64];
         let event_idx = cx.acked.load(Ordering::Acquire) & F_EVENT_IDX != 0;
         {
@@ -572,7 +580,8 @@ fn start_worker(i: usize, v: &mut Vring, kick: RawFd, cx: Ctx) -> Result<(), Str
         }
         let _ = i;
         q.last_avail
-    }));
+    });
+    v.worker = Some(worker.map_err(|e| format!("ring {i} worker spawn: {e}"))?);
     Ok(())
 }
 

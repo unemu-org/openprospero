@@ -21,6 +21,8 @@ pub use guest_surface::{
     NATIVE_RESIDENCY_PRESSURE,
 };
 mod host_import;
+#[path = "../../host_sched.rs"]
+mod host_sched;
 #[cfg(target_os = "linux")]
 mod udmabuf;
 pub use host_import::{

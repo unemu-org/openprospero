@@ -96,6 +96,16 @@ Vulkan: MoltenVK on Mac · Linux without a display in CI · RADV + drm-kmod amdg
    with no syscall. The doorbell page must be shared with the runtime; how the runtime notices the write
    (polling or write protection of the page) is decided by the experiment with the compute queue.
 
+**Host CPU clock (S37, 2026-12-07).** The submit path is bursty: the ring worker prepares and records a
+frame in a few milliseconds and then waits. On a Linux host with the `schedutil` governor that load
+looks like about 50% utilisation, so the thread often runs at a low clock, and a random third of the
+frames on the BC-250 had every CPU span about 1.4 times longer. `opgpu` therefore sets a utilisation
+clamp minimum (`sched_setattr` with `SCHED_FLAG_UTIL_CLAMP_MIN`, no privilege needed) on its own
+latency-critical threads: the ring worker, the display completion thread and the blocking pipeline
+compile workers, not on scanout or background threads. It changes nothing outside our process and no
+system setting. `OPGPU_UCLAMP_MIN` overrides the value (`0`..`1024`, or `off`); on other hosts the
+call is a no-op. Measured on the board: frame path 22.65 -> 21.60 ms, p90 24.36 -> 22.31 ms.
+
 ## Transport: facts from S09
 
 - vhost-user on macOS works: the backend maps the regions from `SET_MEM_TABLE` through `mmap(MAP_SHARED)`,

@@ -281,6 +281,7 @@ impl Drop for Scheduler {
     }
 }
 fn run(shared: Arc<(Mutex<State>, Condvar)>, pending: Arc<AtomicBool>, wake: &mut UnixStream) {
+    opgpu_vhost::host_sched::latency_critical_thread();
     let (mutex, changed) = &*shared;
     let mut state = mutex.lock().unwrap();
     loop {
