@@ -185,13 +185,15 @@ impl Resource {
             return Err(U("image WIDTH exceeds PITCH"));
         }
         let surface = resolve::image(&tables, &t).map_err(AdmissionError::Surface)?;
-        if surface.levels.iter().any(|l| {
-            l.layout
-                .macro_geometry()
-                .is_some_and(|g| g.tile_split_bytes < 64 * l.layout.surface().element_bytes)
-        }) {
-            return Err(U("image tiling: split micro tiles"));
-        }
+        // Split micro tiles (depth slots 0/1 at Z32, slot 0 at Z16) are addressed
+        // through split planes. A plane bank rotation that is not linear in the
+        // plane index would stay a named refusal; no Liverpool layout has one.
+        let plans = surface
+            .levels
+            .iter()
+            .map(|l| super::address::Plan::new(l.layout))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(U)?;
         if surface.range().end > 1 << 40 {
             return Err(U("image range exceeds the 40-bit guest VA space"));
         }
@@ -224,7 +226,14 @@ impl Resource {
                 base as u32,
                 (base >> 32) as u32,
             ]);
-            parameters.extend(super::address::Plan::new(l.layout).parameters());
+            parameters.extend(plans[level].parameters());
+        }
+        // Split-plane strides follow every level block, so resources without a
+        // split layout keep their exact parameter record.
+        if plans.iter().any(|p| p.is_split()) {
+            for plan in &plans {
+                parameters.extend(plan.split_parameters());
+            }
         }
         if ty == 10 {
             // Volume depth, appended after the level records: the 1D/2D layout
@@ -240,9 +249,15 @@ impl Resource {
     pub fn shaped(&self) -> bool {
         self.desc.rsrc_type() >= 10 || self.desc.base_level() != 0
     }
-    /// Parameter index of the volume depth (TYPE 3D only).
+    /// Parameter index of the volume depth (TYPE 3D only). It follows the
+    /// split-plane strides when some level splits.
     pub(super) fn depth_parameter(&self) -> usize {
-        self.raw.len() + 3 + self.surface.levels.len() * 65
+        let split = if self.surface.levels.iter().any(|l| Self::plan(l).is_split()) {
+            self.surface.levels.len() * 2
+        } else {
+            0
+        };
+        self.raw.len() + 3 + self.surface.levels.len() * 65 + split
     }
 
     /// Only fields that change emitted control flow, register spans or format
@@ -267,12 +282,20 @@ impl Resource {
             v.push(u32::from(super::view_shape(self).dim == super::ViewDim::CubeArray));
         }
         for l in &self.surface.levels {
-            v.extend(super::address::Plan::new(l.layout).structural_key());
+            Self::plan(l).append_structural_key(&mut v);
         }
         v
     }
     pub(super) fn level_parameter(&self, level: u32) -> usize {
         self.raw.len() + 3 + level as usize * 65
+    }
+    /// The level's split-plane stride words; present only when some level splits.
+    pub(super) fn split_parameter(&self, level: u32) -> usize {
+        self.raw.len() + 3 + self.surface.levels.len() * 65 + level as usize * 2
+    }
+    /// The admitted addressing plan of a level.
+    pub(super) fn plan(level: &opgpu_surface::mip::Level) -> super::address::Plan {
+        super::address::Plan::new(level.layout).expect("plan checked at admission")
     }
     pub(super) fn parameter(
         &self,

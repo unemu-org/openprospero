@@ -589,8 +589,10 @@ fn texel(
         native::fetch(c, r, image, xy, read)?
     } else {
         let at = r.level_parameter(level);
-        let plan = address::Plan::new(r.surface.levels[level as usize].layout);
-        let offset = address::Plan::emit_parameters(c, o, r, &plan, at + 4, xy[0], xy[1])?;
+        let plan = Resource::plan(&r.surface.levels[level as usize]);
+        let split_at = r.split_parameter(level);
+        let offset =
+            address::Plan::emit_parameters(c, o, r, &plan, at + 4, split_at, xy[0], xy[1])?;
         let wide = c.s.u64();
         let base = r.parameter64(c, o, at + 2)?;
         let va = c.s.add(wide, base, offset)?;

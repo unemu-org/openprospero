@@ -958,7 +958,9 @@ mod conversion_tests {
                     } else {
                         Vec::new()
                     };
-                    for slot in [8, 13, 14, 0] {
+                    // Slots 0 and 1 split Z16/Z32 micro tiles: depth planes sampled
+                    // as 16 UNORM / 32 FLOAT textures (S35).
+                    for slot in [8, 13, 14, 0, 1] {
                         let e = bits / 8 * components;
                         let probe = Layout::new(
                             &tables,

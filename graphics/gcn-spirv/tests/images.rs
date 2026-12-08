@@ -838,12 +838,13 @@ fn sid_h_descriptor_fields_and_named_admission_errors() {
         .unwrap_err()
         .reason()
         .contains("swizzle"));
-    let mut split = descriptor(0, 4, 7, 0);
-    split[4] = 255 << 13;
-    assert!(Resource::new(&split)
-        .unwrap_err()
-        .reason()
-        .contains("split micro tiles"));
+    // Z32 on the 64-byte depth slot splits each micro tile into four planes;
+    // 128-bit elements there into sixteen. Both are admitted (depth_textures.rs).
+    for dfmt in [4, 14] {
+        let mut split = descriptor(0, dfmt, 7, 0);
+        split[4] = 255 << 13;
+        Resource::new(&split).unwrap();
+    }
     let mut short = raw;
     short[2] = (short[2] & !0x3fff) | 100;
     assert!(Resource::new(&short[..4])
