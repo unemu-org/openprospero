@@ -73,9 +73,9 @@ test = "tests/orbis/images/syscalls.c"
 nr = 5
 name = "open"
 fact = "orbdata@f35563c2bf5f:measured/ps4/libkernel/kernel.json#kernel.stubs.found[address=0x2750]"   # stub @0x2750 (export 6c3rCVE-fTU)
-class = "freebsd"
+class = "freebsd" # Native ABI/name retained; sysvec installs sce_tempdata_open for a confined scratch O_RDWR exception (s35-tempdata.md).
 status = "partial"
-test = "tests/orbis/run.py#Orbis direct memory slice 1 and native device isolation"
+test = "tests/orbis/test_tempdata.py"
 
 [[syscall]]
 nr = 6

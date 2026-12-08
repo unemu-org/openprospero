@@ -49,6 +49,7 @@
 #include <compat/sce/sce_xi_signal_lifecycle.h>
 #include <compat/sce/sce_thread_context.h>
 #include <compat/sce/sce_dynlib.h>
+#include <compat/sce/sce_tempdata.h>
 #include <compat/orbis/orbis_exec.h>
 #include <compat/orbis/orbis_proto.h>
 #include <compat/orbis/orbis_syscall.h>
@@ -435,6 +436,8 @@ orbis_sysvec_install(const struct sysentvec *native)
 #endif
 	orbis_sysvec.sv_size = ORBIS_SYS_MAXSYSCALL;
 	orbis_sysvec.sv_table = orbis_sysent;
+	/* Scratch formatting keeps open's native ABI, name and systrace IDs. */
+	orbis_sysent[5].sy_call = sce_tempdata_open;
 	/* S32 prototype: retain 431's generated ABI and DTrace probe IDs.
 	 * The wrapper delegates untranslated calls to the native handler. */
 	orbis_sysent[431].sy_call = sce_xi_thr_exit;

@@ -58,6 +58,7 @@
 #include <compat/sce/sce_sbl_srv.h>
 #include <compat/sce/sce_pfsctl.h>
 #include <compat/sce/sce_lvd.h>
+#include <compat/sce/sce_tempdata.h>
 #include <compat/sce/sce_hid.h>
 #include <compat/sce/sce_mbus.h>
 #include <compat/sce/sce_sshot.h>
@@ -474,7 +475,7 @@ sce_inuse(void)
 
 	if (sce_av_busy() || sce_scanin_busy() || sce_npdrm_busy() ||
 	    sce_rng_busy() || sce_pfsctl_busy() || sce_sbl_srv_busy() ||
-	    sce_lvd_busy() || sce_icc_busy() ||
+	    sce_lvd_busy() || sce_tempdata_busy() || sce_icc_busy() ||
 	    sce_devact_busy() || sce_hid_busy() || sce_mbus_busy() ||
 	    sce_sshot_busy() || sce_hmd_busy() || orbis_graphics_busy() || orbis_codec_busy())
 		return (true);
@@ -593,6 +594,13 @@ sce_modevent(module_t mod, int type, void *data __unused)
 											error = sce_pfs_create_load();
 											if (error == 0) {
 												error = sce_audio_load();
+												if (error == 0) {
+													/* Last fallible load: cold GEOM
+													 * registration is asynchronous. */
+													error = sce_tempdata_load(mod);
+													if (error != 0)
+														sce_audio_unload();
+												}
 												if (error != 0)
 													sce_pfs_create_unload();
 											}
@@ -648,13 +656,17 @@ sce_modevent(module_t mod, int type, void *data __unused)
 			return (0);
 		if (sce_inuse() || sce_netif_busy())
 			return (EBUSY);
-		error = sce_event_unload();
+		error = sce_tempdata_unload(mod);
 		if (error != 0)
 			return (error);
-		error = exec_unregister(&sce_execsw);
+		error = sce_event_unload();
 		if (error != 0)
+			goto restore_tempdata;
+		error = exec_unregister(&sce_execsw);
+		if (error != 0) {
 			printf("sce: exec_unregister failed (%d)\n", error);
-		else {
+			goto restore_tempdata;
+		} else {
 			sce_dynlib_substitute_unload();
 			sce_audio_unload();
 			sce_pfs_create_unload();
@@ -679,6 +691,12 @@ sce_modevent(module_t mod, int type, void *data __unused)
 			sce_dmem_unload();
 			loaded = false;
 		}
+		return (error);
+	restore_tempdata:
+		/* The module remains loaded after a later unload veto. Restore
+		 * the class through its native lifecycle before allowing opens. */
+		if (sce_tempdata_load(mod) != 0)
+			printf("sce: failed to restore TemporaryData GEOM class\n");
 		return (error);
 	default:
 		return (EOPNOTSUPP);

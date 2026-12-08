@@ -6,6 +6,7 @@
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/eventhandler.h>
+#include <sys/conf.h>
 #include <sys/fcntl.h>
 #include <sys/filedesc.h>
 #include <sys/kernel.h>
@@ -33,6 +34,7 @@
 #include <compat/sce/sce.h>
 #include <compat/sce/sce_dynlib.h>
 #include <compat/sce/sce_lvd.h>
+#include <compat/sce/sce_tempdata.h>
 #include <compat/orbis/orbis_proto.h>
 
 /* No unbounded allocation or user pointer is passed to the native mount. */
@@ -645,6 +647,21 @@ sce_mount_shape(struct sce_mount_options *opts, u_int seen, int flags)
 	}
 	if (strcmp(opts->type, "exfatfs") == 0 ||
 	    strcmp(opts->type, "ufs") == 0) {
+		/* READ ShellCore +0x3d6ea0: scratch alone consumes budgetid=game.
+		 * It is accounting metadata, not a native UFS option. */
+		if (strcmp(opts->path, "/app_tmp") == 0 ||
+		    strcmp(opts->from, "/dev/da0x8.crypt") == 0) {
+			if (strcmp(opts->path, "/app_tmp") != 0 ||
+			    strcmp(opts->from, "/dev/da0x8.crypt") != 0)
+				return (EPERM);
+			if (strcmp(opts->type, "ufs") != 0 ||
+			    seen != (7 | 0x200000) ||
+			    strcmp(opts->budgetid, "game") != 0 ||
+			    (flags & ~MNT_RDONLY) != SCE_MNT_VENDOR)
+				return (EINVAL);
+			opts->disk = true;
+			return (0);
+		}
 		if (!sce_mount_retail(opts))
 			return (EPERM);
 		if (strcmp(opts->type, "exfatfs") == 0) {
@@ -855,14 +872,15 @@ sys_orbis_nmount(struct thread *td, struct orbis_nmount_args *uap)
 	struct iovec iov[SCE_MOUNT_IOVS];
 	struct vfsconf *vfsp;
 	struct vfsoptlist *optlist;
-	struct vnode *sandbox, *destination;
+	struct vnode *sandbox, *destination, *source = NULL;
+	struct cdev *source_dev = NULL;
 	struct uio auio;
 	char *global, *globalbuf;
 	struct ucred *saved, *mountcred;
 	struct pwd *pwd;
 	char ruleset[6];
 	u_int seen;
-	int error;
+	int error, source_ref;
 	uint64_t flags;
 	bool system, lvd_held = false;
 
@@ -924,6 +942,17 @@ sys_orbis_nmount(struct thread *td, struct orbis_nmount_args *uap)
 		pwd_drop(pwd);
 		error = EPERM;
 		goto out;
+	}
+	/* Keep this cdev alive through native mount, verification and rollback.
+	 * The native source lookup may race a devfs rename; it starts read-only
+	 * and must match this device before any writable access is requested. */
+	if (strcmp(opts->from, "/dev/da0x8.crypt") == 0) {
+		error = sce_tempdata_source(opts->from, &source, &source_dev,
+		    &source_ref);
+		if (error != 0) {
+			pwd_drop(pwd);
+			goto out;
+		}
 	}
 	/* Reserve before lookup/allocation; every failure returns the slot. */
 	error = sce_mount_reserve(td, strcmp(opts->type, "pfs") == 0 ?
@@ -1013,7 +1042,7 @@ sys_orbis_nmount(struct thread *td, struct orbis_nmount_args *uap)
 	flags = sce_mount_flags(opts, seen, uap->flags);
 	/* Consumes this exact locked vnode and the vfsconf reference. */
 	error = sce_mount_vnode(td, vfsp, global, destination,
-	    flags, &optlist);
+	    flags, &optlist, source_dev);
 	destination = NULL;
 	vfsp = NULL;
 	td->td_ucred = saved;
@@ -1032,6 +1061,10 @@ finish:
 	sce_mount_cancel(td);
 
 out:
+	if (source != NULL) {
+		dev_relthread(source_dev, source_ref);
+		vrele(source);
+	}
 	if (lvd_held)
 		sce_lvd_mount_release(opts->unit);
 	if (error != 0 && opts->errmsg != NULL) {

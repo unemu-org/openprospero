@@ -2,7 +2,7 @@
 """ADR-015 private plain retail providers. All capacities are ASSUMED.
 
 RETAIL_SIZE_DA0X<number> overrides a capacity (bytes or k/m/g suffix).
-No owner-console data, crypto metadata, scratch filesystem or raw-log format.
+No owner-console data, crypto metadata, title marker or raw-log format.
 """
 import argparse
 import hashlib
@@ -16,7 +16,8 @@ import struct
 import subprocess
 import tempfile
 
-# name, firmware subtree, ASSUMED capacity; raw 8/15 are existence-only.
+# name, firmware subtree, ASSUMED capacity; only 15 is existence-only.
+# Raw 8 and its .crypt jail alias share this clean scratch UFS2 provider.
 LAYOUT = (
     ("da0x4.crypt", "system", "1536m"),
     ("da0x5.crypt", "system_ex", "1024m"),
@@ -91,7 +92,7 @@ def build(firmware, out, makefs="makefs", epoch="0"):
     for name, subtree, default in LAYOUT:
         key = "RETAIL_SIZE_" + name.split(".")[0].upper()
         size = capacity(os.environ.get(key, default))
-        raw = name in ("da0x8", "da0x15")
+        raw = name == "da0x15"
         path = out / (name + ".img")
         hashes = {}
         with tempfile.TemporaryDirectory(prefix="retail-storage-") as tmp:

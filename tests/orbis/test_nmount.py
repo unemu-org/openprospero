@@ -10,6 +10,7 @@ import unittest
 import build
 import run
 from test_metadbg import KERNEL_WARNINGS
+from host_c import run_host_c
 
 REPO = Path(__file__).resolve().parents[2]
 FREEBSD = Path(os.environ.get("FREEBSD_SRC", "~/src/orbkit-dev/freebsd-src")).expanduser()
@@ -147,6 +148,30 @@ int main(void)
     assert(sce_mount_shape(&opts,7,SCE_MNT_VENDOR)==EPERM);
     strcpy(opts.from,"/dev/da0x13.crypt"); strcpy(opts.path,"/user/../system");
     assert(sce_mount_shape(&opts,7,SCE_MNT_VENDOR)==EPERM);
+    const char *scratch[] = {"fstype","ufs","fspath","/app_tmp",
+        "from","/dev/da0x8.crypt","budgetid","game"};
+    for (unsigned i=0;i<8;i++) ev[i]=(struct iovec){(void *)scratch[i],strlen(scratch[i])+1};
+    memset(&opts,0,sizeof(opts));
+    assert(!sce_mount_parse(ev,8,&opts,&seen));
+    assert(!sce_mount_shape(&opts,seen,SCE_MNT_VENDOR) && opts.disk && !opts.readonly);
+    assert(sce_mount_flags(&opts,seen,SCE_MNT_VENDOR)==(MNT_NOSUID|MNT_NOCOVER));
+    assert(!sce_mount_shape(&opts,seen,SCE_MNT_VENDOR|MNT_RDONLY));
+    assert(sce_mount_flags(&opts,seen,SCE_MNT_VENDOR|MNT_RDONLY)&MNT_RDONLY);
+    assert(sce_mount_shape(&opts,seen,0)==EINVAL);
+    assert(sce_mount_shape(&opts,seen,SCE_MNT_VENDOR|MNT_NOSUID)==EINVAL);
+    assert(sce_mount_shape(&opts,seen,SCE_MNT_VENDOR|MNT_UPDATE)==EINVAL);
+    assert(sce_mount_shape(&opts,7,SCE_MNT_VENDOR)==EINVAL); /* budget required */
+    assert(sce_mount_shape(&opts,seen|0x800,SCE_MNT_VENDOR)==EINVAL);
+    strcpy(opts.budgetid,"system"); assert(sce_mount_shape(&opts,seen,SCE_MNT_VENDOR)==EINVAL);
+    strcpy(opts.budgetid,"game"); strcpy(opts.type,"exfatfs");
+    assert(sce_mount_shape(&opts,seen,SCE_MNT_VENDOR)==EINVAL);
+    strcpy(opts.type,"ufs"); strcpy(opts.from,"/dev/da0x9.crypt");
+    assert(sce_mount_shape(&opts,seen,SCE_MNT_VENDOR)==EPERM);
+    strcpy(opts.from,"/dev/da0x8.crypt"); strcpy(opts.path,"/user");
+    assert(sce_mount_shape(&opts,seen,SCE_MNT_VENDOR)==EPERM);
+    /* A budget on a different retail provider must remain rejected. */
+    strcpy(opts.from,"/dev/da0x13.crypt");
+    assert(sce_mount_shape(&opts,seen,SCE_MNT_VENDOR)==EINVAL);
     const char *firmware[][2] = {{"/system", "/dev/da0x4.crypt"},
         {"/system_ex", "/dev/da0x5.crypt"}, {"/preinst", "/dev/da0x0.crypt"},
         {"/preinst2", "/dev/da0x1.crypt"}};
@@ -178,12 +203,9 @@ int main(void)
 }
 '''
         with tempfile.TemporaryDirectory(prefix="orbis-nmount-strings-") as tmp:
-            source, exe = Path(tmp, "test.c"), Path(tmp, "test")
+            source = Path(tmp, "test.c")
             source.write_text(shim + helpers + exercise)
-            subprocess.run([os.environ.get("CC") or shutil.which("clang"), "-O1", "-g",
-                            "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-fsanitize=address,undefined",
-                            str(source), "-o", str(exe)], check=True)
-            subprocess.run([str(exe)], check=True)
+            run_host_c(source, tmp, extra=("-Wno-unused-function", "-pthread"))
 
     def test_kernel_cleanup_uses_owned_mount_identity_with_hostile_paths(self):
         production = (REPO / "kernel/sys/compat/sce/sce_mount.c").read_text()
@@ -239,6 +261,7 @@ struct mount {
 static TAILQ_HEAD(, mount) mountlist = TAILQ_HEAD_INITIALIZER(mountlist);
 static void vfs_ref(struct mount *mp) { mp->refs++; }
 static void vfs_rel(struct mount *mp) { assert(mp->refs > 0); mp->refs--; }
+#undef strlcpy
 #define strlcpy test_strlcpy
 static size_t test_strlcpy(char *d, const char *s, size_t n)
 { size_t len=strlen(s); assert(len<n); memcpy(d,s,len+1); return len; }
@@ -421,12 +444,9 @@ int main(void)
 }
 '''
         with tempfile.TemporaryDirectory(prefix="orbis-nmount-identity-") as tmp:
-            source, exe = Path(tmp, "test.c"), Path(tmp, "test")
+            source = Path(tmp, "test.c")
             source.write_text(shim + helpers + exercise)
-            subprocess.run([os.environ.get("CC") or shutil.which("clang"), "-O1", "-g",
-                            "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
-                            "-pthread", "-fsanitize=address,undefined", str(source), "-o", str(exe)], check=True)
-            subprocess.run([str(exe)], check=True)
+            run_host_c(source, tmp, extra=("-Wno-unused-function", "-pthread"))
 
     def test_pfs_options_admission_ownership_translation_and_unmount(self):
         production = (REPO / "kernel/sys/compat/sce/sce_mount.c").read_text()
@@ -437,13 +457,20 @@ int main(void)
             "/* Retail PFS create rule")]
         double = (REPO / "tests/orbis/host/nmount_pfs.c").read_text()
         with tempfile.TemporaryDirectory(prefix="orbis-nmount-pfs-") as tmp:
-            source, exe = Path(tmp, "test.c"), Path(tmp, "test")
+            source = Path(tmp, "test.c")
             source.write_text(double.replace("/* OPTIONS */", options).replace(
                 "/* PARSER */", parser).replace("/* SYSCALL */", syscall))
-            subprocess.run([os.environ.get("CC") or shutil.which("clang"), "-O1", "-g",
-                            "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
-                            "-fsanitize=address,undefined", str(source), "-o", str(exe)], check=True)
-            subprocess.run([str(exe)], check=True)
+            run_host_c(source, tmp, extra=("-Wno-unused-function", "-pthread"))
+
+    def test_scratch_resolved_device_and_promotion_races(self):
+        production = (REPO / "kernel/sys/compat/sce/sce_mount_vfs.h").read_text()
+        helpers = production[production.index("static int\nsce_mount_scratch_verified"):
+                             production.index("static int\nsce_mount_vnode")]
+        harness = (REPO / "tests/orbis/host/nmount_scratch.c").read_text()
+        with tempfile.TemporaryDirectory(prefix="orbis-scratch-mount-") as tmp:
+            source = Path(tmp, "test.c")
+            source.write_text(harness.replace("/* PRODUCTION */", helpers))
+            run_host_c(source, tmp)
 
     def test_destination_symlinks_and_ancestor_rename(self):
         production = (REPO / "kernel/sys/compat/sce/sce_mount.c").read_text()
@@ -451,12 +478,9 @@ int main(void)
             "/* Match orbis-console.sh")]
         double = (REPO / "tests/orbis/host/nmount_destination.c").read_text()
         with tempfile.TemporaryDirectory(prefix="orbis-nmount-destination-") as tmp:
-            source, exe = Path(tmp, "test.c"), Path(tmp, "test")
+            source = Path(tmp, "test.c")
             source.write_text(double.replace("/* PRODUCTION */", helpers))
-            subprocess.run([os.environ.get("CC") or shutil.which("clang"), "-O1", "-g",
-                            "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
-                            str(source), "-o", str(exe)], check=True)
-            subprocess.run([str(exe)], check=True)
+            run_host_c(source, tmp, extra=("-Wno-unused-function", "-pthread"))
 
     def test_probe_install_failures_restore_only_completed_backups(self):
         script = (REPO / "tests/orbis/nmount_guest.sh").read_text()

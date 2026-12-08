@@ -35,6 +35,15 @@ for name in da0x4.crypt da0x5.crypt da0x0.crypt da0x1.crypt da0x9.crypt \
     [ ! -e "$jroot/dev/$name" ] && [ ! -L "$jroot/dev/$name" ]
     ln -s "label/$name" "$jroot/dev/$name"
     jexec sony test -c "/dev/$name"
+    if [ "$name" = da0x8 ]; then
+        # Same disposable provider, no crypto layer or second backing disk.
+        # ShellCore owns the format and the ten-byte tempdata.dat marker.
+        devfs rule -s 100 add path da0x8.crypt unhide
+        devfs -m "$jroot/dev" rule -s 100 applyset
+        [ ! -e "$jroot/dev/da0x8.crypt" ] && [ ! -L "$jroot/dev/da0x8.crypt" ]
+        ln -s label/da0x8 "$jroot/dev/da0x8.crypt"
+        jexec sony test -c /dev/da0x8.crypt
+    fi
     diskinfo "/dev/label/$name"
     echo "retail-provider $name serial=op-$name provider=$found"
 done
@@ -106,7 +115,7 @@ if [ -n "${TITLE_APPS:-}${DEV_TITLE_DIRS:-}" ]; then
 fi
 devfs rule -s 100 add path iccnvs4 unhide
 devfs -m "$jroot/dev" rule -s 100 applyset
-for dir in system system_ex preinst preinst2 system_data user eap_user update system_tmp; do
+for dir in system system_ex preinst preinst2 system_data user eap_user update system_tmp app_tmp; do
     mkdir -p "$jroot/$dir"
 done
 # /mnt in the jail is distinct from the host's ISO mount through nullfs.

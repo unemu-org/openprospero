@@ -43,6 +43,9 @@
  */
 #include <sys/devctl.h>
 #include <sys/sbuf.h>
+#include <ufs/ufs/extattr.h>
+#include <ufs/ufs/quota.h>
+#include <ufs/ufs/ufsmount.h>
 
 /* Map from mount options to printable formats. */
 static struct mntoptnames sce_mount_optnames[] = {
@@ -97,6 +100,50 @@ sce_mount_devctl_event(const char *type, struct mount *mp, bool donew)
 }
 
 
+/* FFS exposes only the pathname-based VFS_MOUNT interface. Start scratch
+ * read-only, before publication, and verify its actual cdev. Only the same
+ * mounted filesystem may then be promoted. Native FFS's MNT_UPDATE path
+ * compares its newly resolved cdev with um_odevvp before acquiring writes;
+ * replacing the path at either lookup cannot redirect writable access.
+ * Return post-mount errors separately so native rollback still unmounts. */
+static int
+sce_mount_scratch_verified(struct mount *mp, struct cdev *source, bool readonly)
+{
+	int error;
+
+	KASSERT((mp->mnt_flag & MNT_RDONLY) != 0, ("scratch read-only admission"));
+	if (VFSTOUFS(mp)->um_dev != source)
+		return (EPERM);
+	if (readonly)
+		return (0);
+	MNT_ILOCK(mp);
+	mp->mnt_flag |= MNT_UPDATE;
+	MNT_IUNLOCK(mp);
+	error = VFS_MOUNT(mp);
+	MNT_ILOCK(mp);
+	mp->mnt_flag &= ~MNT_UPDATE;
+	MNT_IUNLOCK(mp);
+	return (error);
+}
+
+
+static int
+sce_mount_native(struct mount *mp, struct cdev *source, uint64_t fsflags,
+    int *posterror)
+{
+	int error;
+
+	*posterror = 0;
+	if (source != NULL)
+		mp->mnt_flag |= MNT_RDONLY;
+	error = VFS_MOUNT(mp);
+	if (error == 0 && source != NULL)
+		*posterror = sce_mount_scratch_verified(mp, source,
+		    (fsflags & MNT_RDONLY) != 0);
+	return (error);
+}
+
+
 static int
 sce_mount_vnode(
 	struct thread *td,		/* Calling thread. */
@@ -104,7 +151,8 @@ sce_mount_vnode(
 	char *fspath,			/* Mount path. */
 	struct vnode *vp,		/* Vnode to be covered. */
 	uint64_t fsflags,		/* Flags common to all filesystems. */
-	struct vfsoptlist **optlist	/* Options local to the filesystem. */
+	struct vfsoptlist **optlist,	/* Options local to the filesystem. */
+	struct cdev *source		/* Optional pinned scratch device. */
 	)
 {
 	struct vattr va;
@@ -188,8 +236,8 @@ sce_mount_vnode(
 	 */
 	error1 = 0;
 	unmounted = true;
-	error = VFS_MOUNT(mp);
-	if (error == 0)
+	error = sce_mount_native(mp, source, fsflags, &error1);
+	if (error == 0 && error1 == 0)
 		error1 = VFS_STATFS(mp, &mp->mnt_stat);
 	if (error == 0 && error1 == 0)
 		error1 = VFS_ROOT(mp, LK_EXCLUSIVE, &newdp);

@@ -691,7 +691,9 @@ def retail_drives(directory, *, overlays=None, baseline=None):
             subprocess.run(['qemu-img', 'create', '-f', 'qcow2', '-F', fmt,
                             '-b', str(backing), str(path)], check=True, capture_output=True)
             fmt, snapshot = 'qcow2', 'off'  # Override run.sh's global -snapshot for these overlays only.
-        args.extend(["-drive", f"file={path},format={fmt},if=none,id=retail{index},snapshot={snapshot}",
+        # sceFsUfsMkfs trims scratch through native DIOCGDELETE before pwrite.
+        discard = ",discard=unmap" if name == "da0x8" else ""
+        args.extend(["-drive", f"file={path},format={fmt},if=none,id=retail{index},snapshot={snapshot}{discard}",
                      "-device", f"virtio-blk-pci,drive=retail{index},serial=op-{name}"])
     return args
 

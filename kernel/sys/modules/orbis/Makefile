@@ -38,6 +38,8 @@ SRCS+=	sce_launch.c sce_rng.c sce_sbl_srv.c sce_lvd.c sce_pfsctl.c sce_ufs_mkfs.
 SRCS+=	sce_rdup.c
 SRCS+=	sce_fs.c
 SRCS+=	sce_file.c
+.PATH:	${.CURDIR}/../../fs/devfs
+SRCS+=	sce_tempdata.c sce_tempdata_devfs.c
 SRCS+=	sce_audio.c
 SRCS+=	sce_mount.c
 SRCS+=	sce_sandbox.c

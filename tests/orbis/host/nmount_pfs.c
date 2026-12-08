@@ -47,6 +47,12 @@ struct vfsoptlist { struct iovec opts[6]; } native_options;
 struct uio { struct iovec *uio_iov; int uio_iovcnt, uio_segflg; };
 struct orbis_nmount_args { struct iovec *iovp; unsigned iovcnt; int flags; };
 static int copied, reserved, published, held, calls, native_error, owner_error, copyout_fault;
+static int scratch, scratch_writers, scratch_pending;
+struct cdev { int unused; } source_dev;
+static struct vnode source_node;
+static int sce_tempdata_source(const char *p,struct vnode **v,struct cdev **d,int *ref)
+{ assert(scratch && !scratch_pending && td.td_ucred==&cred && !strcmp(p,"/dev/da0x8.crypt"));scratch_pending=1;*v=&source_node;*d=&source_dev;*ref=1;return 0; }
+static void dev_relthread(struct cdev *d,int ref) { assert(d==&source_dev && ref==1 && scratch_pending);scratch_pending=0; }
 static unsigned record_options;
 static char record_budget[8];
 static uint64_t native_flags;
@@ -71,38 +77,41 @@ static int sce_lvd_mount_acquire(struct thread *t,unsigned unit)
 { assert(t->td_ucred==&cred && unit==12 && !held);if(owner_error)return owner_error;held=1;return 0; }
 static void sce_lvd_mount_release(unsigned unit) { assert(unit==12 && held);held=0; }
 static int sce_mount_reserve(struct thread *t,unsigned options,const char *budget)
-{ assert(t==&td && held && !reserved);reserved=1;record_options=options;strcpy(record_budget,budget);return 0; }
+{ assert(t==&td && (scratch?scratch_pending:held) && !reserved);reserved=1;record_options=options;strcpy(record_budget,budget);return 0; }
 static void sce_mount_cancel(struct thread *t) { assert(t==&td);if(!published)reserved=0; }
 static struct vfsconf *vfs_byname_kld(const char *s,struct thread *t,int *error)
-{ assert(!strcmp(s,"ufs") && t->td_ucred==&cred && held);*error=0;return &vfs; }
+{ assert(!strcmp(s,"ufs") && t->td_ucred==&cred && (scratch?scratch_pending:held));*error=0;return &vfs; }
 static void vfs_unref_vfsconf(struct vfsconf *p) { assert(p==&vfs); }
 static int sce_mount_directory(const char *s) { (void)s;return 0; }
 static int sce_mount_walk(struct vnode *r,const char *s,struct vnode **v)
-{ if(r==&root){assert(!strcmp(s,"mnt/pfs"));*v=&pfs_root;}
+{ if(scratch){assert(r==&root && !strcmp(s,"app_tmp"));*v=&dest;}
+  else if(r==&root){assert(!strcmp(s,"mnt/pfs"));*v=&pfs_root;}
   else {assert(r==&pfs_root && !strcmp(s,"save"));*v=&dest;}return 0; }
 static int vn_fullpath_global(struct vnode *v,char **path,char **buf)
-{ assert(v==&dest);*path="/jails/sony/mnt/pfs/save";*buf=NULL;return 0; }
+{ assert(v==&dest);*path=scratch?"/jails/sony/app_tmp":"/jails/sony/mnt/pfs/save";*buf=NULL;return 0; }
 static int vfs_buildopts(struct uio *u,struct vfsoptlist **p)
 { assert(u->uio_iovcnt==6 && u->uio_segflg==UIO_SYSSPACE);memcpy(native_options.opts,u->uio_iov,sizeof(native_options.opts));*p=&native_options;return 0; }
 static void vfs_freeopts(struct vfsoptlist *p) { assert(p==&native_options); }
-static int sce_mount_beneath(struct vnode *v,struct vnode *r) { assert(v==&dest && r==&pfs_root);return 0; }
+static int sce_mount_beneath(struct vnode *v,struct vnode *r) { assert(v==&dest && r==(scratch?&root:&pfs_root));return 0; }
 static void vn_lock(struct vnode *v,int flags) { assert(v==&dest);(void)flags; }
-static void vrele(struct vnode *v) { assert(v==&dest || v==&root || v==&pfs_root); }
+static void vrele(struct vnode *v) { assert(v==&dest || v==&root || v==&pfs_root || v==&source_node); }
 static struct ucred *crdup(struct ucred *c) { struct ucred *p=(calloc)(1,sizeof(*p));*p=*c;return p; }
 static void crfree(struct ucred *c) { (free)(c); }
 static void prison_free(struct prison *p) { (void)p; }
 static void prison_hold(struct prison *p) { (void)p; }
 static int sce_mount_vnode(struct thread *t,struct vfsconf *v,const char *p,
-    struct vnode *d,uint64_t flags,struct vfsoptlist **opts)
+    struct vnode *d,uint64_t flags,struct vfsoptlist **opts,struct cdev *source)
 {
-    assert(t->td_ucred->cr_prison==&prison0 && held && reserved && v==&vfs && d==&dest);
-    assert(!strcmp(p,"/jails/sony/mnt/pfs/save") && *opts==&native_options && wiped==1);
-    const char *want[]={"fstype","ufs","fspath",p,"from","/dev/lvd12"};
+    assert(t->td_ucred->cr_prison==&prison0 && (scratch?scratch_pending:held) && reserved && v==&vfs && d==&dest);
+    assert(!strcmp(p,scratch?"/jails/sony/app_tmp":"/jails/sony/mnt/pfs/save") && *opts==&native_options && wiped==!scratch);
+    const char *want[]={"fstype","ufs","fspath",p,"from",scratch?"/dev/da0x8.crypt":"/dev/lvd12"};
     for(unsigned i=0;i<6;i++) {
         assert(!strcmp(native_options.opts[i].iov_base,want[i]));
         assert(native_options.opts[i].iov_len==strlen(want[i])+1);
     }
+    assert(source==(scratch?&source_dev:NULL));
     calls++;native_flags=flags;
+    if(scratch_writers)return EBUSY;
     if(!native_error){published=1;*opts=NULL;}
     return native_error;
 }
@@ -144,7 +153,8 @@ static const char *values[]={"fstype","pfs","from","/dev/lvd12","fspath","/mnt/p
     "mkeymode","SD","budgetid","game","playgo","0","disc","0","errmsg",NULL};
 static void reset(void)
 {
-    assert(td.td_ucred==&cred && !held);
+    assert(td.td_ucred==&cred && !held && !scratch_pending);
+    scratch=scratch_writers=0;
     copied=reserved=published=calls=native_error=owner_error=copyout_fault=0;
     record_options=0;record_budget[0]=0;native_flags=0;wiped=0;
     for(unsigned i=0;i<20;i++)input[i]=(struct iovec){(void *)values[i],values[i]?strlen(values[i])+1:255};
@@ -159,6 +169,22 @@ static void bad_value(unsigned index,const char *value,int expected)
 }
 int main(void)
 {
+    for (int ro=0;ro<=1;ro++) {
+        for (int failure=0;failure<4;failure++) {
+            reset();scratch=1;
+            const char *pairs[]={"fstype","ufs","from","/dev/da0x8.crypt","fspath","/app_tmp","budgetid","game"};
+            for(unsigned i=0;i<8;i++)input[i]=(struct iovec){(void *)pairs[i],strlen(pairs[i])+1};
+            struct orbis_nmount_args temp={input,8,SCE_MNT_VENDOR|(ro?MNT_RDONLY:0)};
+            if(failure==1)scratch_writers=1;
+            if(failure==2)native_error=EINVAL;
+            if(failure==3)pwd.pwd_adir=&dest;
+            int expected=failure==1?EBUSY:failure==2?EINVAL:failure==3?EPERM:0;
+            assert(sys_orbis_nmount(&td,&temp)==expected && !scratch_pending && !held);
+            assert(calls==(failure!=3));
+            if(!failure)assert(native_flags==(MNT_NOSUID|MNT_NOCOVER|(ro?MNT_RDONLY:0)));
+            pwd.pwd_adir=&root;
+        }
+    }
     reset();assert(!invoke(0) && calls==1 && published && reserved);
     assert(native_flags==(MNT_NOSUID|MNT_NOCOVER|MNT_UNTRUSTED) && record_options==SCE_PFS_OPTS);
     assert(!strcmp(record_budget,"game") && !message[0]);
