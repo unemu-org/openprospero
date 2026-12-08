@@ -2786,6 +2786,11 @@ impl Vk {
                         && (destinations[plane].is_some()
                             || (plane == 1 && !interval.depth_planes.is_empty()))
                     {
+                        if let Some(token) = interval.native[plane] {
+                            // Admission pressure preserves ordinary publication;
+                            // conversion can still be regenerated on demand.
+                            let _ = self.cache_eager_surface_output(token, output);
+                        }
                         published[plane] = true;
                         self.imports.lock().unwrap().stats.published_bytes += destinations[plane]
                             .map_or(0, |r| r.len() as u64)

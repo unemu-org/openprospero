@@ -110,6 +110,75 @@ mod residency_budget_tests {
     }
 
     #[test]
+    fn eager_raw_output_moves_into_native_owner_and_survives_publication_until_unpinned() {
+        let gpu = crate::lifetime_tests::gpu_with_native_images();
+        for format in [None, Some(DepthFormat::D32), Some(DepthFormat::D32S8)] {
+            let mut plan = plan();
+            if format == Some(DepthFormat::D32S8) {
+                let stencil = opgpu_tiling::Layout::new(
+                    &opgpu_tiling::Tables::liverpool(opgpu_tiling::RowSize::Kib2),
+                    opgpu_tiling::Surface {
+                        tile_index: 5,
+                        element_bytes: 1,
+                        pitch: 16,
+                        height: 16,
+                    },
+                )
+                .unwrap();
+                plan.stencil_layout = Some(stencil);
+            }
+            let token = gpu.reserve_native_surface(&plan, format).unwrap();
+            let mut output = Buffer::scratch(
+                &gpu,
+                plan.tiled_bytes(),
+                vk::BufferUsageFlags::TRANSFER_SRC
+                    | vk::BufferUsageFlags::TRANSFER_DST
+                    | vk::BufferUsageFlags::STORAGE_BUFFER
+                    | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+            )
+            .unwrap();
+            let handle = output.buffer;
+            let memory = output.memory;
+            let payload = vec![0x93; output.size];
+            output.write(0, &payload).unwrap();
+            let bytes = gpu.native_surface_bytes();
+            gpu.cache_eager_surface_output(token, &mut output).unwrap();
+            assert_eq!(output.buffer, vk::Buffer::null());
+            assert_eq!(output.memory, vk::DeviceMemory::null());
+            assert!(gpu.native_surface_bytes() > bytes);
+            {
+                let store = gpu.lane.guest_surfaces.lock().unwrap();
+                let snapshot = &store.results[&token.id];
+                assert_eq!(snapshot.output.buffer, handle);
+                assert_eq!(snapshot.output.memory, memory);
+                assert!(snapshot.output_ready);
+                assert_eq!(snapshot.native.as_ref().unwrap().format, format);
+            }
+            // Reading uses the existing raw allocation, with no conversion.
+            assert_eq!(gpu.read_surface(token).unwrap(), payload);
+            gpu.pin_surface(token).unwrap();
+            gpu.discard_surface(token);
+            assert!(gpu
+                .lane
+                .guest_surfaces
+                .lock()
+                .unwrap()
+                .results
+                .contains_key(&token.id));
+            gpu.unpin_surface(token);
+            assert!(!gpu
+                .lane
+                .guest_surfaces
+                .lock()
+                .unwrap()
+                .results
+                .contains_key(&token.id));
+            assert_eq!(gpu.native_surface_bytes(), 0);
+            assert_eq!(gpu.residency_reserved_bytes(), 0);
+        }
+    }
+
+    #[test]
     fn pressure_releases_safe_oldest_but_preserves_pins_and_ordinary_sealing() {
         let gpu = crate::lifetime_tests::gpu_with_native_images();
         gpu.set_deferred(true);
@@ -438,6 +507,39 @@ impl Vk {
             native.format,
         )))
     }
+    /// Preflight an attachment LOAD without allocating or recording commands.
+    /// Optional reuse must pass this before replacing the ordinary RAM LOAD.
+    pub fn validate_attachment_load(
+        &self,
+        plan: &TransferPlan,
+        format: Option<DepthFormat>,
+    ) -> Result<(), String> {
+        if let Some(format) = format {
+            plan.validate_depth(format, plan.width, plan.height)?;
+            if !self.supports_depth(format) {
+                return Err("unsupported Vulkan depth attachment format".into());
+            }
+        } else {
+            plan.key(0)?;
+            if !self.deferred()
+                || plan.layout.surface().element_bytes != 4
+                || plan.slices != 1
+                || plan.conversion.is_some()
+            {
+                return Err("tiled colour LOAD requires a valid four-byte batch surface".into());
+            }
+        }
+        if plan.width > self.limits.max_image_dimension2_d
+            || plan.height > self.limits.max_image_dimension2_d
+            || self
+                .plan_source_len(plan)?
+                .is_some_and(|len| len != plan.tiled_bytes())
+        {
+            return Err("attachment LOAD extent".into());
+        }
+        self.validate_native_plan(plan, format)
+    }
+
     pub(super) fn validate_native_plan(
         &self,
         plan: &TransferPlan,
@@ -774,6 +876,47 @@ impl Vk {
             self.commands(|d, cmd| unsafe { work.record(d, cmd) })?;
             self.surface_conversion_completed(result);
         }
+        Ok(())
+    }
+    /// Reuse the raw bytes already generated for eager publication. The runtime
+    /// separately proves that the CPU-wins merge published this exact version.
+    /// Moving the allocation avoids a second image readback/tile on a later LOAD.
+    pub(super) fn cache_eager_surface_output(
+        &self,
+        result: SurfaceResult,
+        output: &mut Buffer<'_>,
+    ) -> Result<(), String> {
+        let mut store = self.lane.guest_surfaces.lock().unwrap();
+        let snapshot = store
+            .results
+            .get_mut(&result.id)
+            .ok_or("missing native result")?;
+        if snapshot.output.buffer != vk::Buffer::null() {
+            return Ok(());
+        }
+        if output.size != snapshot.baseline.size {
+            return Err("eager native output extent".into());
+        }
+        snapshot
+            .residency
+            .as_mut()
+            .ok_or("missing native residency")?
+            .consume_conversion(
+                output
+                    .allocation
+                    .as_ref()
+                    .map_or(output.size as u64, |a| a.bytes),
+            )?;
+        snapshot.output = CachedBuffer {
+            buffer: std::mem::replace(&mut output.buffer, vk::Buffer::null()),
+            memory: std::mem::replace(&mut output.memory, vk::DeviceMemory::null()),
+            mapped: std::mem::take(&mut output.mapped),
+            size: output.size,
+            address: output.address,
+            generation: 0,
+            allocation: output.allocation.take(),
+        };
+        snapshot.output_ready = true;
         Ok(())
     }
     pub(super) fn native_surface_rewritten(&self, result: SurfaceResult) {
@@ -1522,6 +1665,78 @@ impl<'a> Publication<'a> {
 #[cfg(test)]
 mod native_tests {
     use super::*;
+    #[test]
+    fn attachment_load_preflight_rejects_reuse_before_recording_and_allows_ram_load() {
+        let mut gpu = crate::lifetime_tests::gpu_with_native_images();
+        std::sync::Arc::get_mut(&mut gpu.shared)
+            .unwrap()
+            .depth_formats = [true; 3];
+        gpu.set_deferred(true);
+        let tables = opgpu_tiling::Tables::liverpool(opgpu_tiling::RowSize::Kib2);
+        let layout = |element_bytes| {
+            opgpu_tiling::Layout::new(
+                &tables,
+                opgpu_tiling::Surface {
+                    tile_index: 5,
+                    element_bytes,
+                    pitch: 16,
+                    height: 16,
+                },
+            )
+            .unwrap()
+        };
+        for format in [None, Some(DepthFormat::D32), Some(DepthFormat::D32S8)] {
+            let ordinary = if format.is_some() {
+                TransferPlan::depth_planes(
+                    layout(4),
+                    (format == Some(DepthFormat::D32S8)).then(|| layout(1)),
+                    16,
+                    16,
+                )
+                .unwrap()
+            } else {
+                TransferPlan::new(layout(4), 16, 16, 1).unwrap()
+            };
+            let token = gpu.reserve_native_surface(&ordinary, format).unwrap();
+            let mut reuse = ordinary.clone();
+            reuse.attachment = Some(token);
+            reuse.source = Some(SurfaceSource::Retained(token));
+            if format != Some(DepthFormat::D32S8) {
+                gpu.validate_attachment_load(&reuse, format).unwrap();
+            } else {
+                // Independent stencil has the same Retained restriction as
+                // HTILE; it must also reach ordinary LOAD through the guard.
+                assert!(gpu.validate_attachment_load(&reuse, format).is_err());
+            }
+            for field in 0..4 {
+                let mut wrong = reuse.clone();
+                match field {
+                    0 => {
+                        wrong.width = 8;
+                        // A direct native source requires the exact extent;
+                        // attachment views intentionally allow depth crops.
+                        wrong.attachment = None;
+                        wrong.source = Some(SurfaceSource::Native(token));
+                    }
+                    1 => wrong.htile_bytes = 64,
+                    2 => wrong.depth_clear = Some(0.75f32.to_bits()),
+                    _ => wrong.height = 0, // plan construction/tiling rejection
+                }
+                assert!(
+                    gpu.validate_attachment_load(&wrong, format).is_err(),
+                    "format={format:?} field={field}"
+                );
+                if format.is_none() {
+                    assert!(gpu.load_target_tiled(&wrong, &[]).is_err());
+                }
+                assert!(gpu.lane.batch.lock().unwrap().commands.is_empty());
+                gpu.validate_attachment_load(&ordinary, format).unwrap();
+            }
+            gpu.discard_surface(token);
+        }
+        gpu.destroy_resource_pools();
+    }
+
     #[test]
     fn native_depth_planes_validate_and_expand_without_changing_publication_baseline() {
         let gpu = crate::lifetime_tests::gpu();

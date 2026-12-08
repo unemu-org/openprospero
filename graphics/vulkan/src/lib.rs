@@ -1710,15 +1710,7 @@ impl Vk {
         self.load_target_data(width, height, pixels, None, false)
     }
     pub fn load_target_tiled(&self, plan: &TransferPlan, pixels: &[u8]) -> Result<(), String> {
-        plan.key(0)?;
-        self.validate_native_plan(plan, None)?;
-        if !self.deferred()
-            || plan.layout.surface().element_bytes != 4
-            || plan.slices != 1
-            || plan.conversion.is_some()
-        {
-            return Err("tiled colour LOAD requires a valid four-byte batch surface".into());
-        }
+        self.validate_attachment_load(plan, None)?;
         self.load_target_data(plan.width, plan.height, pixels, Some(plan.clone()), false)
     }
     /// Zero private colour scratch for a depth-only interval, without staging

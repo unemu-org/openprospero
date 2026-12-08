@@ -24,6 +24,9 @@ impl Default for GpuMode {
 #[derive(Clone, Debug, Default)]
 pub struct ResidentStats {
     pub hits: u64,
+    pub cross_submit_reuses: u64,
+    pub cross_submit_refusals: BTreeMap<&'static str, u64>,
+    pub cross_submit_load_bytes_avoided: u64,
     pub native_depth_reattachments: u64,
     pub htile_joins_avoided: u64,
     pub htile_join_fallbacks: BTreeMap<&'static str, u64>,
@@ -70,9 +73,10 @@ impl ResidentStats {
                 })
                 .collect()
         };
+        let cross_refused = delta(&self.cross_submit_refusals, &before.cross_submit_refusals);
         let refused = delta(&self.depth_refused, &before.depth_refused);
         let released = delta(&self.depth_released, &before.depth_released);
-        format!("resident_hits={} native_depth_reattachments={} htile_joins_avoided={} publications_avoided={} materializations={reasons:?} resident_bytes={} resident_evictions={} resident_invalidations={} resident_versions={} htile_join_fallbacks={htile_fallbacks:?} depth_retained={} depth_refused={refused:?} depth_released={released:?}", self.hits-before.hits, self.native_depth_reattachments-before.native_depth_reattachments, self.htile_joins_avoided-before.htile_joins_avoided, self.publications_avoided-before.publications_avoided, self.bytes, self.evictions-before.evictions, self.invalidations-before.invalidations, self.versions-before.versions, self.depth_retained-before.depth_retained)
+        format!("cross_submit_reuses={} cross_submit_refusals={cross_refused:?} cross_submit_load_bytes_avoided={} resident_hits={} native_depth_reattachments={} htile_joins_avoided={} publications_avoided={} materializations={reasons:?} resident_bytes={} resident_evictions={} resident_invalidations={} resident_versions={} htile_join_fallbacks={htile_fallbacks:?} depth_retained={} depth_refused={refused:?} depth_released={released:?}", self.cross_submit_reuses-before.cross_submit_reuses, self.cross_submit_load_bytes_avoided-before.cross_submit_load_bytes_avoided, self.hits-before.hits, self.native_depth_reattachments-before.native_depth_reattachments, self.htile_joins_avoided-before.htile_joins_avoided, self.publications_avoided-before.publications_avoided, self.bytes, self.evictions-before.evictions, self.invalidations-before.invalidations, self.versions-before.versions, self.depth_retained-before.depth_retained)
     }
 }
 // Counts native allocation requirements, private LOAD baselines and any private
@@ -247,13 +251,17 @@ pub(super) struct Store {
     published_colour: Vec<PublishedColour>,
     depths: Vec<PlannedDepth>,
     depth_rejections: Vec<(DepthKey, &'static str)>,
+    // Completed eager publications, oldest use first. Each owns one native pin.
+    cross_submit: Vec<PublishedGeneration>,
 }
-// A submit-local eager producer. The interval owns its token through status
-// resolution; this lookup never extends token lifetime or postpones publication.
+// An eager producer. Intervals own speculative versions; cross_submit pins only
+// versions whose status and publication have completed successfully.
+#[derive(Clone)]
 struct PublishedColour {
     input: ColourInput,
     output: opgpu_vulkan::SurfaceResult,
 }
+#[derive(Clone)]
 struct ColourInput {
     target: Resident,
     table: std::sync::Arc<Vec<crate::Map>>,
@@ -274,8 +282,8 @@ pub(super) fn colour_input_unchanged(
         .input_epoch
         .is_some_and(|epoch| backing.gpu_input_unchanged(epoch, &spans) == Some(true)))
 }
-// Attachment switches can sample the old target. Completion boundaries have no
-// submit-local follower; all eligible boundaries still require tracker proof.
+// Attachment switches can sample the old target. Completion boundaries also
+// offer an eager native version; every offer still requires the input proof.
 pub(super) fn colour_retention_boundary(
     reason: &str,
     target: &Resident,
@@ -291,6 +299,9 @@ pub(super) fn colour_retention_boundary(
             | "eop_without_label"
             | "depth_switch_or_cpu_change"
             | "attachment_switch"
+            | "eop_label"
+            | "guest_label"
+            | "submit_completion"
     ) {
         colour_output_retainable(target, depth_writes, maps, backing)
     } else {
@@ -362,6 +373,11 @@ impl Store {
         let (index, offset) =
             unique_source(self.published_colour.iter().map(|c| &c.input.spans), &spans)?;
         let source = &self.published_colour[index];
+        // Cross-submit retention only accelerates attachment LOADs. Sampling
+        // keeps the existing submit-local producer policy and epoch proof.
+        if self.cross_submit.iter().any(|p| p.token == source.output) {
+            return None;
+        }
         if offset != 0 || source.input.sampleable(maps, backing, ctx, &spans) != Some(true) {
             return None;
         }
@@ -415,6 +431,205 @@ impl Store {
         Ok(())
     }
 }
+// RAM generations include every producer, unlike submit-local input epochs.
+// Capture only after publication/status resolution and after all GPU leases end.
+struct PublishedGeneration {
+    token: opgpu_vulkan::SurfaceResult,
+    proof: RamGeneration,
+}
+struct RamGeneration {
+    spans: Spans,
+    generations: Vec<u64>,
+}
+impl RamGeneration {
+    fn capture(spans: Spans, backing: &impl Backing) -> Option<Self> {
+        if spans.is_empty() {
+            return None;
+        }
+        let generations = spans
+            .iter()
+            .map(|&(id, off, len)| backing.generation(id, off, len).ok().flatten())
+            .collect::<Option<Vec<_>>>()?;
+        Some(Self { spans, generations })
+    }
+    fn capture_published(
+        spans: Spans,
+        backing: &impl Backing,
+        producer_unchanged: impl FnOnce() -> bool,
+    ) -> Option<Self> {
+        // The producer check must follow generation capture: a host write
+        // between them cannot certify pre-write pixels with post-write tokens.
+        Self::capture(spans, backing).filter(|_| producer_unchanged())
+    }
+    fn refusal(&self, backing: &impl Backing) -> Option<&'static str> {
+        for (&(id, off, len), &generation) in self.spans.iter().zip(&self.generations) {
+            match backing.generation(id, off, len).ok().flatten() {
+                None => return Some("unknown_generation"),
+                Some(current) if current != generation => return Some("generation_changed"),
+                _ => {}
+            }
+        }
+        None
+    }
+    fn restore_epoch(&self, backing: &impl Backing) -> Result<(u64, u64), &'static str> {
+        // Generation queries harvest pending CPU writes; epoch capture alone
+        // deliberately does not. Validate once to make that capture available.
+        if let Some(reason) = self.refusal(backing) {
+            return Err(reason);
+        }
+        // Anchor the new producer before validation. A host write after a
+        // generation was checked must revoke this epoch, not be acknowledged
+        // by a later epoch capture for the unchanged native image/baseline.
+        let epoch = backing
+            .gpu_input_epoch(&self.spans)
+            .ok_or("unknown_generation")?;
+        match self.refusal(backing) {
+            Some(reason) => Err(reason),
+            None => Ok(epoch),
+        }
+    }
+}
+impl DrawEngine {
+    fn cross_refused(&mut self, reason: &'static str) {
+        *self
+            .resident_stats
+            .cross_submit_refusals
+            .entry(reason)
+            .or_default() += 1;
+    }
+    fn discard_cross_submit(&mut self, token: opgpu_vulkan::SurfaceResult, reason: &'static str) {
+        self.cross_refused(reason);
+        self.residency
+            .published_colour
+            .retain(|c| c.output != token);
+        self.residency
+            .depths
+            .retain(|d| d.depth.frame.attachment != Some(token));
+        self.prune_cross_submit();
+    }
+    fn cross_hit(&mut self, token: opgpu_vulkan::SurfaceResult) {
+        let index = self
+            .residency
+            .cross_submit
+            .iter()
+            .position(|p| p.token == token)
+            .unwrap();
+        let proof = self.residency.cross_submit.remove(index);
+        self.resident_stats.cross_submit_reuses += 1;
+        self.resident_stats.cross_submit_load_bytes_avoided +=
+            proof.proof.spans.iter().map(|s| s.2 as u64).sum::<u64>();
+        self.residency.cross_submit.push(proof);
+    }
+    pub(super) fn prune_cross_submit(&mut self) {
+        let mut removed = Vec::new();
+        self.residency.cross_submit.retain(|p| {
+            let live = self
+                .residency
+                .published_colour
+                .iter()
+                .any(|c| c.output == p.token)
+                || self
+                    .residency
+                    .depths
+                    .iter()
+                    .any(|d| d.depth.frame.attachment == Some(p.token));
+            if !live {
+                removed.push(p.token);
+            }
+            live
+        });
+        if let Some(gpu) = &self.gpu {
+            for token in removed {
+                gpu.unpin_surface(token);
+            }
+        }
+    }
+    pub(super) fn evict_cross_submit(&mut self) -> bool {
+        if self.residency.cross_submit.is_empty() {
+            return false;
+        }
+        let proof = self.residency.cross_submit.remove(0);
+        self.residency
+            .published_colour
+            .retain(|c| c.output != proof.token);
+        self.residency
+            .depths
+            .retain(|d| d.depth.frame.attachment != Some(proof.token));
+        if let Some(gpu) = &self.gpu {
+            gpu.unpin_surface(proof.token);
+        }
+        self.resident_stats.evictions += 1;
+        true
+    }
+    // A native image is byte-identical to eager publication only when no CPU
+    // merge modified its output and no later attachment producer overlapped it.
+    // The seal-time indices remove all overlapping runtime GPU producers.
+    pub(super) fn retain_completed_attachments(&mut self, maps: &Mappings, backing: &impl Backing) {
+        let colours = std::mem::take(&mut self.residency.published_colour);
+        for colour in colours {
+            if self
+                .residency
+                .cross_submit
+                .iter()
+                .any(|p| p.token == colour.output)
+            {
+                self.residency.published_colour.push(colour);
+                continue;
+            }
+            let proof =
+                RamGeneration::capture_published(colour.input.spans.clone(), backing, || {
+                    colour_input_unchanged(&colour.input.target, maps, backing).unwrap_or(false)
+                })
+                .map(|proof| PublishedGeneration {
+                    token: colour.output,
+                    proof,
+                });
+            if let Some(proof) = proof {
+                if self.gpu.as_ref().unwrap().pin_surface(proof.token).is_ok() {
+                    self.residency.cross_submit.push(proof);
+                    self.residency.published_colour.push(colour);
+                    continue;
+                }
+            }
+            self.cross_refused("publication_not_identical_or_unknown");
+        }
+        let depths = std::mem::take(&mut self.residency.depths);
+        for depth in depths {
+            // Retained LOAD uses the completed raw output. Native LOAD instead
+            // copies the producer's original pre-draw baseline, so substituting
+            // Native for HTILE/clear would change recovery and CPU-wins bytes.
+            // Keep the ordinary RAM LOAD until that combination is supported.
+            if depth.depth.frame.htile.is_some() {
+                self.cross_refused("htile");
+                continue;
+            }
+            let token = depth.depth.frame.attachment.unwrap();
+            if self.residency.cross_submit.iter().any(|p| p.token == token) {
+                self.residency.depths.push(depth);
+                continue;
+            }
+            // Off/check mode cannot supply an input epoch. A generation sampled
+            // after publication alone cannot certify the CPU-wins merge.
+            let spans: Spans = depth.key.planes.iter().flatten().copied().collect();
+            let proof = RamGeneration::capture_published(spans.clone(), backing, || {
+                depth
+                    .depth
+                    .input_epoch
+                    .is_some_and(|epoch| backing.gpu_input_unchanged(epoch, &spans) == Some(true))
+            })
+            .map(|proof| PublishedGeneration { token, proof });
+            if let Some(proof) = proof {
+                if self.gpu.as_ref().unwrap().pin_surface(token).is_ok() {
+                    self.residency.cross_submit.push(proof);
+                    self.residency.depths.push(depth);
+                    continue;
+                }
+            }
+            self.cross_refused("publication_not_identical_or_unknown");
+        }
+        self.prune_cross_submit();
+    }
+}
 impl DrawEngine {
     pub(super) fn restore_published_colour(
         &mut self,
@@ -432,31 +647,86 @@ impl DrawEngine {
             .published_colour
             .iter()
             .find(|c| c.input.target.reusable(ctx, surface, swap, true, true))
+            .cloned()
         else {
             return Ok(());
         };
-        if !cached.input.reusable(maps, backing, ctx, surface, swap)? {
+        let cross = self
+            .residency
+            .cross_submit
+            .iter()
+            .find(|p| p.token == cached.output);
+        let cross_submit = cross.is_some();
+        let mut input_epoch = cached.input.target.input_epoch;
+        if let Some(proof) = cross {
+            let reason = if !std::sync::Arc::ptr_eq(&cached.input.table, &maps.shared_entries(ctx)?)
+                || cached.input.spans
+                    != maps.read_segments(ctx, surface.base, surface.bytes as usize)?
+            {
+                Some("surface_changed")
+            } else {
+                match proof.proof.restore_epoch(backing) {
+                    Ok(epoch) => {
+                        input_epoch = Some(epoch);
+                        None
+                    }
+                    Err(reason) => Some(reason),
+                }
+            };
+            if let Some(reason) = reason {
+                self.cross_refused(reason);
+                self.residency
+                    .published_colour
+                    .retain(|c| c.output != cached.output);
+                self.prune_cross_submit();
+                return Ok(());
+            }
+        } else if !cached.input.reusable(maps, backing, ctx, surface, swap)? {
             return Ok(());
         }
         let level = &surface.levels[0];
-        let mut plan = opgpu_vulkan::TransferPlan::new(level.layout, level.pitch, level.height, 1)
-            .map_err(|e| Fault::packet(0, e))?;
-        // RAM is snapshotted after the predecessor's eager publication, while
-        // pixels come from its immutable native image. CPU-wins and valid-prefix
-        // replay retain their original ordered raw baseline.
-        plan.source = cached
-            .input
-            .target
-            .imported
-            .map(opgpu_vulkan::SurfaceSource::Imported);
+        let mut plan =
+            match opgpu_vulkan::TransferPlan::new(level.layout, level.pitch, level.height, 1) {
+                Ok(plan) => plan,
+                Err(_) if cross_submit => {
+                    self.discard_cross_submit(cached.output, "plan_validation");
+                    return Ok(());
+                }
+                Err(e) => return Err(Fault::packet(0, e)),
+            };
+        // Pixels come from the immutable native image. The raw CPU-wins and
+        // recovery baseline is the completed output, or an ordered RAM snapshot
+        // when the predecessor is still speculative within this submit.
+        plan.source = if cross_submit {
+            // Completed publication already owns the exact raw output. Use it
+            // as the new recovery/CPU-wins baseline without reading guest RAM.
+            Some(opgpu_vulkan::SurfaceSource::Retained(cached.output))
+        } else {
+            cached
+                .input
+                .target
+                .imported
+                .map(opgpu_vulkan::SurfaceSource::Imported)
+        };
         plan.attachment = Some(cached.output);
         plan.swap_rb = swap == 0;
         let aliases = maps.read_aliases(ctx, surface.base, surface.bytes as usize)?;
         let gpu = self.gpu.as_ref().unwrap();
         gpu.set_deferred(true);
-        gpu.load_target_tiled(&plan, &[])
-            .map_err(|e| Fault::packet(0, e))?;
+        // load_target_tiled appends its LOAD only on success. A rejected
+        // optional version must leave the caller free to do its ordinary LOAD.
+        if let Err(e) = gpu.load_target_tiled(&plan, &[]) {
+            if cross_submit {
+                self.discard_cross_submit(cached.output, "plan_validation");
+                return Ok(());
+            }
+            return Err(Fault::packet(0, e));
+        }
         let mut target = cached.input.target.clone();
+        if cross_submit {
+            target.input_epoch = input_epoch;
+            self.cross_hit(cached.output);
+        }
         target.aliases = aliases;
         target.colour_alias_count = target.aliases.len();
         target.dirty = false;
@@ -1131,7 +1401,68 @@ impl DrawEngine {
         {
             return Ok(Some("htile_state_or_clear_changed"));
         }
-        if let Some(reason) = entry.freshness.restore_refusal(&entry.key, backing)? {
+        let token = entry.depth.frame.attachment;
+        let cross = self
+            .residency
+            .cross_submit
+            .iter()
+            .find(|p| Some(p.token) == token);
+        let cross_submit = cross.is_some();
+        if cross_submit && (incoming.frame.htile.is_some() || entry.depth.frame.htile.is_some()) {
+            self.discard_cross_submit(token.unwrap(), "htile");
+            return Ok(Some("htile"));
+        }
+        // Capture every replacement proof before the final generation check;
+        // later host writes must invalidate both the producer and HTILE proof.
+        let freshness = if cross_submit {
+            match DepthFreshness::capture(&key, backing) {
+                Ok(Some(freshness)) => freshness,
+                _ => {
+                    self.cross_refused("unknown_generation");
+                    return Ok(Some("unknown_generation"));
+                }
+            }
+        } else {
+            entry.freshness.for_view(&entry.key, &key)
+        };
+        let mut input_epoch = entry.freshness.input_epoch;
+        if let Some(proof) = cross {
+            let reason = if entry.key != key
+                || entry.depth.read_base != incoming.read_base
+                || entry.depth.frame.surface.base != incoming.frame.surface.base
+                || entry
+                    .depth
+                    .frame
+                    .stencil
+                    .as_ref()
+                    .map(|s| (s.read_base, s.surface.base))
+                    != incoming
+                        .frame
+                        .stencil
+                        .as_ref()
+                        .map(|s| (s.read_base, s.surface.base))
+                || entry.depth.frame.htile.as_ref().map(|h| h.layout.base)
+                    != incoming.frame.htile.as_ref().map(|h| h.layout.base)
+            {
+                Some("surface_changed")
+            } else {
+                match proof.proof.restore_epoch(backing) {
+                    Ok(epoch) => {
+                        input_epoch = Some(epoch);
+                        None
+                    }
+                    Err(reason) => Some(reason),
+                }
+            };
+            if let Some(reason) = reason {
+                self.cross_refused(reason);
+                self.residency
+                    .depths
+                    .retain(|d| d.depth.frame.attachment != token);
+                self.prune_cross_submit();
+                return Ok(Some(reason));
+            }
+        } else if let Some(reason) = entry.freshness.restore_refusal(&entry.key, backing)? {
             return Ok(Some(reason));
         }
         if let Some(target) = d.targets.first() {
@@ -1156,10 +1487,12 @@ impl DrawEngine {
             ranges.push((offset, h.base, h.bytes));
         }
         for (offset, base, size) in ranges {
-            let Some(range) = import_range(maps, backing, gpu, ctx, base, size, false)? else {
-                return Ok(Some("import_unavailable"));
-            };
-            incoming.frame.plane_sources.push((offset, range));
+            if !cross_submit {
+                let Some(range) = import_range(maps, backing, gpu, ctx, base, size, false)? else {
+                    return Ok(Some("import_unavailable"));
+                };
+                incoming.frame.plane_sources.push((offset, range));
+            }
             incoming.aliases.extend(maps.read_aliases(ctx, base, size)?);
         }
         incoming.frame.attachment = entry
@@ -1167,10 +1500,10 @@ impl DrawEngine {
             .can_reattach_to(&key)
             .then_some(entry.depth.frame.attachment)
             .flatten();
-        incoming.input_epoch = entry.freshness.input_epoch;
+        incoming.input_epoch = input_epoch;
         incoming.htile_provenance = Some(DepthProvenance {
             key: key.clone(),
-            freshness: entry.freshness.for_view(&entry.key, &key),
+            freshness,
         });
         if self.profile_sync && trace_depth_retention() {
             opgpu_vulkan::profile_eprintln!(
@@ -1196,6 +1529,23 @@ impl DrawEngine {
         if let (Some(h), Some(layout)) = (&mut incoming.frame.htile, htile) {
             h.layout = layout;
             h.clear = None;
+        }
+        if cross_submit {
+            incoming.frame.source = Some(opgpu_vulkan::SurfaceSource::Retained(token.unwrap()));
+            incoming.frame.plane_sources.clear();
+            // Use the same plan builder as draw recording. Reject tiling,
+            // native identity and source-capability mismatches before installing
+            // the resident, so the caller takes its ordinary RAM LOAD once.
+            if incoming
+                .frame
+                .transfer_plan(width, height, true)
+                .and_then(|plan| gpu.validate_attachment_load(&plan, Some(depth_format(d))))
+                .is_err()
+            {
+                self.discard_cross_submit(token.unwrap(), "plan_validation");
+                return Ok(Some("plan_validation"));
+            }
+            self.cross_hit(token.unwrap());
         }
         self.accept_depth_reattachment(incoming);
         Ok(None)
@@ -1643,6 +1993,9 @@ impl DrawEngine {
         if self.resident_stats.bytes > budget {
             self.invalidate_cpu_residents(maps, backing)?;
         }
+        while self.resident_stats.bytes > budget && self.evict_cross_submit() {
+            self.update_resident_bytes();
+        }
         while (self.resident_stats.bytes > budget || self.residency.entries.len() > 64)
             && !self.residency.entries.is_empty()
         {
@@ -1674,6 +2027,7 @@ impl DrawEngine {
                 gpu.discard_surface(entry.token());
             }
         }
+        self.prune_cross_submit();
         self.update_resident_bytes();
     }
     /// Physical identity makes CP dependencies exact across contexts and VA aliases.
@@ -2355,6 +2709,266 @@ mod tests {
         assert_eq!(depth_format(&draw), opgpu_vulkan::DepthFormat::D32);
         (maps, pages, draw, producer, h)
     }
+    #[test]
+    fn cross_submit_profile_reports_deltas_and_refusal_reasons() {
+        let before = ResidentStats {
+            cross_submit_reuses: 2,
+            cross_submit_load_bytes_avoided: 64,
+            ..Default::default()
+        };
+        let after = ResidentStats {
+            cross_submit_reuses: 5,
+            cross_submit_load_bytes_avoided: 1088,
+            cross_submit_refusals: BTreeMap::from([
+                ("generation_changed", 2),
+                ("unknown_generation", 1),
+            ]),
+            ..Default::default()
+        };
+        let fields = after.fields_since(&before);
+        assert!(fields.contains("cross_submit_reuses=3"));
+        assert!(fields.contains("cross_submit_load_bytes_avoided=1024"));
+        assert!(fields.contains(
+            "cross_submit_refusals={\"generation_changed\": 2, \"unknown_generation\": 1}"
+        ));
+    }
+
+    #[test]
+    fn published_generation_requires_every_unchanged_span_across_frames() {
+        let maps = keyed_maps();
+        let mut pages = keyed_pages();
+        let spans = maps.read_segments(1, 0x4000, 4096).unwrap();
+        let proof = RamGeneration::capture(spans, &pages).unwrap();
+        // Multiple intervening frames reading the two alternating targets do
+        // not expire a completed version. No RAM read is used for validation.
+        for _ in 0..4 {
+            assert_eq!(proof.refusal(&pages), None);
+        }
+        maps.write(&mut pages, 1, 0x4000 + 31, &[0]).unwrap();
+        assert_eq!(proof.refusal(&pages), Some("generation_changed"));
+    }
+
+    #[test]
+    fn published_generation_rejects_other_context_and_equal_value_gpu_writes() {
+        let (maps, mut pages) = memory();
+        let spans = maps.read_segments(1, 0x4000, 4096).unwrap();
+        let proof = RamGeneration::capture(spans.clone(), &pages).unwrap();
+        // Context 2 sees the same physical bytes at a different VA. Equal
+        // values still change the generation and must force an ordinary LOAD.
+        maps.write(&mut pages, 2, 0x8000, &[17]).unwrap();
+        assert_eq!(proof.refusal(&pages), Some("generation_changed"));
+        let proof = RamGeneration::capture(spans, &pages).unwrap();
+        pages.write(3, 0, &[17]).unwrap(); // another GPU producer's publication
+        assert_eq!(proof.refusal(&pages), Some("generation_changed"));
+    }
+
+    #[test]
+    fn published_generation_rejects_unknown_off_and_pending_writes() {
+        let maps = keyed_maps();
+        let backing = PendingEpoch {
+            pages: keyed_pages(),
+            epoch: std::cell::Cell::new(None),
+            leased: std::cell::Cell::new(false),
+        };
+        let spans = maps.read_segments(1, 0x4000, 4096).unwrap();
+        let proof = RamGeneration::capture(spans.clone(), &backing).unwrap();
+        backing.leased.set(true);
+        assert_eq!(proof.refusal(&backing), Some("unknown_generation"));
+        assert!(RamGeneration::capture(spans.clone(), &backing).is_none());
+        // Off/check backings provide neither producer epochs nor generations.
+        assert!(RamGeneration::capture(vec![], &backing).is_none());
+        let mut target = super::super::host_tests::resident_fixture(1);
+        target.ctx = 1;
+        target.surface.base = 0x4000;
+        target.surface.bytes = 4096;
+        assert!(!colour_input_unchanged(&target, &maps, &backing).unwrap());
+    }
+
+    #[test]
+    fn published_depth_generations_cover_independent_d32_s8_and_metadata() {
+        let maps = keyed_maps();
+        for plane in [0x4000, 0xc000, 0x10000] {
+            let mut pages = keyed_pages();
+            let spans = [0x4000, 0xc000, 0x10000]
+                .into_iter()
+                .flat_map(|base| maps.read_segments(1, base, 64).unwrap())
+                .collect();
+            let proof = RamGeneration::capture(spans, &pages).unwrap();
+            assert_eq!(proof.refusal(&pages), None);
+            maps.write(&mut pages, 1, plane, &[0]).unwrap();
+            assert_eq!(proof.refusal(&pages), Some("generation_changed"));
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum HostWriteAt {
+        BeforeGeneration,
+        AfterGeneration,
+        BeforeEpoch,
+        AfterEpoch,
+    }
+    // Reproduce separate tracker-lock acquisitions without thread scheduling.
+    // The injected equal-value label write uses another context's physical alias.
+    struct ConcurrentHostWrite<'a> {
+        maps: &'a Mappings,
+        backing: std::cell::RefCell<PendingEpoch>,
+        alias: u64,
+        at: std::cell::Cell<Option<HostWriteAt>>,
+        skip: std::cell::Cell<usize>,
+        harvest_pending: std::cell::Cell<bool>,
+    }
+    impl ConcurrentHostWrite<'_> {
+        fn inject(&self, at: HostWriteAt) {
+            if self.at.get() == Some(at) {
+                if self.skip.get() != 0 {
+                    self.skip.set(self.skip.get() - 1);
+                    return;
+                }
+                self.at.set(None);
+                self.maps
+                    .write(&mut *self.backing.borrow_mut(), 2, self.alias, &[0; 4])
+                    .unwrap();
+            }
+        }
+    }
+    impl Backing for ConcurrentHostWrite<'_> {
+        fn gpu_input_epoch(&self, spans: &[(u32, u64, usize)]) -> Option<(u64, u64)> {
+            if self.harvest_pending.get() {
+                return None;
+            }
+            self.inject(HostWriteAt::BeforeEpoch);
+            let epoch = self.backing.borrow().gpu_input_epoch(spans);
+            self.inject(HostWriteAt::AfterEpoch);
+            epoch
+        }
+        fn generation(&self, id: u32, off: u64, len: usize) -> Result<Option<u64>, String> {
+            self.harvest_pending.set(false);
+            self.inject(HostWriteAt::BeforeGeneration);
+            let generation = self.backing.borrow().generation(id, off, len);
+            self.inject(HostWriteAt::AfterGeneration);
+            generation
+        }
+        fn check(&self, id: u32, off: u64, len: usize, write: bool) -> Result<(), String> {
+            self.backing.borrow().check(id, off, len, write)
+        }
+        fn read(&self, id: u32, off: u64, out: &mut [u8]) -> Result<(), String> {
+            self.backing.borrow().read(id, off, out)
+        }
+        fn write(&mut self, id: u32, off: u64, bytes: &[u8]) -> Result<(), String> {
+            self.backing.get_mut().write(id, off, bytes)
+        }
+    }
+    fn concurrent_host_maps() -> Mappings {
+        let mut maps = keyed_maps();
+        maps.create(2).unwrap();
+        for (va, backing) in [(0x20000, 3), (0x24000, 4), (0x28000, 5)] {
+            maps.map(
+                2,
+                Map {
+                    va,
+                    size: 4096,
+                    backing,
+                    backing_offset: 0,
+                    attr: GPU_READ | GPU_WRITE,
+                },
+            )
+            .unwrap();
+        }
+        maps
+    }
+    fn concurrent_host_backing(maps: &Mappings, alias: u64) -> ConcurrentHostWrite<'_> {
+        ConcurrentHostWrite {
+            maps,
+            backing: std::cell::RefCell::new(PendingEpoch {
+                pages: keyed_pages(),
+                epoch: std::cell::Cell::new(Some((7, 0))),
+                leased: std::cell::Cell::new(false),
+            }),
+            alias,
+            at: std::cell::Cell::new(None),
+            skip: std::cell::Cell::new(0),
+            harvest_pending: std::cell::Cell::new(false),
+        }
+    }
+
+    #[test]
+    fn published_generation_cannot_certify_a_host_write_during_capture() {
+        let maps = concurrent_host_maps();
+        for alias in [0x20000, 0x24000, 0x28000] {
+            let backing = concurrent_host_backing(&maps, alias);
+            let spans = vec![(3, 0, 64), (4, 0, 64), (5, 0, 64)];
+            let epoch = backing.gpu_input_epoch(&spans).unwrap();
+            assert!(
+                RamGeneration::capture_published(spans.clone(), &backing, || {
+                    backing.gpu_input_unchanged(epoch, &spans) == Some(true)
+                })
+                .is_some()
+            );
+            backing.at.set(Some(HostWriteAt::BeforeGeneration));
+            // Both colour and depth use this gate. Checking the producer first
+            // would pair its pre-write native output with post-write tokens.
+            assert!(
+                RamGeneration::capture_published(spans.clone(), &backing, || {
+                    backing.gpu_input_unchanged(epoch, &spans) == Some(true)
+                })
+                .is_none()
+            );
+            assert!(backing.at.get().is_none(), "the alias write ran");
+        }
+    }
+
+    #[test]
+    fn published_restore_rejects_host_writes_between_epoch_and_generation() {
+        let maps = concurrent_host_maps();
+        for (alias, id) in [(0x20000, 3), (0x24000, 4), (0x28000, 5)] {
+            for at in [
+                HostWriteAt::BeforeEpoch,
+                HostWriteAt::AfterEpoch,
+                HostWriteAt::BeforeGeneration,
+            ] {
+                let backing = concurrent_host_backing(&maps, alias);
+                let proof = RamGeneration::capture(vec![(id, 0, 64)], &backing).unwrap();
+                assert_eq!(proof.restore_epoch(&backing), Ok((7, 0)));
+                backing.at.set(Some(at));
+                backing
+                    .skip
+                    .set(usize::from(at == HostWriteAt::BeforeGeneration));
+                assert_eq!(proof.restore_epoch(&backing), Err("generation_changed"));
+                assert!(backing.at.get().is_none(), "the alias write ran");
+            }
+        }
+    }
+
+    #[test]
+    fn published_restore_keeps_pre_write_epoch_for_a_write_after_validation() {
+        let maps = concurrent_host_maps();
+        for (alias, id) in [(0x20000, 3), (0x24000, 4), (0x28000, 5)] {
+            let backing = concurrent_host_backing(&maps, alias);
+            let spans = vec![(id, 0, 64)];
+            let proof = RamGeneration::capture(spans.clone(), &backing).unwrap();
+            backing.at.set(Some(HostWriteAt::AfterGeneration));
+            backing.skip.set(1); // write after the final validation, not the harvest
+            let epoch = proof.restore_epoch(&backing).unwrap();
+            assert!(backing.at.get().is_none(), "the alias write ran");
+            assert_eq!(epoch, (7, 0));
+            assert_eq!(backing.gpu_input_unchanged(epoch, &spans), Some(false));
+            assert_eq!(proof.refusal(&backing), Some("generation_changed"));
+        }
+    }
+
+    #[test]
+    fn published_restore_harvests_before_capturing_the_new_epoch() {
+        let maps = concurrent_host_maps();
+        let backing = concurrent_host_backing(&maps, 0x20000);
+        let spans = vec![(3, 0, 64)];
+        let proof = RamGeneration::capture(spans.clone(), &backing).unwrap();
+        backing.harvest_pending.set(true); // next submit or completed CPU wait
+        assert_eq!(backing.gpu_input_epoch(&spans), None);
+        assert_eq!(proof.restore_epoch(&backing), Ok((7, 0)));
+        backing.backing.borrow().epoch.set(None); // off/check/unknown tracker
+        assert_eq!(proof.restore_epoch(&backing), Err("unknown_generation"));
+    }
+
     struct PendingEpoch {
         pages: PageImages,
         epoch: std::cell::Cell<Option<(u64, u64)>>,
@@ -2392,7 +3006,7 @@ mod tests {
         }
     }
     #[test]
-    fn native_retains_reload_and_sampling_boundaries_but_skips_completion() {
+    fn native_retains_reload_sampling_and_completion_boundaries_only_with_proof() {
         let maps = keyed_maps();
         let backing = PendingEpoch {
             pages: keyed_pages(),
@@ -2414,6 +3028,8 @@ mod tests {
             "attachment_switch",
             "acquire_mem",
             "eop_label",
+            "guest_label",
+            "submit_completion",
         ];
         let retained = || {
             boundaries
@@ -2425,8 +3041,8 @@ mod tests {
         };
         assert_eq!(
             retained(),
-            8,
-            "reloads and attachment switches can use native colour"
+            11,
+            "reloads, attachment switches and completed publications can keep native colour"
         );
         backing.epoch.set(None);
         assert_eq!(
@@ -2440,12 +3056,7 @@ mod tests {
             0,
             "a guest store after LOAD revokes every candidate"
         );
-        for reason in [
-            "eop_label",
-            "submit_end",
-            "context_destroy",
-            "mapping_change",
-        ] {
+        for reason in ["submit_end", "context_destroy", "mapping_change"] {
             // No map lookup or provenance query for an unused version. Even
             // unavailable input mapping must leave ordinary publication alone.
             assert!(!colour_retention_boundary(
@@ -3222,6 +3833,119 @@ mod tests {
             .unwrap();
         (maps, pages, d, depth, layout)
     }
+    fn completed_htile_load_refuses_without_fault(clear: bool) {
+        // Authored D32S8 geometry with independent Z, S8 and HTILE spans,
+        // including the 196608-byte metadata extent from the cf1 failure.
+        let (maps, mut pages, mut draw, mut producer, layout) = res3_depth_sequence();
+        draw.depth.depth_control |= 1; // keep the producer's S8 plane enabled
+        if clear {
+            maps.write(
+                &mut pages,
+                producer.ctx,
+                layout.base,
+                &vec![0; layout.bytes],
+            )
+            .unwrap();
+            producer.frame = DepthFrame::load(
+                &maps,
+                &pages,
+                producer.ctx,
+                &draw,
+                producer.frame.surface.clone(),
+                Some(layout),
+                producer.frame.width,
+                producer.frame.height,
+                &mut HostStats::default(),
+                true,
+                None,
+            )
+            .ok()
+            .unwrap();
+            assert!(producer.frame.htile.as_ref().unwrap().clear.is_some());
+        }
+        let frame = producer.frame.clone();
+        let backing = PendingEpoch {
+            pages,
+            epoch: std::cell::Cell::new(Some((7, 0))),
+            leased: std::cell::Cell::new(false),
+        };
+        let key = depth_key(&maps, &producer).unwrap().unwrap();
+        let spans: Spans = key.planes.iter().flatten().copied().collect();
+        producer.input_epoch = backing.gpu_input_epoch(&spans);
+        let saved = saved_depth(&maps, &backing, producer);
+        let completed = RamGeneration::capture_published(spans.clone(), &backing, || {
+            backing.gpu_input_unchanged(saved.depth.input_epoch.unwrap(), &spans) == Some(true)
+        })
+        .unwrap();
+        let mut engine = DrawEngine {
+            mode: GpuMode::Faithful,
+            ..Default::default()
+        };
+        engine.residency.depths.push(saved);
+        // The real completion-promotion path refuses before requiring a native
+        // token or GPU. No command recorder is needed for this regression.
+        engine.retain_completed_attachments(&maps, &backing);
+        assert!(engine.residency.depths.is_empty());
+        assert!(engine.residency.cross_submit.is_empty());
+        assert_eq!(
+            engine.resident_stats.cross_submit_refusals.get("htile"),
+            Some(&1)
+        );
+        assert_eq!(completed.refusal(&backing), None);
+        // A subsequent submit with exactly the same surface and generations
+        // takes the ordinary LOAD, including metadata clear interpretation.
+        assert_eq!(
+            engine
+                .restore_planned_depth(
+                    &maps,
+                    &backing,
+                    3,
+                    &draw,
+                    &frame.surface,
+                    Some(layout),
+                    frame.width,
+                    frame.height,
+                )
+                .ok()
+                .unwrap(),
+            Some("no_matching_version")
+        );
+        assert!(engine.depth_resident.is_none());
+        let loaded = DepthFrame::load(
+            &maps,
+            &backing,
+            3,
+            &draw,
+            frame.surface,
+            Some(layout),
+            frame.width,
+            frame.height,
+            &mut HostStats::default(),
+            true,
+            None,
+        )
+        .ok()
+        .unwrap();
+        let plan = loaded
+            .transfer_plan(loaded.width, loaded.height, true)
+            .unwrap();
+        plan.validate_depth(depth_format(&draw), loaded.width, loaded.height)
+            .unwrap();
+        assert_eq!(plan.depth_clear.is_some(), clear);
+        assert_eq!(plan.htile_bytes, layout.bytes);
+        assert_eq!(completed.refusal(&backing), None);
+        assert_eq!(engine.resident_stats.cross_submit_reuses, 0);
+        assert_eq!(engine.resident_stats.cross_submit_load_bytes_avoided, 0);
+    }
+    #[test]
+    fn cross_submit_completed_htile_depth_load_falls_back_without_fault() {
+        completed_htile_load_refuses_without_fault(false);
+    }
+    #[test]
+    fn cross_submit_completed_depth_clear_load_falls_back_without_fault() {
+        completed_htile_load_refuses_without_fault(true);
+    }
+
     fn saved_depth(maps: &Mappings, backing: &impl Backing, depth: ResidentDepth) -> PlannedDepth {
         let key = depth_key(maps, &depth).unwrap().unwrap();
         let freshness = DepthFreshness::capture(&key, backing).unwrap().unwrap();
@@ -3938,6 +4662,7 @@ mod tests {
         let c = super::super::host_tests::resident_fixture(1);
         b.ctx = 9;
         let mut store = Store {
+            cross_submit: Vec::new(),
             published_colour: Vec::new(),
             depths: Vec::new(),
             depth_rejections: Vec::new(),

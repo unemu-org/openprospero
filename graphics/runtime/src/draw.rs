@@ -1554,6 +1554,15 @@ impl DrawEngine {
             };
             self.prep_finish(publication_check, PrepPhase::PublicationCheck);
             let publication_execute = self.prep_mark();
+            let completion_retention = self.mode == GpuMode::Faithful
+                && matches!(reason, "eop_label" | "guest_label" | "submit_completion")
+                && (target.input_epoch.is_some()
+                    || self
+                        .depth_resident
+                        .as_ref()
+                        .is_some_and(|d| d.input_epoch.is_some()));
+            // Reclaim dead completed owners before reserving native outputs.
+            self.prune_cross_submit();
             let gpu = self.gpu.as_ref().unwrap();
             let can_seal = !self.separate_dependency_intervals
                 && !self.resolving_intervals
@@ -1562,15 +1571,16 @@ impl DrawEngine {
                 && !hold_depth
                 && held_publication.is_none()
                 && (keep_native || (previous_native.is_none() && previous_depth.is_none()))
-                && matches!(
-                    reason,
-                    "acquire_mem"
-                        | "surface_sync"
-                        | "pfp_sync_me"
-                        | "eop_without_label"
-                        | "attachment_switch"
-                        | "depth_switch_or_cpu_change"
-                )
+                && (completion_retention
+                    || matches!(
+                        reason,
+                        "acquire_mem"
+                            | "surface_sync"
+                            | "pfp_sync_me"
+                            | "eop_without_label"
+                            | "attachment_switch"
+                            | "depth_switch_or_cpu_change"
+                    ))
                 && (keep_native || !target.colour || destinations[0].is_some())
                 && (keep_native || depth_writes == (false, false) || !depth_planes.is_empty())
                 && self.intervals.len() < 63;
@@ -1632,7 +1642,7 @@ impl DrawEngine {
                         maps,
                         backing,
                     )?;
-                let sealed = gpu.seal_interval_with_attachments(
+                let mut sealed = gpu.seal_interval_with_attachments(
                     pixels.len(),
                     destinations,
                     depth_planes.clone(),
@@ -1641,6 +1651,23 @@ impl DrawEngine {
                     retain_colour,
                     retain_depth,
                 );
+                while sealed
+                    .as_ref()
+                    .err()
+                    .is_some_and(|e| e == opgpu_vulkan::NATIVE_RESIDENCY_PRESSURE)
+                    && self.evict_cross_submit()
+                {
+                    sealed = self.gpu.as_ref().unwrap().seal_interval_with_attachments(
+                        pixels.len(),
+                        destinations,
+                        depth_planes.clone(),
+                        held_publication,
+                        keep_native,
+                        retain_colour,
+                        retain_depth,
+                    );
+                }
+                let gpu = self.gpu.as_ref().unwrap();
                 let retention_refusal = if !retain_depth {
                     Some(if !can_seal {
                         "completion_boundary"
@@ -1740,6 +1767,7 @@ impl DrawEngine {
                         backing,
                     )?;
                 }
+                self.prune_cross_submit();
                 self.try_submit_sealed();
                 if let Some(mut depth) = native_depth {
                     depth.frame.result = outputs[1];
@@ -1753,7 +1781,7 @@ impl DrawEngine {
                         self.park_colour(colour, maps, backing)?;
                     }
                 }
-                return if can_seal {
+                return if can_seal && !completion_retention {
                     Ok(())
                 } else {
                     self.complete_intervals(reason, maps, backing)
@@ -1985,9 +2013,12 @@ impl DrawEngine {
         if !self.intervals.is_empty() {
             self.preparation_epoch.completed();
         }
-        self.residency.clear_published_colour();
-        self.clear_planned_depths(reason);
         let result = self.complete_intervals_inner(maps, backing);
+        if result.is_err() {
+            self.residency.clear_published_colour();
+            self.clear_planned_depths(reason);
+            self.prune_cross_submit();
+        }
         if self
             .gpu
             .as_ref()
@@ -2080,6 +2111,17 @@ impl DrawEngine {
                 .flat_map(|i| i.outputs.into_iter().flatten())
                 .collect();
             self.forget_speculative_versions(&tokens);
+        }
+        // Recovery may execute authored packets again. Speculative lookup
+        // entries must not supply a failed or cancelled image to those draws.
+        if native_fault
+            || completed
+                .iter()
+                .any(|r| r.cancelled || r.result.pipeline_error.is_some())
+        {
+            self.residency.clear_published_colour();
+            self.clear_planned_depths("completion_fault");
+            self.prune_cross_submit();
         }
         // Native successors inherit the original RAM baseline and the complete
         // preceding image. Publishing an intermediate version would make its
@@ -2208,6 +2250,13 @@ impl DrawEngine {
             }
         }
         self.resolving_intervals = false;
+        if !native_fault && result.is_ok() && restore_error.is_none() {
+            self.retain_completed_attachments(maps, backing);
+        } else {
+            self.residency.clear_published_colour();
+            self.clear_planned_depths("completion_fault");
+            self.prune_cross_submit();
+        }
         if native_fault || result.is_err() {
             for token in cancelled_outputs {
                 self.gpu.as_ref().unwrap().discard_surface(token);
@@ -2513,6 +2562,7 @@ impl DrawEngine {
             .collect();
         self.residency.clear_published_colour();
         self.clear_planned_depths("cancelled");
+        self.prune_cross_submit();
         self.forget_speculative_versions(&tokens);
         self.intervals.clear();
         self.resolved_interval = None;
@@ -4633,29 +4683,7 @@ impl DrawEngine {
             .map(|r| &r.frame)
             .or(depth_frame.as_ref())
             .filter(|f| f.gpu_tiled)
-            .map(|f| {
-                let mut plan = opgpu_vulkan::TransferPlan::depth_planes(
-                    f.surface.levels[0].layout,
-                    f.stencil.as_ref().map(|s| s.surface.levels[0].layout),
-                    width,
-                    height,
-                )?;
-                plan.attachment = f.attachment;
-                plan.source = f.source;
-                if f.source.is_none() {
-                    plan.plane_sources = f.plane_sources.clone();
-                }
-                plan.depth_clear =
-                    if matches!(f.source, Some(opgpu_vulkan::SurfaceSource::Native(_))) {
-                        None
-                    } else {
-                        f.htile.as_ref().and_then(|h| h.clear)
-                    };
-                if defer {
-                    plan.htile_bytes = f.htile.as_ref().map_or(0, |h| h.layout.bytes);
-                }
-                Ok::<_, String>(plan)
-            })
+            .map(|f| f.transfer_plan(width, height, defer))
             .transpose()
             .map_err(gpu_fault)?;
         let info = opgpu_vulkan::Draw {
@@ -5942,6 +5970,34 @@ struct DepthFrame {
     height: u32,
 }
 impl DepthFrame {
+    fn transfer_plan(
+        &self,
+        width: u32,
+        height: u32,
+        defer: bool,
+    ) -> Result<opgpu_vulkan::TransferPlan, String> {
+        let mut plan = opgpu_vulkan::TransferPlan::depth_planes(
+            self.surface.levels[0].layout,
+            self.stencil.as_ref().map(|s| s.surface.levels[0].layout),
+            width,
+            height,
+        )?;
+        plan.attachment = self.attachment;
+        plan.source = self.source;
+        if self.source.is_none() {
+            plan.plane_sources = self.plane_sources.clone();
+        }
+        plan.depth_clear = if matches!(self.source, Some(opgpu_vulkan::SurfaceSource::Native(_))) {
+            None
+        } else {
+            self.htile.as_ref().and_then(|h| h.clear)
+        };
+        if defer {
+            plan.htile_bytes = self.htile.as_ref().map_or(0, |h| h.layout.bytes);
+        }
+        Ok(plan)
+    }
+
     // Guest byte authority follows writes, not the logical native LOAD contents.
     fn byte_plane_writes(&self) -> Vec<bool> {
         Some(self.write_depth)
