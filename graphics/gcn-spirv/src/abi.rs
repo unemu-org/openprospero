@@ -504,7 +504,8 @@ pub trait HostAbi {
     /// of the program goes through here, review round 4, M1): every
     /// later [`HostAbi::wave_faulted`] in any invocation of the wave gives true once the
     /// mark is visible (port 8d review round 3, C2). The invocation stops right after (the
-    /// recompiler returns from the program).
+    /// recompiler returns from the program). `offset` is the instruction's dword
+    /// offset within the guest program.
     fn fault(
         &mut self,
         spv: &mut Spv,
@@ -512,6 +513,19 @@ pub trait HostAbi {
         offset: usize,
         when: Word,
     ) -> Result<(), AbiError>;
+    /// Report a fault with the offending value's raw bits (`u32`). The offset
+    /// is in dwords, as in [`HostAbi::fault`]. ABIs without value diagnostics
+    /// retain the same fault and stopping behavior.
+    fn fault_value(
+        &mut self,
+        spv: &mut Spv,
+        fault: Fault,
+        offset: usize,
+        when: Word,
+        _value: Word,
+    ) -> Result<(), AbiError> {
+        self.fault(spv, fault, offset, when)
+    }
     /// Whether an invocation of this wave has reported a fault ([`HostAbi::fault`]), as a
     /// `bool` (port 8d review round 3, C2). The recompiler reads it at the start of every
     /// loop iteration and after every inlined subroutine, and stops the invocation with

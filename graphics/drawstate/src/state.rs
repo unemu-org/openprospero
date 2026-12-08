@@ -252,7 +252,7 @@ pub struct Draw {
     pub initiator: u32,
     /// Header predicate bit.
     pub predicate: bool,
-    /// `NUM_INSTANCES` packet value.
+    /// Effective `NUM_INSTANCES` count (a packet value of zero means one).
     pub instances: u32,
     /// `INDEX_TYPE` packet value (`VGT_DMA_INDEX_TYPE`), for indexed draws.
     pub index_type: u32,
@@ -1019,7 +1019,13 @@ pub fn derive(regs: &ShadowRegs, packets: &PacketState, draw: DrawPacket) -> Dra
     };
     d.instances = r
         .packet(packets.num_instances, "NUM_INSTANCES")
-        .unwrap_or(1);
+        .unwrap_or(1)
+        .max(1);
+    // READ: AMD Southern Islands programming guide, 2.5.14 NUM_INSTANCES:
+    // zero is treated as one. Normalize here for every draw consumer; packet
+    // state remains raw for captures. shadPS4's VgtNumInstances agrees:
+    // https://docs.amd.com/api/khub/documents/4PO~rq7sSJAnJnJ8mFQ3HQ/content
+    // https://github.com/shadps4-emu/shadPS4/blob/main/src/video_core/amdgpu/regs_vertex.h
     if d.indexed() {
         d.index_type = r.packet(packets.index_type, "INDEX_TYPE").unwrap_or(0);
     }

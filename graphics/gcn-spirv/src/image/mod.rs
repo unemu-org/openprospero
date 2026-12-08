@@ -402,7 +402,7 @@ fn finite(c: &mut Ctx, o: usize, v: Word, go: Word) -> CResult<Word> {
     let big = c.s.cmp(Op::UGreaterThanEqual, abs, hi)?;
     let bad = or(&mut c.s, denorm, big)?;
     let bad = and(&mut c.s, bad, go)?;
-    c.fault_stop(Fault::ImageCoordinate, o, bad)?;
+    c.fault_stop_value(Fault::ImageCoordinate, o, bad, Some(v))?;
     // Unselected descriptors and inactive invocations must also have defined casts.
     let safe = c.s.select(t, go, v, z)?;
     Ok(c.s.op1(Op::Bitcast, c.s.t.f32, safe)?)

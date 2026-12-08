@@ -819,6 +819,17 @@ impl<'a> Ctx<'a> {
     /// loop for ever where the interpreter ended (the program function returns; the
     /// ABI's end still runs, and is not meaningful then: [`HostAbi::end`]).
     pub fn fault_stop(&mut self, fault: crate::abi::Fault, o: usize, when: Word) -> CResult<()> {
+        self.fault_stop_value(fault, o, when, None)
+    }
+
+    /// The same stopping path, optionally retaining an offending raw u32 value.
+    pub fn fault_stop_value(
+        &mut self,
+        fault: crate::abi::Fault,
+        o: usize,
+        when: Word,
+        value: Option<Word>,
+    ) -> CResult<()> {
         let (stop, go) = (self.s.b.id(), self.s.b.id());
         self.s
             .b
@@ -828,9 +839,11 @@ impl<'a> Ctx<'a> {
         // Record only on the stopping path. Successful accesses do not touch
         // the invocation's fault accumulator or pass it through a helper.
         let yes = self.s.boolc(true);
-        self.abi
-            .fault(&mut self.s, fault, o, yes)
-            .map_err(abi(Some(o)))?;
+        match value {
+            Some(value) => self.abi.fault_value(&mut self.s, fault, o, yes, value),
+            None => self.abi.fault(&mut self.s, fault, o, yes),
+        }
+        .map_err(abi(Some(o)))?;
         self.s.b.ret()?;
         self.s.b.begin_block(Some(go))?;
         Ok(())

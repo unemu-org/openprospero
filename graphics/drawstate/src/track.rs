@@ -111,4 +111,47 @@ mod tests {
         assert_eq!(Missing::Reg(reg::CB_TARGET_MASK).name(), "CB_TARGET_MASK");
         assert!(!d.is_complete());
     }
+
+    #[test]
+    fn zero_instances_normalizes_all_draw_kinds_without_changing_packet_state() {
+        for instances in [0, 1, 4, u32::MAX] {
+            let mut words = vec![pkt3(op::NUM_INSTANCES, 0, false), instances];
+            words.extend([
+                pkt3(op::DRAW_INDEX_AUTO, 1, false),
+                3,
+                2,
+                pkt3(op::DRAW_INDEX_2, 4, false),
+                6,
+                0x1000,
+                0,
+                6,
+                0,
+                pkt3(op::DRAW_INDEX_OFFSET_2, 3, false),
+                6,
+                0,
+                6,
+                0,
+                pkt3(op::DRAW_INDIRECT, 3, false),
+                0,
+                0,
+                0,
+                2,
+                pkt3(op::DRAW_INDEX_INDIRECT, 3, false),
+                0,
+                0,
+                0,
+                0,
+            ]);
+            let bytes = to_bytes(&words);
+            let mut tracker = Tracker::new();
+            let draws: Vec<_> = Walker::new(&bytes, 0)
+                .filter_map(|item| tracker.step(&item).unwrap())
+                .collect();
+            assert_eq!(draws.len(), 5);
+            assert_eq!(tracker.packets.num_instances, Some(instances));
+            for d in draws {
+                assert_eq!(d.draw.instances, instances.max(1), "{:?}", d.draw.kind);
+            }
+        }
+    }
 }

@@ -488,6 +488,78 @@ fn compact_native_count_is_logged_with_the_pipeline_key() {
 #[path = "../../gcn-spirv/tests/support/spirv_cpu.rs"]
 mod spirv_cpu;
 
+#[test]
+fn image_coordinate_fault_executes_with_instruction_and_offending_bits() {
+    use opgpu_gcn_spirv::{abi::Fault, rspirv::spirv::StorageClass};
+    use spirv_cpu::{Cpu, Value};
+    const USER: u64 = 0x4000_0000;
+    const FAULT: u64 = 0x5000_0000;
+    const PARAM: u64 = 0x6000_0000;
+    for (bits, class) in [
+        (0x7fc0_1234, "NaN"),
+        (0xff80_0000, "infinity"),
+        (1, "denormal"),
+        (0x4980_0000, "magnitude>=2^20"),
+    ] {
+        // Check X, Y and explicit LOD independently. The bad value is written
+        // by guest instructions before MIMG, rather than supplied as a launch guess.
+        for component in 0..3 {
+            let (mut code, sites) = image_code(1);
+            code[component * 2 + 1] = bits;
+            let mut a = image_abi(&sites, 0, false, 1, false);
+            let b = binding(0, false);
+            let mut user = vec![0; 13];
+            user[..8].copy_from_slice(b.resources[0].words());
+            user[8..12].copy_from_slice(&b.samplers[0].words());
+            let compiled = build(&code, &mut a);
+            let mut cpu = Cpu::new(&compiled.words);
+            let mut push = vec![0; 24];
+            for (at, address) in [(8, FAULT), (24, USER), (88, PARAM)] {
+                push[at / 4] = address as u32;
+                push[at / 4 + 1] = (address >> 32) as u32;
+            }
+            cpu.storage(StorageClass::PushConstant, Value::words(&push));
+            cpu.memory = vec![
+                (USER, user),
+                (FAULT, vec![0; 4]),
+                (PARAM, a.runtime_words()),
+            ];
+            cpu.run();
+            assert!(cpu.killed, "fault must still stop the shader");
+            let flags = cpu.read32(FAULT);
+            assert_eq!(flags, Fault::ImageCoordinate.bit());
+            assert_eq!(cpu.read32(FAULT + 8), sites[0] as u32);
+            assert_eq!(cpu.read32(FAULT + 12), bits);
+            let detail: Vec<_> = (1..4)
+                .flat_map(|i| cpu.read32(FAULT + i * 4).to_le_bytes())
+                .collect();
+            let message =
+                crate::shader::fault_message(flags, detail.as_slice().try_into().unwrap());
+            assert!(
+                message.contains(&format!("instruction dword {}", sites[0])),
+                "{message}"
+            );
+            assert!(
+                message.contains(&format!("value_class={class} bits={bits:#010x}")),
+                "{message}"
+            );
+
+            // A later reporter must not replace any part of the winning tuple.
+            let helper = cpu.module.debug_names.iter().find_map(|i| match i.operands.as_slice() {
+                [opgpu_gcn_spirv::rspirv::dr::Operand::IdRef(id), opgpu_gcn_spirv::rspirv::dr::Operand::LiteralString(name)]
+                    if name == "graphics_fault_detail" => Some(*id),
+                _ => None,
+            }).unwrap();
+            cpu.call(
+                helper,
+                &[Value::Int(1), Value::Int(99), Value::Int(0), Value::Int(1)],
+            );
+            assert_eq!(cpu.read32(FAULT + 8), sites[0] as u32);
+            assert_eq!(cpu.read32(FAULT + 12), bits);
+        }
+    }
+}
+
 // Full production ABI: MAP permissions, partial-page coverage, feedback retry
 // bits, the common publication epilogue, and fragment discard all execute here.
 #[test]
@@ -624,7 +696,7 @@ fn memory_graphics_outputs_and_fault_publication_impl(vector: u32, table: bool) 
                     (L2, l2),
                     (DATA, data.clone()),
                     (USER, user.clone()),
-                    (FAULT, vec![0]),
+                    (FAULT, vec![0; 4]),
                     (PARAM, a.runtime_words()),
                     (FEEDBACK, feedback_words),
                     (COVERAGE, coverage),
@@ -654,6 +726,17 @@ fn memory_graphics_outputs_and_fault_publication_impl(vector: u32, table: bool) 
                     0
                 };
                 assert_eq!(cpu.read32(FAULT), want_fault, "base={base:x} records={records} mapped={mapped} partial={partial} dirty={dirty} early={early_end}");
+                if want_fault == 0 {
+                    // Successful draws never access the new diagnostic tuple.
+                    assert!(!cpu
+                        .reads
+                        .iter()
+                        .any(|at| (FAULT + 4..FAULT + 16).contains(at)));
+                    assert_eq!(
+                        &cpu.memory.iter().find(|(at, _)| *at == FAULT).unwrap().1,
+                        &[0; 4]
+                    );
+                }
                 assert_eq!(
                     cpu.atomics,
                     if want_fault == 0 {
@@ -797,7 +880,7 @@ fn strided_fetch_tables_preserve_fragment_vertex_and_prepass_outputs() {
             (L2, l2),
             (DATA, data.clone()),
             (USER, user),
-            (FAULT, vec![0]),
+            (FAULT, vec![0; 4]),
             (PARAM, a.runtime_words()),
             (IDS, vec![0; 3]),
             (
@@ -1480,7 +1563,7 @@ fn software_texel_channels_preserve_bits_read_order_and_first_fault() {
                 (L2, l2),
                 (DATA, data.clone()),
                 (USER, user),
-                (FAULT, vec![0]),
+                (FAULT, vec![0; 4]),
                 (PARAM, a.runtime_words()),
                 (FEEDBACK, feedback),
                 (COVERAGE, coverage),

@@ -40,7 +40,7 @@ mod refusal_summary;
 #[cfg(test)]
 #[path = "draw_write_tracking_tests.rs"]
 mod write_tracking_tests;
-// Deferred launches need one status word, alignment, and two 16-SGPR banks.
+// Deferred launches need a 16-byte fault record and two 16-SGPR banks.
 // The immediate heap keeps the mirror's page-sized private tail for compatibility.
 fn launch_prefix_bytes(deferred: bool) -> usize {
     if deferred {
@@ -3068,7 +3068,7 @@ impl DrawEngine {
             );
             self.flush_draw("resource_budget", maps, backing, false)?;
         }
-        if d.draw.count == 0 || d.draw.instances == 0 {
+        if d.draw.count == 0 {
             return skip("skipped_empty_draw");
         }
         if d.stages_en.0 != 0 {
@@ -4538,7 +4538,7 @@ impl DrawEngine {
         write_launch(indices_offset, geometry.bytes.clone())?;
         // Reset status for this draw, independently of the cached mirror prefix.
         if !defer {
-            write_launch(fault_offset, std::sync::Arc::from([0; 4]))?;
+            write_launch(fault_offset, std::sync::Arc::from([0; 16]))?;
         }
 
         let mut push = [0; 96];
@@ -4816,10 +4816,12 @@ impl DrawEngine {
             return skip("retry_resident_feedback");
         }
         if flags & !crate::shader::REFUSALS != 0 {
-            let names = crate::shader::fault_names(flags);
-            return Err(gpu_fault(format!(
-                "graphics shader fault mask {flags:#x} {names:?}"
-            )));
+            // Read details only for a fatal fault. Deferred failures replay
+            // through this immediate path under the existing recovery policy.
+            let mut detail = [0; 12];
+            heap.read(aligned + fault_offset + 4, &mut detail)
+                .map_err(gpu_fault)?;
+            return Err(gpu_fault(crate::shader::fault_message(flags, &detail)));
         }
         if flags & crate::shader::UNDEFINED_SCALAR_OOB != 0 {
             return skip("skipped_undefined_scalar_buffer_oob");

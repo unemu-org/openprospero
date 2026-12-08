@@ -979,6 +979,56 @@ fn refused_immediate_draws_do_not_count_before_index_admission() {
 }
 
 #[test]
+fn zero_instances_reaches_index_admission_like_one_but_zero_count_stays_empty() {
+    let (runtime, mut pages, states) =
+        crate::capture_states::rectangle_capture_states(&fixture::fixture());
+    let regs = &runtime.state(fixture::CTX).unwrap().regs;
+    for instances in [0, 1, 2] {
+        let d = state::derive(
+            regs,
+            &PacketState {
+                num_instances: Some(instances),
+                ..Default::default()
+            },
+            DrawPacket {
+                kind: DrawKind::Index2 {
+                    index_addr: 0xdead0000,
+                    max_size: 2,
+                },
+                count: 3,
+                initiator: 0,
+                predicate: false,
+            },
+        );
+        // Keep all the fixture's shader/target state; only replace its draw.
+        let mut fixture_draw = states[0].clone();
+        fixture_draw.draw = d.draw;
+        let mut engine = DrawEngine::default();
+        let expected = if instances <= 1 {
+            "skipped_index_extent"
+        } else {
+            "skipped_draw_class"
+        };
+        assert!(matches!(
+            engine.run(&runtime.device.mappings, &mut pages, fixture::CTX, regs, &fixture_draw),
+            Err(DrawError::Skip(reason)) if reason == expected
+        ));
+        fixture_draw.draw.count = 0;
+        assert!(matches!(
+            engine.run(
+                &runtime.device.mappings,
+                &mut pages,
+                fixture::CTX,
+                regs,
+                &fixture_draw
+            ),
+            Err(DrawError::Skip("skipped_empty_draw"))
+        ));
+        assert!(engine.gpu.is_none());
+    }
+}
+
+#[test]
 fn refusal_without_commands_preserves_unpublished_immediate_colour() {
     // Idle does not mean disposable: an earlier immediate draw can still own
     // colour bytes awaiting publication, without a native SurfaceResult.

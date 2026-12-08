@@ -1166,7 +1166,8 @@ fn empty_draws_and_state_refusals_preserve_labels_without_shader_mappings() {
     // No shader registers or mappings; a shader read would fault at VA zero.
     for (count, instances, initiator, reason) in [
         (0, 1, 2, "skipped_empty_draw"),
-        (3, 0, 2, "skipped_empty_draw"),
+        (0, 0, 2, "skipped_empty_draw"),
+        (3, 0, 2, "skipped_clear_state_raster"),
         (3, 1, 0, "skipped_draw_class"),
         (3, 1, 2, "skipped_clear_state_raster"),
     ] {

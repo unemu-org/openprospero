@@ -385,6 +385,14 @@ impl Cpu {
                         self.store(&pointer, Value::Int(old | bits));
                         int(old)
                     }
+                    Op::AtomicCompareExchange => {
+                        let pointer = val(0);
+                        let old = self.load(&pointer, i.result_type.unwrap()).int();
+                        if old == a(5) {
+                            self.store(&pointer, val(4));
+                        }
+                        int(old)
+                    }
                     Op::ConvertUToPtr => Some(Value::Physical(a(0))),
                     Op::Bitcast => {
                         let target = self.definition(i.result_type.unwrap());

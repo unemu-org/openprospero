@@ -21,10 +21,13 @@ pub(crate) const RECT_CORNERS: [[i8; 3]; 6] = [
     [0, 0, 1],
     [0, 1, 0],
 ];
+#[path = "shader_fault.rs"]
+mod fault_detail;
 #[path = "shader_shape.rs"]
 mod shape_log;
 #[path = "shader_vertex.rs"]
 mod vertex_cache;
+pub(crate) use fault_detail::fault_message;
 pub(crate) use shape_log::{pipeline_shape_lines, StageShape};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -1014,7 +1017,8 @@ impl HostAbi for GraphicsAbi {
                         s.b.composite_extract(s.t.f32, None, v, [u32::from(*component)])?;
                     Ok(s.op1(Op::Bitcast, s.t.u32, v)?)
                 }
-                // This slice admits one instance only; all instance-id inputs are zero.
+                // This slice admits one effective instance (NUM_INSTANCES 0 or
+                // 1); direct and precomputed vertex fetch use instance index 0.
                 Some(
                     VgprInput::InstanceId
                     | VgprInput::InstanceIdStepRate0
@@ -1339,10 +1343,22 @@ impl HostAbi for GraphicsAbi {
     fn barrier(&mut self, _: &mut Spv, _: usize) -> R<()> {
         Err(AbiError::Unsupported("graphics wave barrier"))
     }
-    fn fault(&mut self, s: &mut Spv, f: Fault, _: usize, when: Word) -> R<()> {
+    fn fault(&mut self, s: &mut Spv, f: Fault, offset: usize, when: Word) -> R<()> {
         // fault_stop returns from the guest program to entry's common epilogue.
         // Publish there, before this invocation exits, so other lanes checking
         // loop/call boundaries still eventually observe every fatal fault.
+        self.record_fault_detail(s, f, offset, when, None)?;
+        self.record(s, f.bit(), when)
+    }
+    fn fault_value(
+        &mut self,
+        s: &mut Spv,
+        f: Fault,
+        offset: usize,
+        when: Word,
+        value: Word,
+    ) -> R<()> {
+        self.record_fault_detail(s, f, offset, when, Some(value))?;
         self.record(s, f.bit(), when)
     }
     fn wave_faulted(&mut self, s: &mut Spv) -> R<Word> {
@@ -1823,6 +1839,28 @@ mod tests {
         a.images.insert(4, binding);
         assert_ne!(image_key, a.compilation_key());
     }
+    #[test]
+    fn single_effective_instance_has_zero_vertex_fetch_instance_inputs() {
+        // NUM_INSTANCES 0 and 1 both reach this one-instance ABI. Step rates
+        // cannot change instance index 0, including in the export prepass.
+        for mode in [VertexMode::Direct, VertexMode::Precompute] {
+            let shader = Shader {
+                stage: Stage::Vs,
+                addr: 0,
+                rsrc1: 3 << 24,
+                rsrc2: 0,
+                user_data: vec![],
+            };
+            let launch = opgpu_drawstate::launch::vertex(shader.rsrc1, 0, Some(0)).unwrap();
+            let mut abi = GraphicsAbi::new(shader, launch, 0, false).with_vertex_mode(mode);
+            let mut s = Spv::new();
+            let zero = s.u32c(0);
+            for n in 1..=3 {
+                assert_eq!(abi.initial(&mut s, StateReg::Vgpr(n)).unwrap(), zero);
+            }
+        }
+    }
+
     #[test]
     fn graphics_fault_diagnostics_name_every_bit() {
         for (mask, name) in [
