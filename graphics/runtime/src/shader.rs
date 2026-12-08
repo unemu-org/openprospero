@@ -1953,38 +1953,8 @@ impl GraphicsAbi {
     /// accesses, and the caller retains its existing fault-stop behavior.
     fn mem_read_body(&self, s: &mut Spv, va: Word) -> R<Word> {
         let root = self.address(s, 0)?;
-        let (addr, l2, off2) = opgpu_gcn_spirv::mem::map_walk_4k_details(s, root, va)?;
-        // Extended L2 second half: per-byte coverage bitmap for partial pages.
-        // The ordinary 8d walk is necessary but not sufficient: its READ bit
-        // means *some* bytes on this page are readable, not the whole page.
-        let u64 = s.u64();
-        let zero = s.u64c(0);
-        let has_l2 = s.cmp(Op::INotEqual, l2, zero)?;
-        // The root also provides safe storage for absent coverage metadata.
-        let l2 = s.select(u64, has_l2, l2, root)?;
-        let coverage = s.u64c(crate::mirror::COVERAGE_OFFSET as u64);
-        let entry2 = s.add(u64, l2, coverage)?;
-        let entry2 = s.add(u64, entry2, off2)?;
-        let mask = s.load_u64_at(entry2)?;
-        let mask = s.select(u64, has_l2, mask, zero)?;
-        let full = s.cmp(Op::IEqual, mask, zero)?;
-        let safe_mask = s.select(u64, full, root, mask)?;
-        let low = s.u64c(4095);
-        let offset = s.and(u64, va, low)?;
-        let shift5 = s.u64c(5);
-        let mask_word = s.shr(u64, offset, shift5)?;
-        let four = s.u64c(4);
-        let mask_offset = s.op2(Op::IMul, u64, mask_word, four)?;
-        let mask_addr = s.add(u64, safe_mask, mask_offset)?;
-        let bits = s.load_u32_at(mask_addr)?;
-        let offset32 = s.op1(Op::UConvert, s.t.u32, offset)?;
-        let low31 = s.u32c(31);
-        let shift = s.and(s.t.u32, offset32, low31)?;
-        let bits = s.shr(s.t.u32, bits, shift)?;
-        let nibble = s.u32c(15);
-        let bits = s.and(s.t.u32, bits, nibble)?;
-        let covered = s.cmp(Op::IEqual, bits, nibble)?;
-        let allowed = s.op2(Op::LogicalOr, s.t.bool, full, covered)?;
+        let (addr, allowed) = mirror_word(s, root, va)?;
+        let (u64, zero) = (s.u64(), s.u64c(0));
         // A dirty resident target may be read through any MAP alias. Stop the
         // provisional draw before consuming stale mirrored bytes; the executor
         // publishes the committed target and retries once with a fresh mirror.
@@ -1996,6 +1966,46 @@ impl GraphicsAbi {
         // addr is already zero for absent pages, non-40-bit VAs and no READ.
         Ok(s.select(u64, allowed, addr, zero)?)
     }
+}
+
+/// The MAP mirror's 4 KiB walk of `va` (u64) from `root`, with the exact byte
+/// coverage of partially mapped pages: the device address (u64, zero for absent
+/// pages, non-40-bit VAs and no READ) and whether the word is fully covered (bool).
+/// Shared by the graphics and compute ABIs; callers add their own policies.
+pub(crate) fn mirror_word(s: &mut Spv, root: Word, va: Word) -> R<(Word, Word)> {
+    let (addr, l2, off2) = opgpu_gcn_spirv::mem::map_walk_4k_details(s, root, va)?;
+    // Extended L2 second half: per-byte coverage bitmap for partial pages.
+    // The ordinary 8d walk is necessary but not sufficient: its READ bit
+    // means *some* bytes on this page are readable, not the whole page.
+    let u64 = s.u64();
+    let zero = s.u64c(0);
+    let has_l2 = s.cmp(Op::INotEqual, l2, zero)?;
+    // The root also provides safe storage for absent coverage metadata.
+    let l2 = s.select(u64, has_l2, l2, root)?;
+    let coverage = s.u64c(crate::mirror::COVERAGE_OFFSET as u64);
+    let entry2 = s.add(u64, l2, coverage)?;
+    let entry2 = s.add(u64, entry2, off2)?;
+    let mask = s.load_u64_at(entry2)?;
+    let mask = s.select(u64, has_l2, mask, zero)?;
+    let full = s.cmp(Op::IEqual, mask, zero)?;
+    let safe_mask = s.select(u64, full, root, mask)?;
+    let low = s.u64c(4095);
+    let offset = s.and(u64, va, low)?;
+    let shift5 = s.u64c(5);
+    let mask_word = s.shr(u64, offset, shift5)?;
+    let four = s.u64c(4);
+    let mask_offset = s.op2(Op::IMul, u64, mask_word, four)?;
+    let mask_addr = s.add(u64, safe_mask, mask_offset)?;
+    let bits = s.load_u32_at(mask_addr)?;
+    let offset32 = s.op1(Op::UConvert, s.t.u32, offset)?;
+    let low31 = s.u32c(31);
+    let shift = s.and(s.t.u32, offset32, low31)?;
+    let bits = s.shr(s.t.u32, bits, shift)?;
+    let nibble = s.u32c(15);
+    let bits = s.and(s.t.u32, bits, nibble)?;
+    let covered = s.cmp(Op::IEqual, bits, nibble)?;
+    let allowed = s.op2(Op::LogicalOr, s.t.bool, full, covered)?;
+    Ok((addr, allowed))
 }
 
 #[cfg(test)]

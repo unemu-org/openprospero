@@ -288,6 +288,47 @@ impl Spv {
         Ok(())
     }
 
+    /// Indivisibly replace `mask` bits of a physical u32 with those of `v`.
+    /// Retry the whole-word CAS using the observed word, preserving every other
+    /// byte even when another invocation updates it between the load and CAS.
+    /// All writers sharing this word must use atomic replacement (also for a
+    /// full-word mask), rather than mixing these operations with plain stores.
+    pub fn replace_bytes_at(&mut self, addr: Word, v: Word, mask: Word) -> R<()> {
+        let u32 = self.t.u32;
+        let wide = self.u64();
+        self.helper(
+            "replace_bytes_at",
+            u32,
+            &[(wide, addr), (u32, v), (u32, mask)],
+            |s, args| {
+                let (p32, _) = s.physical();
+                let p = s.op1(Op::ConvertUToPtr, p32, args[0])?;
+                let scope = s.u32c(spirv::Scope::Device as u32);
+                let sem = s.u32c(0);
+                let keep = s.not(u32, args[2])?;
+                let set = s.and(u32, args[1], args[2])?;
+                let initial = s.b.atomic_load(u32, None, p, scope, sem)?;
+                let entry = s.label();
+                let (header, cont, done) = (s.b.id(), s.b.id(), s.b.id());
+                let observed = s.b.id();
+                s.b.branch(header)?;
+                s.b.begin_block(Some(header))?;
+                let old = s.b.phi(u32, None, [(initial, entry), (observed, cont)])?;
+                let kept = s.and(u32, old, keep)?;
+                let new = s.or(u32, kept, set)?;
+                s.b.atomic_compare_exchange(u32, Some(observed), p, scope, sem, sem, new, old)?;
+                let success = s.cmp(Op::IEqual, observed, old)?;
+                s.b.loop_merge(done, cont, spirv::LoopControl::DONT_UNROLL, [])?;
+                s.b.branch_conditional(success, done, cont, [])?;
+                s.b.begin_block(Some(cont))?;
+                s.b.branch(header)?;
+                s.b.begin_block(Some(done))?;
+                Ok(observed)
+            },
+        )?;
+        Ok(())
+    }
+
     /// Declare `cap` once.
     pub fn need(&mut self, cap: Capability) {
         if self.caps.insert(cap as u32) {

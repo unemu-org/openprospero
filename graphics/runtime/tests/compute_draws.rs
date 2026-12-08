@@ -6,6 +6,7 @@
 mod fixture;
 use opgpu_pm4::{header::pkt3, opcode as op, words::to_bytes};
 use opgpu_runtime::{
+    compute_gpu::ComputeRoute,
     dump::{self, Dump, Record},
     *,
 };
@@ -154,9 +155,10 @@ fn with_compute(mut d: Dump, before: bool) -> Dump {
 fn run(
     d: &Dump,
     mode: draw::GpuMode,
+    route: ComputeRoute,
 ) -> (Runtime, PageImages, Capture, Result<Vec<Summary>, Fault>) {
     let mut r = Runtime::default();
-    let mut engine = draw::DrawEngine::default();
+    let mut engine = draw::DrawEngine::default().with_compute_route(route);
     engine.mode = mode;
     r.lane.draws = Some(engine);
     let mut p = PageImages::default();
@@ -164,6 +166,12 @@ fn run(
     let result = d.replay(&mut r, &mut p, &mut Time, &mut c);
     (r, p, c, result)
 }
+const MODES: [(draw::GpuMode, ComputeRoute); 4] = [
+    (draw::GpuMode::Faithful, ComputeRoute::Interpreter),
+    (draw::GpuMode::Resident, ComputeRoute::Interpreter),
+    (draw::GpuMode::Faithful, ComputeRoute::Compare),
+    (draw::GpuMode::Resident, ComputeRoute::Compare),
+];
 fn bytes(r: &Runtime, p: &PageImages, va: u64, n: usize) -> Vec<u8> {
     let mut out = vec![0; n];
     r.device
@@ -176,8 +184,10 @@ fn bytes(r: &Runtime, p: &PageImages, va: u64, n: usize) -> Vec<u8> {
 #[test]
 #[ignore = "requires host Vulkan; draw writes must be published before compute reads"]
 fn draw_then_compute_materializes_targets_in_both_modes() {
-    for mode in [draw::GpuMode::Faithful, draw::GpuMode::Resident] {
-        let (r, p, c, result) = run(&with_compute(fixture::fixture(), false), mode);
+    // ComputeRoute::Compare also runs the dispatch on the GPU route and requires
+    // identical bytes, so draw results must reach the GPU compute mirror too.
+    for (mode, route) in MODES {
+        let (r, p, c, result) = run(&with_compute(fixture::fixture(), false), mode, route);
         let sum = result.unwrap()[0];
         assert_eq!((sum.executed_draws, sum.executed_dispatches), (1, 1));
         let target = bytes(&r, &p, fixture::TARGET, 16384);
@@ -193,11 +203,11 @@ fn draw_then_compute_materializes_targets_in_both_modes() {
 #[test]
 #[ignore = "requires host Vulkan; compute fills the vertex buffer used by the following draw"]
 fn compute_then_draw_matches_the_authored_reference_in_both_modes() {
-    for mode in [draw::GpuMode::Faithful, draw::GpuMode::Resident] {
-        let (reference, rp, _, result) = run(&fixture::fixture(), mode);
+    for (mode, route) in MODES {
+        let (reference, rp, _, result) = run(&fixture::fixture(), mode, route);
         result.unwrap();
         let expected = bytes(&reference, &rp, fixture::TARGET, 16384);
-        let (r, p, _, result) = run(&with_compute(fixture::fixture(), true), mode);
+        let (r, p, _, result) = run(&with_compute(fixture::fixture(), true), mode, route);
         let sum = result.unwrap()[0];
         assert_eq!((sum.executed_draws, sum.executed_dispatches), (1, 1));
         assert_eq!(bytes(&r, &p, fixture::TARGET, 16384), expected);

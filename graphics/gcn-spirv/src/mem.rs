@@ -849,12 +849,19 @@ fn load_at(c: &mut Ctx, addr: Word, guard: Word) -> CResult<Word> {
 
 /// Store the bytes `mask` of `v` at device address `addr` when `guard` holds (all four: a
 /// plain store; fewer: atomics, so lanes writing other bytes of the word keep theirs).
+/// ABIs publishing shared staging memory require indivisible replacement for all masks.
 fn store_at(c: &mut Ctx, addr: Word, v: Word, mask: Word, guard: Word) -> CResult<()> {
     let (then, merge) = (c.s.b.id(), c.s.b.id());
     c.s.b
         .selection_merge(merge, rspirv::spirv::SelectionControl::NONE)?;
     c.s.b.branch_conditional(guard, then, merge, [])?;
     c.s.b.begin_block(Some(then))?;
+    if c.abi.atomic_buffer_stores() {
+        c.s.replace_bytes_at(addr, v, mask)?;
+        c.s.b.branch(merge)?;
+        c.s.b.begin_block(Some(merge))?;
+        return Ok(());
+    }
     let ones = c.s.u32c(u32::MAX);
     let full = c.s.cmp(Op::IEqual, mask, ones)?;
     let (a, b, m2) = (c.s.b.id(), c.s.b.id(), c.s.b.id());

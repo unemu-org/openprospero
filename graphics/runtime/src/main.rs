@@ -238,8 +238,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         println!("{}", opgpu_runtime::display::POLICY);
         let mut backend = opgpu_runtime::vhost::Session::new(HostClock::default());
         if args[1] == "--draws" {
-            backend.runtime.lane.draws =
-                Some(opgpu_runtime::draw::DrawEngine::with_float_mode(mode));
+            let route = opgpu_runtime::compute_gpu::ComputeRoute::from_env()?;
+            println!("opgpu: compute route={route:?}");
+            backend.runtime.lane.draws = Some(
+                opgpu_runtime::draw::DrawEngine::with_float_mode(mode).with_compute_route(route),
+            );
         }
         backend.runtime.inventory = opgpu_runtime::inventory::Inventory::from_env()?;
         backend.pad = pad;
@@ -299,7 +302,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     println!("{POLICY}; original_queue=3 protocol_queue=0; EOP route=-14/0x41 (future adapter)");
     let mut runtime = Runtime::default();
     if args[1] == "--draws" {
-        runtime.lane.draws = Some(opgpu_runtime::draw::DrawEngine::with_float_mode(mode));
+        let route = opgpu_runtime::compute_gpu::ComputeRoute::from_env()?;
+        runtime.lane.draws = Some(
+            opgpu_runtime::draw::DrawEngine::with_float_mode(mode).with_compute_route(route),
+        );
     }
     runtime.inventory = opgpu_runtime::inventory::Inventory::from_env()?;
     let result = dump.replay(

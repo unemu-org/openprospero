@@ -5,6 +5,9 @@
 //! launch decoder; instruction semantics are the Sea Islands wave interpreter.
 //! This deliberately synchronous bounded path needs no host GPU or shader compiler.
 //! It never participates in the draw hot path. See docs/research/s35-compute-launch.md.
+//! On the GPU compute route (`crate::compute_gpu`, docs/research/s35-gpu-compute.md)
+//! admitted buffer-only programs run on Vulkan behind the same launch admission and
+//! all-or-nothing commit; everything else stays on this interpreter.
 use crate::{Backing, Fault, Mappings};
 use opgpu_drawstate::{
     launch::{self, Axis, SgprInput, VgprInput},
@@ -55,7 +58,20 @@ fn register(regs: &ShadowRegs, index: u32, at: u64) -> Result<u32, Fault> {
         .ok_or_else(|| Fault::packet(at, format!("compute missing register {index:#x}")))
 }
 
+/// Which route executed a nonempty dispatch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Executed {
+    /// Disabled or empty: no work, no shader state consumed.
+    Nothing,
+    Interpreter,
+    Gpu,
+    /// Tests only: both routes ran and staged identical bytes.
+    Compared,
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn execute(
+    engine: &mut crate::draw::DrawEngine,
     maps: &Mappings,
     backing: &mut impl Backing,
     ctx: u32,
@@ -63,23 +79,22 @@ pub(crate) fn execute(
     indirect_base: Option<u64>,
     op: &Op<'_>,
     at: u64,
-) -> Result<bool, Fault> {
-    match run(maps, backing, ctx, regs, indirect_base, op, at)? {
-        Some(memory) => {
-            memory.commit()?;
-            Ok(true)
-        }
-        None => Ok(false),
-    }
+) -> Result<Executed, Fault> {
+    let staged = run(engine, maps, backing, ctx, regs, indirect_base, op, at)?;
+    commit(engine, staged)
 }
 
 /// Discovery only (OPGPU_DISCOVERY=1): `Ok(Err(reason))` is a refusal of this
 /// dispatch (launch/initiator/program admission, shader CFG, interpreter or
-/// per-dispatch budget) found before anything was committed, so the caller can
-/// skip it. Memory faults (unmapped/unreadable/unwritable, `BadAddress`) and
+/// per-dispatch budget, or a GPU-route refusal on the `Compare` route) found
+/// before anything was committed, so the caller can skip it. A GPU-route
+/// refusal on the `Gpu` route is not a refusal: the interpreter decides the
+/// dispatch. Memory faults (unmapped/unreadable/unwritable, `BadAddress`) and
 /// commit failures still fail the submit, exactly as in `execute`.
 #[cold]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_discovery(
+    engine: &mut crate::draw::DrawEngine,
     maps: &Mappings,
     backing: &mut impl Backing,
     ctx: u32,
@@ -87,13 +102,9 @@ pub(crate) fn execute_discovery(
     indirect_base: Option<u64>,
     op: &Op<'_>,
     at: u64,
-) -> Result<Result<bool, String>, Fault> {
-    match run(maps, backing, ctx, regs, indirect_base, op, at) {
-        Ok(Some(memory)) => {
-            memory.commit()?;
-            Ok(Ok(true))
-        }
-        Ok(None) => Ok(Ok(false)),
+) -> Result<Result<Executed, String>, Fault> {
+    match run(engine, maps, backing, ctx, regs, indirect_base, op, at) {
+        Ok(staged) => commit(engine, staged).map(Ok),
         Err(Fault::BadPacket { reason, .. }) => Ok(Err(reason)),
         Err(fault) => Err(fault),
     }
@@ -112,9 +123,56 @@ pub(crate) fn static_admission_with<P: std::borrow::Borrow<Program>>(
     admit(program.borrow(), &launch, 0).map(|_| ())
 }
 
-/// Everything before commit. `None` means the dispatch has no work; the
-/// returned transaction holds every store, uncommitted.
+/// A decided dispatch, nothing committed yet.
+enum Staged<'a, B> {
+    /// Disabled or empty.
+    Nothing,
+    /// The interpreter's transaction.
+    Interpreter(Transaction<'a, B>),
+    /// The GPU route's checked physical runs.
+    Gpu(&'a mut B, u64, crate::compute_gpu::Runs),
+    /// Tests only: the interpreter's transaction, equal to the GPU's runs.
+    Compared(Transaction<'a, B>),
+}
+
+/// Publish a decided dispatch all-or-nothing ([`commit_runs`] for both routes)
+/// and count it by route.
+fn commit<B: Backing>(
+    engine: &mut crate::draw::DrawEngine,
+    staged: Staged<'_, B>,
+) -> Result<Executed, Fault> {
+    let executed = match staged {
+        Staged::Nothing => return Ok(Executed::Nothing),
+        Staged::Interpreter(memory) => {
+            memory.commit()?;
+            Executed::Interpreter
+        }
+        Staged::Gpu(backing, at, runs) => {
+            commit_runs(backing, at, runs)?;
+            Executed::Gpu
+        }
+        Staged::Compared(memory) => {
+            memory.commit()?;
+            Executed::Compared
+        }
+    };
+    let stats = &mut engine.compute_state().stats;
+    match executed {
+        Executed::Interpreter => stats.interpreter_dispatches += 1,
+        Executed::Gpu => stats.gpu_dispatches += 1,
+        Executed::Compared => stats.compared_dispatches += 1,
+        Executed::Nothing => (),
+    }
+    Ok(executed)
+}
+
+/// Everything before commit, on the engine's compute route
+/// (docs/research/s35-gpu-compute.md). The interpreter-only route keeps the
+/// original refusal order; the other routes check the interpreter's own
+/// budgets only where the interpreter runs.
+#[allow(clippy::too_many_arguments)]
 fn run<'a, B: Backing>(
+    engine: &mut crate::draw::DrawEngine,
     maps: &'a Mappings,
     backing: &'a mut B,
     ctx: u32,
@@ -122,7 +180,8 @@ fn run<'a, B: Backing>(
     indirect_base: Option<u64>,
     op: &Op<'_>,
     at: u64,
-) -> Result<Option<Transaction<'a, B>>, Fault> {
+) -> Result<Staged<'a, B>, Fault> {
+    use crate::compute_gpu::{ComputeRoute, Outcome};
     let initiator = match op {
         Op::DispatchDirect { initiator, .. } | Op::DispatchIndirect { initiator, .. } => *initiator,
         _ => unreachable!("compute receives dispatch packets only"),
@@ -134,7 +193,7 @@ fn run<'a, B: Backing>(
         return Err(Fault::packet(at, "compute unsupported DISPATCH_INITIATOR"));
     }
     if initiator & 1 == 0 {
-        return Ok(None);
+        return Ok(Staged::Nothing);
     }
     let end = match op {
         Op::DispatchDirect { x, y, z, .. } => [*x, *y, *z],
@@ -172,21 +231,30 @@ fn run<'a, B: Backing>(
     // AMD/Mesa: DIMs are end coordinates, not counts, when START is nonzero.
     // Empty launches do not fetch a shader or require shader launch state.
     if (0..3).any(|i| start[i] >= end[i]) {
-        return Ok(None);
+        return Ok(Staged::Nothing);
     }
     let (launch, group_size) = launch_admission(regs, at)?;
     let group = launch.group.unwrap();
     let groups = (0..3).try_fold(1u64, |n, i| n.checked_mul(u64::from(end[i] - start[i])));
-    if groups
-        .and_then(|n| n.checked_mul(group_size))
-        .is_none_or(|n| n > MAX_THREADS)
-    {
-        return Err(Fault::packet(
-            at,
-            "compute dispatch thread budget exhausted",
-        ));
+    // The interpreter's own budgets: threads and cleared LDS. The GPU route has
+    // neither limit (it refuses LDS programs; its limits are the device's).
+    let interpreter_budgets = || {
+        if groups
+            .and_then(|n| n.checked_mul(group_size))
+            .is_none_or(|n| n > MAX_THREADS)
+        {
+            return Err(Fault::packet(
+                at,
+                "compute dispatch thread budget exhausted",
+            ));
+        }
+        crate::compute_lds::budget(groups.unwrap_or(u64::MAX), group.lds_bytes, at)
+    };
+    let route = engine.compute_route;
+    // The interpreter-only route keeps its original refusal order.
+    if route == ComputeRoute::Interpreter {
+        interpreter_budgets()?;
     }
-    crate::compute_lds::budget(groups.unwrap_or(u64::MAX), group.lds_bytes, at)?;
     let code_va = program_address(regs, at)?;
     let program = crate::draw::read_program(maps, backing, ctx, code_va)?;
     let missing_image_coords = admit(&program, &launch, at)?;
@@ -194,86 +262,224 @@ fn run<'a, B: Backing>(
     for i in 0..launch.user_sgprs {
         user.push(register(regs, USER_DATA + u32::from(i), at)?);
     }
-    let memory = RefCell::new(Transaction::new(maps, backing, ctx, at));
-    // Buffer and image accesses share the transaction: one MAP/permission
-    // contract, one forwarding map, one budget and one commit/undo.
-    let mut port = Port(&memory);
-    let mut images = crate::compute_images::Unit::new(&memory, &program, missing_image_coords);
-    let subs = BTreeMap::new();
-    let mut remaining = MAX_STEPS;
-    let mut lds = Vec::new();
-    // X is the fastest-moving thread coordinate; groups are serialized. The waves of
-    // a group share one LDS and run cooperatively up to each s_barrier (compute_lds.rs).
-    for z in start[2]..end[2] {
-        for y in start[1]..end[1] {
-            for x in start[0]..end[0] {
-                let mut waves = Vec::new();
-                for first in (0..group_size).step_by(64) {
-                    let lanes = (group_size - first).min(64);
-                    let mut wave = Wave {
-                        exec: u64::MAX >> (64 - lanes),
-                        sgprs: (launch.rsrc1.sgprs as usize).min(104),
-                        vgprs: launch.rsrc1.vgprs as usize,
-                        mode: u32::from(launch.rsrc1.float_mode)
-                            | (u32::from(launch.rsrc1.dx10_clamp) << 8)
-                            | (u32::from(launch.rsrc1.ieee_mode) << 9),
-                        ..Wave::default()
-                    };
-                    wave.sgpr[..user.len()].copy_from_slice(&user);
-                    for &(r, input) in &launch.sgprs {
-                        if let SgprInput::WorkgroupId(axis) = input {
-                            wave.sgpr[r as usize] = [x, y, z][axis_index(axis)];
-                        }
-                        // TG_SIZE remains unavailable: admit rejects its use.
-                    }
-                    for lane in 0..lanes as usize {
-                        let linear = first as u32 + lane as u32;
-                        let id = [
-                            linear % group.threads[0],
-                            (linear / group.threads[0]) % group.threads[1],
-                            linear / group.threads[0] / group.threads[1],
-                        ];
-                        for &(r, input) in &launch.vgprs {
-                            if let VgprInput::ThreadId(axis) = input {
-                                wave.vgpr[r as usize][lane] = id[axis_index(axis)];
-                            }
-                        }
-                    }
-                    waves.push(wave);
+    let staged = if route == ComputeRoute::Interpreter {
+        None
+    } else {
+        let rsrc = (
+            register(regs, reg::COMPUTE_PGM_RSRC1, at)?,
+            register(regs, reg::COMPUTE_PGM_RSRC2, at)?,
+        );
+        let dispatch = crate::compute_gpu::Dispatch {
+            program: &program,
+            launch: &launch,
+            rsrc,
+            threads: group.threads,
+            code_va,
+            user: &user,
+            start,
+            end,
+        };
+        // Anything the GPU route refuses or discards falls back to the
+        // interpreter below; it is not a refusal of the dispatch.
+        match crate::compute_gpu::run(engine, maps, &*backing, ctx, &dispatch) {
+            Outcome::Staged(runs) => Some(runs),
+            Outcome::Refused(class, detail) => {
+                *engine
+                    .compute_state()
+                    .stats
+                    .refusals
+                    .entry(class.to_string())
+                    .or_default() += 1;
+                if route == ComputeRoute::Compare {
+                    return Err(Fault::packet(
+                        at,
+                        format!("compute compare: GPU route refused: {class}: {detail}"),
+                    ));
                 }
-                crate::compute_lds::run_group(
-                    &mut waves,
-                    group.lds_bytes,
-                    &mut lds,
-                    at,
-                    |wave, from| {
-                        let result = interp::run_until_barrier(
-                            wave,
-                            &program,
-                            &mut Env {
-                                code_va,
-                                subroutines: &subs,
-                                memory: &mut port,
-                                images: Some(&mut images),
-                                max_instructions: remaining,
-                                memtime: 0,
-                            },
-                            from,
-                        );
-                        if let Some(fault) = memory.borrow_mut().fault.take() {
-                            return Err(fault);
-                        }
-                        let (result, stop) = result
-                            .map_err(|e| Fault::packet(at, format!("compute execution: {e:?}")))?;
-                        remaining -= result.instructions;
-                        Ok(stop)
-                    },
-                )?;
+                None
             }
         }
+    };
+    let interpreter = Interpreter {
+        launch: &launch,
+        group: &group,
+        program: &program,
+        missing_image_coords,
+        code_va,
+        user: &user,
+        start,
+        end,
+        group_size,
+    };
+    match (route, staged) {
+        (ComputeRoute::Gpu, Some(runs)) => return Ok(Staged::Gpu(backing, at, runs)),
+        (ComputeRoute::Compare, Some(runs)) => {
+            interpreter_budgets()?;
+            let memory = interpreter.run(maps, backing, ctx, at)?;
+            compare(&runs, &memory.dirty, at)?;
+            return Ok(Staged::Compared(memory));
+        }
+        _ => (),
     }
-    drop(images);
-    Ok(Some(memory.into_inner()))
+    if route != ComputeRoute::Interpreter {
+        interpreter_budgets()?;
+    }
+    Ok(Staged::Interpreter(
+        interpreter.run(maps, backing, ctx, at)?,
+    ))
+}
+
+/// Tests only (ComputeRoute::Compare): the GPU's checked runs against the
+/// interpreter's staged physical bytes, byte for byte, including which bytes.
+fn compare(
+    runs: &crate::compute_gpu::Runs,
+    dirty: &BTreeMap<(u32, u64), u8>,
+    at: u64,
+) -> Result<(), Fault> {
+    let mut gpu = BTreeMap::new();
+    for (id, off, bytes) in runs {
+        for (i, &b) in bytes.iter().enumerate() {
+            gpu.insert((*id, off + i as u64), b);
+        }
+    }
+    if gpu == *dirty {
+        return Ok(());
+    }
+    let first = gpu
+        .keys()
+        .chain(dirty.keys())
+        .filter(|k| gpu.get(k) != dirty.get(k))
+        .min()
+        .copied()
+        .unwrap();
+    Err(Fault::packet(
+        at,
+        format!(
+            "compute compare: GPU and interpreter differ at backing {} offset {:#x}: gpu={:?} interpreter={:?} (gpu {} bytes, interpreter {})",
+            first.0,
+            first.1,
+            gpu.get(&first),
+            dirty.get(&first),
+            gpu.len(),
+            dirty.len()
+        ),
+    ))
+}
+
+/// The bounded CPU wave interpreter over one decoded, admitted dispatch.
+struct Interpreter<'a> {
+    launch: &'a launch::Launch,
+    group: &'a launch::Group,
+    program: &'a Program,
+    missing_image_coords: crate::compute_inputs::MissingImageCoords,
+    code_va: u64,
+    user: &'a [u32],
+    start: [u32; 3],
+    end: [u32; 3],
+    group_size: u64,
+}
+impl Interpreter<'_> {
+    /// Run every workgroup; return the staged, uncommitted transaction.
+    fn run<'b, B: Backing>(
+        self,
+        maps: &'b Mappings,
+        backing: &'b mut B,
+        ctx: u32,
+        at: u64,
+    ) -> Result<Transaction<'b, B>, Fault> {
+        let Interpreter {
+            launch,
+            group,
+            program,
+            missing_image_coords,
+            code_va,
+            user,
+            start,
+            end,
+            group_size,
+        } = self;
+        let memory = RefCell::new(Transaction::new(maps, backing, ctx, at));
+        // Buffer and image accesses share the transaction: one MAP/permission
+        // contract, one forwarding map, one budget and one commit/undo.
+        let mut port = Port(&memory);
+        let mut images = crate::compute_images::Unit::new(&memory, program, missing_image_coords);
+        let subs = BTreeMap::new();
+        let mut remaining = MAX_STEPS;
+        let mut lds = Vec::new();
+        // X is the fastest-moving thread coordinate; groups are serialized. The waves of
+        // a group share one LDS and run cooperatively up to each s_barrier (compute_lds.rs).
+        for z in start[2]..end[2] {
+            for y in start[1]..end[1] {
+                for x in start[0]..end[0] {
+                    let mut waves = Vec::new();
+                    for first in (0..group_size).step_by(64) {
+                        let lanes = (group_size - first).min(64);
+                        let mut wave = Wave {
+                            exec: u64::MAX >> (64 - lanes),
+                            sgprs: (launch.rsrc1.sgprs as usize).min(104),
+                            vgprs: launch.rsrc1.vgprs as usize,
+                            mode: u32::from(launch.rsrc1.float_mode)
+                                | (u32::from(launch.rsrc1.dx10_clamp) << 8)
+                                | (u32::from(launch.rsrc1.ieee_mode) << 9),
+                            ..Wave::default()
+                        };
+                        wave.sgpr[..user.len()].copy_from_slice(user);
+                        for &(r, input) in &launch.sgprs {
+                            if let SgprInput::WorkgroupId(axis) = input {
+                                wave.sgpr[r as usize] = [x, y, z][axis_index(axis)];
+                            }
+                            // TG_SIZE remains unavailable: admit rejects its use.
+                        }
+                        for lane in 0..lanes as usize {
+                            let linear = first as u32 + lane as u32;
+                            let id = [
+                                linear % group.threads[0],
+                                (linear / group.threads[0]) % group.threads[1],
+                                linear / group.threads[0] / group.threads[1],
+                            ];
+                            for &(r, input) in &launch.vgprs {
+                                if let VgprInput::ThreadId(axis) = input {
+                                    wave.vgpr[r as usize][lane] = id[axis_index(axis)];
+                                }
+                            }
+                        }
+                        waves.push(wave);
+                    }
+                    crate::compute_lds::run_group(
+                        &mut waves,
+                        group.lds_bytes,
+                        &mut lds,
+                        at,
+                        |wave, from| {
+                            let result = interp::run_until_barrier(
+                                wave,
+                                program,
+                                &mut Env {
+                                    code_va,
+                                    subroutines: &subs,
+                                    memory: &mut port,
+                                    images: Some(&mut images),
+                                    max_instructions: remaining,
+                                    memtime: 0,
+                                },
+                                from,
+                            );
+                            if let Some(fault) = memory.borrow_mut().fault.take() {
+                                return Err(fault);
+                            }
+                            let (result, stop) = result.map_err(|e| {
+                                Fault::packet(at, format!("compute execution: {e:?}"))
+                            })?;
+                            remaining -= result.instructions;
+                            Ok(stop)
+                        },
+                    )?;
+                }
+            }
+        }
+        drop(images);
+        Ok(memory.into_inner())
+    }
 }
 
 /// RSRC/thread launch gates, in `run`'s original order.
@@ -719,7 +925,7 @@ impl<'a, B: Backing> Transaction<'a, B> {
         })
     }
     pub(crate) fn commit(self) -> Result<(), Fault> {
-        let mut writes: Vec<(u32, u64, Vec<u8>, Vec<u8>)> = Vec::new();
+        let mut writes: Vec<(u32, u64, Vec<u8>)> = Vec::new();
         for ((id, off), byte) in self.dirty {
             if let Some(last) = writes
                 .last_mut()
@@ -727,42 +933,56 @@ impl<'a, B: Backing> Transaction<'a, B> {
             {
                 last.2.push(byte);
             } else {
-                writes.push((id, off, vec![byte], Vec::new()));
+                writes.push((id, off, vec![byte]));
             }
         }
-        // Preflight every destination and save the complete undo image before
-        // the first write. Read authority here is host backup authority; guest
-        // loads still require GPU_READ through MAPs, even for forwarded bytes.
-        for (id, off, bytes, original) in &mut writes {
-            self.backing
-                .check(*id, *off, bytes.len(), true)
-                .map_err(|e| Fault::packet(self.at, format!("compute commit preflight: {e}")))?;
-            self.backing
-                .check(*id, *off, bytes.len(), false)
-                .map_err(|e| Fault::packet(self.at, format!("compute undo preflight: {e}")))?;
-            original.resize(bytes.len(), 0);
-            self.backing
-                .read(*id, *off, original)
-                .map_err(|e| Fault::packet(self.at, format!("compute undo read: {e}")))?;
-        }
-        for (i, (id, off, bytes, _)) in writes.iter().enumerate() {
-            if let Err(e) = self.backing.write(*id, *off, bytes) {
-                // Include the faulting write: a backing may have changed a prefix.
-                let mut rollback_error = None;
-                for (id, off, _, original) in writes[..=i].iter().rev() {
-                    if let Err(error) = self.backing.write(*id, *off, original) {
-                        rollback_error = Some(error);
-                    }
-                }
-                return Err(Fault::packet(
-                    self.at,
-                    format!("compute commit failed: {e}; rollback: {rollback_error:?}"),
-                ));
-            }
-        }
-        // Publication/labels remain in the executor's existing ordered path.
-        Ok(())
+        commit_runs(self.backing, self.at, writes)
     }
+}
+/// Publish staged physical writes all-or-nothing: preflight every destination and
+/// save its original bytes before the first write; undo everything on a failure.
+/// Shared by the interpreter transaction and the GPU route's checked runs.
+pub(crate) fn commit_runs(
+    backing: &mut impl Backing,
+    at: u64,
+    writes: Vec<(u32, u64, Vec<u8>)>,
+) -> Result<(), Fault> {
+    let mut writes: Vec<(u32, u64, Vec<u8>, Vec<u8>)> = writes
+        .into_iter()
+        .map(|(id, off, bytes)| (id, off, bytes, Vec::new()))
+        .collect();
+    // Preflight every destination and save the complete undo image before
+    // the first write. Read authority here is host backup authority; guest
+    // loads still require GPU_READ through MAPs, even for forwarded bytes.
+    for (id, off, bytes, original) in &mut writes {
+        backing
+            .check(*id, *off, bytes.len(), true)
+            .map_err(|e| Fault::packet(at, format!("compute commit preflight: {e}")))?;
+        backing
+            .check(*id, *off, bytes.len(), false)
+            .map_err(|e| Fault::packet(at, format!("compute undo preflight: {e}")))?;
+        original.resize(bytes.len(), 0);
+        backing
+            .read(*id, *off, original)
+            .map_err(|e| Fault::packet(at, format!("compute undo read: {e}")))?;
+    }
+    for (i, (id, off, bytes, _)) in writes.iter().enumerate() {
+        if let Err(e) = backing.write(*id, *off, bytes) {
+            // Include the faulting write: a backing may have changed a prefix.
+            let mut rollback_error = None;
+            for (id, off, _, original) in writes[..=i].iter().rev() {
+                if let Err(error) = backing.write(*id, *off, original) {
+                    rollback_error = Some(error);
+                }
+            }
+            return Err(Fault::packet(
+                at,
+                format!("compute commit failed: {e}; rollback: {rollback_error:?}"),
+            ));
+        }
+    }
+    // Publication/labels remain in the executor's existing ordered path.
+    Ok(())
 }
 /// The wave's buffer memory: the shared transaction, borrowed per access.
 struct Port<'t, 'a, B>(&'t RefCell<Transaction<'a, B>>);

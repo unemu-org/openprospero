@@ -18,6 +18,8 @@ mod gfx7;
 pub mod profile_log;
 pub mod trace;
 pub use gfx7::{BlendState, ColourFormat, DepthFormat, StencilState};
+mod guest_compute;
+pub use guest_compute::{GuestComputeBuffers, GuestComputeLimits, GUEST_COMPUTE_PUSH_BYTES};
 mod guest_surface;
 pub use guest_surface::{
     ResidencyReservation, SurfaceResult, SurfaceSource, NATIVE_RESIDENCY_LIMIT,
@@ -162,6 +164,7 @@ struct Lane {
     buffer_allocs: std::sync::atomic::AtomicU64,
     buffer_alloc_us: std::sync::atomic::AtomicU64,
     guest_surfaces: Mutex<guest_surface::GuestSurfaces>,
+    guest_compute: Mutex<guest_compute::State>,
 }
 
 // Surface tokens name lane-local stores, whereas imported ranges name Device.
@@ -3013,6 +3016,8 @@ impl Drop for Vk {
         self.discard_intervals_at_boundary();
         let device = &self.shared.device;
         self.lane.guest_surfaces.get_mut().unwrap().destroy(device);
+        // SAFETY: every guest compute dispatch waited for its fence.
+        unsafe { self.lane.guest_compute.get_mut().unwrap().destroy(device) };
         unsafe {
             // Every submitted batch completed, or the process exited with
             // retained ownership at the completion boundary. Unsubmitted owners

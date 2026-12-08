@@ -173,6 +173,10 @@ pub struct DrawEngine {
     diagnostic_fragments: BTreeMap<std::sync::Arc<[u32]>, std::sync::Arc<[u32]>>,
     pub host: HostStats,
     gpu: Option<opgpu_vulkan::Vk>,
+    /// Where graphics-queue compute dispatches run. The library default keeps the
+    /// interpreter and needs no Vulkan device; the frontend selects the GPU route.
+    pub compute_route: crate::compute_gpu::ComputeRoute,
+    compute_gpu: crate::compute_gpu::State,
     translations: cache::Translations,
     programs: program_cache::Programs,
     geometry: geometry::Cache,
@@ -486,6 +490,46 @@ impl DrawEngine {
     /// A NOP packet body of context `ctx`: pass markers for refusal diagnostics.
     pub fn note_nop(&mut self, ctx: u32, body: opgpu_pm4::Words<'_>) {
         self.refusal_summary.note_nop(ctx, body);
+    }
+
+    /// Select where compute dispatches run (docs/research/s35-gpu-compute.md).
+    pub fn with_compute_route(mut self, route: crate::compute_gpu::ComputeRoute) -> Self {
+        self.compute_route = route;
+        self
+    }
+
+    pub fn compute_stats(&self) -> &crate::compute_gpu::ComputeStats {
+        &self.compute_gpu.stats
+    }
+
+    /// Whether mirrors may import guest pages instead of copying them (as for draws).
+    pub(crate) fn host_import(&self) -> bool {
+        !self.cpu_tiling && !self.disable_host_import
+    }
+
+    pub(crate) fn compute_state(&mut self) -> &mut crate::compute_gpu::State {
+        &mut self.compute_gpu
+    }
+
+    /// The shared device for the GPU compute route, created on first use. A failed
+    /// creation is remembered: the interpreter keeps every later dispatch.
+    pub(crate) fn compute_device(
+        &mut self,
+    ) -> Result<(&opgpu_vulkan::Vk, &mut crate::compute_gpu::State), String> {
+        if let Some(e) = &self.compute_gpu.unavailable {
+            return Err(e.clone());
+        }
+        if self.gpu.is_none() {
+            match self.create_gpu() {
+                Ok(gpu) => self.gpu = Some(gpu),
+                Err(e) => {
+                    let e = format!("{e:?}");
+                    self.compute_gpu.unavailable = Some(e.clone());
+                    return Err(e);
+                }
+            }
+        }
+        Ok((self.gpu.as_ref().unwrap(), &mut self.compute_gpu))
     }
 
     pub(crate) fn fault_dump_snapshot(&self) -> (u64, usize, usize) {
@@ -6995,6 +7039,7 @@ fn shader_fault(
 fn gpu_fault(e: String) -> DrawError {
     DrawError::Fault(Fault::packet(0, e))
 }
+#[derive(Debug)]
 pub(crate) enum DrawError {
     Skip(&'static str),
     Fault(Fault),

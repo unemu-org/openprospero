@@ -33,6 +33,8 @@ pub mod buffer_ranges;
 pub mod capture;
 pub mod clock;
 mod compute;
+mod compute_abi;
+pub mod compute_gpu;
 mod compute_images;
 mod compute_inputs;
 mod compute_lds;

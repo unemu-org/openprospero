@@ -132,6 +132,8 @@ pub struct Cpu {
     pub killed: bool,
     /// Model a host that flushes native float arithmetic results to signed zero.
     pub flush_float_results: bool,
+    /// One competing physical-word write immediately before the next CAS.
+    pub cas_interference: Option<(u64, u32)>,
     steps: usize,
 }
 impl Cpu {
@@ -145,6 +147,7 @@ impl Cpu {
             atomics: vec![],
             killed: false,
             flush_float_results: false,
+            cas_interference: None,
             steps: 0,
         };
         for i in cpu.module.types_global_values.clone() {
@@ -387,6 +390,11 @@ impl Cpu {
                     }
                     Op::AtomicCompareExchange => {
                         let pointer = val(0);
+                        if let Some((at, word)) = self.cas_interference {
+                            assert_eq!(pointer, Value::Physical(at));
+                            self.write32(at, word);
+                            self.cas_interference = None;
+                        }
                         let old = self.load(&pointer, i.result_type.unwrap()).int();
                         if old == a(5) {
                             self.store(&pointer, val(4));

@@ -1809,14 +1809,16 @@ impl<C: Clock + Send> Backend for Session<C> {
         if let Some(capture) = &mut self.capture {
             capture.reset_contexts();
         }
-        let draws_enabled = self.runtime.lane.draws.is_some();
+        // The compute route is process policy and survives a transport reset.
+        let compute_route = self.runtime.lane.draws.as_ref().map(|d| d.compute_route);
         let fault_dump = std::mem::take(&mut self.runtime.fault_dump);
         let inventory = self.runtime.inventory.take();
         self.runtime = Runtime::default();
         self.runtime.fault_dump = fault_dump;
         self.runtime.inventory = inventory;
-        if draws_enabled {
-            self.runtime.lane.draws = Some(Default::default());
+        if let Some(route) = compute_route {
+            self.runtime.lane.draws =
+                Some(crate::draw::DrawEngine::default().with_compute_route(route));
         }
         self.runtime.limits.max_labels = MAX_EVENTS as u64 - 1;
         self.event_seq = 0;
@@ -2470,13 +2472,19 @@ mod tests {
     fn graphics_mode_survives_transport_reset() {
         use opgpu_vhost::Backend;
         let mut session = Session::new(crate::clock::HostClock::default());
-        session.runtime.lane.draws = Some(Default::default());
+        session.runtime.lane.draws = Some(
+            crate::draw::DrawEngine::default()
+                .with_compute_route(crate::compute_gpu::ComputeRoute::Gpu),
+        );
         let mut inventory = crate::inventory::Inventory::default();
         inventory.submits = 7;
         session.runtime.inventory = Some(inventory);
         session.reset();
         assert_eq!(session.runtime.inventory.as_ref().unwrap().submits, 7);
-        assert!(session.runtime.lane.draws.is_some());
+        assert_eq!(
+            session.runtime.lane.draws.as_ref().unwrap().compute_route,
+            crate::compute_gpu::ComputeRoute::Gpu
+        );
         assert_eq!(
             session.runtime.limits.max_dwords,
             crate::executor::Limits::default().max_dwords

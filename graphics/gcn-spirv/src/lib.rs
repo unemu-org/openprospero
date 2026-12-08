@@ -29,6 +29,7 @@
 #![warn(missing_docs)]
 
 pub mod abi;
+pub mod compute;
 mod error;
 pub mod float;
 #[path = "../../float_mode.rs"]

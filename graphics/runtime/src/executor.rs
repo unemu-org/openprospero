@@ -2302,10 +2302,16 @@ impl<B: Backing, C: Clock, S: Sink, const DISCOVERY: bool> Run<'_, B, C, S, DISC
                     }
                     other => other,
                 };
+                // Graphics queues and compute-queue rings (service_queue) both
+                // reach here: one route selection for every dispatch.
+                let engine = self.draws.as_mut().expect("checked above");
                 let executed = if DISCOVERY {
                     // Skip only this dispatch's admission/interpreter refusal;
                     // nothing was committed. Memory faults still fail the submit.
+                    // A GPU-route refusal on the Gpu route falls back to the
+                    // interpreter inside and is no skip.
                     match crate::compute::execute_discovery(
+                        engine,
                         self.maps,
                         self.backing,
                         self.submit.ctx,
@@ -2324,6 +2330,7 @@ impl<B: Backing, C: Clock, S: Sink, const DISCOVERY: bool> Run<'_, B, C, S, DISC
                     }
                 } else {
                     crate::compute::execute(
+                        engine,
                         self.maps,
                         self.backing,
                         self.submit.ctx,
@@ -2333,11 +2340,13 @@ impl<B: Backing, C: Clock, S: Sink, const DISCOVERY: bool> Run<'_, B, C, S, DISC
                         at,
                     )?
                 };
-                self.sum.executed_dispatches += u64::from(executed);
-                log.action = if executed {
-                    "executed_compute"
-                } else {
-                    "compute_no_work"
+                use crate::compute::Executed;
+                self.sum.executed_dispatches += u64::from(executed != Executed::Nothing);
+                log.action = match executed {
+                    Executed::Nothing => "compute_no_work",
+                    Executed::Interpreter => "executed_compute",
+                    Executed::Gpu => "executed_compute_gpu",
+                    Executed::Compared => "executed_compute_compared",
                 };
             }
             Op::DrawIndex2 { .. }

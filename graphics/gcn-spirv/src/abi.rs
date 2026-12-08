@@ -630,10 +630,18 @@ pub trait HostAbi {
         Err(AbiError::Unsupported("guest memory"))
     }
 
+    /// Require indivisible masked replacement for every vector buffer store,
+    /// including full words. An ABI that publishes racing stores from a shared
+    /// staging pool needs this to prevent competing byte writes from combining bits.
+    fn atomic_buffer_stores(&self) -> bool {
+        false
+    }
+
     /// A vector access in this lane to the bytes `bytes` (u32, bits 0-3) of the word at
     /// guest VA `va` (u64), after both words of the access were translated and before it
-    /// is made. Nothing for the production ABI; the test ABI records the lanes that read
-    /// and write each byte, to report the model boundaries R-M5 and R-M6 of port 8d.
+    /// is made. Nothing for the graphics ABI; the runtime's compute ABI marks the stored
+    /// bytes of its staged pages; the test ABI records the lanes that read and write each
+    /// byte, to report the model boundaries R-M5 and R-M6 of port 8d.
     fn mem_witness(
         &mut self,
         spv: &mut Spv,
