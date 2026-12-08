@@ -780,10 +780,19 @@ impl HostAbi for GraphicsAbi {
         let zero = s.u32c(0);
         self.pending_faults = s.global_init(s.t.u32, StorageClass::Private, zero);
         self.native_variables.clear();
-        for &(binding, kind) in self.native_images.values() {
+        for (&(site, resource, _), &(binding, kind)) in &self.native_images {
             if self.native_variables.contains_key(&binding) {
                 continue;
             }
+            // Arrays, cubes and volumes declare their view type (S35 batch 5);
+            // every other binding keeps the plain 2D declaration.
+            let dim = self
+                .images
+                .get(&site)
+                .and_then(|b| b.resources.get(resource))
+                .map_or(opgpu_gcn_spirv::image::ViewDim::D2, |r| {
+                    opgpu_gcn_spirv::image::view_shape(r).dim
+                });
             use opgpu_gcn_spirv::image::SampleType;
             let scalar = match kind {
                 SampleType::Float
@@ -793,8 +802,7 @@ impl HostAbi for GraphicsAbi {
                 SampleType::Uint | SampleType::Raw | SampleType::NativeUint => s.t.u32,
                 SampleType::Sint | SampleType::NativeSint => s.t.i32,
             };
-            let image =
-                s.b.type_image(scalar, Dim::Dim2D, 0, 0, 0, 1, ImageFormat::Unknown, None);
+            let image = opgpu_gcn_spirv::image::view_image_type(s, scalar, dim);
             let ty = s.b.type_sampled_image(image);
             let var = s.global(ty, StorageClass::UniformConstant);
             s.b.decorate(

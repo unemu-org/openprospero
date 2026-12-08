@@ -45,8 +45,9 @@ pub use batch::{BatchResult, CompletedInterval, EagerSubmit, LaunchSnapshot, Pha
 use pipeline::PipelineStore;
 pub use pipeline::{PipelineCompilation, PipelineKeyStats, PipelineShaderInput, PipelineStats};
 pub use texture::{
-    texture_format, TextureBinding, TextureData, TextureSampler, TextureStats,
-    MAX_NATIVE_TEXTURE_BYTES,
+    host_layout, host_level_bytes, host_texture_format, packed_layout, packed_level_bytes,
+    texture_format, texture_layout, TextureBinding, TextureData, TextureSampler, TextureShape,
+    TextureStats, TextureView, MAX_NATIVE_TEXTURE_BYTES,
 };
 pub use tiling::{SurfaceStats, TiledData, TransferConversion, TransferPlan, TransferRole};
 
@@ -119,6 +120,7 @@ pub struct Device {
     pub name: String,
     pub fragment_quads: bool,
     sampler_anisotropy: bool,
+    image_cube_array: bool,
 }
 
 /// All mutable execution state whose retirement depends on this lane's Batch.
@@ -735,6 +737,10 @@ impl Vk {
                 .queue_priorities(&prio)];
             let enabled = vk::PhysicalDeviceFeatures::default()
                 .sampler_anisotropy(feats.sampler_anisotropy != 0)
+                // Host-decoded BCn textures (S35); without it they refuse by name.
+                .texture_compression_bc(feats.texture_compression_bc != 0)
+                // Cube-array views (S35); without it they refuse by name.
+                .image_cube_array(feats.image_cube_array != 0)
                 .shader_int64(true)
                 .fragment_stores_and_atomics(true)
                 .vertex_pipeline_stores_and_atomics(true);
@@ -796,11 +802,18 @@ impl Vk {
             let sampled_formats = texture::formats()
                 .into_iter()
                 .map(|f| {
+                    // A BCn format is usable only with textureCompressionBC
+                    // enabled, whatever the driver reports for its features.
+                    let block = texture::host_layout(f).is_some_and(|(edge, _)| edge == 4);
                     (
                         f,
-                        instance
-                            .get_physical_device_format_properties(pd, vk::Format::from_raw(f))
-                            .optimal_tiling_features,
+                        if block && feats.texture_compression_bc == 0 {
+                            vk::FormatFeatureFlags::empty()
+                        } else {
+                            instance
+                                .get_physical_device_format_properties(pd, vk::Format::from_raw(f))
+                                .optimal_tiling_features
+                        },
                     )
                 })
                 .collect();
@@ -868,6 +881,7 @@ impl Vk {
                     name,
                     fragment_quads,
                     sampler_anisotropy: feats.sampler_anisotropy != 0,
+                    image_cube_array: feats.image_cube_array != 0,
                 }),
                 lane: Lane::default(),
             };
@@ -3499,6 +3513,7 @@ mod tests {
                     name: String::new(),
                     fragment_quads: false,
                     sampler_anisotropy: false,
+                    image_cube_array: false,
                 }),
                 lane: Lane::default(),
             }

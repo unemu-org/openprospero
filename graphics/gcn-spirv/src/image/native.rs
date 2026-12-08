@@ -74,6 +74,25 @@ pub fn native_format_reason(
     sampler: Option<&Sampler>,
 ) -> Result<NativeFormat, NativeReason> {
     use NativeReason as N;
+    if r.shaped() {
+        // Arrays, cubes, volumes and BASE_LEVEL views (any format) have one
+        // route, the hardware sample of shaped.rs; the runtime plans it separately.
+        shaped::route_reason(i, r, sampler)?;
+        return Ok(NativeFormat {
+            bits: r.bits,
+            components: r.components,
+            number: r.desc.num_format(),
+        });
+    }
+    if r.host.is_some() {
+        // Host-decoded formats have one route; the runtime plans it separately.
+        host::route_reason(i, r, sampler)?;
+        return Ok(NativeFormat {
+            bits: r.bits,
+            components: r.components,
+            number: r.desc.num_format(),
+        });
+    }
     let op = Operation::parse(i.name()).ok_or(N::Opcode)?;
     if !matches!(r.desc.rsrc_type(), 8 | 9) {
         return Err(N::ImageType);
@@ -147,6 +166,9 @@ pub fn hardware_sampling_reason(
     if let Err(reason) = native_format_reason(i, r, sampler) {
         return Some(reason);
     }
+    if r.host.is_some() || r.shaped() {
+        return None;
+    }
     let op = Operation::parse(i.name()).expect("admitted operation");
     if op.load {
         return Some(NativeReason::Load);
@@ -216,6 +238,17 @@ pub(super) fn evaluate(
     unorm: bool,
     go: Word,
 ) -> CResult<[Word; 4]> {
+    if r.host.is_some() {
+        if !hardware {
+            return Err(crate::CompileError::Abi {
+                offset: Some(o),
+                error: crate::AbiError::Unsupported(
+                    "host-decoded image (BCn/2_10_10_10) without its hardware route",
+                ),
+            });
+        }
+        return host::sample(c, o, op, r, sampler, image, addr, xy, quad, unorm, go);
+    }
     let modes = opgpu_gcn::interp::texture::Sampler::decode_native(sampler.words())
         .expect("admitted sampler");
     if opgpu_gcn::interp::texture::Sampler::anisotropy(sampler.words()).expect("admitted sampler")
@@ -483,7 +516,7 @@ fn hardware_sample(
 // descriptor/EXEC branch. ASSUMED: Vulkan's implementation-dependent tap kernel
 // is an acceptable native quality profile, not a bit-exact GFX7 filter oracle.
 // https://registry.khronos.org/vulkan/specs/latest/html/vkspec.html#textures-anisotropic-filtering
-fn anisotropic(
+pub(super) fn anisotropic(
     c: &mut Ctx,
     o: usize,
     r: &Resource,

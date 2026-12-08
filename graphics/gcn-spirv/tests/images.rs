@@ -810,7 +810,7 @@ fn sid_h_descriptor_fields_and_named_admission_errors() {
     for (word, mask, value, why) in [
         (1, 63 << 20, 6 << 20, "DATA_FORMAT"),
         (1, 15 << 26, 8 << 26, "NUM_FORMAT"),
-        (3, 15 << 28, 13 << 28, "TYPE"),
+        (3, 15 << 28, 14 << 28, "TYPE"),
         (3, 31 << 20, 16 << 20, "tiling"),
         (3, 7, 2, "DST_SEL"),
         (3, 1 << 27, 1 << 27, "ATC"),
@@ -822,12 +822,16 @@ fn sid_h_descriptor_fields_and_named_admission_errors() {
             "{why}"
         );
     }
+    // A view based past level 0 is admitted (shaped.rs route) unless the T#
+    // MIN_LOD would need a rule the relative LOD model does not have.
     let mut nonzero_base = descriptor(14, 4, 7, 2);
     nonzero_base[3] |= 1 << 12;
+    assert!(Resource::new(&nonzero_base).unwrap().shaped());
+    nonzero_base[1] |= 1 << 8;
     assert!(Resource::new(&nonzero_base)
         .unwrap_err()
         .reason()
-        .contains("nonzero BASE_LEVEL"));
+        .contains("nonzero BASE_LEVEL with nonzero MIN_LOD"));
     let mut swizzled = raw;
     swizzled[0] |= 1;
     assert!(Resource::new(&swizzled)
@@ -1094,7 +1098,13 @@ fn missing_abi_modes_and_register_spans_are_named() {
     let mut a = abi(&w, &b);
     a.vgprs = 33;
     assert!(compile(&p, &mut a).unwrap_err().reason().contains("VGPR"));
-    for bit in [14, 16, 17] {
+    // DA on a non-indexed T# sends an index the hardware ignores (ISA 8.2.5).
+    let mut code = mimg("image_sample", 1, false, false).to_vec();
+    code[0] |= 1 << 14;
+    code.push(END);
+    let p = Program::build(&code, Kind::Shader).unwrap();
+    compile(&p, &mut abi(&w, &b)).unwrap();
+    for bit in [16, 17] {
         let mut code = mimg("image_sample", 1, false, false).to_vec();
         code[0] |= 1 << bit;
         code.push(END);

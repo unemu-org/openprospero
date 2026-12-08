@@ -286,6 +286,34 @@ impl Cache {
                 };
                 for (si, s) in samplers {
                     let result = (|| {
+                        if r.shaped() {
+                            // Arrays, cubes, volumes and BASE_LEVEL views: the
+                            // hardware route only. Plain 1D/2D T#s never take this
+                            // branch (a TYPE/BASE_LEVEL match only).
+                            return self.plan_shaped(
+                                i,
+                                r,
+                                s,
+                                (maps, backing, ctx),
+                                &supported,
+                                gpu,
+                                &mut snapshots,
+                                &mut bindings,
+                            );
+                        }
+                        if r.host_format().is_some() {
+                            // BCn/2_10_10_10: native host format only. The common
+                            // formats below never take this branch (format match only).
+                            return self.plan_host(
+                                i,
+                                r,
+                                s,
+                                (maps, backing, ctx),
+                                &supported,
+                                &mut snapshots,
+                                &mut bindings,
+                            );
+                        }
                         let format = native_format_reason(i, r, s)?;
                         let expanded_format = opgpu_vulkan::texture_format(
                             if matches!(format.number, 4 | 5) {
@@ -402,10 +430,13 @@ impl Cache {
                                         2
                                     }
                                 },
+                                2,
                             ],
                             border: modes.border,
                             integer: raw_storage(r, native_format)
                                 || matches!(format.number, 4 | 5),
+                            max_level: 0,
+                            mip_linear: false,
                         };
                         if !supported(
                             native_format,
@@ -866,8 +897,10 @@ impl Cache {
             width: t.width(),
             height,
             format,
+            levels: 1,
             pixels,
             tiled: None,
+            shape: opgpu_vulkan::TextureShape::PLAIN,
         });
         // Bound idle CPU snapshots; descriptors/draws own their immutable data.
         let mut retained = self
@@ -997,8 +1030,10 @@ pub(crate) fn gpu_texture_data(
         width: t.width(),
         height,
         format,
+        levels: 1,
         pixels,
         tiled,
+        shape: opgpu_vulkan::TextureShape::PLAIN,
     }))
 }
 
@@ -1405,3 +1440,6 @@ mod tests {
 #[cfg(test)]
 #[path = "native_texture_write_tracker_tests.rs"]
 mod write_tracker_tests;
+
+#[path = "native_textures_host.rs"]
+mod host;

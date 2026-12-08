@@ -10,15 +10,19 @@
 //! Precision choices not fixed by published GFX7 sources are explicitly ASSUMED.
 
 mod address;
+mod host;
 mod native;
 mod reason;
 mod resource;
 mod sampling;
+mod shaped;
 pub use native::{
     hardware_sampling_reason, native_format, native_format_reason, NativeFormat, SampleType,
 };
+pub use host::{host_sampler_levels, HostFormat};
 pub use reason::{NativeReason, ReasonCounts};
 pub use resource::{AdmissionError, Bindings, Resource, Sampler};
+pub use shaped::{view_image_type, view_shape, ViewDim, ViewShape};
 
 use crate::{
     abi::{Fault, StateReg},
@@ -30,6 +34,12 @@ use opgpu_gcn::decode::{Body, Instruction};
 use rspirv::spirv::{Op, Word};
 
 type R<T> = Result<T, rspirv::dr::Error>;
+/// Host-decoded formats have no software decoder (S35 batches 4a-4c).
+const HOST_ONLY: &str =
+    "host-decoded image (BCn/2_10_10_10) has no native host route; no software decode";
+/// Arrays, cubes, volumes and BASE_LEVEL views have no software unit (S35 batch 5).
+const SHAPED_ONLY: &str =
+    "array, cube, volume or BASE_LEVEL view has no native hardware route; no software sampling";
 pub(super) fn format(d: u32) -> Option<(u32, u32)> {
     mem::dfmt_bits(d)
 }
@@ -86,8 +96,21 @@ impl Operation {
         }
         Some(op)
     }
-    fn addr_count(self, r: &Resource) -> usize {
-        (if r.desc.rsrc_type() == 8 { 1 } else { 2 })
+    /// Table 8.8/8.9 body length, keyed by the T# TYPE (the MIMG word has no
+    /// dimension). DA adds the array index register for every type except the
+    /// volume, whose third register is `z` under either DA (8.2.5: DA gates the
+    /// array index only; Mesa ac_get_image_dim sends three registers for 3D).
+    /// A non-indexed T# ignores a supplied index (8.2.5); an indexed one without
+    /// DA reads index zero. Cubes always carry face_id (admitted with DA only).
+    fn body_count(r: &Resource, da: bool) -> usize {
+        match r.desc.rsrc_type() {
+            8 | 12 => 1 + usize::from(da),
+            10 | 11 => 3,
+            _ => 2 + usize::from(da),
+        }
+    }
+    fn addr_count(self, r: &Resource, da: bool) -> usize {
+        Self::body_count(r, da)
             + usize::from(self.offset)
             + usize::from(self.compare)
             + usize::from(self.bias)
@@ -104,7 +127,7 @@ impl Operation {
                 && !self.zero
                 && (anisotropy != 0
                     || modes.xy[0] != modes.xy[1]
-                    || (modes.mip != 0 && r.desc.last_level() != 0)))
+                    || (modes.mip != 0 && r.desc.last_level() != r.desc.base_level())))
     }
 }
 
@@ -168,9 +191,6 @@ pub(crate) fn emit(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
     if tfe || lwe {
         return Err(unsupported(o, i, "MIMG TFE/LWE"));
     }
-    if da {
-        return Err(unsupported(o, i, "MIMG DA (array coordinates)"));
-    }
     if dmask == 0 || (op.query && dmask & !3 != 0) || (op.compare && dmask != 1) {
         return Err(unsupported(
             o,
@@ -190,6 +210,9 @@ pub(crate) fn emit(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
     bindings.assign_parameters();
     if bindings.resources.is_empty() || (!op.load && bindings.samplers.is_empty()) {
         return Err(unsupported(o, i, "empty image descriptor catalogue"));
+    }
+    if !da && bindings.resources.iter().any(|r| r.desc.rsrc_type() == 11) {
+        return Err(unsupported(o, i, "MIMG cube T# without DA (face_id unmeasured)"));
     }
     if bindings.resources.len() * bindings.samplers.len().max(1) > 32 {
         return Err(unsupported(
@@ -212,7 +235,7 @@ pub(crate) fn emit(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
     for k in 0..bindings
         .resources
         .iter()
-        .map(|r| op.addr_count(r))
+        .map(|r| op.addr_count(r, da))
         .max()
         .unwrap()
     {
@@ -239,17 +262,27 @@ pub(crate) fn emit(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
     // Snapshot derivative inputs before any descriptor/fault control flow.
     let zero = c.s.u32c(0);
     let mut inputs = Vec::new();
+    let mut thirds = Vec::new();
     for r in &bindings.resources {
         let xy = [
             addr[body],
-            if r.desc.rsrc_type() == 8 {
+            if matches!(r.desc.rsrc_type(), 8 | 12) {
                 zero
             } else {
                 addr[body + 1]
             },
         ];
+        // The slice, face_id or volume z register (shaped.rs), if the row has one.
+        let third = match r.desc.rsrc_type() {
+            12 if da => Some(addr[body + 1]),
+            13 if da => Some(addr[body + 2]),
+            10 | 11 => Some(addr[body + 2]),
+            _ => None,
+        };
+        thirds.push(third);
         let q = if need_deriv {
-            Some(quad(c, o, xy, live)?)
+            let z = third.filter(|_| r.desc.rsrc_type() == 10);
+            Some(quad(c, o, xy, z, live)?)
         } else {
             None
         };
@@ -260,7 +293,8 @@ pub(crate) fn emit(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
     let mut result = [z; 4];
     let mut found = c.s.boolc(false);
     for (ri, (r, (xy, quad))) in bindings.resources.iter().zip(inputs).enumerate() {
-        let addr = &addr[..op.addr_count(r)];
+        let third = thirds[ri];
+        let addr = &addr[..op.addr_count(r, da)];
         if r.raw.len() != res.len() {
             continue;
         }
@@ -275,7 +309,9 @@ pub(crate) fn emit(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
                 .abi
                 .native_image(&mut c.s, o, ri, 0)
                 .map_err(abi(Some(o)))?;
-            let got = if let Some(image) = image {
+            let got = if let (Some(image), true) = (image, r.shaped()) {
+                shaped::load(c, o, op, r, image, addr, xy, third, go)?
+            } else if let Some(image) = image {
                 c.s.shape.hybrid_reasons.record(NativeReason::Load);
                 let image = native::FetchImage {
                     handle: image,
@@ -285,6 +321,12 @@ pub(crate) fn emit(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
             } else {
                 let reason = c.abi.native_image_reason(o, ri, 0);
                 c.s.shape.software_reasons.record(reason);
+                if r.shaped() {
+                    return Err(unsupported(o, i, SHAPED_ONLY));
+                }
+                if r.host.is_some() {
+                    return Err(unsupported(o, i, HOST_ONLY));
+                }
                 sampling::evaluate(c, o, op, r, None, addr, xy, quad, unorm, go)?
             };
             for k in 0..4 {
@@ -313,13 +355,26 @@ pub(crate) fn emit(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
                     }
                     let reason = c.abi.native_image_reason(o, ri, si);
                     let reason = (reason != NativeReason::HostUnavailable).then_some(reason);
-                    native::evaluate(
-                        c, o, op, r, s, image, bounded, raw, hardware, reason, addr, xy, q, unorm,
-                        go,
-                    )?
+                    if r.shaped() {
+                        if !hardware {
+                            return Err(unsupported(o, i, SHAPED_ONLY));
+                        }
+                        shaped::sample(c, o, op, r, s, image, addr, xy, third, q, unorm, go)?
+                    } else {
+                        native::evaluate(
+                            c, o, op, r, s, image, bounded, raw, hardware, reason, addr, xy, q,
+                            unorm, go,
+                        )?
+                    }
                 } else {
                     let reason = c.abi.native_image_reason(o, ri, si);
                     c.s.shape.software_reasons.record(reason);
+                    if r.shaped() {
+                        return Err(unsupported(o, i, SHAPED_ONLY));
+                    }
+                    if r.host.is_some() {
+                        return Err(unsupported(o, i, HOST_ONLY));
+                    }
                     if opgpu_gcn::interp::texture::Sampler::anisotropy(s.words())
                         .map_err(|why| unsupported(o, i, why))?
                         != 0
@@ -360,11 +415,14 @@ pub(crate) fn emit(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
 #[derive(Clone, Copy)]
 struct Quad {
     xy: [[Word; 4]; 2],
+    /// A volume's `z` (shaped.rs implicit LOD); None for every other view.
+    z: Option<[Word; 4]>,
     complete: Word,
 }
 
-fn quad(c: &mut Ctx, o: usize, xy: [Word; 2], live: Word) -> CResult<Quad> {
+fn quad(c: &mut Ctx, o: usize, xy: [Word; 2], z: Option<Word>, live: Word) -> CResult<Quad> {
     let mut q = [[0; 4]; 2];
+    let mut qz = [0; 4];
     let b = c.s.bit(live)?;
     let mut all = c.s.boolc(true);
     for member in 0..4 {
@@ -380,9 +438,16 @@ fn quad(c: &mut Ctx, o: usize, xy: [Word; 2], live: Word) -> CResult<Quad> {
                 .quad_broadcast(&mut c.s, xy[k], member)
                 .map_err(abi(Some(o)))?;
         }
+        if let Some(z) = z {
+            qz[member as usize] = c
+                .abi
+                .quad_broadcast(&mut c.s, z, member)
+                .map_err(abi(Some(o)))?;
+        }
     }
     Ok(Quad {
         xy: q,
+        z: z.map(|_| qz),
         complete: all,
     })
 }

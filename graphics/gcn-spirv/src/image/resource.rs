@@ -48,16 +48,25 @@ pub struct Resource {
     pub(super) components: u32,
     pub(super) parameters: Vec<u32>,
     pub(super) parameter_base: usize,
+    /// Block-compressed or packed format decoded only by the host format.
+    pub(super) host: Option<super::HostFormat>,
 }
 
 impl Resource {
+    /// The host-decoded format (BCn or 2_10_10_10 UNORM), if any. Such images
+    /// have no software sampling path; `component_layout` is (0, channels).
+    pub fn host_format(&self) -> Option<super::HostFormat> {
+        self.host
+    }
     /// Admitted unpacked component width and count, for native uploads.
     pub fn component_layout(&self) -> (u32, u32) {
         (self.bits, self.components)
     }
     /// Decode four (R128) or eight words. R128 contains no PITCH; this port admits
     /// it only when WIDTH itself is the AddrLib-aligned pitch, avoiding an assumed
-    /// allocation pitch. 2D, one slice, unpacked formats only; errors are explicit.
+    /// allocation pitch. R128 describes 1D/2D only (ISA table 8.11). Arrays,
+    /// cubes, volumes and a nonzero BASE_LEVEL are admitted here and sampled only
+    /// by the hardware route of `shaped.rs`; errors are explicit.
     pub fn new(words: &[u32]) -> Result<Self, AdmissionError> {
         use AdmissionError::Unsupported as U;
         if !matches!(words.len(), 4 | 8) {
@@ -66,17 +75,50 @@ impl Resource {
         let mut raw = [0; 8];
         raw[..words.len()].copy_from_slice(words);
         let mut t = ImageRsrc(raw);
-        if !matches!(t.rsrc_type(), 8 | 9) {
-            return Err(U("image TYPE: only non-array 1D/2D is admitted"));
+        let ty = t.rsrc_type();
+        match ty {
+            8..=13 => {}
+            14 | 15 => return Err(U("image TYPE: multisampled 2D views are not admitted")),
+            _ => return Err(U("image TYPE: not an image")),
         }
-        if t.rsrc_type() == 8 && t.height() != 1 {
+        if words.len() == 4 && ty >= 10 {
+            return Err(U(
+                "R128 T# cannot describe an array, cube or volume (ISA table 8.11)",
+            ));
+        }
+        if matches!(ty, 8 | 12) && t.height() != 1 {
             return Err(U("1D image HEIGHT must be one"));
         }
         if raw[2] >> 31 != 0 || raw[3] & (1 << 27) != 0 {
             return Err(U("image INTERLACED/ATC"));
         }
-        if words.len() == 8 && (t.depth() != 1 || t.base_array() != 0 || t.last_array() != 0) {
-            return Err(U("2D image depth/array range"));
+        if words.len() == 8 {
+            // The resource's slice count is DEPTH + 1 (cubes: six faces each, see
+            // opgpu_surface::resolve::image); BASE_ARRAY..=LAST_ARRAY is the view.
+            match ty {
+                8 | 9 => {
+                    if t.depth() != 1 || t.base_array() != 0 || t.last_array() != 0 {
+                        return Err(U("2D image depth/array range"));
+                    }
+                }
+                10 => {
+                    if t.base_array() != 0 {
+                        return Err(U("3D image nonzero BASE_ARRAY (slice views of a volume)"));
+                    }
+                }
+                _ => {
+                    let slices = if ty == 11 { 6 * t.depth() } else { t.depth() };
+                    if t.base_array() > t.last_array() || t.last_array() >= slices {
+                        return Err(U("image BASE_ARRAY/LAST_ARRAY outside DEPTH"));
+                    }
+                    if ty == 11 && !(t.last_array() - t.base_array() + 1).is_multiple_of(6) {
+                        return Err(U("cube view BASE_ARRAY..=LAST_ARRAY is not whole cubes"));
+                    }
+                    if ty == 11 && t.width() != t.height() {
+                        return Err(U("cube faces are not square"));
+                    }
+                }
+            }
         }
         if raw[6] & (1 << 20) != 0 {
             return Err(U("image LOD_HDW_CNT_EN"));
@@ -84,22 +126,36 @@ impl Resource {
         if t.base_level() > t.last_level() {
             return Err(U("image BASE_LEVEL exceeds LAST_LEVEL"));
         }
-        if t.base_level() != 0 {
-            return Err(U(
-                "image nonzero BASE_LEVEL: relative LOD behaviour unmeasured",
-            ));
+        if t.base_level() != 0 && t.min_lod() != 0 {
+            // ASSUMED relative LOD model (shaped.rs) has no rule for the T#
+            // MIN_LOD clamp of a view based past level 0.
+            return Err(U("image nonzero BASE_LEVEL with nonzero MIN_LOD"));
         }
-        if t.last_level() > t.width().max(t.height()).ilog2() {
+        let extent = if ty == 10 {
+            t.width().max(t.height()).max(t.depth())
+        } else {
+            t.width().max(t.height())
+        };
+        if t.last_level() > extent.ilog2() {
             return Err(U("image LAST_LEVEL exceeds the dimension's mip chain"));
         }
-        let (bits, components) = super::format(t.data_format())
-            .ok_or(U("image packed, compressed or invalid DATA_FORMAT"))?;
-        let nf = t.num_format();
-        if nf > 7 || (bits == 8 && nf == 7) || (bits == 32 && !matches!(nf, 4 | 5 | 7)) {
-            return Err(U(
-                "image NUM_FORMAT at this component width (including sRGB)",
-            ));
-        }
+        let host = super::HostFormat::classify(t.data_format(), t.num_format()).map_err(U)?;
+        let (bits, components) = if let Some(host) = host {
+            if words.len() == 4 {
+                return Err(U("R128 host-decoded (BCn/2_10_10_10) image"));
+            }
+            (0, host.components())
+        } else {
+            let (bits, components) = super::format(t.data_format())
+                .ok_or(U("image packed, compressed or invalid DATA_FORMAT"))?;
+            let nf = t.num_format();
+            if nf > 7 || (bits == 8 && nf == 7) || (bits == 32 && !matches!(nf, 4 | 5 | 7)) {
+                return Err(U(
+                    "image NUM_FORMAT at this component width (including sRGB)",
+                ));
+            }
+            (bits, components)
+        };
         if t.dst_sel().iter().any(|x| matches!(x, 2 | 3)) {
             return Err(U("image reserved DST_SEL"));
         }
@@ -139,6 +195,11 @@ impl Resource {
         if surface.range().end > 1 << 40 {
             return Err(U("image range exceeds the 40-bit guest VA space"));
         }
+        if matches!(ty, 11..=13)
+            && surface.levels.iter().any(|l| l.slices <= t.last_array())
+        {
+            return Err(U("image level holds fewer slices than LAST_ARRAY"));
+        }
         let mut resource = Self {
             raw: words.to_vec(),
             desc: t,
@@ -147,6 +208,7 @@ impl Resource {
             components,
             parameters: Vec::new(),
             parameter_base: 0,
+            host,
         };
         let mut parameters = words.to_vec();
         parameters.extend([
@@ -164,8 +226,23 @@ impl Resource {
             ]);
             parameters.extend(super::address::Plan::new(l.layout).parameters());
         }
+        if ty == 10 {
+            // Volume depth, appended after the level records: the 1D/2D layout
+            // (and so the Celeste parameter record) is unchanged.
+            parameters.push(t.depth());
+        }
         resource.parameters = parameters;
         Ok(resource)
+    }
+
+    /// Sampled only by the hardware route of `shaped.rs`: an array, cube or
+    /// volume T#, or a view based past level 0. Never by the software unit.
+    pub fn shaped(&self) -> bool {
+        self.desc.rsrc_type() >= 10 || self.desc.base_level() != 0
+    }
+    /// Parameter index of the volume depth (TYPE 3D only).
+    pub(super) fn depth_parameter(&self) -> usize {
+        self.raw.len() + 3 + self.surface.levels.len() * 65
     }
 
     /// Only fields that change emitted control flow, register spans or format
@@ -177,9 +254,18 @@ impl Resource {
             self.bits,
             self.components,
             self.desc.num_format(),
-            self.desc.last_level(),
+            // BASE_LEVEL shifts the emitted level arithmetic; zero keeps old keys.
+            self.desc.last_level() | self.desc.base_level() << 16,
         ];
         v.extend(self.desc.dst_sel());
+        if self.host.is_some() {
+            // Distinguishes host formats; unpacked keys are unchanged.
+            v.push(self.desc.data_format());
+        }
+        if self.desc.rsrc_type() == 11 {
+            // A cube view of more than one cube declares a cube-array image.
+            v.push(u32::from(super::view_shape(self).dim == super::ViewDim::CubeArray));
+        }
         for l in &self.surface.levels {
             v.extend(super::address::Plan::new(l.layout).structural_key());
         }

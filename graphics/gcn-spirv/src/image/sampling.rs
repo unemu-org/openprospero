@@ -9,7 +9,7 @@ use super::*;
 use crate::valu::fp;
 use opgpu_gcn::interp::texture::{Sampler as Modes, LOG_STEPS, WEIGHT_BITS};
 
-fn arithmetic(s: &mut Spv, a: Word, b: Word, multiply: bool) -> R<Word> {
+pub(super) fn arithmetic(s: &mut Spv, a: Word, b: Word, multiply: bool) -> R<Word> {
     s.pure_u32_helper(
         if multiply { "image_mul" } else { "image_add" },
         &[a, b],
@@ -25,7 +25,7 @@ fn arithmetic_body(s: &mut Spv, a: Word, b: Word, multiply: bool) -> R<Word> {
     // out() again here used to duplicate the result flush at every image tap.
     fp::binary(s, e, if multiply { "v_mul_f32" } else { "v_add_f32" }, a, b)
 }
-fn sub(s: &mut Spv, a: Word, b: Word) -> R<Word> {
+pub(super) fn sub(s: &mut Spv, a: Word, b: Word) -> R<Word> {
     let sign = s.u32c(0x8000_0000);
     let b = s.xor(s.t.u32, b, sign)?;
     arithmetic(s, a, b, false)
@@ -81,7 +81,7 @@ fn float(s: &mut Spv, bits: Word) -> R<Word> {
     s.op1(Op::Bitcast, s.t.f32, bits)
 }
 
-fn log_lod(s: &mut Spv, rho: Word) -> R<Word> {
+pub(super) fn log_lod(s: &mut Spv, rho: Word) -> R<Word> {
     let (t, wide) = (s.t.u32, s.u64());
     let (sh, mask, hidden) = (s.u32c(23), s.u32c(0x7f_ffff), s.u32c(0x80_0000));
     let exponent = s.shr(t, rho, sh)?;
@@ -121,7 +121,7 @@ fn log_lod(s: &mut Spv, rho: Word) -> R<Word> {
     s.select(t, iszero, neginf, v)
 }
 
-fn implicit_lod(
+pub(super) fn implicit_lod(
     c: &mut Ctx,
     o: usize,
     r: &Resource,
@@ -362,7 +362,7 @@ fn evaluate_backend(
     Ok(result)
 }
 
-fn clamp(c: &mut Ctx, o: usize, r: &Resource, sampler: &Sampler, v: Word) -> CResult<Word> {
+pub(super) fn clamp(c: &mut Ctx, o: usize, r: &Resource, sampler: &Sampler, v: Word) -> CResult<Word> {
     let tmin = r.parameter(c, o, r.raw.len() + 2)?;
     let min = sampler.parameter(c, o, 4)?;
     let max = sampler.parameter(c, o, 5)?;

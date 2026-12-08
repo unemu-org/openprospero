@@ -26,8 +26,61 @@ pub struct TextureData {
     pub width: u32,
     pub height: u32,
     pub format: i32,
+    /// Mip levels in `pixels`. Only host-decoded formats ([`host_texture_format`])
+    /// carry more than one: tightly packed rows of texel blocks, level after level.
+    pub levels: u32,
     pub pixels: Arc<[u8]>,
     pub tiled: Option<TiledData>,
+    /// View type, layers and volume depth. Every non-plain shape is packed
+    /// ([`packed_layout`]): level after level, layer (or volume slice) after
+    /// layer, tightly packed rows.
+    pub shape: TextureShape,
+}
+/// Vulkan view type of a sampled image (S35 port batch 5).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TextureView {
+    #[default]
+    D2,
+    D2Array,
+    Cube,
+    CubeArray,
+    D3,
+}
+/// Layers and depth of a sampled image's view; [`TextureShape::PLAIN`] is the
+/// single-layer 2D image every pre-batch-5 texture uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TextureShape {
+    pub view: TextureView,
+    /// Array layers or cube faces (six per cube); one otherwise.
+    pub layers: u32,
+    /// Level-0 volume depth; one otherwise.
+    pub depth: u32,
+}
+impl TextureShape {
+    pub const PLAIN: Self = Self {
+        view: TextureView::D2,
+        layers: 1,
+        depth: 1,
+    };
+    /// Volume slices of `level`; one for every other view.
+    pub fn level_depth(&self, level: u32) -> u32 {
+        if self.view == TextureView::D3 {
+            (self.depth >> level).max(1)
+        } else {
+            1
+        }
+    }
+    fn valid(&self, width: u32, height: u32) -> bool {
+        match self.view {
+            TextureView::D2 => self.layers == 1 && self.depth == 1,
+            TextureView::D2Array => self.layers >= 1 && self.depth == 1,
+            TextureView::Cube => self.layers == 6 && self.depth == 1 && width == height,
+            TextureView::CubeArray => {
+                self.layers >= 6 && self.layers.is_multiple_of(6) && self.depth == 1 && width == height
+            }
+            TextureView::D3 => self.layers == 1 && self.depth >= 1,
+        }
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TextureSampler {
@@ -37,9 +90,14 @@ pub struct TextureSampler {
     pub linear: bool,
     /// Magnification filter, independent of minification.
     pub mag_linear: bool,
-    pub address: [u32; 2],
+    /// U, V and W address modes (W: CLAMP_Z, used by volumes only).
+    pub address: [u32; 3],
     pub border: u32,
     pub integer: bool,
+    /// Highest selectable level (Vulkan maxLod). Zero keeps level zero only.
+    pub max_level: u32,
+    /// Hardware level blending (anisotropic host routes); otherwise NEAREST.
+    pub mip_linear: bool,
 }
 #[derive(Clone, Debug)]
 pub struct TextureBinding {
@@ -49,17 +107,43 @@ pub struct TextureBinding {
 impl TextureBinding {
     fn validate(&self) -> Result<(), String> {
         let d = &self.data;
-        let mut layout = None;
-        for bits in [8, 16, 32] {
-            for components in [1, 2, 4] {
-                for number in [0, 1, 4, 5, 7] {
-                    if texture_format(bits, components, number) == Some(d.format) {
-                        layout = Some((bits / 8 * components, matches!(number, 4 | 5)));
-                    }
-                }
-            }
+        if !d.shape.valid(d.width, d.height) {
+            return Err("texture shape".into());
         }
-        let Some((element, integer)) = layout else {
+        if let Some(block) = packed_layout(d.format, d.shape, d.levels) {
+            if d.tiled.is_some()
+                || d.width == 0
+                || d.height == 0
+                || d.levels == 0
+                || d.levels > 16
+                || packed_bytes(block, d.width, d.height, d.shape, d.levels)
+                    != Some(d.pixels.len())
+            {
+                return Err("host-decoded texture extent mismatch".into());
+            }
+            let integer = native_layout(d.format).is_some_and(|(_, integer)| integer);
+            if self.sampler.integer != integer
+                || (integer
+                    && (self.sampler.linear
+                        || self.sampler.mag_linear
+                        || self.sampler.max_anisotropy != 0))
+                || self.sampler.max_level >= d.levels
+                || !matches!(self.sampler.max_anisotropy, 0 | 1 | 2 | 4 | 8 | 16)
+                || self.sampler.border > 2
+                || self
+                    .sampler
+                    .address
+                    .iter()
+                    .any(|m| !matches!(m, 0 | 1 | 2 | 6))
+            {
+                return Err("unsupported host-decoded texture sampler".into());
+            }
+            return Ok(());
+        }
+        if d.levels != 1 || self.sampler.max_level != 0 || self.sampler.mip_linear {
+            return Err("multilevel native texture of an expanded format".into());
+        }
+        let Some((element, integer)) = native_layout(d.format) else {
             return Err("unsupported native texture format".into());
         };
         if let Some(t) = &d.tiled {
@@ -187,6 +271,141 @@ pub fn texture_format(bits: u32, components: u32, number: u32) -> Option<i32> {
         .as_raw(),
     )
 }
+/// Native Vulkan format of a host-decoded T# format: `(IMG_DATA_FORMAT,
+/// IMG_NUM_FORMAT)` pairs of Mesa's ac_formats.c translation read backwards
+/// (see gcn-spirv image/host.rs). GCN BC1 always decodes punch-through alpha,
+/// hence the RGBA block format. 2_10_10_10 keeps X in bits 9:0, which is
+/// A2B10G10R10's R (Vulkan "Packed Formats": first-named component is the MSB).
+pub fn host_texture_format(data_format: u32, num_format: u32) -> Option<i32> {
+    use vk::Format as F;
+    Some(
+        match (data_format, num_format) {
+            (35, 0) => F::BC1_RGBA_UNORM_BLOCK,
+            (35, 9) => F::BC1_RGBA_SRGB_BLOCK,
+            (36, 0) => F::BC2_UNORM_BLOCK,
+            (36, 9) => F::BC2_SRGB_BLOCK,
+            (37, 0) => F::BC3_UNORM_BLOCK,
+            (37, 9) => F::BC3_SRGB_BLOCK,
+            (38, 0) => F::BC4_UNORM_BLOCK,
+            (38, 1) => F::BC4_SNORM_BLOCK,
+            (39, 0) => F::BC5_UNORM_BLOCK,
+            (39, 1) => F::BC5_SNORM_BLOCK,
+            (40, 0) => F::BC6H_UFLOAT_BLOCK,
+            (40, 1) => F::BC6H_SFLOAT_BLOCK,
+            (41, 0) => F::BC7_UNORM_BLOCK,
+            (41, 9) => F::BC7_SRGB_BLOCK,
+            (9, 0) => F::A2B10G10R10_UNORM_PACK32,
+            _ => return None,
+        }
+        .as_raw(),
+    )
+}
+/// All host-decoded formats; the block formats need `textureCompressionBC`.
+pub(super) fn host_formats() -> impl Iterator<Item = i32> {
+    [(35, 0), (35, 9), (36, 0), (36, 9), (37, 0), (37, 9), (38, 0), (38, 1)]
+        .into_iter()
+        .chain([(39, 0), (39, 1), (40, 0), (40, 1), (41, 0), (41, 9), (9, 0)])
+        .filter_map(|(d, n)| host_texture_format(d, n))
+}
+/// Texel block edge and bytes per block of a host-decoded format.
+pub fn host_layout(format: i32) -> Option<(u32, u32)> {
+    use vk::Format as F;
+    Some(match vk::Format::from_raw(format) {
+        F::BC1_RGBA_UNORM_BLOCK
+        | F::BC1_RGBA_SRGB_BLOCK
+        | F::BC4_UNORM_BLOCK
+        | F::BC4_SNORM_BLOCK => (4, 8),
+        F::BC2_UNORM_BLOCK
+        | F::BC2_SRGB_BLOCK
+        | F::BC3_UNORM_BLOCK
+        | F::BC3_SRGB_BLOCK
+        | F::BC5_UNORM_BLOCK
+        | F::BC5_SNORM_BLOCK
+        | F::BC6H_UFLOAT_BLOCK
+        | F::BC6H_SFLOAT_BLOCK
+        | F::BC7_UNORM_BLOCK
+        | F::BC7_SRGB_BLOCK => (4, 16),
+        F::A2B10G10R10_UNORM_PACK32 => (1, 4),
+        _ => return None,
+    })
+}
+/// Bytes per element and integer-ness of an unpacked native format.
+fn native_layout(format: i32) -> Option<(u32, bool)> {
+    let mut layout = None;
+    for bits in [8, 16, 32] {
+        for components in [1, 2, 4] {
+            for number in [0, 1, 4, 5, 7] {
+                if texture_format(bits, components, number) == Some(format) {
+                    layout = Some((bits / 8 * components, matches!(number, 4 | 5)));
+                }
+            }
+        }
+    }
+    layout
+}
+/// Texel block edge and bytes per block, independent of the upload route.
+/// A plain single-level native view has this layout even when it uses row uploads.
+pub fn texture_layout(format: i32) -> Option<(u32, u32)> {
+    host_layout(format).or_else(|| native_layout(format).map(|(element, _)| (1, element)))
+}
+/// Block layout of a texture uploaded packed, level after level: host-decoded
+/// formats, and native formats with several levels or a non-plain shape (S35
+/// batch 5). None keeps the single-level row upload of the other native images.
+pub fn packed_layout(format: i32, shape: TextureShape, levels: u32) -> Option<(u32, u32)> {
+    host_layout(format).or_else(|| {
+        (shape != TextureShape::PLAIN || levels > 1)
+            .then(|| texture_layout(format))
+            .flatten()
+    })
+}
+/// Packed bytes of `level` over every layer and volume slice of `shape`.
+pub fn packed_level_bytes(
+    block: (u32, u32),
+    width: u32,
+    height: u32,
+    shape: TextureShape,
+    level: u32,
+) -> usize {
+    host_level_bytes(block, width, height, level)
+        * shape.layers as usize
+        * shape.level_depth(level) as usize
+}
+fn packed_bytes(
+    block: (u32, u32),
+    width: u32,
+    height: u32,
+    shape: TextureShape,
+    levels: u32,
+) -> Option<usize> {
+    (0..levels).try_fold(0usize, |n, l| {
+        n.checked_add(packed_level_bytes(block, width, height, shape, l))
+    })
+}
+/// Packed bytes of `level` (blocks per row x block rows x block bytes).
+pub fn host_level_bytes((block, bytes): (u32, u32), width: u32, height: u32, level: u32) -> usize {
+    let w = (width >> level).max(1).div_ceil(block) as usize;
+    let h = (height >> level).max(1).div_ceil(block) as usize;
+    w * h * bytes as usize
+}
+/// One copy per level covering every layer and volume slice; Vulkan rounds
+/// each level's extent up to whole blocks. Layers and slices are tightly packed
+/// (bufferRowLength and bufferImageHeight zero).
+fn packed_regions(data: &TextureData) -> Vec<vk::BufferImageCopy> {
+    let block = packed_layout(data.format, data.shape, data.levels).expect("packed texture");
+    let mut offset = 0;
+    (0..data.levels)
+        .map(|level| {
+            let mut r =
+                copy_region((data.width >> level).max(1), (data.height >> level).max(1))[0];
+            r.buffer_offset = offset as u64;
+            r.image_subresource.mip_level = level;
+            r.image_subresource.layer_count = data.shape.layers;
+            r.image_extent.depth = data.shape.level_depth(level);
+            offset += packed_level_bytes(block, data.width, data.height, data.shape, level);
+            r
+        })
+        .collect()
+}
 pub(super) fn formats() -> Vec<i32> {
     let mut v = Vec::new();
     for b in [8, 16, 32] {
@@ -198,6 +417,7 @@ pub(super) fn formats() -> Vec<i32> {
             }
         }
     }
+    v.extend(host_formats());
     v
 }
 #[derive(Default)]
@@ -325,6 +545,8 @@ struct Image {
     width: u32,
     height: u32,
     format: i32,
+    levels: u32,
+    shape: TextureShape,
     allocation: u64,
     pixels: Arc<[u8]>,
     regions: Vec<vk::BufferImageCopy>,
@@ -372,6 +594,9 @@ impl Image {
         if self.gpu.is_some() {
             return self.uploaded_raw;
         }
+        if packed_layout(self.format, self.shape, self.levels).is_some() {
+            return if self.regions.is_empty() { 0 } else { self.bytes };
+        }
         let row = self.bytes / self.height as usize;
         self.regions
             .iter()
@@ -383,6 +608,7 @@ fn upload_barrier(
     image: vk::Image,
     initialized: bool,
     full_overwrite: bool,
+    levels: u32,
 ) -> (vk::PipelineStageFlags, vk::ImageMemoryBarrier<'static>) {
     // READ: tiled transfers replace every texel, and reuse requires confirmed
     // completion plus sole Arc ownership. Discarding these old contents needs
@@ -408,8 +634,8 @@ fn upload_barrier(
             .subresource_range(
                 vk::ImageSubresourceRange::default()
                     .aspect_mask(vk::ImageAspectFlags::COLOR)
-                    .level_count(1)
-                    .layer_count(1),
+                    .level_count(levels)
+                    .layer_count(vk::REMAINING_ARRAY_LAYERS),
             )
             .old_layout(layout)
             .new_layout(vk::ImageLayout::GENERAL)
@@ -599,8 +825,13 @@ impl Descriptors {
                     &[],
                     &[],
                 );
-                let (stage, barrier) =
-                    upload_barrier(image.objects.image, image.initialized, image.gpu.is_some());
+                let (stage, barrier) = upload_barrier(
+                    image.objects.image,
+                    image.initialized,
+                    image.gpu.is_some()
+                        || packed_layout(image.format, image.shape, image.levels).is_some(),
+                    image.levels,
+                );
                 d.cmd_pipeline_barrier(
                     cmd,
                     stage,
@@ -623,14 +854,18 @@ impl Descriptors {
                     vk::ImageLayout::GENERAL,
                     &image.regions,
                 );
-                image_barrier(
-                    d,
-                    cmd,
-                    image.objects.image,
-                    vk::ImageLayout::GENERAL,
-                    vk::AccessFlags::TRANSFER_WRITE,
-                    vk::AccessFlags::SHADER_READ,
-                );
+                if image.levels > 1 || image.shape != TextureShape::PLAIN {
+                    levels_barrier(d, cmd, image.objects.image, image.levels);
+                } else {
+                    image_barrier(
+                        d,
+                        cmd,
+                        image.objects.image,
+                        vk::ImageLayout::GENERAL,
+                        vk::AccessFlags::TRANSFER_WRITE,
+                        vk::AccessFlags::SHADER_READ,
+                    );
+                }
             }
         }
     }
@@ -640,7 +875,129 @@ impl Descriptors {
         }
     }
 }
+/// image_barrier's transfer-to-shader dependency, for all `levels` of a mip chain.
+unsafe fn levels_barrier(d: &ash::Device, cmd: vk::CommandBuffer, image: vk::Image, levels: u32) {
+    let barrier = [vk::ImageMemoryBarrier::default()
+        .image(image)
+        .subresource_range(
+            vk::ImageSubresourceRange::default()
+                .aspect_mask(vk::ImageAspectFlags::COLOR)
+                .level_count(levels)
+                .layer_count(vk::REMAINING_ARRAY_LAYERS),
+        )
+        .old_layout(vk::ImageLayout::GENERAL)
+        .new_layout(vk::ImageLayout::GENERAL)
+        .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+        .dst_access_mask(vk::AccessFlags::SHADER_READ)
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)];
+    unsafe {
+        d.cmd_pipeline_barrier(
+            cmd,
+            vk::PipelineStageFlags::ALL_COMMANDS,
+            vk::PipelineStageFlags::ALL_COMMANDS,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &barrier,
+        );
+    }
+}
 impl Vk {
+    /// Sampled image with `levels` mips and `shape`'s layers, depth and view
+    /// type; single-level plain images keep image_objects.
+    fn sampled_image_objects(
+        &self,
+        width: u32,
+        height: u32,
+        format: vk::Format,
+        levels: u32,
+        shape: TextureShape,
+    ) -> Result<Objects, String> {
+        if levels == 1 && shape == TextureShape::PLAIN {
+            return self.image_objects(
+                width,
+                height,
+                format,
+                vk::ImageAspectFlags::COLOR,
+                vk::ImageUsageFlags::SAMPLED,
+            );
+        }
+        let d = &self.device;
+        let mut objects = Objects::new(self);
+        // SAFETY: checked extents; Objects owns every partially created handle.
+        unsafe {
+            objects.image = d
+                .create_image(
+                    &vk::ImageCreateInfo::default()
+                        .flags(if matches!(shape.view, TextureView::Cube | TextureView::CubeArray) {
+                            vk::ImageCreateFlags::CUBE_COMPATIBLE
+                        } else {
+                            vk::ImageCreateFlags::empty()
+                        })
+                        .image_type(if shape.view == TextureView::D3 {
+                            vk::ImageType::TYPE_3D
+                        } else {
+                            vk::ImageType::TYPE_2D
+                        })
+                        .format(format)
+                        .extent(vk::Extent3D {
+                            width,
+                            height,
+                            depth: shape.depth,
+                        })
+                        .mip_levels(levels)
+                        .array_layers(shape.layers)
+                        .samples(vk::SampleCountFlags::TYPE_1)
+                        .tiling(vk::ImageTiling::OPTIMAL)
+                        .usage(
+                            vk::ImageUsageFlags::SAMPLED
+                                | vk::ImageUsageFlags::TRANSFER_SRC
+                                | vk::ImageUsageFlags::TRANSFER_DST,
+                        )
+                        .sharing_mode(vk::SharingMode::EXCLUSIVE),
+                    None,
+                )
+                .map_err(err("texture image"))?;
+            let req = d.get_image_memory_requirements(objects.image);
+            let ty = (0..self.memory.memory_type_count)
+                .find(|i| req.memory_type_bits & (1 << i) != 0)
+                .ok_or("image memory type")?;
+            objects.memory = d
+                .allocate_memory(
+                    &vk::MemoryAllocateInfo::default()
+                        .allocation_size(req.size)
+                        .memory_type_index(ty),
+                    None,
+                )
+                .map_err(err("image memory"))?;
+            objects.memory_bytes = req.size as usize;
+            d.bind_image_memory(objects.image, objects.memory, 0)
+                .map_err(err("bind image"))?;
+            objects.view = d
+                .create_image_view(
+                    &vk::ImageViewCreateInfo::default()
+                        .image(objects.image)
+                        .view_type(match shape.view {
+                            TextureView::D2 => vk::ImageViewType::TYPE_2D,
+                            TextureView::D2Array => vk::ImageViewType::TYPE_2D_ARRAY,
+                            TextureView::Cube => vk::ImageViewType::CUBE,
+                            TextureView::CubeArray => vk::ImageViewType::CUBE_ARRAY,
+                            TextureView::D3 => vk::ImageViewType::TYPE_3D,
+                        })
+                        .format(format)
+                        .subresource_range(
+                            vk::ImageSubresourceRange::default()
+                                .aspect_mask(vk::ImageAspectFlags::COLOR)
+                                .level_count(levels)
+                                .layer_count(shape.layers),
+                        ),
+                    None,
+                )
+                .map_err(err("texture view"))?;
+        }
+        Ok(objects)
+    }
     pub(super) fn texture_idle_limit(&self) -> usize {
         let allocation_budget = self.recording_budget_bytes();
         // Use the same device budget as recording admission, without its
@@ -656,6 +1013,24 @@ impl Vk {
 
     pub fn texture_stats(&self) -> TextureStats {
         self.textures.lock().unwrap().stats
+    }
+    /// Device limits and features for a non-plain shape (the format and 2D
+    /// extent are [`Self::supports_texture`]'s).
+    pub fn supports_shape(&self, shape: TextureShape, width: u32, height: u32) -> bool {
+        let l = &self.limits;
+        match shape.view {
+            TextureView::D2 => true,
+            TextureView::D2Array => shape.layers <= l.max_image_array_layers,
+            TextureView::Cube => width <= l.max_image_dimension_cube,
+            TextureView::CubeArray => {
+                self.image_cube_array
+                    && width <= l.max_image_dimension_cube
+                    && shape.layers <= l.max_image_array_layers
+            }
+            TextureView::D3 => {
+                width.max(height).max(shape.depth) <= l.max_image_dimension3_d
+            }
+        }
     }
     pub fn supports_texture(&self, format: i32, linear: bool, width: u32, height: u32) -> bool {
         width > 0
@@ -791,6 +1166,8 @@ impl Vk {
                         width: data.width,
                         height: data.height,
                         format: data.format,
+                        levels: 1,
+                        shape: TextureShape::PLAIN,
                         allocation: data.allocation,
                         pixels: Arc::from([]),
                         regions: Vec::new(),
@@ -814,7 +1191,8 @@ impl Vk {
                     binding.sampler.linear || binding.sampler.mag_linear,
                     data.width,
                     data.height,
-                ) {
+                ) || !self.supports_shape(data.shape, data.width, data.height)
+                {
                     return Err("native texture device capability mismatch".into());
                 }
                 // A completed image can be updated only when the cache owns
@@ -830,6 +1208,8 @@ impl Vk {
                         || image.width != data.width
                         || image.height != data.height
                         || image.format != data.format
+                        || image.levels != data.levels
+                        || image.shape != data.shape
                         || image.tiled != data.tiled.is_some()
                         || image.staging.size < data.pixels.len()
                     {
@@ -855,12 +1235,12 @@ impl Vk {
                     cache.used.remove(&id);
                     cache.images.remove(&id).unwrap()
                 } else {
-                    let objects = self.image_objects(
+                    let objects = self.sampled_image_objects(
                         data.width,
                         data.height,
                         vk::Format::from_raw(data.format),
-                        vk::ImageAspectFlags::COLOR,
-                        vk::ImageUsageFlags::SAMPLED,
+                        data.levels,
+                        data.shape,
                     )?;
                     let mut upload = Buffer::scratch_preparation_site(
                         self,
@@ -891,6 +1271,8 @@ impl Vk {
                         width: data.width,
                         height: data.height,
                         format: data.format,
+                        levels: data.levels,
+                        shape: data.shape,
                         allocation: data.allocation,
                         pixels: Arc::from([]),
                         regions: Vec::new(),
@@ -1034,6 +1416,29 @@ impl Vk {
                         }
                     }
                     unique.ready.store(false, Ordering::Release);
+                } else if packed_layout(data.format, data.shape, data.levels).is_some() {
+                    // Packed versions replace every level and layer; rows of
+                    // several levels have no single row pitch for changed_rows.
+                    unique.regions = packed_regions(data);
+                    debug_assert!(
+                        !self
+                            .lane
+                            .batch
+                            .lock()
+                            .unwrap()
+                            .submitted_references_buffer(unique.staging.buffer),
+                        "CPU texture staging write with submitted users"
+                    );
+                    // SAFETY: the staging buffer holds at least pixels.len() bytes
+                    // (reuse checks staging.size) and has no submitted users.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            data.pixels.as_ptr(),
+                            unique.staging.mapped as *mut u8,
+                            data.pixels.len(),
+                        );
+                    }
+                    unique.ready.store(false, Ordering::Release);
                 } else {
                     unique.regions =
                         changed_rows(data, unique.initialized.then_some(unique.pixels.as_ref()));
@@ -1108,12 +1513,16 @@ impl Vk {
                             .max_anisotropy(config.max_anisotropy.max(1) as f32)
                             .min_filter(filter(config.linear))
                             .mag_filter(filter(config.mag_linear))
-                            .mipmap_mode(vk::SamplerMipmapMode::NEAREST)
+                            .mipmap_mode(if config.mip_linear {
+                                vk::SamplerMipmapMode::LINEAR
+                            } else {
+                                vk::SamplerMipmapMode::NEAREST
+                            })
                             .address_mode_u(mode(config.address[0]))
                             .address_mode_v(mode(config.address[1]))
-                            .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                            .address_mode_w(mode(config.address[2]))
                             .min_lod(0.0)
-                            .max_lod(0.0)
+                            .max_lod(config.max_level as f32)
                             .border_color(border),
                         None,
                     )
@@ -1279,6 +1688,8 @@ pub(super) mod tests {
             width: 1,
             height: 1,
             format: texture_format(8, 4, 4).unwrap(),
+            levels: 1,
+            shape: TextureShape::PLAIN,
             allocation: id,
             pixels: Arc::from([]),
             regions: Vec::new(),
@@ -1383,12 +1794,14 @@ pub(super) mod tests {
     fn binding(id: u64, allocation: u64) -> TextureBinding {
         TextureBinding {
             data: Arc::new(TextureData {
+                shape: TextureShape::PLAIN,
                 id,
                 allocation,
                 bounded: true,
                 width: 1,
                 height: 1,
                 format: texture_format(8, 4, 4).unwrap(),
+                levels: 1,
                 pixels: Arc::from([1, 2, 3, 4]),
                 tiled: None,
             }),
@@ -1396,9 +1809,11 @@ pub(super) mod tests {
                 max_anisotropy: 0,
                 linear: false,
                 mag_linear: false,
-                address: [2, 2],
+                address: [2, 2, 2],
                 border: 0,
                 integer: true,
+                max_level: 0,
+                mip_linear: false,
             },
         }
     }
@@ -1872,18 +2287,18 @@ pub(super) mod tests {
     #[test]
     fn full_overwrites_discard_old_contents_but_partial_uploads_preserve_them() {
         for initialized in [false, true] {
-            let (stage, barrier) = upload_barrier(vk::Image::null(), initialized, true);
+            let (stage, barrier) = upload_barrier(vk::Image::null(), initialized, true, 1);
             assert_eq!(stage, vk::PipelineStageFlags::TOP_OF_PIPE);
             assert_eq!(barrier.old_layout, vk::ImageLayout::UNDEFINED);
             assert!(barrier.src_access_mask.is_empty());
             assert_eq!(barrier.new_layout, vk::ImageLayout::GENERAL);
             assert_eq!(barrier.dst_access_mask, vk::AccessFlags::TRANSFER_WRITE);
         }
-        let (stage, barrier) = upload_barrier(vk::Image::null(), true, false);
+        let (stage, barrier) = upload_barrier(vk::Image::null(), true, false, 1);
         assert_eq!(stage, vk::PipelineStageFlags::ALL_COMMANDS);
         assert_eq!(barrier.old_layout, vk::ImageLayout::GENERAL);
         assert_eq!(barrier.src_access_mask, vk::AccessFlags::SHADER_READ);
-        let (_, barrier) = upload_barrier(vk::Image::null(), false, false);
+        let (_, barrier) = upload_barrier(vk::Image::null(), false, false, 1);
         assert_eq!(barrier.old_layout, vk::ImageLayout::UNDEFINED);
     }
 
@@ -2203,6 +2618,8 @@ pub(super) mod tests {
                     width: 4096,
                     height: 4096,
                     format: texture_format(8, 4, 4).unwrap(),
+                    levels: 1,
+                    shape: TextureShape::PLAIN,
                     allocation: id,
                     pixels: Arc::from([]),
                     regions: Vec::new(),
@@ -2267,12 +2684,14 @@ pub(super) mod tests {
                 let pixels: Arc<[u8]> = vec![0; plan.tiled_bytes()].into();
                 let mut b = TextureBinding {
                     data: Arc::new(TextureData {
+                        shape: TextureShape::PLAIN,
                         id: 1,
                         allocation: 1,
                         bounded: true,
                         width: 64,
                         height: 64,
                         format: texture_format(bits, components, 4).unwrap(),
+                        levels: 1,
                         pixels: pixels.clone(),
                         tiled: Some(TiledData {
                             native: false,
@@ -2287,9 +2706,11 @@ pub(super) mod tests {
                         max_anisotropy: 0,
                         linear: false,
                         mag_linear: false,
-                        address: [2, 2],
+                        address: [2, 2, 2],
                         border: 1,
                         integer: true,
+                        max_level: 0,
+                        mip_linear: false,
                     },
                 };
                 b.validate().unwrap();
@@ -2301,6 +2722,7 @@ pub(super) mod tests {
     #[test]
     fn sparse_uploads_coalesce_changed_rows_and_preserve_staging_offsets() {
         let mut data = TextureData {
+            shape: TextureShape::PLAIN,
             tiled: None,
             id: 1,
             allocation: 1,
@@ -2308,6 +2730,7 @@ pub(super) mod tests {
             width: 3,
             height: 5,
             format: texture_format(8, 4, 4).unwrap(),
+            levels: 1,
             pixels: vec![0; 60].into(),
         };
         let old = data.pixels.clone();
@@ -2342,6 +2765,7 @@ pub(super) mod tests {
     fn malformed_texture_extent_and_typed_sampler_are_rejected_before_upload() {
         let mut b = TextureBinding {
             data: Arc::new(TextureData {
+                shape: TextureShape::PLAIN,
                 tiled: None,
                 id: 1,
                 allocation: 1,
@@ -2349,15 +2773,18 @@ pub(super) mod tests {
                 width: 3,
                 height: 1,
                 format: texture_format(8, 4, 0).unwrap(),
+                levels: 1,
                 pixels: vec![0; 12].into(),
             }),
             sampler: TextureSampler {
                 max_anisotropy: 0,
                 linear: true,
                 mag_linear: true,
-                address: [0, 6],
+                address: [0, 6, 2],
                 border: 2,
                 integer: false,
+                max_level: 0,
+                mip_linear: false,
             },
         };
         b.validate().unwrap();

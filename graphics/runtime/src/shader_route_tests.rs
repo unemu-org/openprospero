@@ -704,6 +704,12 @@ fn exact_hybrid_gpu_pixels_match_software() {
 #[path = "shader_atlas_tests.rs"]
 mod atlas;
 
+#[path = "shader_host_format_tests.rs"]
+mod host_format;
+
+#[path = "shader_shaped_tests.rs"]
+mod shaped;
+
 /// The same authored atlas used by route and GPU timing regressions.
 pub(super) fn atlas_case() -> Case {
     atlas::sized_case(8, 0, 4, 4096, 4096)

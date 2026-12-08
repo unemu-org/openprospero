@@ -993,7 +993,7 @@ fn over_budget_anisotropic_border_atlas_keeps_expanded_or_refuses() {
                 textures[0].data.format,
                 opgpu_vulkan::texture_format(32, 4, 7).unwrap()
             );
-            assert_eq!(textures[0].sampler.address, [6, 6]);
+            assert_eq!(textures[0].sampler.address, [6, 6, 2]);
             assert_eq!(textures[0].sampler.border, border);
             assert_eq!(textures[0].sampler.max_anisotropy, 2);
             check_sample_bits(&mut c, expected);

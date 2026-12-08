@@ -362,10 +362,17 @@ pub fn stencil_plane(tables: &Tables, d: &DepthTarget) -> Result<Resolved, Refus
 ///
 /// The T# base is level 0 (Mesa `ac_set_mutable_tex_desc_fields` adds level 0's offset, i.e.
 /// nothing, on GFX6-8), `PITCH + 1` is level 0's pitch in pixels, `DEPTH + 1` is the
-/// volume depth or the number of array slices / cube faces (radeonsi and radv program
-/// `last_layer` there), `TILING_INDEX` is the slot of `BASE_LEVEL` (Mesa
-/// `ac_tile_mode_index(first_level)`), and `POW2_PAD` says the chain was padded from level
-/// 0 (`ac_surface.c`: `pow2Pad = levels > 1`).
+/// volume depth, the number of array slices, or the number of CUBES (six faces each),
+/// `TILING_INDEX` is the slot of `BASE_LEVEL` (Mesa `ac_tile_mode_index(first_level)`),
+/// and `POW2_PAD` says the chain was padded from level 0 (`ac_surface.c`: `pow2Pad =
+/// levels > 1`).
+///
+/// The cube rule is the GFX6-8 one: radeonsi `si_make_texture_descriptor` and radv
+/// `gfx6_make_texture_descriptor` set `depth = array_size / 6` for `SQ_RSRC_IMG_CUBE`, and
+/// `ac_build_gfx6_texture_descriptor` writes `DEPTH(depth - 1)`; only GFX9+ program
+/// `last_layer` there. `BASE_ARRAY`/`LAST_ARRAY` stay in faces. Little Nightmares' ambient
+/// cubemap (`DEPTH = 0`, `LAST_ARRAY = 5`) and two-cube array (`DEPTH = 1`, `LAST_ARRAY =
+/// 11`) agree (unemups4 retail-GNM log, entries 135 and 140).
 pub fn image(tables: &Tables, t: &ImageRsrc) -> Result<Resolved, Refusal> {
     use enums::sq_rsrc_img_type as ty;
     let element = image_element(t.data_format())?;
@@ -377,7 +384,7 @@ pub fn image(tables: &Tables, t: &ImageRsrc) -> Result<Resolved, Refusal> {
         | ty::SQ_RSRC_IMG_2D
         | ty::SQ_RSRC_IMG_1D_ARRAY
         | ty::SQ_RSRC_IMG_2D_ARRAY => Shape::Array(depth),
-        ty::SQ_RSRC_IMG_CUBE => Shape::Cube(depth),
+        ty::SQ_RSRC_IMG_CUBE => Shape::Cube(6 * depth), // DEPTH is 13 bits
         ty::SQ_RSRC_IMG_3D => Shape::Volume(depth),
         other => return Err(Refusal::ImageType(other)),
     };

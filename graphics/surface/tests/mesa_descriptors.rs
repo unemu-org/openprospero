@@ -179,3 +179,37 @@ fn depth_targets_resolve_to_addrlib_level_zero() {
     }
     assert_eq!(n, 84);
 }
+
+/// A cube T#'s `DEPTH` counts cubes (GFX6-8: `array_size / 6 - 1`), and the per-face 2D-array
+/// views Little Nightmares binds over its ambient cubemap (`TYPE = 13`, `DEPTH = 7`,
+/// `BASE_ARRAY = LAST_ARRAY = k`) describe the same storage: six faces padded to eight slices.
+#[test]
+fn cube_depth_counts_cubes_and_matches_the_per_face_array_view() {
+    let tables = Tables::liverpool(RowSize::Kib2);
+    let tsharp = |ty: u32, depth: u32, base: u32, last: u32| {
+        ImageRsrc([
+            0x10000 >> 8,
+            10 << 20,
+            127 | 127 << 14,
+            4 | 5 << 3 | 6 << 6 | 7 << 9 | 7 << 16 | 13 << 20 | 1 << 25 | ty << 28,
+            depth | 127 << 13,
+            base | last << 13,
+            0,
+            0,
+        ])
+    };
+    let cube = image(&tables, &tsharp(11, 0, 0, 5)).unwrap();
+    assert!(cube.levels.iter().all(|l| l.slices == 8));
+    assert_eq!(cube.view_slices, (0, 5));
+    for k in 0..6 {
+        let face = image(&tables, &tsharp(13, 7, k, k)).unwrap();
+        assert_eq!(face.levels, cube.levels);
+        assert_eq!(face.bytes, cube.bytes);
+        assert_eq!(face.view_slices, (k, k));
+    }
+    // 128 * 128 * 4 B * 8 slices at level 0: the next surface starts there.
+    assert_eq!(cube.levels[1].offset, 128 * 128 * 4 * 8);
+    let array = image(&tables, &tsharp(11, 1, 0, 11)).unwrap();
+    assert!(array.levels.iter().all(|l| l.slices == 16));
+    assert_eq!(array.view_slices, (0, 11));
+}

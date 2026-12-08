@@ -1,0 +1,385 @@
+// SPDX-License-Identifier: BSD-2-Clause
+//! Host-decoded textures (S35 port batches 4a-4c): BC1..BC7 and 2_10_10_10
+//! UNORM. The guest bytes are detiled level by level, block rows unchanged,
+//! into one native Vulkan image with the T#'s whole mip chain. Nothing is
+//! decoded or converted on the CPU, and there is no software fallback: a host
+//! without the format refuses by name (`NativeReason::HostFormat`).
+//!
+//! Identity is the same as for the other native snapshots: context, exact T#
+//! words and host format, plus the physical spans and backing generations of
+//! the entire chain (every level, not just mip zero).
+//!
+//! Arrays, cubes, volumes and views based past level 0 (S35 port batch 5) use
+//! the same packed snapshot (`get_packed`) for every format: the view's levels
+//! `BASE_LEVEL..=LAST_LEVEL` and slices `BASE_ARRAY..=LAST_ARRAY` (a volume:
+//! every slice of the level) are detiled into one native image of the view's
+//! type, and `plan_shaped` binds it for the hardware route of gcn-spirv
+//! `image/shaped.rs`.
+use super::*;
+use opgpu_gcn::decode::Instruction;
+use opgpu_gcn_spirv::image::{host_sampler_levels, view_shape, Sampler, ViewDim};
+use opgpu_vulkan::{TextureSampler, TextureShape, TextureView};
+
+type Snapshots = HashMap<(Vec<u32>, i32), Result<Arc<TextureData>, NativeReason>>;
+
+impl Cache {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn plan_host(
+        &mut self,
+        i: &Instruction,
+        r: &Resource,
+        s: Option<&Sampler>,
+        (maps, backing, ctx): (&Mappings, &impl Backing, u32),
+        supported: &impl Fn(i32, bool, u32, u32) -> bool,
+        snapshots: &mut Snapshots,
+        bindings: &mut Vec<TextureBinding>,
+    ) -> Result<(u32, SampleType), NativeReason> {
+        native_format_reason(i, r, s)?;
+        let t = r.descriptor();
+        let format = opgpu_vulkan::host_texture_format(t.data_format(), t.num_format())
+            .ok_or(NativeReason::VulkanFormat)?;
+        let words = s.map_or([0; 4], |s| s.words());
+        let modes =
+            opgpu_gcn::interp::texture::Sampler::decode_native(words).expect("admitted sampler");
+        let max_anisotropy =
+            opgpu_gcn::interp::texture::Sampler::anisotropy(words).expect("admitted sampler");
+        let height = if t.rsrc_type() == 8 { 1 } else { t.height() };
+        let linear = modes.xy.contains(&1);
+        if !supported(format, linear || max_anisotropy != 0, t.width(), height) {
+            return Err(NativeReason::HostFormat);
+        }
+        let (max_level, mip_linear) = host_sampler_levels(r, s);
+        let sampler = TextureSampler {
+            max_anisotropy,
+            linear: modes.xy[1] == 1,
+            mag_linear: modes.xy[0] == 1,
+            // route_reason admitted only 0/1/2/6 on the used dimensions.
+            address: [
+                modes.clamp[0],
+                if t.rsrc_type() == 8 { 2 } else { modes.clamp[1] },
+                2,
+            ],
+            border: modes.border,
+            integer: false,
+            max_level,
+            // Ordinary routes select levels in the shader (explicit LOD, GCN
+            // weights); only anisotropic routes let the sampler blend levels.
+            mip_linear: max_anisotropy != 0 && mip_linear,
+        };
+        let key = (r.words().to_vec(), format);
+        let data = if let Some(result) = snapshots.get(&key) {
+            if result.is_ok() {
+                self.stats.snapshot_hits += 1;
+                self.stats.hits += 1;
+            }
+            result.clone()?
+        } else {
+            let result = self.get_packed(maps, backing, ctx, r, format);
+            snapshots.insert(key, result.clone());
+            result?
+        };
+        let slot = if let Some(slot) = bindings
+            .iter()
+            .position(|b| b.data.id == data.id && b.sampler == sampler)
+        {
+            slot
+        } else {
+            if bindings.len() >= 16 {
+                return Err(NativeReason::DescriptorLimit);
+            }
+            bindings.push(TextureBinding { data, sampler });
+            bindings.len() - 1
+        };
+        Ok((slot as u32, SampleType::NativeFloat))
+    }
+
+    /// Shaped T#s (gcn-spirv `Resource::shaped`) of any format: one binding per
+    /// site with the view's native image; no other route exists for them.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn plan_shaped(
+        &mut self,
+        i: &Instruction,
+        r: &Resource,
+        s: Option<&Sampler>,
+        (maps, backing, ctx): (&Mappings, &impl Backing, u32),
+        supported: &impl Fn(i32, bool, u32, u32) -> bool,
+        gpu: Option<&opgpu_vulkan::Vk>,
+        snapshots: &mut Snapshots,
+        bindings: &mut Vec<TextureBinding>,
+    ) -> Result<(u32, SampleType), NativeReason> {
+        let format = native_format_reason(i, r, s)?;
+        let t = r.descriptor();
+        let load = s.is_none();
+        let view = view_shape(r);
+        let number = t.num_format();
+        let vk_format = if r.host_format().is_some() {
+            opgpu_vulkan::host_texture_format(t.data_format(), number)
+        } else if load {
+            // Loads read the raw element bits (shaped.rs converts them exactly).
+            opgpu_vulkan::texture_format(format.bits, format.components, 4)
+        } else {
+            opgpu_vulkan::texture_format(format.bits, format.components, number)
+        }
+        .ok_or(NativeReason::VulkanFormat)?;
+        let integer = load || (r.host_format().is_none() && matches!(number, 4 | 5));
+        let (linear, address) = match s {
+            None => (false, [2; 3]),
+            Some(s) => {
+                let w = s.words();
+                let modes = opgpu_gcn::interp::texture::Sampler::decode_native(w)
+                    .expect("admitted sampler");
+                let ty = t.rsrc_type();
+                let address = match view.dim {
+                    // Vulkan cube sampling ignores address modes (route_reason
+                    // admitted CLAMP_LAST_TEXEL only).
+                    ViewDim::Cube | ViewDim::CubeArray => [2; 3],
+                    _ => [
+                        modes.clamp[0],
+                        if matches!(ty, 8 | 12) { 2 } else { modes.clamp[1] },
+                        // CLAMP_Z (S# word 0 bits 8:6) for volumes only.
+                        if ty == 10 { w[0] >> 6 & 7 } else { 2 },
+                    ],
+                };
+                (modes.xy[0] == 1, address)
+            }
+        };
+        let shape = TextureShape {
+            view: match view.dim {
+                ViewDim::D2 => TextureView::D2,
+                ViewDim::D2Array => TextureView::D2Array,
+                ViewDim::Cube => TextureView::Cube,
+                ViewDim::CubeArray => TextureView::CubeArray,
+                ViewDim::D3 => TextureView::D3,
+            },
+            layers: view.layers,
+            depth: view.depth,
+        };
+        if !supported(vk_format, linear, view.width, view.height)
+            || gpu.is_some_and(|g| !g.supports_shape(shape, view.width, view.height))
+        {
+            return Err(if r.host_format().is_some() {
+                NativeReason::HostFormat
+            } else {
+                NativeReason::DeviceCapability
+            });
+        }
+        let sampler = TextureSampler {
+            max_anisotropy: 0,
+            linear,
+            mag_linear: linear,
+            address,
+            border: s.map_or(0, |s| {
+                opgpu_gcn::interp::texture::Sampler::decode_native(s.words())
+                    .expect("admitted sampler")
+                    .border
+            }),
+            integer,
+            // The shader selects every level with an explicit LOD.
+            max_level: view.levels - 1,
+            mip_linear: false,
+        };
+        let key = (r.words().to_vec(), vk_format);
+        let data = if let Some(result) = snapshots.get(&key) {
+            if result.is_ok() {
+                self.stats.snapshot_hits += 1;
+                self.stats.hits += 1;
+            }
+            result.clone()?
+        } else {
+            let result = self.get_packed(maps, backing, ctx, r, vk_format);
+            snapshots.insert(key, result.clone());
+            result?
+        };
+        let slot = if let Some(slot) = bindings
+            .iter()
+            .position(|b| b.data.id == data.id && b.sampler == sampler)
+        {
+            slot
+        } else {
+            if bindings.len() >= 16 {
+                return Err(NativeReason::DescriptorLimit);
+            }
+            bindings.push(TextureBinding { data, sampler });
+            bindings.len() - 1
+        };
+        Ok((
+            slot as u32,
+            if load {
+                SampleType::Raw
+            } else if r.host_format().is_some() {
+                SampleType::NativeFloat
+            } else {
+                match number {
+                    4 => SampleType::NativeUint,
+                    5 => SampleType::NativeSint,
+                    _ => SampleType::NativeFloat,
+                }
+            },
+        ))
+    }
+
+    /// Packed snapshot of the T#'s view: levels `BASE_LEVEL..=LAST_LEVEL`, each
+    /// with the view's layers (or a volume level's slices), tightly packed.
+    /// A plain T# at BASE_LEVEL 0 (the host formats' case) is its whole chain.
+    pub(super) fn get_packed(
+        &mut self,
+        maps: &Mappings,
+        backing: &impl Backing,
+        ctx: u32,
+        r: &Resource,
+        format: i32,
+    ) -> Result<Arc<TextureData>, NativeReason> {
+        self.clock += 1;
+        let used = self.clock;
+        let started = std::time::Instant::now();
+        let surface = r.surface();
+        let view = view_shape(r);
+        let shape = TextureShape {
+            view: match view.dim {
+                ViewDim::D2 => TextureView::D2,
+                ViewDim::D2Array => TextureView::D2Array,
+                ViewDim::Cube => TextureView::Cube,
+                ViewDim::CubeArray => TextureView::CubeArray,
+                ViewDim::D3 => TextureView::D3,
+            },
+            layers: view.layers,
+            depth: view.depth,
+        };
+        let levels = view.levels;
+        // Snapshot texel size is independent of the Vulkan upload route. A
+        // single-mip BASE_LEVEL view is plain and uses the ordinary row upload.
+        let block = opgpu_vulkan::texture_layout(format).ok_or(NativeReason::VulkanFormat)?;
+        let height = view.height;
+        let size = usize::try_from(surface.bytes).map_err(|_| NativeReason::TextureExtent)?;
+        let packed: usize = (0..levels)
+            .map(|l| opgpu_vulkan::packed_level_bytes(block, view.width, height, shape, l))
+            .sum();
+        if size > MAX_NATIVE_TEXTURE_BYTES || packed > MAX_NATIVE_TEXTURE_BYTES {
+            return Err(NativeReason::TextureBudget);
+        }
+        let segments = maps
+            .read_segments(ctx, surface.base, size)
+            .map_err(|_| NativeReason::PartialMapping)?;
+        let spans = segments
+            .into_iter()
+            .map(|(id, off, n)| backing.generation(id, off, n).map(|v| (id, off, n, v)))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| NativeReason::BackingGeneration)?;
+        let key = (ctx, r.words().to_vec(), format);
+        let entry = self.entries.remove(&key);
+        if entry.as_ref().is_some_and(|e| e.unchanged(&spans)) {
+            let mut entry = entry.unwrap();
+            entry.used = used;
+            let data = entry.data.clone();
+            self.entries.insert(key, entry);
+            self.stats.hits += 1;
+            self.stats.generation_hits += 1;
+            self.stats.refresh_us += started.elapsed().as_micros() as u64;
+            return Ok(data);
+        }
+        let mut raw = vec![0u8; size];
+        let mut changed = entry.is_none();
+        for (at, bytes) in raw.chunks_mut(4096).enumerate() {
+            maps.read_changed(backing, ctx, surface.base + (at * 4096) as u64, bytes)
+                .map_err(|_| NativeReason::PartialMapping)?;
+            self.stats.checked_bytes += bytes.len() as u64;
+        }
+        if let Some(old) = &entry {
+            changed = old.raw != raw;
+        }
+        self.stats.refresh_us += started.elapsed().as_micros() as u64;
+        if !changed {
+            // Same bytes under new spans or untracked generations: keep the version.
+            let mut old = entry.unwrap();
+            old.used = used;
+            old.spans = spans;
+            let data = old.data.clone();
+            self.entries.insert(key, old);
+            self.stats.hits += 1;
+            return Ok(data);
+        }
+        let tiling = std::time::Instant::now();
+        let mut pixels = Vec::with_capacity(packed);
+        let mut scratch = Vec::new();
+        for level in 0..levels {
+            let l = &surface.levels[(view.base_level + level) as usize];
+            let w = (view.width >> level).max(1).div_ceil(block.0);
+            let h = (height >> level).max(1).div_ceil(block.0);
+            // Guest slices first..first + count of this level (resource.rs
+            // admitted LAST_ARRAY below every level's slice count).
+            let (first, count) = (view.first_layer, shape.layers * shape.level_depth(level));
+            let start = usize::try_from(l.offset).map_err(|_| NativeReason::TextureExtent)?;
+            let end = start
+                .checked_add(usize::try_from(l.size).map_err(|_| NativeReason::TextureExtent)?)
+                .filter(|&end| end <= raw.len())
+                .ok_or(NativeReason::TextureExtent)?;
+            let slice = w as usize * h as usize * block.1 as usize;
+            let at = pixels.len();
+            pixels.resize(at + slice * count as usize, 0);
+            if first == 0 {
+                l.layout
+                    .detile(&raw[start..end], w, h, count, &mut pixels[at..])
+                    .map_err(|_| NativeReason::TilingLayout)?;
+            } else {
+                // Layout::detile starts at slice zero: detile through the
+                // view's last slice and keep the view's range.
+                scratch.clear();
+                scratch.resize(slice * (first + count) as usize, 0);
+                l.layout
+                    .detile(&raw[start..end], w, h, first + count, &mut scratch)
+                    .map_err(|_| NativeReason::TilingLayout)?;
+                pixels[at..].copy_from_slice(&scratch[slice * first as usize..]);
+            }
+        }
+        debug_assert_eq!(pixels.len(), packed);
+        self.stats.bytes_detiled += pixels.len() as u64;
+        self.stats.tiling_us += tiling.elapsed().as_micros() as u64;
+        let id = NEXT_TEXTURE.fetch_add(1, Ordering::Relaxed);
+        let data = Arc::new(TextureData {
+            id,
+            allocation: entry.as_ref().map_or(id, |e| e.data.allocation),
+            // Only the host formats claim bounded components; shaped native
+            // formats take the hardware route, where the flag is unused.
+            bounded: opgpu_vulkan::host_layout(format).is_some(),
+            width: view.width,
+            height,
+            format,
+            levels,
+            pixels: pixels.into(),
+            tiled: None,
+            shape,
+        });
+        let incoming = raw.len() + data.pixels.len();
+        let mut retained = self
+            .entries
+            .values()
+            .map(|e| e.raw.len() + e.linear.len() + e.data.pixels.len())
+            .sum::<usize>();
+        while !self.entries.is_empty()
+            && (self.entries.len() >= 256 || retained + incoming > 128 * 1024 * 1024)
+        {
+            let oldest = self
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| e.used)
+                .unwrap()
+                .0
+                .clone();
+            let e = self.entries.remove(&oldest).unwrap();
+            retained -= e.raw.len() + e.linear.len() + e.data.pixels.len();
+            self.stats.evictions += 1;
+        }
+        self.stats.detiles += 1;
+        self.entries.insert(
+            key,
+            Entry {
+                used,
+                spans,
+                raw,
+                linear: Vec::new(),
+                data: data.clone(),
+            },
+        );
+        Ok(data)
+    }
+}

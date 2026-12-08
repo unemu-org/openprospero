@@ -143,16 +143,20 @@ fn costs_with_textures(
                 width: 64,
                 height: 64,
                 format: opgpu_vulkan::texture_format(32, 4, 7).unwrap(),
+                levels: 1,
                 pixels: pixels.into(),
                 tiled: None,
+                shape: opgpu_vulkan::TextureShape::PLAIN,
             }),
             sampler: opgpu_vulkan::TextureSampler {
                 max_anisotropy: 0,
                 linear: false,
                 mag_linear: false,
-                address: [2; 2],
+                address: [2; 3],
                 border: 0,
                 integer: false,
+                max_level: 0,
+                mip_linear: false,
             },
         }]
     };

@@ -732,7 +732,8 @@ mod tests {
             [(0, t.to_vec(), Some(a)), (2, t.to_vec(), Some(b))]
         );
         // A bad T# must retain the S# from that same instruction too.
-        shader.user_data[1] = 35 << 20;
+        // BC1 with NUM_FORMAT USCALED is outside Mesa's BCn translation.
+        shader.user_data[1] = 35 << 20 | 4 << 26;
         let mut snapshots = Vec::new();
         assert!(discover_inner(
             &Mappings::default(),
@@ -745,7 +746,7 @@ mod tests {
         )
         .is_err());
         assert_eq!(snapshots.len(), 1);
-        assert_eq!(snapshots[0].0[1], 35 << 20);
+        assert_eq!(snapshots[0].0[1], 35 << 20 | 4 << 26);
         assert_eq!(snapshots[0].1, Some(a));
         // Four-word T# observations retain their actual length. An unknown
         // sampler is reported as unknown, never a stale/zero-filled S#.

@@ -204,7 +204,8 @@ mod tests {
         assert_eq!(plan.resources.lock().unwrap().len(), 9);
         assert_eq!(plan.resource(&words[..4]), Resource::new(&words[..4]));
         // Cache named admission errors too, without admitting bad descriptors.
-        words[1] = 35 << 20;
+        // BC1 with NUM_FORMAT USCALED is outside Mesa's BCn translation.
+        words[1] = 35 << 20 | 4 << 26;
         assert!(plan.resource(&words).is_err());
         assert_eq!(plan.resource(&words), Resource::new(&words));
         for base in 0..200 {

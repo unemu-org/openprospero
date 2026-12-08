@@ -45,6 +45,9 @@ reasons! {
     TransferLayout => "native_transfer_layout", "The GPU conversion/detile plan cannot represent the layout.";
     FloatSpecial => "native_float_special", "Visible float NaN/infinity/denormal values require the software path.";
     Conversion => "native_conversion", "The snapshot's exact component conversion is unavailable.";
+    HostFormatFeature => "native_host_format_feature", "A host-decoded (BCn/2_10_10_10) image uses a feature outside its hardware route.";
+    HostFormat => "native_host_format", "The device lacks the native block-compressed/packed format (for BCn: textureCompressionBC).";
+    ShapeFeature => "native_shape_feature", "An array, cube or volume view, or a nonzero BASE_LEVEL, uses a feature outside its hardware route.";
 }
 
 /// Aggregate emitted route counts. No site identifiers or descriptor values.

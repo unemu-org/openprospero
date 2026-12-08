@@ -4717,10 +4717,12 @@ fn setup_capture_delays_and_selects_layout_changes_and_unsupported_descriptors()
     ] {
         let mut dump = textured_size_fixture(false, tile, width, height);
         if unsupported {
-            // An authored BC1 descriptor must still be captured and described,
-            // even though packed/compressed sampling is not admitted.
+            // An authored BC1 descriptor with a NUM_FORMAT outside Mesa's
+            // BCn translation (USCALED) must still be captured and described,
+            // even though it is not admitted.
             page_mut(&mut dump, 0)[3076..3080].copy_from_slice(
-                &(opgpu_drawstate::regs::enums::img_data_format::IMG_DATA_FORMAT_BC1 << 20)
+                &(opgpu_drawstate::regs::enums::img_data_format::IMG_DATA_FORMAT_BC1 << 20
+                    | 4 << 26)
                     .to_le_bytes(),
             );
         }

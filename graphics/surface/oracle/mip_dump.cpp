@@ -156,7 +156,12 @@ int main() {
                                         : sh.shape == VOLUME ? V_008F1C_SQ_RSRC_IMG_3D
                                         : sh.n > 1 ? V_008F1C_SQ_RSRC_IMG_2D_ARRAY : V_008F1C_SQ_RSRC_IMG_2D;
                         unsigned last_layer = sh.shape == VOLUME ? 0 : sh.n - 1;
-                        unsigned depth_field = sh.shape == VOLUME ? sh.n - 1 : last_layer;
+                        // GFX6-8 DEPTH: depth - 1 for a volume, array_size / 6 - 1 for a
+                        // cube (radeonsi si_make_texture_descriptor, radv
+                        // gfx6_make_texture_descriptor), the last layer otherwise.
+                        unsigned depth_field = sh.shape == VOLUME ? sh.n - 1
+                                               : sh.shape == CUBE ? sh.n / 6 - 1
+                                                                  : last_layer;
                         uint32_t d[8] = {};
                         d[0] = va >> 8;
                         d[1] = S_008F14_BASE_ADDRESS_HI(va >> 40) | S_008F14_DATA_FORMAT(dfmt) |
