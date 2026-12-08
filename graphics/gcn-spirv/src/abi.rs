@@ -176,11 +176,24 @@ pub enum Fault {
     ImageDescriptor,
     /// An implicit image operation needs a complete executing quad.
     ImageQuad,
-    /// Coordinates or LOD are outside the admitted finite arithmetic domain.
+    /// Reserved: coordinates or LOD outside the admitted finite domain used to
+    /// fault. They are now converted and reported as [`Diagnostic::ImageCoordinate`];
+    /// the bit is no longer emitted.
     ImageCoordinate,
     /// Reserved ABI bit from the original strict LOD profile. General finite
     /// quad gradients now use the documented software precision model.
     ImageLod,
+}
+
+/// A non-fatal event the translated program reports and then goes on
+/// ([`HostAbi::diagnostic`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Diagnostic {
+    /// An image coordinate, LOD, bias, derivative input or depth reference was
+    /// NaN, infinite, denormal or of magnitude at least 2^20, and was converted
+    /// by the documented float-to-fixed rule (`docs/research/s35-image-coordinates.md`;
+    /// `opgpu_gcn::interp::texture::coordinate`) instead of faulting.
+    ImageCoordinate,
 }
 
 impl Fault {
@@ -373,14 +386,63 @@ pub trait HostAbi {
 
     /// One word of a CPU-admitted image parameter record. Default ABIs keep
     /// static specialization; graphics loads the per-draw private buffer.
+    /// `root` is the value [`HostAbi::image_parameter_root`] returned, emitted
+    /// once in the program's entry block; it is `None` where that value does not
+    /// dominate (or the ABI has none).
     fn image_parameter(
         &mut self,
         spv: &mut Spv,
+        _root: Option<Word>,
         _site: usize,
         _word: usize,
         value: u32,
     ) -> Result<Word, AbiError> {
         Ok(spv.u32c(value))
+    }
+
+    /// Word `word + index * stride` of the site's record, `index` (u32) a run-time
+    /// value less than `values.len()`; `values[i]` is the CPU value at `index == i`.
+    /// The default selects among [`HostAbi::image_parameter`] words.
+    #[allow(clippy::too_many_arguments)]
+    fn image_parameter_indexed(
+        &mut self,
+        spv: &mut Spv,
+        root: Option<Word>,
+        site: usize,
+        word: usize,
+        index: Word,
+        stride: usize,
+        values: &[u32],
+    ) -> Result<Word, AbiError> {
+        let mut v = self.image_parameter(spv, root, site, word, values[0])?;
+        for (i, &value) in values.iter().enumerate().skip(1) {
+            let w = self.image_parameter(spv, root, site, word + i * stride, value)?;
+            let at = spv.u32c(i as u32);
+            let is = spv.cmp(rspirv::spirv::Op::IEqual, index, at)?;
+            v = spv.select(spv.t.u32, is, w, v)?;
+        }
+        Ok(v)
+    }
+
+    /// A value every [`HostAbi::image_parameter`] load may start from (for
+    /// graphics, the device address of the parameter records), emitted once at the
+    /// program's start instead of at each word. It must be straight-line code with no
+    /// effect. `None` (the default): nothing to share.
+    fn image_parameter_root(&mut self, _spv: &mut Spv) -> Result<Option<Word>, AbiError> {
+        Ok(None)
+    }
+
+    /// Count a non-fatal event of this invocation when `when` (bool) holds: the
+    /// program goes on. `offset` is the instruction's dword. ABIs without a
+    /// diagnostic channel ignore it (the default).
+    fn diagnostic(
+        &mut self,
+        _spv: &mut Spv,
+        _kind: Diagnostic,
+        _offset: usize,
+        _when: Word,
+    ) -> Result<(), AbiError> {
+        Ok(())
     }
 
     /// Register the ordered admitted targets before translating a program.

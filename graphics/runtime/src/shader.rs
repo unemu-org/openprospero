@@ -79,6 +79,11 @@ pub(crate) const REFUSALS: u32 = LANE_DESCRIPTOR
     | NONFINITE_POSITION
     | RESIDENT_FEEDBACK
     | PARTIAL_MRT_EXPORT;
+/// Non-fatal: an image coordinate was converted by the float-to-fixed rule
+/// (`Diagnostic::ImageCoordinate`). The draw completes; reported once per shader.
+pub(crate) const COORDINATE_CONVERTED: u32 = opgpu_vulkan::DIAGNOSTIC_STATUS;
+/// Status bits that neither fail nor skip a draw.
+pub(crate) const DIAGNOSTICS: u32 = COORDINATE_CONVERTED;
 
 /// Export rounding per CB slot: none (the target stores the export as is).
 pub(crate) const EXPORT_ROUND_NONE: u32 = 0;
@@ -156,6 +161,7 @@ pub(crate) fn mrt_slot(col_format: u32, k: usize) -> Option<(usize, u32)> {
 pub(crate) fn fault_names(flags: u32) -> Vec<String> {
     let refusals = [
         (PARTIAL_MRT_EXPORT, "PartialMrtExport"),
+        (COORDINATE_CONVERTED, "ImageCoordinateConverted"),
         (RESIDENT_FEEDBACK, "ResidentFeedback"),
         (LANE_DESCRIPTOR, "LaneDescriptor"),
         (NONFINITE_POSITION, "NonfinitePosition"),
@@ -1268,7 +1274,65 @@ impl HostAbi for GraphicsAbi {
         let at = s.add(wide, root, off)?;
         Ok(s.load_u64_at(at)?)
     }
-    fn image_parameter(&mut self, s: &mut Spv, site: usize, word: usize, _: u32) -> R<Word> {
+    fn image_parameter_root(&mut self, s: &mut Spv) -> R<Option<Word>> {
+        Ok(Some(self.runtime_root(s)?))
+    }
+    fn diagnostic(
+        &mut self,
+        s: &mut Spv,
+        kind: opgpu_gcn_spirv::abi::Diagnostic,
+        _: usize,
+        when: Word,
+    ) -> R<()> {
+        match kind {
+            opgpu_gcn_spirv::abi::Diagnostic::ImageCoordinate => {
+                self.record(s, COORDINATE_CONVERTED, when)
+            }
+        }
+    }
+    fn image_parameter_indexed(
+        &mut self,
+        s: &mut Spv,
+        root: Option<Word>,
+        site: usize,
+        word: usize,
+        index: Word,
+        stride: usize,
+        values: &[u32],
+    ) -> R<Word> {
+        let before: usize = self
+            .images
+            .range(..site)
+            .map(|(_, b)| b.parameter_len())
+            .sum();
+        let record = self
+            .images
+            .get(&site)
+            .ok_or(AbiError::Unsupported("missing image parameter record"))?;
+        if values.is_empty() || word + (values.len() - 1) * stride >= record.parameter_len() {
+            return Err(AbiError::Unsupported("image parameter extent"));
+        }
+        let root = match root {
+            Some(root) => root,
+            None => self.runtime_root(s)?,
+        };
+        let wide = s.u64();
+        let first = s.u64c((self.subroutines.len() * 8 + (before + word) * 4) as u64);
+        let index = s.op1(Op::UConvert, wide, index)?;
+        let stride = s.u64c((stride * 4) as u64);
+        let offset = s.op2(Op::IMul, wide, index, stride)?;
+        let at = s.add(wide, root, first)?;
+        let at = s.add(wide, at, offset)?;
+        Ok(s.load_u32_at(at)?)
+    }
+    fn image_parameter(
+        &mut self,
+        s: &mut Spv,
+        root: Option<Word>,
+        site: usize,
+        word: usize,
+        _: u32,
+    ) -> R<Word> {
         let before: usize = self
             .images
             .range(..site)
@@ -1281,7 +1345,10 @@ impl HostAbi for GraphicsAbi {
         if word >= record.parameter_len() {
             return Err(AbiError::Unsupported("image parameter extent"));
         }
-        let root = self.runtime_root(s)?;
+        let root = match root {
+            Some(root) => root,
+            None => self.runtime_root(s)?,
+        };
         let offset = s.u64c((self.subroutines.len() * 8 + (before + word) * 4) as u64);
         let wide = s.u64();
         let at = s.add(wide, root, offset)?;
@@ -1564,7 +1631,7 @@ impl HostAbi for GraphicsAbi {
         // invocation epilogue. A previous local fatal fault must stop its loops.
         let pending = s.load(s.t.u32, self.pending_faults)?;
         let value = s.or(s.t.u32, value, pending)?;
-        let mask = s.u32c(!REFUSALS);
+        let mask = s.u32c(!(REFUSALS | DIAGNOSTICS));
         let value = s.and(s.t.u32, value, mask)?;
         let faulted = s.nz(value)?;
         if self.helper != 0 {
@@ -2267,7 +2334,7 @@ mod tests {
             (1 << 12, "ImageQuad"),
             (1 << 13, "ImageCoordinate"),
             (1 << 14, "ImageLod"),
-            (1 << 28, "Unknown(0x10000000)"),
+            (1 << 28, "ImageCoordinateConverted"),
             (1 << 29, "ResidentFeedback"),
             (1 << 30, "LaneDescriptor"),
             (1 << 31, "NonfinitePosition"),
@@ -2282,18 +2349,20 @@ mod tests {
             known |= bit;
         }
         assert_eq!(known, 0x79ff);
-        assert_eq!(known & REFUSALS, 0);
+        assert_eq!(known & (REFUSALS | DIAGNOSTICS), 0);
         for bit in 0..32 {
             let mask = 1u32 << bit;
             let names = fault_names(mask);
             assert_eq!(names.len(), 1);
-            if mask & (known | REFUSALS) == 0 {
+            if mask & (known | REFUSALS | DIAGNOSTICS) == 0 {
                 assert_eq!(names, [format!("Unknown({mask:#x})")]);
             }
         }
         assert!(fault_names(0).is_empty());
         assert_eq!(fault_names(u32::MAX).len(), 32);
         assert_eq!(fault_names(0x310), ["Memory", "Interp", "Unknown(0x200)"]);
+        assert!(!opgpu_vulkan::draw_failed(COORDINATE_CONVERTED));
+        assert!(opgpu_vulkan::draw_failed(COORDINATE_CONVERTED | 16));
     }
 
     // Evaluate the tiny expression emitted by the production export hook. This

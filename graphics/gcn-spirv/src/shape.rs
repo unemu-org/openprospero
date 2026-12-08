@@ -27,9 +27,11 @@ pub struct LoweringShape {
     pub scalar_memory_sites: usize,
     /// SGPR/VGPR relative moves expanded across the launch allocation.
     pub relative_register_sites: usize,
-    /// Software mip-level bodies emitted, including unselected levels.
+    /// Software mip-level slots set up (one, or two when mips interpolate); each slot
+    /// reads its level's record at run time.
     pub software_levels: usize,
-    /// Software texture tap bodies emitted, including unselected taps.
+    /// Software texture tap bodies emitted: one per site, run in a loop over every
+    /// (level slot, tap) pair.
     pub software_taps: usize,
     /// Natural loops, counted again for each inlined subroutine instance.
     pub source_loops: usize,

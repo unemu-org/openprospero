@@ -1375,7 +1375,8 @@ fn image_faults_and_inactive_memory_guards_on_gpu() {
             1,
             Fault::ImageQuad.bit(),
         ),
-        ("image_sample_lz", u64::MAX, 2, Fault::ImageCoordinate.bit()),
+        // A NaN coordinate is converted (to 0), not a fault (S35, ASSUMED).
+        ("image_sample_lz", u64::MAX, 2, 0),
     ] {
         let mut w = wave(name, &b);
         w.exec = exec;
@@ -1397,6 +1398,115 @@ fn image_faults_and_inactive_memory_guards_on_gpu() {
                 if exec >> l & 1 != 0 { expected } else { 0 }
             );
         }
+    }
+}
+
+/// NaN, infinite, denormal and out-of-range coordinates and LODs, per lane, with the
+/// wave whose coordinates already hold what `interp::texture::coordinate` makes of
+/// them (S35, ASSUMED: `docs/research/s35-image-coordinates.md`).
+fn non_finite_coordinate_cases() -> Vec<(FilterCase, Wave)> {
+    const VALUES: [u32; 10] = [
+        0x7fc0_0000, // quiet NaN
+        0xffc0_1234, // negative NaN with payload
+        0x7f80_0000, // +inf
+        0xff80_0000, // -inf
+        0x0000_0001, // denormal
+        0x8000_0001, // negative denormal
+        0x4980_0000, // 2^20
+        0xcb80_0000, // -2^24
+        0x3c00_0000, // 1/128, an ordinary value
+        0x3f00_0000, // 0.5
+    ];
+    let mut cases = Vec::new();
+    for (name, levels) in [("image_sample_lz", false), ("image_sample_l", true)] {
+        for clamp in [0, 2, 6] {
+            let mut b = bindings(14, false, levels, 0, 0);
+            b.samplers = vec![filtered_sampler(
+                [1, 1],
+                u32::from(levels) * 2,
+                [clamp, clamp],
+                1,
+                1 << 29 | 1 << 30,
+            )];
+            let mut w = wave(name, &b);
+            for l in 0..LANES {
+                w.vgpr[0][l] = VALUES[l % VALUES.len()];
+                w.vgpr[1][l] = VALUES[(l / VALUES.len() + l) % VALUES.len()];
+                if levels {
+                    w.vgpr[2][l] = VALUES[(l * 3) % VALUES.len()];
+                }
+            }
+            let mut converted = w.clone();
+            for v in 0..3 {
+                for l in 0..LANES {
+                    converted.vgpr[v][l] = interp::texture::coordinate(w.vgpr[v][l]);
+                }
+            }
+            let mem = memory(&b);
+            cases.push((
+                FilterCase {
+                    name: format!("non_finite_{name}_clamp{clamp}"),
+                    p: program(name, false, false),
+                    w,
+                    b,
+                    mem,
+                },
+                converted,
+            ));
+        }
+    }
+    cases
+}
+
+#[test]
+fn non_finite_coordinates_sample_what_the_conversion_predicts() {
+    for (c, converted) in non_finite_coordinate_cases() {
+        let words =
+            compile(&c.p, &mut abi(&c.w, &c.b)).unwrap_or_else(|e| panic!("{}: {e}", c.name));
+        support::spirv_val(&c.name, &words).unwrap();
+        let (got, outcome, calls) = interpret(&c.p, &c.w, &c.b, &c.mem);
+        assert_eq!(calls, 64, "{}: {outcome:?}", c.name);
+        let (want, _, _) = interpret(&c.p, &converted, &c.b, &c.mem);
+        for v in 32..36 {
+            assert_eq!(got.vgpr[v], want.vgpr[v], "{} v{v}", c.name);
+        }
+    }
+    use interp::texture::coordinate;
+    assert_eq!(coordinate(0x7fc0_0000), 0);
+    assert_eq!(coordinate(0xffc0_1234), 0);
+    assert_eq!(coordinate(0x7f80_0000), 0x497f_ffff);
+    assert_eq!(coordinate(0xff80_0000), 0xc97f_ffff);
+    assert_eq!(coordinate(0x8000_0001), 0x8000_0000);
+    assert_eq!(coordinate(0x4980_0000), 0x497f_ffff);
+    assert_eq!(coordinate(0x497f_ffff), 0x497f_ffff);
+    assert_eq!(coordinate(0x3c00_0000), 0x3c00_0000);
+}
+
+#[test]
+#[ignore = "requires Vulkan/Metal; NaN/Inf/denormal/out-of-range coordinates render the converted texel"]
+fn non_finite_coordinates_render_the_converted_texel_on_gpu() {
+    let vk = support::gpu();
+    for (c, _) in non_finite_coordinate_cases() {
+        let (expected, out, _) = interpret(&c.p, &c.w, &c.b, &c.mem);
+        let mut a = abi(&c.w, &c.b);
+        let words = compile(&c.p, &mut a).unwrap();
+        let run = support::run_mem(&vk, &words, &c.w, &c.mem).unwrap();
+        for l in 0..LANES {
+            assert_eq!(
+                run.out[l * OUT_REC as usize + FAULTS as usize],
+                0,
+                "{}",
+                c.name
+            );
+        }
+        support::compare(
+            &run.out,
+            &a.spread,
+            &expected,
+            &out,
+            opgpu_gcn_spirv::NanMode::Gcn,
+        )
+        .unwrap_or_else(|e| panic!("{}: {e}", c.name));
     }
 }
 

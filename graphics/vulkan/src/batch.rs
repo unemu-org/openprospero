@@ -188,6 +188,15 @@ impl Drop for ScratchLease {
     }
 }
 
+/// Draw status bits a shader records without failing its draw (S35): the
+/// runtime names and reports them, and every other nonzero status fails the draw.
+pub const DIAGNOSTIC_STATUS: u32 = 1 << 28;
+
+/// Whether a draw's status word fails it.
+pub fn draw_failed(status: u32) -> bool {
+    status & !DIAGNOSTIC_STATUS != 0
+}
+
 pub struct BatchResult {
     pub flags: Vec<u32>,
     pub first_bad: Option<usize>,
@@ -2666,7 +2675,7 @@ impl Vk {
             retaining,
             interval.native,
             flags[offset..offset + count].to_vec(),
-            flags[..offset].iter().any(|v| *v != 0),
+            flags[..offset].iter().any(|&v| draw_failed(v)),
         )?;
         let result = (|| {
             if executed.earlier_failed {
@@ -2724,7 +2733,7 @@ impl Vk {
                 return Ok(());
             }
             let flags = executed.flags.clone();
-            let first_bad = flags.iter().position(|v| *v != 0);
+            let first_bad = flags.iter().position(|&v| draw_failed(v));
             if let Some(bad) = first_bad {
                 let _wait_scope = wait_attribution::recovery_scope(&self.lane.wait_attribution);
                 let end = commands

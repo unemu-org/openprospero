@@ -42,8 +42,11 @@ mod target_cache;
 use target_cache::TargetCache;
 mod texture;
 mod tiling;
+pub use batch::{
+    draw_failed, BatchResult, CompletedInterval, EagerSubmit, LaunchSnapshot, PhaseStats,
+    DIAGNOSTIC_STATUS,
+};
 use batch::{Batch, Command, Prepared, VertexPrepass};
-pub use batch::{BatchResult, CompletedInterval, EagerSubmit, LaunchSnapshot, PhaseStats};
 use pipeline::PipelineStore;
 pub use pipeline::{PipelineCompilation, PipelineKeyStats, PipelineShaderInput, PipelineStats};
 pub use texture::{

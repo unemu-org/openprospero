@@ -8863,31 +8863,56 @@ fn hybrid_native_address_offsets_and_borders_match_software_and_cpu() {
     }
 }
 
+/// Replays `dump` in `mode`; returns the target pixels, whether the submit completed
+/// and the pixel shaders whose coordinates were converted (S35, ASSUMED rule).
+fn coordinate_replay(
+    dump: &opgpu_runtime::dump::Dump,
+    mode: opgpu_runtime::native_textures::TextureMode,
+) -> (Vec<u8>, bool, usize) {
+    let mut runtime = Runtime::default();
+    let mut engine = opgpu_runtime::draw::DrawEngine::default();
+    engine.texture_mode = mode;
+    runtime.lane.draws = Some(engine);
+    let mut pages = PageImages::default();
+    let mut output = Output::default();
+    dump.replay(&mut runtime, &mut pages, &mut Time, &mut output)
+        .unwrap_or_else(|e| panic!("{mode:?}: {e:?}"));
+    let complete = output
+        .events
+        .iter()
+        .any(|e| matches!(e, Event::SubmitComplete { .. }));
+    let converted = runtime
+        .lane
+        .draws
+        .as_ref()
+        .unwrap()
+        .coordinate_conversions
+        .len();
+    let mut pixels = vec![0; 16384];
+    runtime
+        .device
+        .mappings
+        .read(&pages, 2, fixture::TARGET, &mut pixels)
+        .unwrap();
+    (pixels, complete, converted)
+}
+
 #[test]
-#[ignore = "requires Vulkan; native/software raw and texel-domain coordinate guards fault before completion"]
-fn hybrid_native_coordinates_keep_software_fault_and_completion_boundary() {
+#[ignore = "requires Vulkan; out-of-range coordinates are converted in native and software routes and the draw completes"]
+fn hybrid_native_coordinates_convert_out_of_range_values_and_complete() {
     use opgpu_runtime::native_textures::TextureMode;
     for (filtered, coordinate) in [(false, 65536.), (false, 1_048_576.), (true, 1_048_576.)] {
         let dump = hybrid_coordinate_fixture(filtered, coordinate);
-        for mode in [TextureMode::Hybrid, TextureMode::Software] {
-            let mut runtime = Runtime::default();
-            let mut engine = opgpu_runtime::draw::DrawEngine::default();
-            engine.texture_mode = mode;
-            runtime.lane.draws = Some(engine);
-            let mut pages = PageImages::default();
-            let mut output = Output::default();
-            let error = dump
-                .replay(&mut runtime, &mut pages, &mut Time, &mut output)
-                .unwrap_err();
-            assert!(
-                format!("{error:?}").contains("ImageCoordinate"),
-                "{mode:?}: {error:?}"
-            );
-            assert!(!output
-                .events
-                .iter()
-                .any(|e| matches!(e, Event::Label { .. } | Event::SubmitComplete { .. })));
-        }
+        let (hybrid, complete, converted) = coordinate_replay(&dump, TextureMode::Hybrid);
+        assert!(complete);
+        assert_eq!(converted, 1, "one shader reports the conversion once");
+        let (software, complete, converted) = coordinate_replay(&dump, TextureMode::Software);
+        assert!(complete);
+        assert_eq!(converted, 1);
+        assert_eq!(
+            hybrid, software,
+            "filtered={filtered} coordinate={coordinate}"
+        );
     }
 }
 
@@ -8900,29 +8925,25 @@ fn hybrid_fault_fixtures_reach_the_intended_cpu_domain() {
         let dump = hybrid_coordinate_fixture(filtered, 65536.);
         let (runtime, pages, states) = rectangle_capture_states(&dump);
         let d = states.last().unwrap();
-        let result = draw_probe::colours_result(&runtime.device.mappings, &pages, d, None);
-        assert_eq!(result.is_ok(), filtered);
-        if let Ok(cpu) = result {
+        let cpu = draw_probe::colours_result(&runtime.device.mappings, &pages, d, None)
+            .expect("out-of-range texel coordinates saturate (S35), they do not fail");
+        if filtered {
             assert_eq!(
                 cpu.samples, 0,
-                "EXEC masks off the invalid texel-domain samples"
+                "EXEC masks off the out-of-range texel-domain samples"
             );
         }
 
-        // Fail before EXEC is narrowed, for both point sampling and GET_LOD.
+        // Out of range before EXEC is narrowed, for both point sampling and GET_LOD:
+        // converted, and the interpreter completes.
         let dump = hybrid_coordinate_fixture(filtered, 1_048_576.);
         let (runtime, pages, states) = rectangle_capture_states(&dump);
         let d = states.last().unwrap();
-        let error = draw_probe::colours_result(&runtime.device.mappings, &pages, d, None)
-            .err()
-            .expect("the fault fixture must actually execute an invalid coordinate");
-        assert!(
-            matches!(error, opgpu_gcn::interp::InterpError::Image { why, .. }
-            if why == "image coordinate outside the admitted finite domain")
-        );
+        draw_probe::colours_result(&runtime.device.mappings, &pages, d, None)
+            .expect("the converted coordinate samples");
         for native in [false, true] {
             for (words, _) in compile_key_modules_profile(&runtime, &pages, d, native) {
-                validate(&words, "coordinate-fault");
+                validate(&words, "coordinate-conversion");
             }
         }
     }
@@ -9259,13 +9280,9 @@ fn hybrid_unconditional_native_linear_coordinate_fixture_reaches_sample() {
         let dump = hybrid_unconditional_linear_fixture(coordinate);
         let (runtime, pages, states) = rectangle_capture_states(&dump);
         let d = states.last().unwrap();
-        let error = draw_probe::colours_result(&runtime.device.mappings, &pages, d, None)
-            .err()
-            .expect("the unconditional sample must fault");
-        assert!(
-            matches!(error, opgpu_gcn::interp::InterpError::Image { why, .. }
-            if why == "image coordinate outside the admitted finite domain")
-        );
+        let cpu = draw_probe::colours_result(&runtime.device.mappings, &pages, d, None)
+            .expect("the unconditional sample converts its coordinate (S35)");
+        assert!(cpu.samples > 0, "the unconditional sample executes");
         let (module, stats) = hybrid_ps_compile(&dump, true);
         assert_eq!(stats.native_sites, 1);
         assert_eq!(
@@ -9290,69 +9307,22 @@ fn hybrid_unconditional_native_linear_coordinate_fixture_reaches_sample() {
 }
 
 #[test]
-#[ignore = "requires Vulkan; unconditional native linear raw/texel-domain guards fault and withhold completion"]
-fn hybrid_unconditional_native_linear_coordinates_fault_before_completion() {
+#[ignore = "requires Vulkan; unconditional native linear NaN/out-of-range coordinates convert and complete"]
+fn hybrid_unconditional_native_linear_coordinates_convert_and_complete() {
     use opgpu_runtime::native_textures::TextureMode;
     for coordinate in [65536., f32::NAN] {
         let dump = hybrid_unconditional_linear_fixture(coordinate);
-        for mode in [TextureMode::Hybrid, TextureMode::Software] {
-            let mut runtime = Runtime::default();
-            let mut engine = opgpu_runtime::draw::DrawEngine::default();
-            engine.texture_mode = mode;
-            runtime.lane.draws = Some(engine);
-            let mut pages = PageImages::default();
-            let mut output = Output::default();
-            let error = dump
-                .replay(&mut runtime, &mut pages, &mut Time, &mut output)
-                .unwrap_err();
-            assert!(
-                format!("{error:?}").contains("ImageCoordinate"),
-                "{mode:?}: {error:?}"
-            );
-            let engine = runtime.lane.draws.as_ref().unwrap();
-            let phases = engine.phase_stats();
-            assert_eq!(phases.queued_draws, 1);
-            assert_eq!(phases.recovery_waits, 1);
-            assert_eq!(engine.native_attempts, 2);
-            assert_eq!(engine.feedback_retries, 0);
-            // The one-site deferred draw faults, restores its batch prefix,
-            // then flush() replans it for synchronous fault recovery. Site
-            // selections accumulate per plan, including translation-cache hits.
-            let plans = 1 + phases.recovery_waits;
-            let expected_native = if mode == TextureMode::Hybrid {
-                plans
-            } else {
-                0
-            };
-            assert_eq!(engine.native_texture_stats().native_sites, expected_native);
-            assert_eq!(engine.native_texture_stats().software_sites, 0);
-            // Replanning must reuse both translated stages and the successful
-            // pipeline. The optional S21 retry has its own failed create record;
-            // it does not re-enter native planning or translate the GCN again.
-            assert_eq!(engine.translation_stats().compiled, 2);
-            assert_eq!(engine.translation_stats().hits, 2);
-            let pipelines = engine.pipeline_stats();
-            assert_eq!(pipelines.pipelines_created, 1);
-            assert_eq!(pipelines.pipeline_hits, 1);
-            let compilations = engine.pipeline_compilations();
-            assert_eq!(compilations.iter().filter(|c| c.success).count(), 1);
-            assert_eq!(
-                compilations.iter().filter(|c| !c.success).count() as u64,
-                pipelines.spill_attempts
-            );
-            assert_eq!(engine.executed, 0);
-            assert!(!output
-                .events
-                .iter()
-                .any(|e| matches!(e, Event::Label { .. } | Event::SubmitComplete { .. })));
-            let mut pixels = vec![0; 16384];
-            runtime
-                .device
-                .mappings
-                .read(&pages, 2, fixture::TARGET, &mut pixels)
-                .unwrap();
-            assert!(pixels.iter().all(|&b| b == 17));
-        }
+        let (hybrid, complete, converted) = coordinate_replay(&dump, TextureMode::Hybrid);
+        assert!(complete, "{coordinate}");
+        assert_eq!(converted, 1);
+        let (software, complete, converted) = coordinate_replay(&dump, TextureMode::Software);
+        assert!(complete, "{coordinate}");
+        assert_eq!(converted, 1);
+        assert_eq!(hybrid, software, "coordinate={coordinate}");
+        assert!(
+            hybrid.iter().any(|&b| b != 17),
+            "the draw writes the target"
+        );
     }
 }
 

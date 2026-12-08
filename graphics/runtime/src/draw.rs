@@ -246,6 +246,9 @@ pub struct DrawEngine {
     pub mirror_uploaded_bytes: u64,
     pub mirror_cleared_bytes: u64,
     pub feedback_retries: u64,
+    /// Draws whose shader converted an image coordinate by the float-to-fixed rule
+    /// (`shader::COORDINATE_CONVERTED`), by pixel shader address. Logged once per shader.
+    pub coordinate_conversions: BTreeMap<u64, u64>,
     inventory: BTreeMap<String, (bool, bool, u64)>,
     pub uncatalogued: u64,
     pub packets: BTreeMap<(u32, u8), u64>,
@@ -298,6 +301,30 @@ fn sparse_mirror_ranges(
         }
     }
     (uploads, clears)
+}
+
+/// The pixel shader address of a pending draw's registers (0 if unset).
+fn pending_ps(regs: &opgpu_pm4::ShadowRegs) -> u64 {
+    let lo = regs.get(reg::SPI_SHADER_PGM_LO_PS).unwrap_or(0);
+    let hi = regs.get(reg::SPI_SHADER_PGM_HI_PS).unwrap_or(0);
+    opgpu_drawstate::state::program_addr(lo, hi)
+}
+
+/// Non-fatal draw status: count it in `conversions` ([`DrawEngine::coordinate_conversions`])
+/// and log the first occurrence per shader.
+fn note_status(conversions: &mut BTreeMap<u64, u64>, flags: u32, ps: u64) {
+    if flags & crate::shader::COORDINATE_CONVERTED == 0 {
+        return;
+    }
+    let count = conversions.entry(ps).or_default();
+    *count += 1;
+    if *count == 1 {
+        eprintln!(
+            "opgpu: shader_diagnostic class=ImageCoordinateConverted ps={ps:#x} \
+             (a NaN, infinite, denormal or |v|>=2^20 image coordinate/LOD was converted by \
+             the float-to-fixed rule; draw executed; logged once per shader)"
+        );
+    }
 }
 
 struct Pending {
@@ -1851,6 +1878,9 @@ impl DrawEngine {
             }
             self.prep_finish(publication_execute, PrepPhase::PublicationExecute);
             assert_eq!(result.flags.len(), pending.len());
+            for (&flags, p) in result.flags.iter().zip(&pending) {
+                note_status(&mut self.coordinate_conversions, flags, pending_ps(&p.regs));
+            }
             if held_publication.is_some() {
                 self.held_depth = None;
                 backing.publish().map_err(|e| Fault::packet(0, e))?;
@@ -4972,7 +5002,12 @@ impl DrawEngine {
         if flags & crate::shader::RESIDENT_FEEDBACK != 0 {
             return skip("retry_resident_feedback");
         }
-        if flags & !crate::shader::REFUSALS != 0 {
+        note_status(
+            &mut self.coordinate_conversions,
+            flags,
+            d.shader(Stage::Ps).map_or(0, |s| s.addr),
+        );
+        if flags & !(crate::shader::REFUSALS | crate::shader::DIAGNOSTICS) != 0 {
             // Read details only for a fatal fault. Deferred failures replay
             // through this immediate path under the existing recovery policy.
             let mut detail = [0; 12];

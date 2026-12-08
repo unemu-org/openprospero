@@ -255,12 +255,37 @@ pub fn implicit_lod(q: [[u32; 4]; 2], lane: usize, size: [u32; 2], unnormalized:
     }
     log_lod(lengths[0].max(lengths[1]))
 }
-fn finite(bits: u32) -> Result<f32, &'static str> {
+/// The largest f32 below 2^20, where an out-of-range coordinate saturates.
+pub const COORDINATE_LIMIT: u32 = 0x497f_ffff;
+
+/// The float-to-fixed conversion the texture unit applies to a coordinate, LOD,
+/// bias, derivative input or depth reference before addressing (S35, ASSUMED from
+/// the Direct3D 11 functional specification's float-to-fixed rules, to be checked on
+/// a console: `docs/research/s35-image-coordinates.md`). NaN becomes +0, a denormal
+/// becomes zero of its sign, an infinity or a magnitude of at least 2^20 saturates
+/// to [`COORDINATE_LIMIT`] with its sign; every other value is unchanged. GCN
+/// hardware never faults on a coordinate.
+pub fn coordinate(bits: u32) -> u32 {
     let abs = bits & 0x7fff_ffff;
-    if (abs > 0 && abs < 0x0080_0000) || abs >= 1_048_576f32.to_bits() {
-        return Err("image coordinate outside the admitted finite domain");
+    let sign = bits & 0x8000_0000;
+    if abs > 0x7f80_0000 {
+        0
+    } else if abs < 0x0080_0000 {
+        sign
+    } else if abs >= 1_048_576f32.to_bits() {
+        sign | COORDINATE_LIMIT
+    } else {
+        bits
     }
-    Ok(f32::from_bits(bits))
+}
+
+/// Whether [`coordinate`] changes `bits` (other than a zero, which it keeps).
+pub fn coordinate_converted(bits: u32) -> bool {
+    coordinate(bits) != bits
+}
+
+fn finite(bits: u32) -> f32 {
+    f32::from_bits(coordinate(bits))
 }
 fn wrap(x: i32, n: u32, mode: u32) -> Option<u32> {
     let n = n as i32;
@@ -370,9 +395,6 @@ pub fn sample(backend: &mut dyn Texels, q: &ImageRequest) -> Result<[u32; 4], &'
             || (s.unwrap().mip != 0 && view.last != 0));
     let mut raw = 0.0;
     if !load {
-        for v in xy {
-            finite(v)?;
-        }
         if implicit {
             if q.quad_exec != 15 {
                 return Err("image derivatives require a complete quad");
@@ -384,12 +406,8 @@ pub fn sample(backend: &mut dyn Texels, q: &ImageRequest) -> Result<[u32; 4], &'
                 } else {
                     q.quad_addr[body + 1]
                 },
-            ];
-            for a in quad {
-                for v in a {
-                    finite(v)?;
-                }
-            }
+            ]
+            .map(|a| a.map(coordinate));
             raw = f32::from_bits(implicit_lod(
                 quad,
                 q.lane & 3,
@@ -400,11 +418,11 @@ pub fn sample(backend: &mut dyn Texels, q: &ImageRequest) -> Result<[u32; 4], &'
         if bias {
             raw = f32::from_bits(add(
                 raw.to_bits(),
-                finite(q.addr[usize::from(offset)])?.to_bits(),
+                finite(q.addr[usize::from(offset)]).to_bits(),
             ));
         }
         if explicit {
-            raw = finite(*q.addr.last().unwrap())?;
+            raw = finite(*q.addr.last().unwrap());
         }
         if !explicit && !zero {
             raw = f32::from_bits(add(raw.to_bits(), s.unwrap().bias.to_bits()));
@@ -472,11 +490,11 @@ pub fn sample(backend: &mut dyn Texels, q: &ImageRequest) -> Result<[u32; 4], &'
             }
             let s = s.unwrap();
             let mode = s.clamp[k];
-            let mut v = finite(xy[k])?;
+            let mut v = finite(xy[k]);
             if !(q.unorm || s.unnormalized) {
                 v = f32::from_bits(mul(v.to_bits(), (size[k] as f32).to_bits()));
             }
-            finite(v.to_bits())?;
+            v = finite(v.to_bits());
             if offset {
                 let o = ((q.addr[0] << (26 - 8 * k)) as i32) >> 26;
                 v = f32::from_bits(add(v.to_bits(), (o as f32).to_bits()));
@@ -548,7 +566,7 @@ pub fn sample(backend: &mut dyn Texels, q: &ImageRequest) -> Result<[u32; 4], &'
             }
             if cmp {
                 result[0] = if compare(
-                    finite(q.addr[usize::from(offset) + usize::from(bias)])?,
+                    finite(q.addr[usize::from(offset) + usize::from(bias)]),
                     f32::from_bits(result[0]),
                     s.unwrap().compare,
                 ) {

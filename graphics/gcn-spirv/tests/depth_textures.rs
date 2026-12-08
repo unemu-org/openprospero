@@ -445,6 +445,95 @@ fn split_plane_addresses_execute_on_the_cpu_spirv_evaluator() {
     assert_eq!(checked, 3 * 64);
 }
 
+/// A mipped split depth texture read with image_load_mip: the level is a run-time
+/// value, so the plane masks are shared structure and each level's plane stride
+/// is an indexed parameter. Every lane is compared with the Layout oracle.
+#[test]
+fn split_depth_mip_loads_execute_on_the_cpu_spirv_evaluator() {
+    let (w, h, pitch) = (250u32, 120u32, 256u32);
+    let mut checked = 0;
+    for (tile, bpp) in [(0u32, 32u32), (1, 32), (0, 16)] {
+        let (dfmt, nf) = depth_view(bpp);
+        let mut words = tsharp(tile, dfmt, nf, w, h, pitch, BASE);
+        words[3] |= 2 << 16; // LAST_LEVEL 2
+        let r = Resource::new(&words).unwrap_or_else(|e| panic!("slot {tile}: {e}"));
+        assert_eq!(r.surface().levels.len(), 3);
+        let mut mem = Regions::default();
+        mem.map(BASE, r.surface().bytes);
+        for (level, l) in r.surface().levels.iter().enumerate() {
+            let (lw, lh) = ((w >> level).max(1), (h >> level).max(1));
+            for y in 0..lh {
+                for x in 0..lw {
+                    let v = x * 7 + y * 131 + level as u32 * 4099;
+                    let bytes = if bpp == 32 {
+                        (v as f32 / 65536.0).to_bits().to_le_bytes().to_vec()
+                    } else {
+                        (v as u16).to_le_bytes().to_vec()
+                    };
+                    let va = BASE + l.offset + l.layout.offset(x, y, 0);
+                    mem.write(va, &bytes).unwrap();
+                }
+            }
+        }
+        let b = Bindings {
+            resources: vec![r.clone()],
+            samplers: vec![],
+        };
+        let mut wave = Wave {
+            exec: u64::MAX,
+            ..Wave::default()
+        };
+        wave.sgpr[4..12].copy_from_slice(r.words());
+        for lane in 0..LANES {
+            let level = lane as u32 % 3;
+            let (lw, lh) = ((w >> level).max(1), (h >> level).max(1));
+            wave.vgpr[0][lane] = (lane as u32 * 37 + 3) % lw;
+            wave.vgpr[1][lane] = (lane as u32 * 11 + (lane as u32 >> 3) * 4) % lh;
+            wave.vgpr[2][lane] = level;
+        }
+        let c = Case {
+            name: format!("image_load_mip_slot{tile}_z{bpp}"),
+            p: mimg("image_load_mip"),
+            w: wave,
+            b,
+            mem,
+        };
+        let (want, _) = interpret(&c);
+        let mut a = abi(&c.w, &c.b);
+        let words = compile_with(&c.p, &mut a, &support::options()).unwrap();
+        support::spirv_val(&c.name, &words).unwrap();
+        for lane in 0..LANES {
+            let mut cpu = Cpu::new(&words);
+            let (input, lds) = support::inputs(&c.w);
+            cpu.binding(0, &input);
+            cpu.binding(1, &lds);
+            let output = cpu.binding(2, &vec![0; OUT_REC as usize * 64]);
+            let image = support::MemImage::new(&c.mem);
+            let mut data = image.words.clone();
+            image.fix()(0x1000_0000, &mut data);
+            cpu.binding(3, &data);
+            cpu.memory.push((0x1000_0000, data));
+            cpu.storage(StorageClass::Input, Value::Int(lane as u64));
+            cpu.run();
+            let rec = |k: usize| {
+                cpu.variables[&output]
+                    .at(&[0, lane * OUT_REC as usize + k])
+                    .int() as u32
+            };
+            assert_eq!(
+                rec(support::state_abi::FAULTS as usize),
+                0,
+                "{} lane {lane}",
+                c.name
+            );
+            let slot = support::state_abi::slot(opgpu_gcn_spirv::StateReg::Vgpr(32)) as usize;
+            assert_eq!(rec(slot), want.vgpr[32][lane], "{} lane {lane}", c.name);
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, 3 * 64);
+}
+
 #[test]
 #[ignore = "requires Vulkan/Metal; split depth textures against the Layout oracle"]
 fn split_depth_textures_match_the_oracle_on_gpu() {

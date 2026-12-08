@@ -194,6 +194,9 @@ impl Resource {
             .map(|l| super::address::Plan::new(l.layout))
             .collect::<Result<Vec<_>, _>>()
             .map_err(U)?;
+        if !super::address::Plan::shared_split(&plans) {
+            return Err(U("image tiling: split plane masks differ between mip levels"));
+        }
         if surface.range().end > 1 << 40 {
             return Err(U("image range exceeds the 40-bit guest VA space"));
         }
@@ -303,26 +306,8 @@ impl Resource {
         o: usize,
         word: usize,
     ) -> crate::regs::CResult<rspirv::spirv::Word> {
-        c.abi
-            .image_parameter(
-                &mut c.s,
-                o,
-                self.parameter_base + word,
-                self.parameters[word],
-            )
-            .map_err(crate::regs::abi(Some(o)))
+        c.image_parameter(o, self.parameter_base + word, self.parameters[word])
     }
-    pub(super) fn parameter64(
-        &self,
-        c: &mut crate::regs::Ctx,
-        o: usize,
-        word: usize,
-    ) -> crate::regs::CResult<rspirv::spirv::Word> {
-        let lo = self.parameter(c, o, word)?;
-        let hi = self.parameter(c, o, word + 1)?;
-        Ok(c.s.pack(lo, hi)?)
-    }
-
     /// The exact words compared against the shader's SGPRs (no host binding identity).
     pub fn words(&self) -> &[u32] {
         &self.raw
@@ -387,9 +372,7 @@ impl Sampler {
         o: usize,
         word: usize,
     ) -> crate::regs::CResult<rspirv::spirv::Word> {
-        c.abi
-            .image_parameter(&mut c.s, o, self.1 + word, self.parameters()[word])
-            .map_err(crate::regs::abi(Some(o)))
+        c.image_parameter(o, self.1 + word, self.parameters()[word])
     }
 
     /// The raw S# compared against the shader's four SGPRs.

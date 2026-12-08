@@ -152,6 +152,15 @@ impl Plan {
         self.split.is_some()
     }
 
+    /// Whether every split level of a chain selects planes with the same
+    /// coordinate masks: a run-time level index (sampling.rs `Level::Dynamic`)
+    /// keeps the masks as structure and reads only the stride as data.
+    pub(super) fn shared_split(plans: &[Self]) -> bool {
+        let mut splits = plans.iter().filter_map(|p| p.split);
+        let first = splits.next();
+        splits.all(|s| first.is_some_and(|f| f.x == s.x && f.y == s.y))
+    }
+
     /// Tile footprint and sparse XOR support select emitted instructions. The
     /// numeric coefficients/pitch remain data. This is a small addressing-mode
     /// family, independent of texture addresses and dimensions. A split layout
@@ -176,31 +185,70 @@ impl Plan {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn emit_parameters(
+    /// The byte offset of texel `(x, y)` (u32 each) of `level` from its base.
+    /// A static level uses its own plan's footprint and XOR support as
+    /// instruction structure; a dynamic one reads the footprint shifts from the
+    /// level record and applies every XOR bit any level of `r` uses (a bit whose
+    /// basis vector is zero at the selected level XORs zero: the same offset).
+    pub(super) fn emit(
         c: &mut crate::regs::Ctx,
         o: usize,
         r: &super::Resource,
-        plan: &Self,
-        at: usize,
-        split_at: usize,
+        level: super::sampling::Level,
         x: Word,
         y: Word,
     ) -> crate::regs::CResult<Word> {
+        use super::sampling::{level_word, level_word64, Level};
+        const PLAN: usize = 4;
         let t = c.s.u64();
         let x = c.s.op1(Op::UConvert, t, x)?;
         let y = c.s.op1(Op::UConvert, t, y)?;
-        let pitch = r.parameter(c, o, at)?;
+        let (sx, sy, support) = match level {
+            Level::Static(l) => {
+                let plan = super::Resource::plan(&r.surface.levels[l as usize]);
+                (
+                    c.s.u32c(plan.width.trailing_zeros()),
+                    c.s.u32c(plan.height.trailing_zeros()),
+                    [plan.x, plan.y].map(|v| v.map(|d| d != 0)),
+                )
+            }
+            Level::Dynamic(_) => {
+                let mut support = [[false; 14]; 2];
+                for l in &r.surface.levels {
+                    let plan = super::Resource::plan(l);
+                    for b in 0..14 {
+                        support[0][b] |= plan.x[b] != 0;
+                        support[1][b] |= plan.y[b] != 0;
+                    }
+                }
+                (
+                    level_word(c, o, r, level, PLAN + 1)?,
+                    level_word(c, o, r, level, PLAN + 2)?,
+                    support,
+                )
+            }
+        };
+        // Split planes: the plane-selection masks are structure, the stride is
+        // data. A dynamic level uses the masks its split levels share (a level
+        // that does not split has stride 0, so its plane term is zero).
+        let split = match level {
+            Level::Static(l) => super::Resource::plan(&r.surface.levels[l as usize]).split,
+            // Admission (`Plan::shared_split`) refused levels whose masks differ.
+            Level::Dynamic(_) => r
+                .surface
+                .levels
+                .iter()
+                .find_map(|l| super::Resource::plan(l).split),
+        };
+        let pitch = level_word(c, o, r, level, PLAN)?;
         let pitch = c.s.op1(Op::UConvert, t, pitch)?;
-        let sx = c.s.u32c(plan.width.trailing_zeros());
-        let sy = c.s.u32c(plan.height.trailing_zeros());
         let col = c.s.shr(t, x, sx)?;
         let row = c.s.shr(t, y, sy)?;
         let row = c.s.op2(Op::IMul, t, row, pitch)?;
         let index = c.s.add(t, row, col)?;
-        let bytes = r.parameter64(c, o, at + 3)?;
+        let bytes = level_word64(c, o, r, level, PLAN + 3)?;
         let mut off = c.s.op2(Op::IMul, t, index, bytes)?;
-        if let Some(s) = plan.split {
+        if let Some(s) = split {
             // Plane index from micro tile coordinate bits; masks are structural.
             let mut k = c.s.u64c(0);
             for (axis, v) in [x, y].into_iter().enumerate() {
@@ -218,19 +266,19 @@ impl Plan {
                     k = c.s.xor(t, k, mask)?;
                 }
             }
-            let stride = r.parameter64(c, o, split_at)?;
+            let stride = split_word64(c, o, r, level)?;
             let plane = c.s.op2(Op::IMul, t, k, stride)?;
             off = c.s.add(t, off, plane)?;
         }
         for (axis, v) in [x, y].into_iter().enumerate() {
             for b in 0..14 {
-                if [plan.x[b], plan.y[b]][axis] == 0 {
+                if !support[axis][b] {
                     continue;
                 }
                 let bit = c.s.u64c(1 << b);
                 let bit = c.s.and(t, v, bit)?;
                 let set = c.s.nz64(bit)?;
-                let delta = r.parameter64(c, o, at + 5 + (axis * 14 + b) * 2)?;
+                let delta = level_word64(c, o, r, level, PLAN + 5 + (axis * 14 + b) * 2)?;
                 let zero = c.s.u64c(0);
                 let delta = c.s.select(t, set, delta, zero)?;
                 off = c.s.xor(t, off, delta)?;
@@ -266,6 +314,35 @@ impl Plan {
         }
         off
     }
+}
+
+/// The split-plane stride of `level` (`Resource::split_parameter`), as a u64.
+fn split_word64(
+    c: &mut crate::regs::Ctx,
+    o: usize,
+    r: &super::Resource,
+    level: super::sampling::Level,
+) -> crate::regs::CResult<Word> {
+    use super::sampling::Level;
+    let mut words = [0; 2];
+    for (w, word) in words.iter_mut().enumerate() {
+        *word = match level {
+            Level::Static(l) => r.parameter(c, o, r.split_parameter(l) + w)?,
+            Level::Dynamic(index) => {
+                let values: Vec<u32> = (0..=r.desc.last_level())
+                    .map(|l| r.parameters[r.split_parameter(l) + w])
+                    .collect();
+                c.image_parameter_indexed(
+                    o,
+                    r.parameter_base + r.split_parameter(0) + w,
+                    index,
+                    r.split_parameter(1) - r.split_parameter(0),
+                    &values,
+                )?
+            }
+        };
+    }
+    Ok(c.s.pack(words[0], words[1])?)
 }
 
 #[cfg(test)]

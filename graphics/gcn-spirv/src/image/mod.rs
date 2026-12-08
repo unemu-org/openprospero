@@ -25,7 +25,7 @@ pub use resource::{AdmissionError, Bindings, Resource, Sampler};
 pub use shaped::{view_image_type, view_shape, ViewDim, ViewShape};
 
 use crate::{
-    abi::{Fault, StateReg},
+    abi::{Diagnostic, Fault, StateReg},
     mem,
     regs::{abi, unsupported, CResult, Ctx},
     spv::Spv,
@@ -165,6 +165,14 @@ fn register(first: u8, k: usize, o: usize, i: &Instruction) -> CResult<u8> {
 /// MIMG operand order (Sea Islands 8.2.4): offset, bias, compare, body (x,y,lod).
 /// All source registers are read before a destination is written, including aliases.
 pub(crate) fn emit(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
+    // Parameter words are loaded once per instruction, in the block it starts in.
+    c.begin_image_site();
+    let r = emit_site(c, o, i);
+    c.end_image_site();
+    r
+}
+
+fn emit_site(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
     let Body::Mimg {
         dmask,
         unorm,
@@ -452,23 +460,39 @@ fn quad(c: &mut Ctx, o: usize, xy: [Word; 2], z: Option<Word>, live: Word) -> CR
     })
 }
 
-/// Refuse NaN, infinity, denormal inputs and magnitudes outside the exact small
-/// coordinate domain before any float-to-int conversion. No undefined SPIR-V casts.
+/// The texture unit's float-to-fixed conversion of a coordinate, LOD, bias,
+/// derivative input or depth reference (`opgpu_gcn::interp::texture::coordinate`,
+/// ASSUMED, `docs/research/s35-image-coordinates.md`): NaN becomes +0, a denormal
+/// zero of its sign, an infinity or a magnitude of at least 2^20 saturates to the
+/// largest f32 below 2^20 with its sign. The result is always in the exact small
+/// domain, so every later float-to-int conversion is defined, in unselected
+/// descriptors and inactive invocations as well. A converted value in a live
+/// invocation (`go`) is reported as [`Diagnostic::ImageCoordinate`]; the program goes on.
 fn finite(c: &mut Ctx, o: usize, v: Word, go: Word) -> CResult<Word> {
     let t = c.s.t.u32;
     let mask = c.s.u32c(0x7fff_ffff);
     let abs = c.s.and(t, v, mask)?;
+    let sign_mask = c.s.u32c(0x8000_0000);
+    let sign = c.s.and(t, v, sign_mask)?;
     let lo = c.s.u32c(0x0080_0000);
     let small = c.s.cmp(Op::ULessThan, abs, lo)?;
-    let z = c.s.u32c(0);
-    let nz = c.s.cmp(Op::INotEqual, abs, z)?;
-    let denorm = and(&mut c.s, small, nz)?;
     let hi = c.s.u32c((1_048_576f32).to_bits());
     let big = c.s.cmp(Op::UGreaterThanEqual, abs, hi)?;
+    let inf = c.s.u32c(0x7f80_0000);
+    let nan = c.s.cmp(Op::UGreaterThan, abs, inf)?;
+    let limit = c.s.u32c(opgpu_gcn::interp::texture::COORDINATE_LIMIT);
+    let saturated = c.s.or(t, sign, limit)?;
+    let value = c.s.select(t, big, saturated, v)?;
+    let value = c.s.select(t, small, sign, value)?;
+    let z = c.s.u32c(0);
+    let value = c.s.select(t, nan, z, value)?;
+    // Zeros are unchanged; every other small or big input is converted.
+    let nz = c.s.cmp(Op::INotEqual, abs, z)?;
+    let denorm = and(&mut c.s, small, nz)?;
     let bad = or(&mut c.s, denorm, big)?;
     let bad = and(&mut c.s, bad, go)?;
-    c.fault_stop_value(Fault::ImageCoordinate, o, bad, Some(v))?;
-    // Unselected descriptors and inactive invocations must also have defined casts.
-    let safe = c.s.select(t, go, v, z)?;
-    Ok(c.s.op1(Op::Bitcast, c.s.t.f32, safe)?)
+    c.abi
+        .diagnostic(&mut c.s, Diagnostic::ImageCoordinate, o, bad)
+        .map_err(abi(Some(o)))?;
+    Ok(c.s.op1(Op::Bitcast, c.s.t.f32, value)?)
 }

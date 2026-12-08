@@ -384,6 +384,22 @@ pub(crate) struct Ctx<'a> {
     pub touched: Vec<StateReg>,
     /// Covering byte spans of statically matching buffer address families.
     pub fetch_plans: HashMap<crate::mem::FetchKey, u32>,
+    /// The program function (index in the module), where [`Ctx::in_entry`] emits.
+    prog_fn: Option<usize>,
+    /// [`HostAbi::image_parameter_root`], emitted once in the program's entry block.
+    image_root: Option<Option<Word>>,
+    /// The MIMG instruction being translated: parameter words it loaded, in its first
+    /// block ([`Ctx::image_parameter`]).
+    image_site: Option<ImageSite>,
+}
+
+/// Image parameter words of one MIMG instruction. They are loaded in the block where
+/// its translation starts, which dominates all of its code, so each word is loaded once
+/// per instruction however many taps, levels and checks read it.
+struct ImageSite {
+    function: usize,
+    block: usize,
+    words: HashMap<(usize, usize), Word>,
 }
 
 impl<'a> Ctx<'a> {
@@ -418,7 +434,154 @@ impl<'a> Ctx<'a> {
             lane_read: false,
             touched: Vec::new(),
             fetch_plans: HashMap::new(),
+            prog_fn: None,
+            image_root: None,
+            image_site: None,
         }
+    }
+
+    /// Record the program function: [`Ctx::in_entry`] and the image parameter cache
+    /// only emit there.
+    pub fn set_program_function(&mut self) {
+        self.prog_fn = self.s.b.selected_function();
+    }
+
+    /// Start translating a MIMG instruction: parameter words are cached from here,
+    /// in the current block, until [`Ctx::end_image_site`].
+    pub fn begin_image_site(&mut self) {
+        self.image_site = match (self.s.b.selected_function(), self.s.b.selected_block()) {
+            (Some(function), Some(block)) => Some(ImageSite {
+                function,
+                block,
+                words: HashMap::new(),
+            }),
+            _ => None,
+        };
+    }
+
+    /// The MIMG instruction is translated: its cached words no longer dominate.
+    pub fn end_image_site(&mut self) {
+        self.image_site = None;
+    }
+
+    /// Word `word` of instruction `o`'s image parameter record (whose CPU value is
+    /// `value`). Inside a MIMG translation the load is emitted once, at the end of the
+    /// instruction's first block (before its terminator if it has one), and reused.
+    pub fn image_parameter(&mut self, o: usize, word: usize, value: u32) -> CResult<Word> {
+        let here = self.s.b.selected_function();
+        let site = self
+            .image_site
+            .as_ref()
+            .filter(|site| here == Some(site.function))
+            .map(|site| (site.block, site.words.get(&(o, word)).copied()));
+        let root = if here.is_some() && here == self.prog_fn {
+            self.image_root()?
+        } else {
+            None
+        };
+        match site {
+            Some((_, Some(v))) => Ok(v),
+            Some((block, None)) => {
+                let v = self.at_block_end(block, |c| {
+                    c.abi
+                        .image_parameter(&mut c.s, root, o, word, value)
+                        .map_err(abi(Some(o)))
+                })?;
+                if let Some(site) = self.image_site.as_mut() {
+                    site.words.insert((o, word), v);
+                }
+                Ok(v)
+            }
+            None => self
+                .abi
+                .image_parameter(&mut self.s, root, o, word, value)
+                .map_err(abi(Some(o))),
+        }
+    }
+
+    /// Word `word + index * stride` of instruction `o`'s image parameter record, for a
+    /// run-time `index` (u32) below `values.len()` (`values`: the CPU words). Emitted
+    /// where it is used: it depends on a value computed there.
+    pub fn image_parameter_indexed(
+        &mut self,
+        o: usize,
+        word: usize,
+        index: Word,
+        stride: usize,
+        values: &[u32],
+    ) -> CResult<Word> {
+        let here = self.s.b.selected_function();
+        let root = if here.is_some() && here == self.prog_fn {
+            self.image_root()?
+        } else {
+            None
+        };
+        self.abi
+            .image_parameter_indexed(&mut self.s, root, o, word, index, stride, values)
+            .map_err(abi(Some(o)))
+    }
+
+    /// [`HostAbi::image_parameter_root`], asked once and emitted in the entry block.
+    fn image_root(&mut self) -> CResult<Option<Word>> {
+        if let Some(root) = self.image_root {
+            return Ok(root);
+        }
+        let root = self.in_entry(|c| c.abi.image_parameter_root(&mut c.s).map_err(abi(None)))?;
+        self.image_root = Some(root);
+        Ok(root)
+    }
+
+    /// Run `f` (straight-line code) at the end of block `block` of the selected
+    /// function, before its merge instruction and terminator if it has them.
+    fn at_block_end<T>(
+        &mut self,
+        block: usize,
+        f: impl FnOnce(&mut Self) -> CResult<T>,
+    ) -> CResult<T> {
+        use rspirv::spirv::Op as O;
+        let cur = self.s.b.selected_block();
+        if cur == Some(block) {
+            return f(self);
+        }
+        let function = self
+            .s
+            .b
+            .selected_function()
+            .ok_or(CompileError::Shape("image parameter outside a function"))?;
+        let tail = {
+            let insts = &mut self.s.b.module_mut().functions[function].blocks[block].instructions;
+            let keep = insts
+                .iter()
+                .rposition(|i| {
+                    !matches!(
+                        i.class.opcode,
+                        O::Branch
+                            | O::BranchConditional
+                            | O::Switch
+                            | O::Return
+                            | O::ReturnValue
+                            | O::Kill
+                            | O::Unreachable
+                            | O::SelectionMerge
+                            | O::LoopMerge
+                    )
+                })
+                .map_or(0, |at| at + 1);
+            insts.split_off(keep)
+        };
+        self.s.b.select_block(Some(block))?;
+        let r = f(self);
+        let after = self.s.b.selected_block();
+        self.s.b.module_mut().functions[function].blocks[block]
+            .instructions
+            .extend(tail);
+        self.s.b.select_block(cur)?;
+        if after != Some(block) {
+            return Err(CompileError::Shape(
+                "an image parameter load is not straight-line code",
+            ));
+        }
+        r
     }
 
     /// Start translating instruction `i` at `o`.
@@ -853,6 +1016,7 @@ impl<'a> Ctx<'a> {
     /// the whole program (values cached across instructions, which may sit in
     /// conditional blocks).
     fn in_entry<T>(&mut self, f: impl FnOnce(&mut Self) -> CResult<T>) -> CResult<T> {
+        debug_assert!(self.prog_fn.is_none() || self.s.b.selected_function() == self.prog_fn);
         let cur = self.s.b.selected_block();
         self.s.b.select_block(Some(0))?;
         let r = f(self);

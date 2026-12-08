@@ -334,22 +334,34 @@ fn evaluate_backend(
     let (one, z) = (c.s.u32c(1f32.to_bits()), c.s.u32c(0));
     let w0 = c.s.cmp(Op::INotEqual, mw, one)?;
     let w1 = c.s.cmp(Op::INotEqual, mw, z)?;
+    // Only levels l0 and l1 are ever selected. Each selected slot runs the same
+    // body with its level as data: a static level when the image has only one.
+    let top = if single_level { 0 } else { r.desc.last_level() };
+    let top_c = c.s.u32c(top);
+    let slots: &[(Word, Word)] = if interpolate_mips {
+        &[(l0, w0), (l1, w1)]
+    } else {
+        &[(l0, w0)]
+    };
+    let mut selected = Vec::new();
+    let mut levels = Vec::new();
+    for &(l, w) in slots {
+        let within = c.s.cmp(Op::ULessThanEqual, l, top_c)?;
+        selected.push(and(&mut c.s, within, w)?);
+        levels.push(if top == 0 {
+            Level::Static(0)
+        } else {
+            // Unselected slots still read their level record: keep it in range.
+            Level::Dynamic(c.s.ext(t, crate::spv::glsl::U_MIN, &[l, top_c])?)
+        });
+    }
+    let got = sample_levels(
+        c, o, op, r, s, &levels, &selected, addr, xy, unorm, linear, go, image,
+    )?;
     let mut values = [[zero; 4]; 2];
-    for l in 0..=if single_level { 0 } else { r.desc.last_level() } {
-        if image.is_none() {
-            c.s.shape.software_levels += 1;
-        }
-        let level = c.s.u32c(l);
-        let a = c.s.cmp(Op::IEqual, l0, level)?;
-        let a = and(&mut c.s, a, w0)?;
-        let b = c.s.cmp(Op::IEqual, l1, level)?;
-        let b = and(&mut c.s, b, w1)?;
-        let selected = or(&mut c.s, a, b)?;
-        let lg = and(&mut c.s, go, selected)?;
-        let got = level_sample(c, o, op, r, s, l, addr, xy, unorm, linear, lg, image)?;
+    for (j, got) in got.iter().enumerate() {
         for k in 0..4 {
-            values[0][k] = c.s.select(t, a, got[k], values[0][k])?;
-            values[1][k] = c.s.select(t, b, got[k], values[1][k])?;
+            values[j][k] = c.s.select(t, selected[j], got[k], zero)?;
         }
     }
     if !interpolate_mips {
@@ -360,6 +372,234 @@ fn evaluate_backend(
         result[k] = lerp(&mut c.s, values[0][k], values[1][k], mw)?;
     }
     Ok(result)
+}
+
+/// The mip level whose record a texel access reads.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Level {
+    /// A level known at translation time.
+    Static(u32),
+    /// A level index (u32) at most the resource's LAST_LEVEL, read at run time.
+    Dynamic(Word),
+}
+
+/// Word `k` of `level`'s parameter record (`Resource::level_parameter`).
+pub(super) fn level_word(
+    c: &mut Ctx,
+    o: usize,
+    r: &Resource,
+    level: Level,
+    k: usize,
+) -> CResult<Word> {
+    match level {
+        Level::Static(l) => r.parameter(c, o, r.level_parameter(l) + k),
+        Level::Dynamic(index) => {
+            let values: Vec<u32> = (0..=r.desc.last_level())
+                .map(|l| r.parameters[r.level_parameter(l) + k])
+                .collect();
+            c.image_parameter_indexed(
+                o,
+                r.parameter_base + r.level_parameter(0) + k,
+                index,
+                r.level_parameter(1) - r.level_parameter(0),
+                &values,
+            )
+        }
+    }
+}
+
+/// Words `k` and `k + 1` of `level`'s record as a u64.
+pub(super) fn level_word64(
+    c: &mut Ctx,
+    o: usize,
+    r: &Resource,
+    level: Level,
+    k: usize,
+) -> CResult<Word> {
+    let lo = level_word(c, o, r, level, k)?;
+    let hi = level_word(c, o, r, level, k + 1)?;
+    Ok(c.s.pack(lo, hi)?)
+}
+
+/// Run `body` for iterations 0..n (u32 index) in one structured loop that is not
+/// unrolled, so the body is emitted once; a single iteration is emitted inline.
+fn counted_loop(
+    c: &mut Ctx,
+    n: u32,
+    mut body: impl FnMut(&mut Ctx, Word) -> CResult<()>,
+) -> CResult<()> {
+    let t = c.s.t.u32;
+    let zero = c.s.u32c(0);
+    if n == 1 {
+        return body(c, zero);
+    }
+    let pre = c.s.label();
+    let (header, inner, cont, done, next) =
+        (c.s.b.id(), c.s.b.id(), c.s.b.id(), c.s.b.id(), c.s.b.id());
+    c.s.b.branch(header)?;
+    c.s.b.begin_block(Some(header))?;
+    let it = c.s.b.phi(t, None, [(zero, pre), (next, cont)])?;
+    let count = c.s.u32c(n);
+    let more = c.s.cmp(Op::ULessThan, it, count)?;
+    c.s.b
+        .loop_merge(done, cont, rspirv::spirv::LoopControl::DONT_UNROLL, [])?;
+    c.s.b.branch_conditional(more, inner, done, [])?;
+    c.s.b.begin_block(Some(inner))?;
+    body(c, it)?;
+    c.s.b.branch(cont)?;
+    c.s.b.begin_block(Some(cont))?;
+    let one = c.s.u32c(1);
+    c.s.b.i_add(t, Some(next), it, one)?;
+    c.s.b.branch(header)?;
+    c.s.b.begin_block(Some(done))?;
+    Ok(())
+}
+
+/// Every tap of every level slot: one body, run in a loop over (slot, tap) in the
+/// order the taps were read before (slot 0 = l0 first, taps 0..3), so the first
+/// memory fault and every reported value are the same. Returns each slot's
+/// filtered (or point) value.
+#[allow(clippy::too_many_arguments)]
+fn sample_levels(
+    c: &mut Ctx,
+    o: usize,
+    op: Operation,
+    r: &Resource,
+    s: Option<Modes>,
+    levels: &[Level],
+    selected: &[Word],
+    addr: &[Word],
+    xy: [Word; 2],
+    unorm: bool,
+    linear: Word,
+    go: Word,
+    image: Option<native::FetchImage>,
+) -> CResult<Vec<[Word; 4]>> {
+    let t = c.s.t.u32;
+    let may_linear = !op.load && s.is_some_and(|s| s.xy.contains(&1));
+    let dimensions = if r.desc.rsrc_type() == 8 { 1 } else { 2 };
+    let taps: u32 = if may_linear { 1 << dimensions } else { 1 };
+    let n = levels.len() as u32 * taps;
+    if image.is_none() {
+        c.s.shape.software_levels += levels.len();
+        c.s.shape.software_taps += 1;
+    }
+    let body = |c: &mut Ctx, it: Word| -> CResult<([Word; 4], [Word; 2])> {
+        let (level, chosen) = if levels.len() == 1 {
+            (levels[0], selected[0])
+        } else {
+            let sh = c.s.u32c(taps.trailing_zeros());
+            let slot = c.s.shr(t, it, sh)?;
+            let zero = c.s.u32c(0);
+            let second = c.s.cmp(Op::INotEqual, slot, zero)?;
+            let level = match (levels[0], levels[1]) {
+                (Level::Dynamic(a), Level::Dynamic(b)) => {
+                    Level::Dynamic(c.s.select(t, second, b, a)?)
+                }
+                _ => unreachable!("two level slots are dynamic"),
+            };
+            (
+                level,
+                c.s.select(c.s.t.bool, second, selected[1], selected[0])?,
+            )
+        };
+        let lg = and(&mut c.s, go, chosen)?;
+        let tap = if n == 1 {
+            Tap::Const(0)
+        } else {
+            let mask = c.s.u32c(taps - 1);
+            Tap::Dynamic(c.s.and(t, it, mask)?)
+        };
+        level_sample(
+            c, o, op, r, s, level, tap, addr, xy, unorm, linear, lg, image,
+        )
+    };
+    if n == 1 {
+        let zero = c.s.u32c(0);
+        let (got, _) = body(c, zero)?;
+        return Ok(vec![got]);
+    }
+    // Each iteration's texel (4 words) and its slot's weights (2 words, after the
+    // texels), in a private array: values computed in the loop do not dominate after it.
+    let words = n * 4 + levels.len() as u32 * 2;
+    let length = c.s.u32c(words);
+    let array = c.s.b.type_array(t, length);
+    let results = c.s.global(array, rspirv::spirv::StorageClass::Private);
+    let ptr =
+        c.s.b
+            .type_pointer(None, rspirv::spirv::StorageClass::Private, t);
+    counted_loop(c, n, |c, it| {
+        let (got, weights) = body(c, it)?;
+        let four = c.s.u32c(4);
+        let first = c.s.op2(Op::IMul, t, it, four)?;
+        for (k, v) in got.into_iter().enumerate() {
+            let kc = c.s.u32c(k as u32);
+            let at = c.s.add(t, first, kc)?;
+            let p = c.s.b.access_chain(ptr, None, results, [at])?;
+            c.s.store(p, v)?;
+        }
+        let sh = c.s.u32c(taps.trailing_zeros());
+        let slot = c.s.shr(t, it, sh)?;
+        let two = c.s.u32c(2);
+        let slot = c.s.op2(Op::IMul, t, slot, two)?;
+        let base = c.s.u32c(n * 4);
+        let slot = c.s.add(t, slot, base)?;
+        for (k, w) in weights.into_iter().enumerate() {
+            let kc = c.s.u32c(k as u32);
+            let at = c.s.add(t, slot, kc)?;
+            let p = c.s.b.access_chain(ptr, None, results, [at])?;
+            c.s.store(p, w)?;
+        }
+        Ok(())
+    })?;
+    let load = |c: &mut Ctx, at: u32| -> CResult<Word> {
+        let at = c.s.u32c(at);
+        let p = c.s.b.access_chain(ptr, None, results, [at])?;
+        Ok(c.s.load(t, p)?)
+    };
+    let mut out = Vec::new();
+    for j in 0..levels.len() as u32 {
+        let mut texels = [[0; 4]; 4];
+        for tap in 0..taps {
+            for k in 0..4 {
+                texels[tap as usize][k] = load(c, ((j * taps + tap) * 4) + k as u32)?;
+            }
+        }
+        let weights = [load(c, n * 4 + j * 2)?, load(c, n * 4 + j * 2 + 1)?];
+        out.push(filter(c, texels, weights, may_linear, dimensions)?);
+    }
+    Ok(out)
+}
+
+/// The bilinear (or point) combination of a level's taps, as the hardware orders it.
+fn filter(
+    c: &mut Ctx,
+    taps: [[Word; 4]; 4],
+    weights: [Word; 2],
+    may_linear: bool,
+    dimensions: usize,
+) -> CResult<[Word; 4]> {
+    if !may_linear {
+        return Ok(taps[0]);
+    }
+    let mut out = [0; 4];
+    for (k, v) in out.iter_mut().enumerate() {
+        let a = lerp(&mut c.s, taps[0][k], taps[1][k], weights[0])?;
+        if dimensions == 1 {
+            *v = a;
+            continue;
+        }
+        let b = lerp(&mut c.s, taps[2][k], taps[3][k], weights[0])?;
+        *v = lerp(&mut c.s, a, b, weights[1])?;
+    }
+    Ok(out)
+}
+
+/// Which tap of a level a body reads.
+#[derive(Clone, Copy)]
+enum Tap {
+    Const(u32),
+    Dynamic(Word),
 }
 
 pub(super) fn clamp(c: &mut Ctx, o: usize, r: &Resource, sampler: &Sampler, v: Word) -> CResult<Word> {
@@ -411,6 +651,8 @@ pub(super) fn map_texel(s: &mut Spv, x: Word, size: Word, mode: u32) -> R<(Word,
     Ok((s.as_u32(v)?, inside))
 }
 
+/// One tap of `level`: its coordinate set-up (scaled, wrapped and weighted as
+/// before) and texel. Returns the tap's value and the level's two weights.
 #[allow(clippy::too_many_arguments)]
 fn level_sample(
     c: &mut Ctx,
@@ -418,19 +660,22 @@ fn level_sample(
     op: Operation,
     r: &Resource,
     s: Option<Modes>,
-    level: u32,
+    level: Level,
+    tap: Tap,
     addr: &[Word],
     xy: [Word; 2],
     unorm: bool,
     linear: Word,
     go: Word,
     image: Option<native::FetchImage>,
-) -> CResult<[Word; 4]> {
+) -> CResult<([Word; 4], [Word; 2])> {
     let t = c.s.t.u32;
     let may_linear = !op.load && s.is_some_and(|s| s.xy.contains(&1));
+    let size = [
+        level_word(c, o, r, level, 0)?,
+        level_word(c, o, r, level, 1)?,
+    ];
     let dimensions = if r.desc.rsrc_type() == 8 { 1 } else { 2 };
-    let at = r.level_parameter(level);
-    let size = [r.parameter(c, o, at)?, r.parameter(c, o, at + 1)?];
     let mut base = [c.s.i32c(0); 2];
     let mut weights = [c.s.u32c(0); 2];
     for k in 0..dimensions {
@@ -481,90 +726,88 @@ fn level_sample(
             weights[k] = c.s.select(t, linear, w, zero)?;
         }
     }
-    let mut taps = [[c.s.u32c(0); 4]; 4];
-    let tap_count = if may_linear { 1 << dimensions } else { 1 };
-    for (tap, got) in taps.iter_mut().enumerate().take(tap_count) {
-        if image.is_none() {
-            c.s.shape.software_taps += 1;
-        }
-        let mut active = go;
-        let mut inside = c.s.boolc(true);
-        let mut coord = [0; 2];
-        for k in 0..2 {
-            let step = ((tap >> k) & 1) as u32;
-            let unwanted = c.s.u32c(if step == 0 { 1f32.to_bits() } else { 0 });
-            let weight_nonzero = c.s.cmp(Op::INotEqual, weights[k], unwanted)?;
-            active = and(&mut c.s, active, weight_nonzero)?;
-            let step = c.s.i32c(step as i32);
-            let x = c.s.add(c.s.t.i32, base[k], step)?;
-            let mode = if k == 1 && r.desc.rsrc_type() == 8 {
-                2
-            } else {
-                s.map_or(6, |s| s.clamp[k])
-            };
-            let (x, mut inrange) = map_texel(&mut c.s, x, size[k], mode)?;
-            if !op.load && matches!(mode, 4 | 5) {
-                let yes = c.s.boolc(true);
-                inrange = c.s.select(c.s.t.bool, linear, inrange, yes)?;
+    let mut active = go;
+    let mut inside = c.s.boolc(true);
+    let mut coord = [0; 2];
+    for k in 0..2 {
+        // Tap bit k selects the second texel along axis k; its weight must not
+        // make that texel's contribution vanish.
+        let (step, unwanted) = match tap {
+            Tap::Const(tap) => {
+                let step = (tap >> k) & 1;
+                (
+                    c.s.i32c(step as i32),
+                    c.s.u32c(if step == 0 { 1f32.to_bits() } else { 0 }),
+                )
             }
-            coord[k] = x;
-            inside = and(&mut c.s, inside, inrange)?;
+            Tap::Dynamic(tap) => {
+                let sh = c.s.u32c(k as u32);
+                let bit = c.s.shr(t, tap, sh)?;
+                let one = c.s.u32c(1);
+                let bit = c.s.and(t, bit, one)?;
+                let zero = c.s.u32c(0);
+                let first = c.s.cmp(Op::IEqual, bit, zero)?;
+                let unit = c.s.u32c(1f32.to_bits());
+                (c.s.as_i32(bit)?, c.s.select(t, first, unit, zero)?)
+            }
+        };
+        let weight_nonzero = c.s.cmp(Op::INotEqual, weights[k], unwanted)?;
+        active = and(&mut c.s, active, weight_nonzero)?;
+        let x = c.s.add(c.s.t.i32, base[k], step)?;
+        let mode = if k == 1 && r.desc.rsrc_type() == 8 {
+            2
+        } else {
+            s.map_or(6, |s| s.clamp[k])
+        };
+        let (x, mut inrange) = map_texel(&mut c.s, x, size[k], mode)?;
+        if !op.load && matches!(mode, 4 | 5) {
+            let yes = c.s.boolc(true);
+            inrange = c.s.select(c.s.t.bool, linear, inrange, yes)?;
         }
-        *got = texel(
+        coord[k] = x;
+        inside = and(&mut c.s, inside, inrange)?;
+    }
+    let mut got = texel(
+        c,
+        o,
+        r,
+        level,
+        coord,
+        inside,
+        s.map_or(0, |s| s.border),
+        active,
+        op.load,
+        image,
+    )?;
+    if op.compare {
+        let reference = finite(
             c,
             o,
-            r,
-            level,
-            coord,
-            inside,
-            s.map_or(0, |s| s.border),
+            addr[usize::from(op.offset) + usize::from(op.bias)],
             active,
-            op.load,
-            image,
         )?;
-        if op.compare {
-            let reference = finite(
-                c,
-                o,
-                addr[usize::from(op.offset) + usize::from(op.bias)],
-                active,
-            )?;
-            let depth = float(&mut c.s, got[0])?;
-            let func = s.unwrap().compare;
-            let pass = match func {
-                0 => c.s.boolc(false),
-                7 => c.s.boolc(true),
-                f => c.s.cmp(
-                    [
-                        Op::FOrdLessThan,
-                        Op::FOrdEqual,
-                        Op::FOrdLessThanEqual,
-                        Op::FOrdGreaterThan,
-                        Op::FUnordNotEqual,
-                        Op::FOrdGreaterThanEqual,
-                    ][(f - 1) as usize],
-                    reference,
-                    depth,
-                )?,
-            };
-            let (one, zero) = (c.s.u32c(1f32.to_bits()), c.s.u32c(0));
-            got[0] = c.s.select(t, pass, one, zero)?;
-        }
+        let depth = float(&mut c.s, got[0])?;
+        let func = s.unwrap().compare;
+        let pass = match func {
+            0 => c.s.boolc(false),
+            7 => c.s.boolc(true),
+            f => c.s.cmp(
+                [
+                    Op::FOrdLessThan,
+                    Op::FOrdEqual,
+                    Op::FOrdLessThanEqual,
+                    Op::FOrdGreaterThan,
+                    Op::FUnordNotEqual,
+                    Op::FOrdGreaterThanEqual,
+                ][(f - 1) as usize],
+                reference,
+                depth,
+            )?,
+        };
+        let (one, zero) = (c.s.u32c(1f32.to_bits()), c.s.u32c(0));
+        got[0] = c.s.select(t, pass, one, zero)?;
     }
-    if !may_linear {
-        return Ok(taps[0]);
-    }
-    let mut out = [0; 4];
-    for (k, v) in out.iter_mut().enumerate() {
-        let a = lerp(&mut c.s, taps[0][k], taps[1][k], weights[0])?;
-        if dimensions == 1 {
-            *v = a;
-            continue;
-        }
-        let b = lerp(&mut c.s, taps[2][k], taps[3][k], weights[0])?;
-        *v = lerp(&mut c.s, a, b, weights[1])?;
-    }
-    Ok(out)
+    Ok((got, weights))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -572,7 +815,7 @@ fn texel(
     c: &mut Ctx,
     o: usize,
     r: &Resource,
-    level: u32,
+    level: Level,
     xy: [Word; 2],
     inside: Word,
     border: u32,
@@ -588,13 +831,9 @@ fn texel(
     let mut raw = if let Some(image) = image {
         native::fetch(c, r, image, xy, read)?
     } else {
-        let at = r.level_parameter(level);
-        let plan = Resource::plan(&r.surface.levels[level as usize]);
-        let split_at = r.split_parameter(level);
-        let offset =
-            address::Plan::emit_parameters(c, o, r, &plan, at + 4, split_at, xy[0], xy[1])?;
+        let offset = address::Plan::emit(c, o, r, level, xy[0], xy[1])?;
         let wide = c.s.u64();
-        let base = r.parameter64(c, o, at + 2)?;
+        let base = level_word64(c, o, r, level, 2)?;
         let va = c.s.add(wide, base, offset)?;
         mem::image_components(c, o, va, r.bits, r.components, r.desc.num_format(), read)?
     };

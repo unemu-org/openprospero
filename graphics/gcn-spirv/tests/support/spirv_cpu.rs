@@ -431,6 +431,7 @@ impl Cpu {
                     }
                     Op::ConvertUToF => int(u64::from((a(0) as u32 as f32).to_bits())),
                     Op::ConvertSToF => int(u64::from((a(0) as u32 as i32 as f32).to_bits())),
+                    Op::ConvertFToS => int(u64::from(f32::from_bits(a(0) as u32) as i32 as u32)),
                     Op::FNegate => int(a(0) ^ 0x8000_0000),
                     Op::FOrdLessThan => int(u64::from(
                         f32::from_bits(a(0) as u32) < f32::from_bits(a(1) as u32),
@@ -448,6 +449,24 @@ impl Cpu {
                         self.flush_float_results,
                     )),
                     Op::ExtInst => int(match literal(&i.operands[1]) {
+                        // Floor, FMin, FMax, FClamp (operands ordered and not NaN).
+                        8 => u64::from(f32::from_bits(a(2) as u32).floor().to_bits()),
+                        37 => u64::from(
+                            f32::from_bits(a(2) as u32)
+                                .min(f32::from_bits(a(3) as u32))
+                                .to_bits(),
+                        ),
+                        40 => u64::from(
+                            f32::from_bits(a(2) as u32)
+                                .max(f32::from_bits(a(3) as u32))
+                                .to_bits(),
+                        ),
+                        43 => u64::from(
+                            f32::from_bits(a(2) as u32)
+                                .max(f32::from_bits(a(3) as u32))
+                                .min(f32::from_bits(a(4) as u32))
+                                .to_bits(),
+                        ),
                         38 => a(2).min(a(3)), // UMin
                         39 => ((a(2) as u32 as i32).min(a(3) as u32 as i32)) as u32 as u64,
                         41 => a(2).max(a(3)), // UMax

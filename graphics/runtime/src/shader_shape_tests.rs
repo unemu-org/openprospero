@@ -190,17 +190,21 @@ fn software_mips_taps_candidates_and_repeated_sites_expand_modules() {
     ] {
         report(name, c);
     }
+    // One tap body per site, run over (level slot, tap) in a loop: the bilinear
+    // taps and the levels of a mip chain share it (S35 LN15 size fix).
     assert_eq!(point.shape.lowering.software_taps, 1);
-    assert_eq!(linear.shape.lowering.software_taps, 4);
-    assert_eq!(mip.shape.lowering.software_levels, 4);
-    assert_eq!(mip.shape.lowering.software_taps, 16);
+    assert_eq!(linear.shape.lowering.software_taps, 1);
+    assert_eq!(mip.shape.lowering.software_levels, 2);
+    assert_eq!(mip.shape.lowering.software_taps, 1);
     assert_eq!(candidates.shape.lowering.software_samples, 4);
     assert_eq!(repeated.shape.lowering.software_samples, 4);
     assert_eq!(hybrid.shape.lowering.hybrid_samples, 1);
     assert_eq!(hybrid.shape.lowering.software_samples, 0);
     assert!(hybrid.shape.spirv.image > 0);
     assert_eq!(linear.shape.spirv.image, 0);
-    assert!(mip.shape.spirv.bytes > linear.shape.spirv.bytes * 2);
+    // Mip levels are run-time data: four levels cost less than twice one level.
+    assert!(mip.shape.spirv.bytes > linear.shape.spirv.bytes);
+    assert!(mip.shape.spirv.bytes < linear.shape.spirv.bytes * 2);
     assert!(candidates.shape.spirv.bytes > linear.shape.spirv.bytes * 2);
     assert!(repeated.shape.spirv.bytes > linear.shape.spirv.bytes * 2);
     assert!(hybrid.shape.spirv.bytes < linear.shape.spirv.bytes);
@@ -489,73 +493,105 @@ fn compact_native_count_is_logged_with_the_pipeline_key() {
 mod spirv_cpu;
 
 #[test]
-fn image_coordinate_fault_executes_with_instruction_and_offending_bits() {
-    use opgpu_gcn_spirv::{abi::Fault, rspirv::spirv::StorageClass};
+fn image_coordinates_are_converted_and_reported_without_stopping_the_draw() {
+    use opgpu_gcn::interp::texture::coordinate;
+    use opgpu_gcn_spirv::rspirv::{dr::Operand, spirv::StorageClass};
     use spirv_cpu::{Cpu, Value};
+    const ROOT: u64 = 0x1000_0000;
+    const L2: u64 = 0x2000_0000;
+    const DATA: u64 = 0x3000_0000;
     const USER: u64 = 0x4000_0000;
     const FAULT: u64 = 0x5000_0000;
     const PARAM: u64 = 0x6000_0000;
-    for (bits, class) in [
-        (0x7fc0_1234, "NaN"),
-        (0xff80_0000, "infinity"),
-        (1, "denormal"),
-        (0x4980_0000, "magnitude>=2^20"),
+    fn put(words: &mut [u32], byte: usize, value: u64) {
+        words[byte / 4] = value as u32;
+        words[byte / 4 + 1] = (value >> 32) as u32;
+    }
+    // Runs the authored image_sample_l with `bits` written into component
+    // `component` (X, Y or LOD) by a guest move; returns the published fault word,
+    // whether the invocation was killed and the exported colour.
+    let run = |component: usize, bits: u32| {
+        let (mut code, sites) = image_code(1);
+        code[component * 2 + 1] = bits;
+        let mut a = image_abi(&sites, 0, false, 1, false);
+        let b = binding(0, false);
+        let mut user = vec![0; 13];
+        user[..8].copy_from_slice(b.resources[0].words());
+        user[8..12].copy_from_slice(&b.samplers[0].words());
+        let compiled = build(&code, &mut a);
+        let mut cpu = Cpu::new(&compiled.words);
+        let mut root = vec![0; crate::mirror::ROOT_BYTES / 4];
+        put(&mut root, 0, L2);
+        // The 64x64 RGBA8 image at 0x10000 spans four pages.
+        let mut l2 = vec![0; crate::mirror::L2_BYTES / 4];
+        for k in 0..4 {
+            put(&mut l2, (16 + k) * 8, (DATA + k as u64 * 4096) | 1);
+        }
+        let data: Vec<u32> = (0..4 * 4096 / 4)
+            .map(|k: u32| k.wrapping_mul(0x9e37_79b9))
+            .collect();
+        let mut push = vec![0; 24];
+        put(&mut push, 0, ROOT);
+        put(&mut push, 8, FAULT);
+        put(&mut push, 24, USER);
+        put(&mut push, 88, PARAM);
+        cpu.storage(StorageClass::PushConstant, Value::words(&push));
+        cpu.memory = vec![
+            (ROOT, root),
+            (L2, l2),
+            (DATA, data),
+            (USER, user),
+            (FAULT, vec![0; 4]),
+            (PARAM, a.runtime_words()),
+        ];
+        cpu.run();
+        let output = cpu
+            .module
+            .types_global_values
+            .iter()
+            .find(|i| {
+                i.class.opcode == opgpu_gcn_spirv::rspirv::spirv::Op::Variable
+                    && i.operands[0] == Operand::StorageClass(StorageClass::Output)
+            })
+            .unwrap()
+            .result_id
+            .unwrap();
+        let detail: Vec<u32> = (1..4).map(|i| cpu.read32(FAULT + i * 4)).collect();
+        assert_eq!(detail, [0; 3], "a diagnostic writes no fault detail");
+        (
+            cpu.read32(FAULT),
+            cpu.killed,
+            cpu.variables[&output].clone(),
+        )
+    };
+    for bits in [
+        0x7fc0_1234, // NaN
+        0xff80_0000, // -infinity
+        0x7f80_0000, // +infinity
+        1,           // denormal
+        0x4980_0000, // 2^20
     ] {
-        // Check X, Y and explicit LOD independently. The bad value is written
-        // by guest instructions before MIMG, rather than supplied as a launch guess.
         for component in 0..3 {
-            let (mut code, sites) = image_code(1);
-            code[component * 2 + 1] = bits;
-            let mut a = image_abi(&sites, 0, false, 1, false);
-            let b = binding(0, false);
-            let mut user = vec![0; 13];
-            user[..8].copy_from_slice(b.resources[0].words());
-            user[8..12].copy_from_slice(&b.samplers[0].words());
-            let compiled = build(&code, &mut a);
-            let mut cpu = Cpu::new(&compiled.words);
-            let mut push = vec![0; 24];
-            for (at, address) in [(8, FAULT), (24, USER), (88, PARAM)] {
-                push[at / 4] = address as u32;
-                push[at / 4 + 1] = (address >> 32) as u32;
-            }
-            cpu.storage(StorageClass::PushConstant, Value::words(&push));
-            cpu.memory = vec![
-                (USER, user),
-                (FAULT, vec![0; 4]),
-                (PARAM, a.runtime_words()),
-            ];
-            cpu.run();
-            assert!(cpu.killed, "fault must still stop the shader");
-            let flags = cpu.read32(FAULT);
-            assert_eq!(flags, Fault::ImageCoordinate.bit());
-            assert_eq!(cpu.read32(FAULT + 8), sites[0] as u32);
-            assert_eq!(cpu.read32(FAULT + 12), bits);
-            let detail: Vec<_> = (1..4)
-                .flat_map(|i| cpu.read32(FAULT + i * 4).to_le_bytes())
-                .collect();
-            let message =
-                crate::shader::fault_message(flags, detail.as_slice().try_into().unwrap());
+            let (flags, killed, colour) = run(component, bits);
             assert!(
-                message.contains(&format!("instruction dword {}", sites[0])),
-                "{message}"
+                !killed,
+                "{bits:#x} in component {component} must not stop the draw"
             );
-            assert!(
-                message.contains(&format!("value_class={class} bits={bits:#010x}")),
-                "{message}"
-            );
-
-            // A later reporter must not replace any part of the winning tuple.
-            let helper = cpu.module.debug_names.iter().find_map(|i| match i.operands.as_slice() {
-                [opgpu_gcn_spirv::rspirv::dr::Operand::IdRef(id), opgpu_gcn_spirv::rspirv::dr::Operand::LiteralString(name)]
-                    if name == "graphics_fault_detail" => Some(*id),
-                _ => None,
-            }).unwrap();
-            cpu.call(
-                helper,
-                &[Value::Int(1), Value::Int(99), Value::Int(0), Value::Int(1)],
-            );
-            assert_eq!(cpu.read32(FAULT + 8), sites[0] as u32);
-            assert_eq!(cpu.read32(FAULT + 12), bits);
+            assert_eq!(flags, crate::shader::COORDINATE_CONVERTED);
+            assert!(!opgpu_vulkan::draw_failed(flags));
+            // The texel is the one the converted coordinate selects.
+            // A saturated X or Y saturates again once scaled by the 64-texel size.
+            let rescaled =
+                component < 2 && f32::from_bits(coordinate(bits)).abs() * 64. >= 1_048_576.;
+            let (flags, killed, want) = run(component, coordinate(bits));
+            let again = if rescaled {
+                crate::shader::COORDINATE_CONVERTED
+            } else {
+                0
+            };
+            assert_eq!((flags, killed), (again, false));
+            assert_eq!(colour, want, "{bits:#x} in component {component}");
+            assert_ne!(want, Value::words(&[0; 4]), "the sample reads the image");
         }
     }
 }
@@ -1950,3 +1986,6 @@ fn full_range_varying_interfaces_match_and_compact_sparse_offsets() {
         }
     }
 }
+
+#[path = "shader_size_tests.rs"]
+mod size;
