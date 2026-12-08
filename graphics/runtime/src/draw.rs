@@ -183,6 +183,13 @@ pub struct DrawEngine {
     pub texture_mode: crate::native_textures::TextureMode,
     #[cfg(test)]
     force_native_texture_fallback: bool,
+    /// Set only inside execute_discovery: a run-time shader fault that is not
+    /// a memory-safety fault becomes the skip below, with its message here.
+    discovery_shader_faults: bool,
+    pub(crate) discovery_shader_fault: Option<String>,
+    /// Test-only: report this fault mask/detail as the next draw's GPU result.
+    #[cfg(test)]
+    pub(crate) test_shader_fault: Option<(u32, [u8; 12])>,
     /// Differential diagnostic: zero the resolved table and use exact VA walks.
     pub page_walk_buffers: bool,
     pub buffer_stats: crate::buffer_ranges::BufferStats,
@@ -2624,6 +2631,28 @@ impl DrawEngine {
         }
     }
 
+    /// Discovery resolves this draw before continuing CP state, so refusals are
+    /// attributed to the actual packet rather than a later label/flush.
+    #[cold]
+    pub(crate) fn execute_discovery(
+        &mut self,
+        maps: &Mappings,
+        backing: &mut impl Backing,
+        ctx: u32,
+        regs: &opgpu_pm4::ShadowRegs,
+        packets: &PacketState,
+        packet: DrawPacket,
+    ) -> Result<&'static str, Fault> {
+        let batching = self.batching;
+        self.batching = false;
+        self.discovery_shader_faults = true;
+        self.discovery_shader_fault = None;
+        let outcome = self.execute(maps, backing, ctx, regs, packets, packet);
+        self.discovery_shader_faults = false;
+        self.batching = batching;
+        outcome
+    }
+
     pub fn execute(
         &mut self,
         maps: &Mappings,
@@ -2941,6 +2970,15 @@ impl DrawEngine {
         regs: &opgpu_pm4::ShadowRegs,
         d: &DrawState,
     ) -> Result<(), DrawError> {
+        #[cfg(test)]
+        if let Some((flags, detail)) = self.test_shader_fault.take() {
+            return Err(shader_fault(
+                self.discovery_shader_faults,
+                &mut self.discovery_shader_fault,
+                flags,
+                &detail,
+            ));
+        }
         loop {
             let prep = self.prep_mark();
             let mark = self.other_mark();
@@ -3582,23 +3620,10 @@ impl DrawEngine {
             self.prep_finish(texture_prep, PrepPhase::TextureLookup);
             let translation_prep = self.prep_mark();
             native_bindings[shaders.len()] = textures;
-            let mut abi =
-                crate::shader::GraphicsAbi::new(shader.clone(), launch, d.io.col_format, true)
-                    .with_io(d.io)
-                    .with_rectlist(
-                        d.primitive_type == 17,
-                        d.raster.su_sc_mode_cntl & (1 << 19) != 0,
-                    )
-                    .with_dx_clip(d.viewport.clip_cntl & (1 << 19) != 0)
-                    .with_depth_before_shader(
-                        fields::db_shader_control::DEPTH_BEFORE_SHADER.get(d.depth.shader_control)
-                            != 0,
-                    )
-                    .with_depth_clear(z_clear(d).then_some(d.depth.depth_clear))
-                    .with_export_rounding(colour::export_rounding(d))
-                    .with_images(image_bindings)
-                    .with_native_images(native_routes)
-                    .with_native_reasons(native_reasons);
+            let mut abi = shader_abi(shader.clone(), launch, d)
+                .with_images(image_bindings)
+                .with_native_images(native_routes)
+                .with_native_reasons(native_reasons);
             // Small draws retain the direct wrapper: its extra guest executions
             // cost less than allocating and dispatching an export buffer. Bound
             // exports and indices to the per-draw geometry budget. Its maximum
@@ -4953,7 +4978,12 @@ impl DrawEngine {
             let mut detail = [0; 12];
             heap.read(aligned + fault_offset + 4, &mut detail)
                 .map_err(gpu_fault)?;
-            return Err(gpu_fault(crate::shader::fault_message(flags, &detail)));
+            return Err(shader_fault(
+                self.discovery_shader_faults,
+                &mut self.discovery_shader_fault,
+                flags,
+                &detail,
+            ));
         }
         if flags & crate::shader::LANE_DESCRIPTOR != 0 {
             return skip("skipped_graphics_ADD_TID_ENABLE");
@@ -5381,30 +5411,8 @@ fn validate_program(p: &Program) -> Result<(), DrawError> {
         }
     }
     for (_, i) in &p.insts {
-        if i.format == Format::Ds || matches!(i.body, Body::Buffer { lds: true, .. }) {
-            return skip("skipped_lds_8f");
-        }
-        // Batched rollback is valid because shaders write only private colour,
-        // depth and status storage. Guest stores/atomics need a new commit
-        // contract before this gate can be broadened.
-        if [
-            "store",
-            "atomic",
-            "sendmsg",
-            "mbcnt",
-            "readlane",
-            "readfirstlane",
-            "writelane",
-        ]
-        .iter()
-        .any(|n| i.name().contains(n))
-        {
-            return skip("skipped_graphics_lane_or_write_slice");
-        }
-        if !images {
-            if let Some(reason) = buffer_exec_refusal(i) {
-                return skip(reason);
-            }
+        if let Some(reason) = instruction_refusal(i, images) {
+            return skip(reason);
         }
     }
     Ok(())
@@ -5636,24 +5644,13 @@ fn validate_state(regs: &opgpu_pm4::ShadowRegs, d: &DrawState) -> Result<(), Dra
         .first()
         .filter(|_| !mrt)
         .and_then(colour::target_storage);
-    if let Some(t) = d.targets.first().filter(|_| !mrt) {
-        if t.info & 3 != 0 {
-            return skip("skipped_CB_COLOR0_INFO_ENDIAN");
-        }
-        // GFX7 ROUND_MODE=1 is ROUND_TRUNCATE. Vulkan's UNORM conversion
-        // cannot implement it (e.g. 0.5 must become 127, not 128). Mesa sets
-        // it for every non-normalized type. Half-float conversion and blend
-        // rounding are checked separately in the non-RGBA8 admission below.
-        if t.info & (1 << 18) != 0 && !storage.is_some_and(|f| f.is_float()) {
-            return skip("skipped_CB_COLOR0_INFO_ROUND_MODE");
-        }
-        if t.slot != 0
-            || storage.is_none()
-            || t.slices() != (0, 1)
-            || d.blend.color_control != 0xcc0010
-        {
-            return skip("skipped_target_format_or_blend");
-        }
+    if let Some(reason) = d
+        .targets
+        .first()
+        .filter(|_| !mrt)
+        .and_then(|t| target_format_refusal(t, d.blend.color_control))
+    {
+        return skip(reason);
     }
     if let Some(t) = d.targets.first().filter(|_| !mrt) {
         // READ: CIK CB_COLOR0_INFO.BLEND_OPT_DONT_RD_DST[22:20] and
@@ -6691,6 +6688,31 @@ impl DepthFrame {
     }
 }
 
+/// Diagnostic fetch-target admission using the same pointer and CFG gates as
+/// live preparation. Keep this CFG scan off the live path: live draws iterate
+/// cached `Analyzed.calls` and insert incrementally, avoiding a temporary vector
+/// from `collect::<Result<BTreeMap<_, _>, _>>()`. The structural guard in
+/// tests/inventory_disabled.rs protects that separation and gate equivalence.
+pub(crate) fn resolve_subroutines<'a, T: 'a>(
+    shader: &'a state::Shader,
+    program: &'a Program,
+    mut read: impl FnMut(u64) -> Result<T, Fault> + 'a,
+) -> impl Iterator<Item = Result<(u64, T), DrawError>> + 'a {
+    program.calls().map(move |block| {
+        let Terminator::Call { target, .. } = program.blocks[block].term else {
+            unreachable!()
+        };
+        let va = shader
+            .user_pointer(target as usize)
+            .ok_or(DrawError::Skip("skipped_fetch_target_not_user_pointer"))?;
+        let sub = read(va).map_err(|e| match e {
+            Fault::BadPacket { .. } => DrawError::Skip("skipped_fetch_shader_cfg"),
+            _ => DrawError::Fault(e),
+        })?;
+        Ok((va, sub))
+    })
+}
+
 pub fn read_program(
     maps: &Mappings,
     backing: &impl Backing,
@@ -6698,6 +6720,25 @@ pub fn read_program(
     va: u64,
 ) -> Result<Program, Fault> {
     read_program_kind(maps, backing, ctx, va, Kind::Shader)
+}
+/// Diagnostic census: the program with exactly the words it was built from,
+/// so a cached copy can be revalidated by comparing current bytes.
+pub(crate) fn read_program_words(
+    maps: &Mappings,
+    backing: &impl Backing,
+    ctx: u32,
+    va: u64,
+    subroutine: bool,
+) -> Result<(Program, Vec<u32>), Fault> {
+    let kind = if subroutine {
+        Kind::Subroutine
+    } else {
+        Kind::Shader
+    };
+    Ok(
+        read_program_prefix_words(maps, backing, ctx, va, kind, 4096)?
+            .expect("the full program budget returns a program or a fault"),
+    )
 }
 /// Read a fetch subroutine's reachable extent through the same MAP boundary.
 pub fn read_subroutine(
@@ -6823,6 +6864,39 @@ fn read_program_prefix_words(
         }
         goal = (words.len() * 2).min(4096);
     }
+}
+
+/// Skip reason of a discovery-mode run-time shader fault. The executor adds
+/// the fault message from `DrawEngine::discovery_shader_fault`.
+pub(crate) const DISCOVERY_SHADER_FAULT: &str = "skipped_shader_runtime_fault";
+
+/// Discovery continues after value/control-flow/image faults of one draw.
+/// Fault::Memory (an unmapped or unpermitted access) and bits outside the
+/// recompiler's catalogue keep failing the submit.
+pub(crate) fn discovery_skips_shader_fault(flags: u32) -> bool {
+    use opgpu_gcn_spirv::abi::Fault;
+    let known = Fault::ALL
+        .iter()
+        .fold(crate::shader::REFUSALS, |m, f| m | f.bit());
+    flags & !known == 0 && flags & Fault::Memory.bit() == 0
+}
+
+/// A fatal run-time shader fault, reported after the draw ran on the GPU.
+/// Discovery (OPGPU_DISCOVERY=1) records non-memory faults as a skip of this
+/// draw; memory-safety and uncatalogued fault bits still fail.
+#[cold]
+fn shader_fault(
+    discovery: bool,
+    message_slot: &mut Option<String>,
+    flags: u32,
+    detail: &[u8; 12],
+) -> DrawError {
+    let message = crate::shader::fault_message(flags, detail);
+    if discovery && discovery_skips_shader_fault(flags) {
+        *message_slot = Some(message);
+        return DrawError::Skip(DISCOVERY_SHADER_FAULT);
+    }
+    gpu_fault(message)
 }
 
 fn gpu_fault(e: String) -> DrawError {
@@ -7624,4 +7698,90 @@ impl DrawEngine {
             gpu_writes: None,
         });
     }
+}
+
+/// Per-instruction part of the live graphics gate; safe to inspect past refusal.
+#[inline]
+pub(crate) fn instruction_refusal(
+    i: &opgpu_gcn::Instruction,
+    images: bool,
+) -> Option<&'static str> {
+    if i.format == Format::Ds || matches!(i.body, Body::Buffer { lds: true, .. }) {
+        return Some("skipped_lds_8f");
+    }
+    // Batched rollback is valid because shaders write only private colour,
+    // depth and status storage. Guest stores/atomics need a new commit
+    // contract before this gate can be broadened.
+    if [
+        "store",
+        "atomic",
+        "sendmsg",
+        "mbcnt",
+        "readlane",
+        "readfirstlane",
+        "writelane",
+    ]
+    .iter()
+    .any(|n| i.name().contains(n))
+    {
+        return Some("skipped_graphics_lane_or_write_slice");
+    }
+    if !images {
+        if let Some(reason) = buffer_exec_refusal(i) {
+            return Some(reason);
+        }
+    }
+    None
+}
+
+/// Colour format/view gate of the one non-MRT colour target, independent of
+/// earlier raster/depth refusals. MRT draws use `colour::validate_mrt` instead.
+#[inline]
+pub(crate) fn target_format_refusal(
+    t: &opgpu_drawstate::state::ColorTarget,
+    color_control: u32,
+) -> Option<&'static str> {
+    if t.info & 3 != 0 {
+        return Some("skipped_CB_COLOR0_INFO_ENDIAN");
+    }
+    let storage = colour::target_storage(t);
+    // GFX7 ROUND_MODE=1 is ROUND_TRUNCATE. Vulkan's UNORM conversion
+    // cannot implement it (e.g. 0.5 must become 127, not 128). Mesa sets
+    // it for every non-normalized type. Half-float conversion and blend
+    // rounding are checked separately in the non-RGBA8 admission.
+    if t.info & (1 << 18) != 0 && !storage.is_some_and(|f| f.is_float()) {
+        return Some("skipped_CB_COLOR0_INFO_ROUND_MODE");
+    }
+    if t.slot != 0 || storage.is_none() || t.slices() != (0, 1) || color_control != 0xcc0010 {
+        return Some("skipped_target_format_or_blend");
+    }
+    None
+}
+
+/// The same software graphics ABI for live translation and static admission.
+#[inline]
+pub(crate) fn shader_abi(
+    shader: opgpu_drawstate::state::Shader,
+    launch: opgpu_drawstate::Launch,
+    d: &DrawState,
+) -> crate::shader::GraphicsAbi {
+    crate::shader::GraphicsAbi::new(shader, launch, d.io.col_format, true)
+        .with_io(d.io)
+        .with_rectlist(
+            d.primitive_type == 17,
+            d.raster.su_sc_mode_cntl & (1 << 19) != 0,
+        )
+        .with_dx_clip(d.viewport.clip_cntl & (1 << 19) != 0)
+        .with_depth_before_shader(
+            fields::db_shader_control::DEPTH_BEFORE_SHADER.get(d.depth.shader_control) != 0,
+        )
+        .with_depth_clear(z_clear(d).then_some(d.depth.depth_clear))
+        .with_export_rounding(colour::export_rounding(d))
+}
+
+/// CB_COLOR_CONTROL colour-block mode. Live execution dispatches these before
+/// the ordinary draw gates and never reads the pixel shader.
+#[inline]
+pub(crate) fn colour_block_mode(d: &DrawState) -> Option<u32> {
+    colour_block::operation(d)
 }

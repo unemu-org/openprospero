@@ -256,12 +256,25 @@ impl ShadowRegs {
     }
 
     /// Written registers in `window` as `(absolute dword index, value)`, in index order.
+    /// Walks the written bitmap, so the cost follows the written count rather
+    /// than the window size (16 Ki dwords for UCONFIG).
     pub fn iter(&self, window: Window) -> impl Iterator<Item = (u32, u32)> + '_ {
         let bank = &self.banks[window.slot()];
-        (0..window.dwords()).filter_map(move |off| {
-            bank.get(off as usize)
-                .map(|v| (window.first_dword() + off, v))
-        })
+        bank.written
+            .iter()
+            .enumerate()
+            .flat_map(move |(word, &bits)| {
+                let mut bits = bits;
+                std::iter::from_fn(move || {
+                    if bits == 0 {
+                        return None;
+                    }
+                    let off = word * 64 + bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    Some(off)
+                })
+            })
+            .map(move |off| (window.first_dword() + off as u32, bank.values[off]))
     }
 }
 
@@ -441,5 +454,21 @@ mod tests {
             r.iter(Window::Context).collect::<Vec<_>>(),
             vec![(0xA010, 1), (0xA011, 2), (0xA020, 3)]
         );
+    }
+
+    #[test]
+    fn bitmap_iter_matches_every_written_register_at_word_and_window_edges() {
+        let mut r = ShadowRegs::new();
+        for window in Window::ALL {
+            let (first, n) = (window.first_dword(), window.dwords());
+            for off in [0, 1, 62, 63, 64, 65, 127, 128, n / 2, n - 2, n - 1] {
+                r.write(first + off, [off ^ 0x5a5a]).unwrap();
+            }
+            let expected: Vec<_> = (0..n)
+                .filter_map(|off| r.get(first + off).map(|v| (first + off, v)))
+                .collect();
+            assert_eq!(r.iter(window).collect::<Vec<_>>(), expected);
+            assert_eq!(expected.len(), r.written(window));
+        }
     }
 }

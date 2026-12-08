@@ -325,3 +325,33 @@ sysctl() {
             executable.write_text('#!/bin/sh\nexit 0\n');executable.chmod(0o755)
             env=dict(QEMU=str(executable),QEMU_VHOST='1',QEMU_PREFIX='/unused',PATH='')
             self.assertEqual(s24.qemu_binary(env),str(executable.resolve()))
+
+
+class GpuInventoryEnvironmentTests(unittest.TestCase):
+    @patch.dict(os.environ, OP_OPGPU_RAM='file')
+    def test_inventory_run_path_and_explicit_path_reach_only_backend_environment(self):
+        for value, discovery in (('run', ''), ('/private/summary.json', ''), ('', ''), ('', '1'), ('/private/summary.json', '1')):
+            with self.subTest(value=value), tempfile.TemporaryDirectory() as tmp, \
+                 patch.dict(os.environ, OPGPU_INVENTORY=value, OPGPU_DISCOVERY=discovery):
+                d = Path(tmp)
+                (d/'iso').mkdir()
+                (d/'iso/opgpu.ko').write_bytes(b'authored module fixture')
+                process = Mock()
+                process.poll.return_value = None
+                def launch(*args, **kwargs):
+                    # A real child retains the inherited socket after Popen;
+                    # keep that endpoint alive while exercising graceful EOF.
+                    fd = os.dup(kwargs['pass_fds'][0])
+                    self.addCleanup(os.close, fd)
+                    return process
+                with patch.object(s24.subprocess, 'Popen', side_effect=launch) as popen:
+                    with s24.NoDrawBackend(d, '/built/opgpu', '1M'):
+                        expected = str((d/'gpu-requirements.json').resolve()) if value == 'run' or (not value and discovery == '1') else value
+                        self.assertEqual(popen.call_args.kwargs['env']['OPGPU_INVENTORY'], expected)
+                        self.assertEqual(os.environ['OPGPU_INVENTORY'], value)
+                        self.assertEqual(popen.call_args.kwargs['env']['OPGPU_DISCOVERY'], discovery)
+                process.wait.assert_called_once()
+                if value or discovery == '1':
+                    process.terminate.assert_not_called()
+                else:
+                    process.terminate.assert_called_once()

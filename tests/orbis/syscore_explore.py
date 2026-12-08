@@ -851,6 +851,7 @@ def memory_bytes(memory):
 class NoDrawBackend:
     """Per-run vhost connection and shared RAM; never touches the base image."""
     def __init__(self, directory, executable, memory, frames=None, frame_interval_ms=None, window=False, draws=False, capture_draw_class=None, capture_after_submit=None, capture_window=None, capture_window_bytes=None, capture=True, pad_input=None):
+        self.inventory_enabled = False
         self.capture = capture
         self.pad_input = pad_input
         self.directory, self.executable, self.memory = Path(directory), Path(executable), memory
@@ -921,8 +922,14 @@ class NoDrawBackend:
                 command.append("--window")
             if self.pad_input:
                 command.extend(["--pad-input", self.pad_input])
+            backend_env = os.environ.copy()
+            if backend_env.get("OPGPU_DISCOVERY") == "1" and not backend_env.get("OPGPU_INVENTORY"):
+                backend_env["OPGPU_INVENTORY"] = "run"
+            self.inventory_enabled = bool(backend_env.get("OPGPU_INVENTORY"))
+            if backend_env.get("OPGPU_INVENTORY") == "run":
+                backend_env["OPGPU_INVENTORY"] = str((self.directory / "gpu-requirements.json").resolve())
             self.process = subprocess.Popen(command, stdout=self.log, stderr=subprocess.STDOUT,
-                                            pass_fds=(self.pair[0].fileno(),))
+                                            pass_fds=(self.pair[0].fileno(),), env=backend_env)
             self.pair[0].close()
             if self.process.poll() is not None:
                 raise RuntimeError("opgpu backend exited before QEMU startup; see opgpu-backend.log")
@@ -951,7 +958,15 @@ class NoDrawBackend:
     def __exit__(self, *_):
         if self.process is not None:
             if self.process.poll() is None:
-                self.process.terminate()
+                if self.inventory_enabled and self.pair:
+                    # EOF lets the backend join its workers and flush the final
+                    # inventory through normal teardown before the watchdog.
+                    try:
+                        self.pair[1].shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        self.process.terminate()
+                else:
+                    self.process.terminate()
             try:
                 self.process.wait(timeout=10)
             except subprocess.TimeoutExpired:

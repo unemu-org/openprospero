@@ -127,6 +127,21 @@ pub trait Sink {
     }
     fn ib_fault(&mut self, _fault: IbFault) {}
     fn label_write(&mut self, _write: LabelWrite) {}
+    /// Emitted only by the discovery specialization, at the ordered skip. The
+    /// site borrows the actual ordered state; a recorder builds (or counts) its
+    /// signature before the next packet changes that state or memory.
+    fn discovery_skip<B: Backing>(&mut self, _site: SkipSite<'_>, _backing: &B) {}
+}
+
+/// One discovery skip: the packet, its engine and the live state at the skip.
+#[derive(Clone, Copy)]
+pub struct SkipSite<'a> {
+    pub maps: &'a Mappings,
+    pub ctx: u32,
+    pub state: &'a State,
+    pub item: &'a Item<'a>,
+    pub engine: u32,
+    pub reason: &'a str,
 }
 
 /// Opt-in write provenance, including physical aliases. Never used for execution.
@@ -245,6 +260,7 @@ pub struct Runtime {
     // Live transport yields memory waits; replay keeps its synchronous API.
     pub(crate) defer_waits: bool,
     pending: BTreeMap<u32, GraphicsResume>,
+    pub inventory: Option<crate::inventory::Inventory>,
 }
 
 struct GraphicsResume {
@@ -260,6 +276,12 @@ struct GraphicsResume {
 impl Runtime {
     pub(crate) fn submit_pending(&self, ctx: u32) -> bool {
         self.pending.contains_key(&ctx)
+    }
+
+    fn resumes(&self, submit: &Submit) -> bool {
+        self.pending
+            .get(&submit.ctx)
+            .is_some_and(|p| p.submit == *submit)
     }
 
     pub fn create(&mut self, ctx: u32) -> Result<(), Fault> {
@@ -329,6 +351,10 @@ impl Runtime {
         self.lane.states.get(&ctx)
     }
 
+    pub(crate) fn inventory_seed(&mut self, ctx: u32, state: State) {
+        self.lane.states.insert(ctx, state);
+    }
+
     /// Synchronous borrowing serializes submits, mapping mutations and revocation.
     /// No successful completion is emitted on any decode/execution/memory fault.
     pub fn submit(
@@ -339,6 +365,63 @@ impl Runtime {
         sink: &mut impl Sink,
     ) -> Result<Summary, Fault> {
         backing.submit_ingress()?;
+        // Disabled mode does no diagnostic reads, allocations, formatting or clocks.
+        if self.inventory.is_some() {
+            return self.submit_inventory(submit, backing, clock, sink);
+        }
+        self.submit_inner(submit, backing, clock, sink)
+    }
+
+    #[cold]
+    fn submit_inventory(
+        &mut self,
+        submit: &Submit,
+        backing: &mut impl Backing,
+        clock: &mut impl Clock,
+        sink: &mut impl Sink,
+    ) -> Result<Summary, Fault> {
+        let mut inventory = self.inventory.take().expect("inventory enabled");
+        // A resumed (previously yielded) submit was scanned when it arrived.
+        if !self.resumes(submit) {
+            inventory.scan(self, backing, submit);
+        }
+        let discovery = inventory.discovery_enabled();
+        let mut observed = crate::inventory::Observed {
+            inventory: &mut inventory,
+            sink,
+        };
+        let result = if discovery {
+            self.submit_execute::<true>(submit, backing, clock, &mut observed)
+        } else {
+            self.submit_inner(submit, backing, clock, &mut observed)
+        };
+        // A yielded submit completes later; its summary accumulates until then.
+        if !(result.is_ok() && self.resumes(submit)) {
+            inventory.execution(&self.last_summary, result.is_ok());
+        }
+        inventory.periodic();
+        self.inventory = Some(inventory);
+        result
+    }
+
+    #[inline]
+    fn submit_inner(
+        &mut self,
+        submit: &Submit,
+        backing: &mut impl Backing,
+        clock: &mut impl Clock,
+        sink: &mut impl Sink,
+    ) -> Result<Summary, Fault> {
+        self.submit_execute::<false>(submit, backing, clock, sink)
+    }
+
+    fn submit_execute<const DISCOVERY: bool>(
+        &mut self,
+        submit: &Submit,
+        backing: &mut impl Backing,
+        clock: &mut impl Clock,
+        sink: &mut impl Sink,
+    ) -> Result<Summary, Fault> {
         let mut saved = self.pending.remove(&submit.ctx);
         if saved.as_ref().is_some_and(|p| p.submit != *submit) {
             self.pending.insert(submit.ctx, saved.take().unwrap());
@@ -395,7 +478,7 @@ impl Runtime {
                 CommandBacking::new(&self.device.mappings, backing, submit, self.limits)
             };
             commands.trace = trace.as_ref();
-            let mut run = Run {
+            let mut run = Run::<_, _, _, DISCOVERY> {
                 maps: &self.device.mappings,
                 state,
                 backing: &mut commands,
@@ -578,7 +661,7 @@ impl Runtime {
 /// queue's own registers, and publishes the read pointer after the retired
 /// packets. Blocked waits keep their frames for the next service point.
 #[allow(clippy::too_many_arguments)]
-fn service_queue<B: Backing, C: Clock, S: Sink>(
+fn service_queue<B: Backing, C: Clock, S: Sink, const DISCOVERY: bool>(
     maps: &Mappings,
     queue: &mut crate::compute_queue::Queue,
     ctx: u32,
@@ -645,7 +728,7 @@ fn service_queue<B: Backing, C: Clock, S: Sink>(
         let (draw_base, refusal_base) = draws
             .as_ref()
             .map_or((0, 0), |d| (d.executed, d.refusals.values().sum::<u64>()));
-        let result = Run {
+        let result = Run::<_, _, _, DISCOVERY> {
             maps,
             state: &mut queue.state,
             backing: &mut *backing,
@@ -736,7 +819,7 @@ fn item_dwords(item: &Item<'_>) -> usize {
     }
 }
 
-fn validate_ib(ib: Ib) -> Result<(), Fault> {
+pub(crate) fn validate_ib(ib: Ib) -> Result<(), Fault> {
     if ib.kind > 1 || ib.dwords == 0 || ib.dwords > 0xf_ffff || ib.va & 3 != 0 {
         return Err(Fault::BadMessage("IB kind/size/alignment".into()));
     }
@@ -1034,7 +1117,7 @@ struct DrawCheckpoint {
     ib: Ib,
     consumed: Option<Vec<u8>>,
 }
-struct Run<'a, B, C, S> {
+struct Run<'a, B, C, S, const DISCOVERY: bool = false> {
     maps: &'a Mappings,
     state: &'a mut State,
     backing: &'a mut B,
@@ -1081,7 +1164,7 @@ fn prune_serials<T>(
     }
 }
 
-impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
+impl<B: Backing, C: Clock, S: Sink, const DISCOVERY: bool> Run<'_, B, C, S, DISCOVERY> {
     fn prune_checkpoints(&mut self) {
         prune_serials(
             &mut self.checkpoints,
@@ -1293,12 +1376,16 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
                         });
                     }
                 }
+                let skipped = DISCOVERY && log.action == "discovery_skipped";
                 self.sink.log(log);
                 result?;
                 if self.ring.is_some() {
                     // Retired position, so a later fault publishes a precise
                     // read pointer: every packet before it has executed.
                     top.resume = ((item.va() - top.ib.va) / 4) as usize + item_dwords(&item);
+                }
+                if DISCOVERY && skipped {
+                    continue;
                 }
                 if let Some(j) = item.jump() {
                     jump = Some(*j);
@@ -1341,23 +1428,23 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
     /// including all graphics state, draws and CE work, are explicit refusals.
     /// Admitted packets are then validated by the shared arms, exactly as on the
     /// graphics queue (EVENT_WRITE and EVENT_WRITE_EOS keep their refusals there).
-    fn ring_admit(&self, item: &Item<'_>, depth: u8) -> Result<(), Fault> {
+    /// `Ok(Some(reason))` is a refusal of this packet alone (a discovery skip);
+    /// `Err` is a ring framing fault that always stops the queue.
+    fn ring_admit(&self, item: &Item<'_>, depth: u8) -> Result<Option<String>, Fault> {
         let at = item.va();
-        let refuse = |what: String| {
-            Err(Fault::packet(
-                at,
-                format!("compute ring: unsupported {what}"),
-            ))
-        };
+        let refuse = |what: String| Ok(Some(format!("compute ring: unsupported {what}")));
         let (header, op) = match item {
-            Item::Type2 { .. } | Item::NopPad { .. } => return Ok(()),
+            Item::Type2 { .. } | Item::NopPad { .. } => return Ok(None),
             Item::Type3 { header, op, .. } => (header, op),
             // The ring holds whole packets up to the doorbell: a partial one
             // means the producer published too early. Nested IBs keep their rule.
             Item::Truncated { .. } if depth == 0 => {
-                return refuse("packet crossing the doorbell write pointer".into())
+                return Err(Fault::packet(
+                    at,
+                    "compute ring: unsupported packet crossing the doorbell write pointer",
+                ))
             }
-            Item::Truncated { .. } => return Ok(()),
+            Item::Truncated { .. } => return Ok(None),
             other => return refuse(format!("{other:?}")),
         };
         let admitted = match op {
@@ -1394,7 +1481,7 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
             _ => false,
         };
         if admitted {
-            Ok(())
+            Ok(None)
         } else {
             refuse(format!(
                 "{}: {op:?}",
@@ -1497,7 +1584,7 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
         let mut progress = false;
         for id in queues.ids(ctx) {
             let queue = queues.get_mut(ctx, id).expect("listed compute queue");
-            progress |= service_queue(
+            progress |= service_queue::<_, _, _, DISCOVERY>(
                 self.maps,
                 queue,
                 ctx,
@@ -1625,22 +1712,8 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
         // satisfying CP_SYNC, RAW_WAIT and write-confirm ordering as well.
         let register_dst = d.dst_sel() == 0 && d.das();
         let read_tags = register_dst && d.dst() == 0x3022c && d.daic();
-        if kind != 0
-            || d.control & !0xee30_e001 != 0
-            || d.src_cache_policy() == 3
-            || d.dst_cache_policy() == 3
-            || !matches!(d.src_sel(), 0 | 2 | 3)
-            || !matches!(d.dst_sel(), 0 | 3)
-            || (d.src_sel() == 0 && d.sas())
-            || (register_dst && !read_tags)
-            || d.command & 0x8000_0000 != 0
-            || d.src_swap() != 0
-            || d.dst_swap() != 0
-        {
-            return Err(Fault::packet(
-                at,
-                "unsupported DMA_DATA engine/control/address space/swap",
-            ));
+        if let Some(reason) = dma_form_refusal(kind, d) {
+            return Err(Fault::packet(at, reason));
         }
         let n = d.byte_count() as usize;
         // Classify accepted forms without changing their flush/fault ordering.
@@ -1702,6 +1775,18 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
         }
         Ok(())
     }
+    #[cold]
+    fn skip(&mut self, item: &Item<'_>, kind: u32, reason: &str) {
+        let site = SkipSite {
+            maps: self.maps,
+            ctx: self.submit.ctx,
+            state: self.state,
+            item,
+            engine: kind,
+            reason,
+        };
+        self.sink.discovery_skip(site, &*self.backing);
+    }
     fn packet(
         &mut self,
         item: &Item<'_>,
@@ -1711,7 +1796,25 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
     ) -> Result<(), Fault> {
         let at = item.va();
         if self.ring.is_some() {
-            self.ring_admit(item, frame.depth)?;
+            if let Some(reason) = self.ring_admit(item, frame.depth)? {
+                if DISCOVERY {
+                    // Ring work is skippable like graphics work; framing
+                    // faults (Err above) still stop the queue.
+                    self.skip(item, kind, &reason);
+                    if matches!(
+                        item,
+                        Item::Type3 {
+                            op: Op::DispatchDirect { .. } | Op::DispatchIndirect { .. },
+                            ..
+                        }
+                    ) {
+                        self.sum.skipped_dispatches += 1;
+                    }
+                    log.action = "discovery_skipped";
+                    return Ok(());
+                }
+                return Err(Fault::packet(at, reason));
+            }
         }
         let (header, op) = match *item {
             Item::Type0 { .. } => {
@@ -1764,46 +1867,43 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
         if let Some(engine) = self.draws.as_mut() {
             *engine.packets.entry((self.submit.ctx, code)).or_default() += 1;
         }
-        if header.predicate() || header.reserved_bits() != 0 || header.reset_filter_cam() {
-            return Err(Fault::packet(at, "predicated/reserved packet header"));
-        }
-        let expected = match code {
-            opcode::EVENT_WRITE_EOP => Some(5),
-            opcode::DRAW_PREAMBLE => Some(3),
-            opcode::LOAD_CONST_RAM | opcode::DUMP_CONST_RAM => Some(4),
-            opcode::DMA_DATA => Some(6),
-            opcode::INCREMENT_CE_COUNTER
-            | opcode::INCREMENT_DE_COUNTER
-            | opcode::WAIT_ON_CE_COUNTER
-            | opcode::WAIT_ON_DE_COUNTER_DIFF => Some(1),
-            opcode::RELEASE_MEM | opcode::WAIT_REG_MEM | opcode::ACQUIRE_MEM => Some(6),
-            opcode::INDIRECT_BUFFER | opcode::INDIRECT_BUFFER_CONST | opcode::SET_BASE => Some(3),
-            opcode::DRAW_INDEX_2 => Some(5),
-            opcode::DRAW_INDEX_OFFSET_2
-            | opcode::DRAW_INDIRECT
-            | opcode::DRAW_INDEX_INDIRECT
-            | opcode::DISPATCH_DIRECT
-            | opcode::SURFACE_SYNC => Some(4),
-            opcode::CONTEXT_CONTROL
-            | opcode::SET_PREDICATION
-            | opcode::INDEX_BASE
-            | opcode::DRAW_INDEX_AUTO => Some(2),
-            opcode::DISPATCH_INDIRECT => {
-                // SHADER_TYPE selects CS registers, not the queue/ring ABI.
-                // Graphics-queue indirect dispatches also set this bit. Decode
-                // both layouts; the execution lane refuses the ring VA form.
-                Some(if header.body_len() == 3 { 3 } else { 2 })
+        if DISCOVERY {
+            // Bounds are memory safety, even when the packet's form is refused.
+            match op {
+                Op::LoadConstRam { offset, dwords, .. } => {
+                    ConstantEngine::range(at, offset, dwords)?;
+                }
+                Op::WriteConstRam { offset, data } => {
+                    ConstantEngine::range(at, offset, data.len() as u32)?;
+                }
+                Op::DumpConstRam {
+                    control, dwords, ..
+                } => {
+                    ConstantEngine::range(at, control & 0xffff, dwords)?;
+                }
+                _ => (),
             }
-            opcode::EVENT_WRITE_EOS => Some(4),
-            opcode::INDEX_TYPE
-            | opcode::INDEX_BUFFER_SIZE
-            | opcode::NUM_INSTANCES
-            | opcode::CLEAR_STATE
-            | opcode::PFP_SYNC_ME => Some(1),
-            _ => None,
-        };
-        if expected.is_some_and(|n| n != header.body_len()) {
-            return Err(Fault::packet(at, "incorrect PM4 body length"));
+            if let Some(reason) = packet_header_refusal(header)
+                .or_else(|| packet_form_refusal(kind, op, header.body_len()))
+            {
+                self.flush_draws("discovery_refusal")?;
+                self.skip(item, kind, reason);
+                match op {
+                    Op::DispatchDirect { .. } | Op::DispatchIndirect { .. } => {
+                        self.sum.skipped_dispatches += 1
+                    }
+                    _ if opgpu_drawstate::state::DrawPacket::from_op(header, &op).is_some() => {
+                        self.sum.skipped_draws += 1;
+                        self.other_skipped_draws += 1;
+                    }
+                    _ => (),
+                }
+                log.action = "discovery_skipped";
+                return Ok(());
+            }
+        }
+        if let Some(reason) = packet_header_refusal(header) {
+            return Err(Fault::packet(at, reason));
         }
         match op {
             Op::Nop { body } => {
@@ -1813,15 +1913,10 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
                     engine.note_nop(self.submit.ctx, body);
                 }
             }
-            Op::SetReg(s) => {
+            Op::SetReg(_) => {
                 // GFX7's indexed SET_UCONFIG_REG VGT_PRIMITIVE_TYPE form is
                 // present in r86. Other indexed register banks are not modeled.
-                if s.reserved != 0
-                    || (s.index != 0
-                        && !(s.window == opgpu_pm4::Window::Uconfig
-                            && s.offset == 0x242
-                            && s.index == 1))
-                {
+                if packet_form_refusal(kind, op, header.body_len()).is_some() {
                     return Err(Fault::packet(at, "unsupported indexed register write"));
                 }
                 let applied = self
@@ -1833,11 +1928,11 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
                     self.sum.state += n as u64;
                 }
             }
-            Op::SetPredication { addr_lo, control } => {
+            Op::SetPredication { .. } => {
                 // Mesa ac_emit_cp_set_predication: GFX7 clear-predicate is two
                 // zero words (PREDICATION_OP_CLEAR). Active predicates need a
                 // query-memory model; keep those forms as strict faults.
-                if kind != 0 || addr_lo != 0 || control != 0 {
+                if packet_form_refusal(kind, op, header.body_len()).is_some() {
                     return Err(Fault::packet(
                         at,
                         "unsupported SET_PREDICATION engine/address/control",
@@ -1858,39 +1953,18 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
                         "unsupported EVENT_WRITE engine/control/event",
                     ));
                 }
-                // Linux sid.h EVENT_INDEX/INV_L2 and Mesa VGT_EVENT_TYPE;
-                // Mesa's event_write emits index 4 for partial flushes and 0
-                // for other simple events. SI additionally defines index 7
-                // for CACHE_FLUSH/CACHE_FLUSH_AND_INV with optional INV_L2.
-                // GFX7 CB/DB metadata flushes also use index 7 (ln7 witness),
-                // without INV_L2. Do not extend that alias to other events.
-                let reason = match (event_type, event_index, reserved) {
-                    // Finish prior CS, VS or PS work. The Vulkan backend uses
-                    // one ordered stream; a full dependency is conservative.
-                    (0x07, 4, 0) => "event_cs_partial_flush",
-                    (0x0f, 4, 0) => "event_vs_partial_flush",
-                    (0x10, 4, 0) => "event_ps_partial_flush",
-                    // Publish CB/DB data, invalidating caches for 0x16. The
-                    // backend's publication path resolves both attachments;
-                    // native consumers get its ordinary Vulkan dependencies.
-                    (0x06 | 0x16, 0, 0) | (0x06 | 0x16, 7, 0 | 0x0010_0000) => "event_cache_flush",
-                    // Drain vertex/primitive work before changing VGT state.
-                    (0x24, 0, 0) => "event_vgt_flush",
-                    // DB data+metadata; DB metadata only; CB metadata only;
-                    // CB pixel data only. Publishing all attachment planes is
-                    // stronger than these individual hardware cache actions.
-                    (0x2a | 0x2c | 0x2e | 0x31, 0, 0) => "event_attachment_flush",
-                    (0x2c | 0x2e, 7, 0) => "event_attachment_flush",
+                let reason = match event_write_kind(event_type, event_index, reserved) {
+                    Some(EventWriteKind::Barrier(reason)) => reason,
                     // Mesa si_barrier.c PIPELINESTAT_START/STOP: drain prior
                     // draws before changing collection state. Sampling still
                     // faults; never fabricate query values.
-                    (0x19 | 0x1a, 0, 0) => {
+                    Some(EventWriteKind::PipelineStats) => {
                         self.flush_draws("pipeline_stats_control")?;
                         self.state.pipeline_stats_enabled = Some(event_type == 0x19);
                         self.sum.state += 1;
                         return Ok(());
                     }
-                    _ => {
+                    None => {
                         return Err(Fault::packet(
                             at,
                             format!(
@@ -1907,7 +1981,7 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
                 self.barrier(reason)?;
             }
             Op::DrawPreamble { values } => {
-                if kind != 0 {
+                if packet_form_refusal(kind, op, header.body_len()).is_some() {
                     return Err(Fault::packet(at, "DRAW_PREAMBLE on CE"));
                 }
                 // AMD CIK PM4CMDDRAWPREAMBLE; Mesa gfx7.json register byte
@@ -1926,7 +2000,7 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
                 offset,
             } => {
                 let range = ConstantEngine::range(at, offset, dwords)?;
-                if kind != 1 || addr & 31 != 0 || offset & 31 != 0 || dwords & 7 != 0 {
+                if packet_form_refusal(kind, op, header.body_len()).is_some() {
                     return Err(Fault::packet(at, "invalid LOAD_CONST_RAM engine/alignment"));
                 }
                 self.flush_draws("load_const_ram")?;
@@ -1939,7 +2013,7 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
             }
             Op::WriteConstRam { offset, data } => {
                 let range = ConstantEngine::range(at, offset, data.len() as u32)?;
-                if kind != 1 {
+                if packet_form_refusal(kind, op, header.body_len()).is_some() {
                     return Err(Fault::packet(at, "WRITE_CONST_RAM on DE"));
                 }
                 for (chunk, word) in Arc::make_mut(&mut self.state.ce.ram)[range.clone()]
@@ -1957,11 +2031,7 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
                 addr,
             } => {
                 let range = ConstantEngine::range(at, control & 0xffff, dwords)?;
-                if kind != 1
-                    || control & !0x0600_ffff != 0
-                    || (control >> 25) & 3 == 3
-                    || addr & 3 != 0
-                {
+                if packet_form_refusal(kind, op, header.body_len()).is_some() {
                     return Err(Fault::packet(
                         at,
                         "invalid DUMP_CONST_RAM engine/control/address",
@@ -1982,11 +2052,11 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
                 )?;
                 log.action = "dump_const_ram";
             }
-            Op::IncrementCeCounter { control } => {
+            Op::IncrementCeCounter { .. } => {
                 // SI/CIK use a dummy word (SI guide section 2.3.2); PAL emits
                 // 1 for its combined SI/CI/VI builder. Admit 0 and that form;
                 // VI's additional CS-counter selection remains unsupported.
-                if kind != 1 || control > 1 {
+                if packet_form_refusal(kind, op, header.body_len()).is_some() {
                     return Err(Fault::packet(
                         at,
                         "unsupported INCREMENT_CE_COUNTER engine/control",
@@ -1996,14 +2066,14 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
                 self.state.ce.compare_count = self.state.ce.compare_count.wrapping_add(1);
             }
             Op::IncrementDeCounter => {
-                if kind != 0 {
+                if packet_form_refusal(kind, op, header.body_len()).is_some() {
                     return Err(Fault::packet(at, "INCREMENT_DE_COUNTER on CE"));
                 }
                 self.flush_draws("increment_de_counter")?;
                 self.state.ce.de_count = self.state.ce.de_count.wrapping_add(1);
             }
-            Op::WaitOnCeCounter { control } => {
-                if kind != 0 || control & !0x0800_0003 != 0 {
+            Op::WaitOnCeCounter { .. } => {
+                if packet_form_refusal(kind, op, header.body_len()).is_some() {
                     return Err(Fault::packet(
                         at,
                         "unsupported WAIT_ON_CE_COUNTER engine/control",
@@ -2019,7 +2089,7 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
                 self.state.ce.credits -= 1;
             }
             Op::WaitOnDeCounterDiff { diff } => {
-                if kind != 1 {
+                if packet_form_refusal(kind, op, header.body_len()).is_some() {
                     return Err(Fault::packet(at, "WAIT_ON_DE_COUNTER_DIFF on DE"));
                 }
                 if self
@@ -2073,13 +2143,7 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
             Op::EndOfPipe(e) => {
                 log.selectors = Some((e.data_sel(), e.int_sel()));
                 log.action = "eop";
-                if kind == 1
-                    || e.sel & !0xe303_0000 != 0
-                    || e.dst_sel() > 1
-                    || !matches!(e.int_sel(), 0 | 2)
-                    || !matches!(e.data_sel(), 0 | 1 | 2 | 4)
-                    || (e.data_sel() == 0 && e.int_sel() != 0)
-                {
+                if packet_form_refusal(kind, op, header.body_len()).is_some() {
                     return Err(Fault::packet(
                         at,
                         format!(
@@ -2118,28 +2182,26 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
             Op::EndOfShader(e) => {
                 log.action = "eos";
                 log.selectors = Some((e.data_sel, 0));
-                if kind != 0
-                    || e.event & !0x0f3f != 0
-                    || e.event_index() != 6
-                    || !matches!(e.event_type(), 0x2f | 0x30)
-                    || e.reserved != 0
-                {
-                    return Err(Fault::packet(
-                        at,
-                        format!(
-                            "unsupported EVENT_WRITE_EOS engine/control/event: kind={kind} {e:?}"
-                        ),
-                    ));
-                }
                 // Mesa sid.h EOS_DATA_SEL_GDS=1, EOS_DATA_SEL_VALUE_32BIT=2;
                 // ac_emit_cp_release_mem emits the latter as a four-dword EOS.
                 // There is no GDS model yet; treating CMD=1 as an immediate
                 // scalar would manufacture completion data (S11).
-                if e.data_sel != 2 {
-                    return Err(Fault::packet(
-                        at,
-                        format!("unsupported EVENT_WRITE_EOS data_sel={} (0 requires append counters, 1 requires GDS, 2 is a scalar fence)", e.data_sel),
-                    ));
+                match packet_form_refusal(kind, op, header.body_len()) {
+                    None => (),
+                    Some(EOS_FORM_REFUSAL) => {
+                        return Err(Fault::packet(
+                            at,
+                            format!(
+                                "unsupported EVENT_WRITE_EOS engine/control/event: kind={kind} {e:?}"
+                            ),
+                        ));
+                    }
+                    Some(_) => {
+                        return Err(Fault::packet(
+                            at,
+                            format!("unsupported EVENT_WRITE_EOS data_sel={} (0 requires append counters, 1 requires GDS, 2 is a scalar fence)", e.data_sel),
+                        ));
+                    }
                 }
                 // label() completes recorded Vulkan work and publishes prior
                 // render-target writes before the release store and LABEL.
@@ -2152,12 +2214,7 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
                 } else {
                     "write_data"
                 };
-                if !matches!(w.dst_sel(), 1 | 2 | 5)
-                    || w.data.is_empty()
-                    || w.engine_sel() > 2
-                    || (w.engine_sel() == 2 && kind != 1)
-                    || w.control & !0xc611_0f00 != 0
-                {
+                if packet_form_refusal(kind, op, header.body_len()).is_some() {
                     return Err(Fault::packet(
                         at,
                         "unsupported WRITE_DATA destination/engine/control",
@@ -2184,11 +2241,7 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
             Op::WaitRegMem(w) => {
                 self.flush_draws("wait_reg_mem")?;
                 log.action = "wait_reg_mem";
-                if w.mem_space() != 1
-                    || w.operation() != 0
-                    || w.control & !0x137 != 0
-                    || w.function() == opgpu_pm4::packet::Compare::Reserved
-                {
+                if packet_form_refusal(kind, op, header.body_len()).is_some() {
                     return Err(Fault::packet(at, "unsupported WAIT_REG_MEM control"));
                 }
                 // Own output was joined above. Keep CPU observations and
@@ -2204,13 +2257,17 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
                 }
             }
             Op::DispatchDirect { .. } | Op::DispatchIndirect { .. } => {
-                if kind == 1 {
+                if packet_form_refusal(kind, op, header.body_len()).is_some() {
                     return Err(Fault::packet(at, "dispatch on constant engine"));
                 }
                 // Preserve the explicit synchronization-only (--no-draw) mode.
                 // Compute drains only at dispatch: ordinary draws pay no new cost.
                 if self.draws.is_none() {
                     log.action = "skipped_no_draw";
+                    if DISCOVERY {
+                        self.skip(item, kind, log.action);
+                        log.action = "discovery_skipped";
+                    }
                     self.sum.skipped_dispatches += 1;
                     return Ok(());
                 }
@@ -2245,15 +2302,37 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
                     }
                     other => other,
                 };
-                let executed = crate::compute::execute(
-                    self.maps,
-                    self.backing,
-                    self.submit.ctx,
-                    &self.state.regs,
-                    self.state.bases.get(&1).copied(),
-                    &op,
-                    at,
-                )?;
+                let executed = if DISCOVERY {
+                    // Skip only this dispatch's admission/interpreter refusal;
+                    // nothing was committed. Memory faults still fail the submit.
+                    match crate::compute::execute_discovery(
+                        self.maps,
+                        self.backing,
+                        self.submit.ctx,
+                        &self.state.regs,
+                        self.state.bases.get(&1).copied(),
+                        &op,
+                        at,
+                    )? {
+                        Ok(executed) => executed,
+                        Err(reason) => {
+                            self.skip(item, kind, &reason);
+                            self.sum.skipped_dispatches += 1;
+                            log.action = "discovery_skipped";
+                            return Ok(());
+                        }
+                    }
+                } else {
+                    crate::compute::execute(
+                        self.maps,
+                        self.backing,
+                        self.submit.ctx,
+                        &self.state.regs,
+                        self.state.bases.get(&1).copied(),
+                        &op,
+                        at,
+                    )?
+                };
                 self.sum.executed_dispatches += u64::from(executed);
                 log.action = if executed {
                     "executed_compute"
@@ -2265,7 +2344,7 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
             | Op::DrawIndexOffset2 { .. }
             | Op::DrawIndexAuto { .. }
             | Op::DrawIndirect { .. } => {
-                if kind == 1 {
+                if packet_form_refusal(kind, op, header.body_len()).is_some() {
                     return Err(Fault::packet(at, "draw/dispatch on constant engine"));
                 }
                 log.action = "skipped_no_draw";
@@ -2299,19 +2378,53 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
                             ib: frame.ib,
                             consumed: self.sink.observe_ib_faults().then(|| frame.bytes.clone()),
                         });
-                        let outcome = engine.execute(
-                            self.maps,
-                            self.backing,
-                            self.submit.ctx,
-                            &self.state.regs,
-                            &packets,
-                            draw,
-                        );
+                        let outcome = if DISCOVERY {
+                            engine.execute_discovery(
+                                self.maps,
+                                self.backing,
+                                self.submit.ctx,
+                                &self.state.regs,
+                                &packets,
+                                draw,
+                            )
+                        } else {
+                            engine.execute(
+                                self.maps,
+                                self.backing,
+                                self.submit.ctx,
+                                &self.state.regs,
+                                &packets,
+                                draw,
+                            )
+                        };
                         self.restore_fault_state();
                         log.action = outcome?;
+                        if DISCOVERY {
+                            // Resolve each draw before following CP state: a later
+                            // deferred refusal cannot erase the continuation point.
+                            self.flush_draws("discovery_draw")?;
+                            if log.action == crate::draw::DISCOVERY_SHADER_FAULT {
+                                // The draw ran; its run-time shader fault is
+                                // this skip's diagnostic, not a submit failure.
+                                let fault = self
+                                    .draws
+                                    .as_mut()
+                                    .and_then(|engine| engine.discovery_shader_fault.take())
+                                    .unwrap_or_default();
+                                self.skip(item, kind, &format!("{}: {fault}", log.action));
+                                log.action = "discovery_skipped";
+                            } else if log.action != "draw_executed" {
+                                self.skip(item, kind, log.action);
+                                log.action = "discovery_skipped";
+                            }
+                        }
                         self.prune_checkpoints();
                         return Ok(());
                     }
+                }
+                if DISCOVERY {
+                    self.skip(item, kind, log.action);
+                    log.action = "discovery_skipped";
                 }
                 self.sum.skipped_draws += 1;
                 self.other_skipped_draws += 1;
@@ -2514,7 +2627,7 @@ mod import_capability_tests {
         let mut sum = Summary::default();
         let mut last_ns = None;
         let mut draws = Some(crate::draw::DrawEngine::default());
-        let mut run = Run {
+        let mut run = Run::<_, _, _, false> {
             maps: &maps,
             state: &mut state,
             backing: &mut backing,
@@ -2639,7 +2752,7 @@ mod import_capability_tests {
                 consumed: None,
             });
         }
-        let mut run = Run {
+        let mut run = Run::<_, _, _, false> {
             maps: &maps,
             state: &mut state,
             backing: &mut backing,
@@ -2752,5 +2865,241 @@ mod import_capability_tests {
             commands.roots[1].bytes.as_ref().unwrap().as_ref().unwrap(),
             &nop
         );
+    }
+}
+
+/// Pure wire-header gate shared with decode-only requirement inspection.
+#[inline]
+pub(crate) fn packet_header_refusal(header: opgpu_pm4::Header) -> Option<&'static str> {
+    let code = header.opcode();
+    if header.predicate() || header.reserved_bits() != 0 || header.reset_filter_cam() {
+        return Some("predicated/reserved packet header");
+    }
+    let expected = match code {
+        opcode::EVENT_WRITE_EOP => Some(5),
+        opcode::DRAW_PREAMBLE => Some(3),
+        opcode::LOAD_CONST_RAM | opcode::DUMP_CONST_RAM => Some(4),
+        opcode::DMA_DATA => Some(6),
+        opcode::INCREMENT_CE_COUNTER
+        | opcode::INCREMENT_DE_COUNTER
+        | opcode::WAIT_ON_CE_COUNTER
+        | opcode::WAIT_ON_DE_COUNTER_DIFF => Some(1),
+        opcode::RELEASE_MEM | opcode::WAIT_REG_MEM | opcode::ACQUIRE_MEM => Some(6),
+        opcode::INDIRECT_BUFFER | opcode::INDIRECT_BUFFER_CONST | opcode::SET_BASE => Some(3),
+        opcode::DRAW_INDEX_2 => Some(5),
+        opcode::DRAW_INDEX_OFFSET_2
+        | opcode::DRAW_INDIRECT
+        | opcode::DRAW_INDEX_INDIRECT
+        | opcode::DISPATCH_DIRECT
+        | opcode::SURFACE_SYNC => Some(4),
+        opcode::CONTEXT_CONTROL
+        | opcode::SET_PREDICATION
+        | opcode::INDEX_BASE
+        | opcode::DRAW_INDEX_AUTO => Some(2),
+        opcode::DISPATCH_INDIRECT => {
+            // SHADER_TYPE selects CS registers, not the queue/ring ABI.
+            // Graphics-queue indirect dispatches also set this bit. Decode
+            // both layouts; the execution lane refuses the ring VA form.
+            Some(if header.body_len() == 3 { 3 } else { 2 })
+        }
+        opcode::EVENT_WRITE_EOS => Some(4),
+        opcode::INDEX_TYPE
+        | opcode::INDEX_BUFFER_SIZE
+        | opcode::NUM_INSTANCES
+        | opcode::CLEAR_STATE
+        | opcode::PFP_SYNC_ME => Some(1),
+        _ => None,
+    };
+    if expected.is_some_and(|n| n != header.body_len()) {
+        return Some("incorrect PM4 body length");
+    }
+    None
+}
+
+/// EVENT_WRITE actions admitted by the executor; shared with decode-only gates.
+pub(crate) enum EventWriteKind {
+    Barrier(&'static str),
+    PipelineStats,
+}
+
+#[inline]
+pub(crate) fn event_write_kind(
+    event_type: u8,
+    event_index: u8,
+    reserved: u32,
+) -> Option<EventWriteKind> {
+    // Linux sid.h EVENT_INDEX/INV_L2 and Mesa VGT_EVENT_TYPE;
+    // Mesa's event_write emits index 4 for partial flushes and 0
+    // for other simple events. SI additionally defines index 7
+    // for CACHE_FLUSH/CACHE_FLUSH_AND_INV with optional INV_L2.
+    // GFX7 CB/DB metadata flushes also use index 7 (ln7 witness),
+    // without INV_L2. Do not extend that alias to other events.
+    Some(EventWriteKind::Barrier(
+        match (event_type, event_index, reserved) {
+            // Finish prior CS, VS or PS work. The Vulkan backend uses
+            // one ordered stream; a full dependency is conservative.
+            (0x07, 4, 0) => "event_cs_partial_flush",
+            (0x0f, 4, 0) => "event_vs_partial_flush",
+            (0x10, 4, 0) => "event_ps_partial_flush",
+            // Publish CB/DB data, invalidating caches for 0x16. The
+            // backend's publication path resolves both attachments;
+            // native consumers get its ordinary Vulkan dependencies.
+            (0x06 | 0x16, 0, 0) | (0x06 | 0x16, 7, 0 | 0x0010_0000) => "event_cache_flush",
+            // Drain vertex/primitive work before changing VGT state.
+            (0x24, 0, 0) => "event_vgt_flush",
+            // DB data+metadata; DB metadata only; CB metadata only;
+            // CB pixel data only. Publishing all attachment planes is
+            // stronger than these individual hardware cache actions.
+            (0x2a | 0x2c | 0x2e | 0x31, 0, 0) => "event_attachment_flush",
+            (0x2c | 0x2e, 7, 0) => "event_attachment_flush",
+            // Mesa si_barrier.c PIPELINESTAT_START/STOP.
+            (0x19 | 0x1a, 0, 0) => return Some(EventWriteKind::PipelineStats),
+            _ => return None,
+        },
+    ))
+}
+
+/// Packet form admission without memory reads, waits, publication or execution.
+/// Each live branch invokes this at its original validation point, preserving
+/// flush/fault ordering; the inventory can use it after another packet refused.
+#[inline]
+pub(crate) fn packet_form_refusal(kind: u32, op: Op<'_>, body_len: usize) -> Option<&'static str> {
+    match op {
+        Op::SetReg(s)
+            if s.reserved != 0
+                || (s.index != 0
+                    && !(s.window == opgpu_pm4::Window::Uconfig
+                        && s.offset == 0x242
+                        && s.index == 1)) =>
+        {
+            Some("unsupported indexed register write")
+        }
+        Op::SetPredication { addr_lo, control } if kind != 0 || addr_lo != 0 || control != 0 => {
+            Some("unsupported SET_PREDICATION engine/address/control")
+        }
+        Op::EventWrite {
+            reserved,
+            event_type,
+            event_index,
+            addr,
+        } if kind != 0
+            || addr.is_some()
+            || body_len != 1
+            || event_write_kind(event_type, event_index, reserved).is_none() =>
+        {
+            Some("unsupported EVENT_WRITE engine/control/event")
+        }
+        Op::DrawPreamble { .. } if kind != 0 => Some("DRAW_PREAMBLE on CE"),
+        Op::LoadConstRam {
+            addr,
+            dwords,
+            offset,
+        } if kind != 1 || addr & 31 != 0 || offset & 31 != 0 || dwords & 7 != 0 => {
+            Some("invalid LOAD_CONST_RAM engine/alignment")
+        }
+        Op::WriteConstRam { .. } if kind != 1 => Some("WRITE_CONST_RAM on DE"),
+        Op::DumpConstRam { control, addr, .. }
+            if kind != 1
+                || control & !0x0600_ffff != 0
+                || (control >> 25) & 3 == 3
+                || addr & 3 != 0 =>
+        {
+            Some("invalid DUMP_CONST_RAM engine/control/address")
+        }
+        Op::IncrementCeCounter { control } if kind != 1 || control > 1 => {
+            Some("unsupported INCREMENT_CE_COUNTER engine/control")
+        }
+        Op::IncrementDeCounter if kind != 0 => Some("INCREMENT_DE_COUNTER on CE"),
+        Op::WaitOnCeCounter { control } if kind != 0 || control & !0x0800_0003 != 0 => {
+            Some("unsupported WAIT_ON_CE_COUNTER engine/control")
+        }
+        Op::WaitOnDeCounterDiff { .. } if kind != 1 => Some("WAIT_ON_DE_COUNTER_DIFF on DE"),
+        Op::EndOfPipe(e)
+            if kind == 1
+                || e.sel & !0xe303_0000 != 0
+                || e.dst_sel() > 1
+                || !matches!(e.int_sel(), 0 | 2)
+                || !matches!(e.data_sel(), 0 | 1 | 2 | 4)
+                || (e.data_sel() == 0 && e.int_sel() != 0) =>
+        {
+            Some("unsupported EOP selectors/engine")
+        }
+        Op::WriteData(w)
+            if !matches!(w.dst_sel(), 1 | 2 | 5)
+                || w.data.is_empty()
+                || w.engine_sel() > 2
+                || (w.engine_sel() == 2 && kind != 1)
+                || w.control & !0xc611_0f00 != 0 =>
+        {
+            Some("unsupported WRITE_DATA destination/engine/control")
+        }
+        Op::WaitRegMem(w)
+            if w.mem_space() != 1
+                || w.operation() != 0
+                || w.control & !0x137 != 0
+                || w.function() == opgpu_pm4::packet::Compare::Reserved =>
+        {
+            Some("unsupported WAIT_REG_MEM control")
+        }
+        Op::DrawIndex2 { .. }
+        | Op::DrawIndexOffset2 { .. }
+        | Op::DrawIndexAuto { .. }
+        | Op::DrawIndirect { .. }
+            if kind == 1 =>
+        {
+            Some("draw/dispatch on constant engine")
+        }
+        Op::DispatchDirect { .. } | Op::DispatchIndirect { .. } if kind == 1 => {
+            Some("dispatch on constant engine")
+        }
+        Op::EndOfShader(e)
+            if kind != 0
+                || e.event & !0x0f3f != 0
+                || e.event_index() != 6
+                || !matches!(e.event_type(), 0x2f | 0x30)
+                || e.reserved != 0 =>
+        {
+            Some(EOS_FORM_REFUSAL)
+        }
+        // Mesa sid.h EOS_DATA_SEL_GDS=1, EOS_DATA_SEL_VALUE_32BIT=2. There is
+        // no GDS or append-counter model; only the scalar fence is admitted.
+        Op::EndOfShader(e) if e.data_sel != 2 => Some("unsupported EVENT_WRITE_EOS data_sel"),
+        Op::DmaData(d) => dma_form_refusal(kind, d),
+        Op::Jump(j)
+            if j.swap() != 0
+                || j.pre_ena()
+                || j.control & !0x009f_ffff != 0
+                || j.base_hi & !0xff != 0 =>
+        {
+            Some("unsupported IB swap/preemption/control/address")
+        }
+        Op::Other { .. } | Op::Unknown { .. } | Op::Short { .. } => {
+            Some("unsupported packet layout/opcode")
+        }
+        _ => None,
+    }
+}
+
+const EOS_FORM_REFUSAL: &str = "unsupported EVENT_WRITE_EOS engine/control/event";
+
+#[inline]
+pub(crate) fn dma_form_refusal(kind: u32, d: opgpu_pm4::packet::DmaData) -> Option<&'static str> {
+    let register_dst = d.dst_sel() == 0 && d.das();
+    let read_tags = register_dst && d.dst() == 0x3022c && d.daic();
+    if kind != 0
+        || d.control & !0xee30_e001 != 0
+        || d.src_cache_policy() == 3
+        || d.dst_cache_policy() == 3
+        || !matches!(d.src_sel(), 0 | 2 | 3)
+        || !matches!(d.dst_sel(), 0 | 3)
+        || (d.src_sel() == 0 && d.sas())
+        || (register_dst && !read_tags)
+        || d.command & 0x8000_0000 != 0
+        || d.src_swap() != 0
+        || d.dst_swap() != 0
+    {
+        Some("unsupported DMA_DATA engine/control/address space/swap")
+    } else {
+        None
     }
 }

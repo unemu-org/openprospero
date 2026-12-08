@@ -45,6 +45,7 @@ mod fault_dump;
 mod feedback;
 pub mod fixture;
 pub mod input;
+pub mod inventory;
 pub mod memory;
 mod mirror;
 mod mirror_budget;

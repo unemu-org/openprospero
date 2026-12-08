@@ -1131,5 +1131,38 @@ class BoardBuilds(unittest.TestCase):
             self.assertFalse(any(c[0] == 'env' for c in seen))
 
 
+class GpuInventoryTests(unittest.TestCase):
+    def test_inventory_option_is_saved_and_overrides_stale_environment(self):
+        for enabled in (False, True):
+            args = dev.parser().parse_args(['up'] + (['--gpu-inventory'] if enabled else []))
+            self.assertEqual(args.gpu_inventory, enabled)
+            script = shlex.split(dev.commands(args, Path('/tmp/transport'), 'dev-test', 'session')['ready'][-1])[2]
+            self.assertIn('"gpu_inventory": ' + str(enabled).lower(), script)
+            with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {'OPGPU_INVENTORY': '/stale.json'}):
+                run = Path(tmp)
+                (run/'options.json').write_text(json.dumps({'gpu_inventory': enabled}))
+                with patch.object(gate, 'board_environment', return_value={'OPGPU_INVENTORY': '/stale.json'}):
+                    env = dev.environment(run)
+                self.assertEqual(env.get('OPGPU_INVENTORY'), 'run' if enabled else None)
+                if not enabled:
+                    self.assertNotIn('OPGPU_INVENTORY', os.environ)
+
+    def test_discovery_is_saved_and_restores_both_runtime_environment_values(self):
+        for enabled in (False, True):
+            args = dev.parser().parse_args(['up'] + (['--discovery'] if enabled else []))
+            self.assertEqual(args.discovery, enabled)
+            script = shlex.split(dev.commands(args, Path('/tmp/transport'), 'dev-test', 'session')['ready'][-1])[2]
+            self.assertIn('"discovery": ' + str(enabled).lower(), script)
+            with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {'OPGPU_DISCOVERY': '1', 'OPGPU_INVENTORY': '/stale.json'}):
+                run = Path(tmp)
+                (run/'options.json').write_text(json.dumps({'discovery': enabled}))
+                with patch.object(gate, 'board_environment', return_value={'OPGPU_DISCOVERY': '1', 'OPGPU_INVENTORY': '/stale.json'}):
+                    env = dev.environment(run)
+                self.assertEqual(env.get('OPGPU_DISCOVERY'), '1' if enabled else None)
+                self.assertEqual(env.get('OPGPU_INVENTORY'), 'run' if enabled else None)
+                if not enabled:
+                    self.assertNotIn('OPGPU_DISCOVERY', os.environ)
+
+
 if __name__ == '__main__':
     unittest.main()

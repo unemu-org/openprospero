@@ -1076,3 +1076,109 @@ fn scalar_buffer_admission_still_requires_descriptor_and_offset_inputs() {
         );
     }
 }
+
+/// Discovery (OPGPU_DISCOVERY=1) skips a dispatch whose admission or
+/// interpreter refuses it, keeps executing the submit and publishes later
+/// labels. The identical submit fails without discovery. Memory faults keep
+/// failing the submit in both modes.
+#[test]
+fn discovery_skips_a_refused_dispatch_and_publishes_a_later_label() {
+    const SECOND: u64 = CODE + 0x100;
+    let desc = descriptor(DATA, 4, 2048);
+    for (refused, reason) in [
+        (vec![0xbf8a0000, END], "s_barrier"), // workgroup barrier: admission
+        (vec![0xbf82ffff], "StepLimit"),      // s_branch -1: interpreter
+    ] {
+        // The refused program at CODE, an admitted store at CODE + 0x100.
+        let mut code = refused.clone();
+        code.resize(64, END);
+        code.extend([mov(1, 0xff), 0x600d_cafe]);
+        code.extend(store(1, 0, 0, 0));
+        code.push(END);
+        let mut words = launch([1, 1, 1], &desc, 0);
+        direct(&mut words, [1, 1, 1]);
+        sh(
+            &mut words,
+            0x2e0c,
+            &[(SECOND >> 8) as u32, (SECOND >> 40) as u32],
+        );
+        direct(&mut words, [1, 1, 1]);
+        label(&mut words, 9);
+        for enabled in [false, true] {
+            let (mut r, mut p, s) = setup(&words, &code);
+            if !enabled {
+                failed(&mut r, &mut p, &s, reason);
+                assert_eq!(read(&r, &p, LABEL, 1), [0xa5a5a5a5]);
+                assert_eq!(read(&r, &p, DATA, 1), [0xa5a5a5a5]);
+                continue;
+            }
+            let mut inventory = inventory::Inventory::default();
+            inventory.enable_discovery();
+            r.inventory = Some(inventory);
+            let mut c = Capture::default();
+            let sum = r.submit(&s, &mut p, &mut Time, &mut c).unwrap();
+            assert_eq!((sum.skipped_dispatches, sum.executed_dispatches), (1, 1));
+            assert_eq!(read(&r, &p, DATA, 2), [0x600d_cafe, 0xa5a5a5a5]);
+            assert_eq!(read(&r, &p, LABEL, 1), [9]);
+            assert!(c
+                .events
+                .iter()
+                .any(|e| matches!(e, Event::Label { value: 9, .. })));
+            assert!(c
+                .events
+                .iter()
+                .any(|e| matches!(e, Event::SubmitComplete { .. })));
+            let actions: Vec<_> = c.logs.iter().map(|l| l.action).collect();
+            assert!(actions.contains(&"discovery_skipped"), "{actions:?}");
+            assert!(actions.contains(&"executed_compute"), "{actions:?}");
+            let summary = r.inventory.as_ref().unwrap().summary();
+            assert_eq!(summary["skipped"]["total"], 1);
+            let signature = &summary["skipped"]["records"][0]["signature"];
+            assert_eq!(signature["operation"], "dispatch");
+            assert!(
+                signature["reason"].as_str().unwrap().contains(reason),
+                "{signature}"
+            );
+            // The ingress census applies the same static launch/program gate;
+            // the interpreter's dynamic step limit is only observed live.
+            let launches: Vec<_> = summary["requirements"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|r| r["requirement"]["gate"] == "compute_admission")
+                .collect();
+            let count = |name: &str| -> u64 {
+                launches
+                    .iter()
+                    .map(|r| r["counts"][name].as_u64().unwrap())
+                    .sum()
+            };
+            assert_eq!(count("decoded"), 2, "{launches:?}");
+            let refused = u64::from(reason == "s_barrier");
+            assert_eq!(count("refused"), refused, "{launches:?}");
+            assert_eq!(count("admitted"), 2 - refused, "{launches:?}");
+        }
+    }
+}
+
+#[test]
+fn discovery_keeps_failing_compute_memory_faults() {
+    // An unmapped store destination is a memory fault, never a skip.
+    let mut words = launch([1, 1, 1], &descriptor(0x90_0000, 4, 2048), 0);
+    direct(&mut words, [1, 1, 1]);
+    label(&mut words, 9);
+    let mut code = vec![mov(1, 0xff), 7];
+    code.extend(store(1, 0, 0, 0));
+    code.push(END);
+    for enabled in [false, true] {
+        let (mut r, mut p, s) = setup(&words, &code);
+        if enabled {
+            let mut inventory = inventory::Inventory::default();
+            inventory.enable_discovery();
+            r.inventory = Some(inventory);
+        }
+        let c = failed(&mut r, &mut p, &s, "BadAddress");
+        assert!(!c.logs.iter().any(|l| l.action == "discovery_skipped"));
+        assert_eq!(read(&r, &p, LABEL, 1), [0xa5a5a5a5]);
+    }
+}

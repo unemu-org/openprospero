@@ -3688,3 +3688,265 @@ fn unimplemented_pm4_memory_writers_fault_before_publication() {
         assert!(labels(&capture).is_empty());
     }
 }
+
+fn discovery(runtime: &mut Runtime) {
+    let mut inventory = inventory::Inventory::default();
+    inventory.enable_discovery();
+    runtime.inventory = Some(inventory);
+}
+
+#[test]
+fn discovery_refused_dispatch_continues_state_labels_wait_eos_eop_and_completion() {
+    let mut refused = packet(op::DISPATCH_DIRECT, &[1, 1, 1, 1]);
+    refused[0] |= 1; // Predicate is an admission refusal, not a memory fault.
+    let words = [
+        refused,
+        packet(op::NUM_INSTANCES, &[7]),
+        write(LABEL, 0x500, &[0x1234]),
+        packet(
+            op::WAIT_REG_MEM,
+            &[0x13, LABEL as u32, (LABEL >> 32) as u32, 0x1234, !0, 0],
+        ),
+        packet(
+            op::EVENT_WRITE_EOS,
+            &[
+                0x62f,
+                (LABEL + 4) as u32,
+                ((LABEL + 4) >> 32) as u32 | (2 << 29),
+                0x5678,
+            ],
+        ),
+        eop(LABEL + 8, 2, 0, 0x123456789, false),
+    ]
+    .concat();
+    for enabled in [false, true] {
+        let (mut runtime, mut pages, submit) = setup(&words);
+        if enabled {
+            discovery(&mut runtime);
+        }
+        let mut capture = Capture::default();
+        let result = runtime.submit(&submit, &mut pages, &mut Time(0), &mut capture);
+        if enabled {
+            assert_eq!(result.unwrap().skipped_dispatches, 1);
+            assert_eq!(read(&runtime, &pages, 1, LABEL, 4), 0x1234u32.to_le_bytes());
+            assert_eq!(
+                read(&runtime, &pages, 1, LABEL + 4, 4),
+                0x5678u32.to_le_bytes()
+            );
+            assert_eq!(
+                read(&runtime, &pages, 1, LABEL + 8, 8),
+                0x123456789u64.to_le_bytes()
+            );
+            assert_eq!(runtime.state(1).unwrap().instances, Some(7));
+            assert!(capture
+                .events
+                .iter()
+                .any(|e| matches!(e, Event::SubmitComplete { .. })));
+            let summary = runtime.inventory.as_ref().unwrap().summary();
+            assert_eq!(summary["skipped"]["total"], 1);
+            assert_eq!(summary["published_labels"], 3);
+        } else {
+            assert!(matches!(result, Err(Fault::BadPacket { .. })));
+            assert_eq!(read(&runtime, &pages, 1, LABEL, 16), vec![0xa5; 16]);
+            assert!(labels(&capture).is_empty());
+        }
+    }
+}
+
+#[test]
+fn discovery_deduplicates_across_packets_and_submits_with_ordered_shader_detail() {
+    let code = 0x800000u64;
+    let words = [
+        packet(op::SET_SH_REG, &[0x20c, (code >> 8) as u32, 0]),
+        packet(op::SET_SH_REG, &[0x212, 0, 0]),
+        packet(op::DISPATCH_DIRECT, &[1, 1, 1, 1]),
+        packet(op::DISPATCH_DIRECT, &[1, 1, 1, 1]),
+        write(LABEL, 0x500, &[9]),
+    ]
+    .concat();
+    let (mut runtime, mut pages, submit) = setup(&words);
+    pages.insert(9, 0x6000, to_bytes(&[0xbf810000])).unwrap(); // authored s_endpgm
+    runtime
+        .device
+        .mappings
+        .map(1, map(code, 4, GPU_READ, 0x6000))
+        .unwrap();
+    discovery(&mut runtime);
+    for _ in 0..2 {
+        runtime
+            .submit(&submit, &mut pages, &mut Time(0), &mut Capture::default())
+            .unwrap();
+    }
+    let summary = runtime.inventory.as_ref().unwrap().summary();
+    let records = summary["skipped"]["records"].as_array().unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0]["count"], 4);
+    let signature = &records[0]["signature"];
+    assert_eq!(signature["operation"], "dispatch");
+    assert!(signature["registers"]
+        .as_array()
+        .unwrap()
+        .contains(&serde_json::json!([0x2e0c, code >> 8])));
+    assert!(signature["requirements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["kind"] == "shader_instruction"
+            && r["shader_address"] == code
+            && r["offset_dw"] == 0));
+}
+
+#[test]
+fn discovery_refused_draw_and_unknown_packet_continue_without_a_gpu_device() {
+    let words = [
+        packet(op::NUM_INSTANCES, &[1]),
+        packet(op::DRAW_INDEX_AUTO, &[3, 2]),
+        packet(0xfe, &[0]),
+        write(LABEL, 0x500, &[9]),
+    ]
+    .concat();
+    let (mut runtime, mut pages, submit) = setup(&words);
+    runtime.lane.draws = Some(draw::DrawEngine::default());
+    discovery(&mut runtime);
+    runtime
+        .submit(&submit, &mut pages, &mut Time(0), &mut Capture::default())
+        .unwrap();
+    assert_eq!(read(&runtime, &pages, 1, LABEL, 4), 9u32.to_le_bytes());
+    let summary = runtime.inventory.as_ref().unwrap().summary();
+    assert_eq!(summary["skipped"]["total"], 2);
+    assert!(summary["skipped"]["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["signature"]["operation"] == "draw"));
+}
+
+#[test]
+fn discovery_skips_refused_eos_and_event_write_forms_but_keeps_admitted_ones() {
+    // EOS data_sel=1 needs GDS; EVENT_WRITE 0x3f is outside the admitted
+    // event table. The scalar EOS and the CS partial flush still execute.
+    let words = [
+        eos(LABEL, 0x62f, 1, 0x0002_0003),
+        packet(op::EVENT_WRITE, &[0x3f]),
+        packet(op::EVENT_WRITE, &[0x407]),
+        eos(LABEL + 4, 0x630, 2, 0x5678),
+        write(LABEL, 0x500, &[9]),
+    ]
+    .concat();
+    for enabled in [false, true] {
+        let (mut runtime, mut pages, submit) = setup(&words);
+        if enabled {
+            discovery(&mut runtime);
+        }
+        let mut capture = Capture::default();
+        let result = runtime.submit(&submit, &mut pages, &mut Time(0), &mut capture);
+        if !enabled {
+            assert!(matches!(result, Err(Fault::BadPacket { .. })));
+            assert!(labels(&capture).is_empty());
+            continue;
+        }
+        result.unwrap();
+        assert_eq!(read(&runtime, &pages, 1, LABEL, 4), 9u32.to_le_bytes());
+        assert_eq!(
+            read(&runtime, &pages, 1, LABEL + 4, 4),
+            0x5678u32.to_le_bytes()
+        );
+        let actions: Vec<_> = capture.logs.iter().map(|l| l.action).collect();
+        assert_eq!(
+            actions,
+            [
+                "discovery_skipped",
+                "discovery_skipped",
+                "event_write_barrier",
+                "eos",
+                "write_data"
+            ]
+        );
+        let summary = runtime.inventory.as_ref().unwrap().summary();
+        assert_eq!(summary["skipped"]["total"], 2);
+    }
+}
+
+#[test]
+fn discovery_never_swallows_memory_faults_or_capacity_overflows() {
+    let prefix = packet(0xfe, &[0]);
+    for (name, tail) in [
+        ("unmapped_write", write(0xdead0000, 0x500, &[1])),
+        ("unmapped_ib", jump(0xdead0000, 4, false, false)),
+        (
+            "wait_timeout",
+            packet(
+                op::WAIT_REG_MEM,
+                &[0x13, LABEL as u32, (LABEL >> 32) as u32, 1, !0, 0],
+            ),
+        ),
+        ("unwritable_write", write(IB, 0x500, &[1])),
+        (
+            "unmapped_read",
+            packet(op::WAIT_REG_MEM, &[0x13, 0xdead0000, 0, 1, !0, 0]),
+        ),
+        (
+            "ce_overflow",
+            packet(
+                op::WRITE_CONST_RAM,
+                &[(executor::CE_RAM_BYTES - 4) as u32, 1, 2],
+            ),
+        ),
+        ("label_overflow", write(LABEL, 0x500, &[1])),
+        ("dword_overflow", write(LABEL, 0x500, &[1])),
+    ] {
+        let (mut runtime, mut pages, submit) =
+            setup(&[prefix.clone(), tail, write(LABEL + 4, 0x500, &[99])].concat());
+        discovery(&mut runtime);
+        if name == "label_overflow" {
+            runtime.limits.max_labels = 0;
+        }
+        if name == "dword_overflow" {
+            runtime.limits.max_dwords = 1;
+        }
+        let mut capture = Capture::default();
+        let fault = runtime
+            .submit(&submit, &mut pages, &mut Time(0), &mut capture)
+            .unwrap_err();
+        if name.starts_with("unmapped_") || name == "unwritable_write" {
+            assert!(matches!(fault, Fault::BadAddress { .. }), "{name}: {fault}");
+        } else if name == "wait_timeout" {
+            // Unsatisfied waits are their own fault class (S35 batch 11).
+            assert!(
+                matches!(fault, Fault::UnsatisfiedWait { .. }),
+                "{name}: {fault}"
+            );
+        } else {
+            assert!(matches!(fault, Fault::BadPacket { .. }), "{name}: {fault}");
+        }
+        assert_eq!(
+            runtime.inventory.as_ref().unwrap().summary()["skipped"]["total"],
+            if name == "dword_overflow" { 0 } else { 1 },
+            "{name}"
+        );
+        assert_eq!(
+            read(&runtime, &pages, 1, LABEL + 4, 4),
+            vec![0xa5; 4],
+            "{name}"
+        );
+        assert!(
+            !capture
+                .events
+                .iter()
+                .any(|e| matches!(e, Event::SubmitComplete { .. })),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn discovery_refused_indirect_buffer_skips_call_and_preserves_caller_suffix() {
+    let mut refused = jump(0xdead0000, 4, false, false);
+    refused[3] |= 1 << 24; // Unsupported control, never authorize target read.
+    let (mut runtime, mut pages, submit) = setup(&[refused, write(LABEL, 0x500, &[9])].concat());
+    discovery(&mut runtime);
+    runtime
+        .submit(&submit, &mut pages, &mut Time(0), &mut Capture::default())
+        .unwrap();
+    assert_eq!(read(&runtime, &pages, 1, LABEL, 4), 9u32.to_le_bytes());
+}

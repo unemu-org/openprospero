@@ -342,6 +342,23 @@ pub fn message(ty: u16, seq: u32, body: &[u8]) -> Vec<u8> {
     out.extend(body);
     out
 }
+/// Validate the complete CREATE before an offline snapshot replaces a context.
+pub(crate) fn create_context(bytes: &[u8]) -> Result<u32, Fault> {
+    let (ty, mut b) = header(bytes)?;
+    if ty != 0x10 {
+        return Err(Fault::BadMessage("expected CREATE".into()));
+    }
+    let ctx = b.u32()?;
+    let _pid = b.u32()?;
+    let platform = b.u32()?;
+    b.done()?;
+    if platform != 0 {
+        return Err(Fault::BadMessage(
+            "only Orbis/GNM contexts are supported".into(),
+        ));
+    }
+    Ok(ctx)
+}
 fn header(bytes: &[u8]) -> Result<(u16, Read<'_>), Fault> {
     let mut r = Read(bytes);
     if r.u32()? != MAGIC {
@@ -590,15 +607,7 @@ pub fn execute_message(
     let (ty, mut b) = header(bytes)?;
     match ty {
         0x10 => {
-            let ctx = b.u32()?;
-            let _pid = b.u32()?;
-            let platform = b.u32()?;
-            b.done()?;
-            if platform != 0 {
-                return Err(Fault::BadMessage(
-                    "only Orbis/GNM contexts are supported".into(),
-                ));
-            }
+            let ctx = create_context(bytes)?;
             runtime.create(ctx)?;
         }
         0x11 => {

@@ -844,3 +844,48 @@ fn label_budget_is_shared_across_compute_queues_and_service_rounds() {
         .to_string()
         .contains("budget"));
 }
+
+/// Discovery (OPGPU_DISCOVERY=1) skips a packet the ring admission refuses and
+/// keeps executing the ring; ring framing faults still stop the queue.
+#[test]
+fn discovery_skips_refused_ring_packets_and_keeps_framing_faults() {
+    for (reason, framing) in [("DRAW_INDEX_AUTO", false), ("CHAIN from the ring", true)] {
+        let g = graphics(|w| eop(w, LABEL + 16, 9));
+        let (mut r, mut p, s) = setup(&g, 8);
+        let mut inventory = inventory::Inventory::default();
+        inventory.enable_discovery();
+        r.inventory = Some(inventory);
+        let mut rw = Vec::new();
+        write(&mut rw, LABEL, &[1]);
+        let at = rw.len() as u32;
+        if framing {
+            jump(&mut rw, NESTED, 4, true);
+        } else {
+            packet(&mut rw, op::DRAW_INDEX_AUTO, &[3, 2]);
+        }
+        write(&mut rw, LABEL + 4, &[2]);
+        let wptr = rw.len() as u32;
+        ring(&mut p, 0, &rw, wptr);
+        let mut c = Capture::default();
+        submit_synced(&mut r, &s, &mut p, &mut Time, &mut c).unwrap();
+        let st = r.queue_status(1, 3).unwrap();
+        if framing {
+            let fault = format!("{:?}", st.fault.expect(reason));
+            assert!(fault.contains(reason), "{fault}");
+            assert_eq!(st.rptr, at);
+            assert_eq!(labels(&c), [(LABEL, 1), (LABEL + 16, 9)]);
+            continue;
+        }
+        assert_eq!((st.rptr, st.fault), (wptr, None));
+        assert_eq!(read(&r, &p, RPTR, 1), [wptr]);
+        assert_eq!(labels(&c), [(LABEL, 1), (LABEL + 4, 2), (LABEL + 16, 9)]);
+        assert!(c.logs.iter().any(|l| l.action == "discovery_skipped"));
+        let summary = r.inventory.as_ref().unwrap().summary();
+        assert_eq!(summary["skipped"]["total"], 1);
+        let signature = &summary["skipped"]["records"][0]["signature"];
+        assert!(
+            signature["reason"].as_str().unwrap().contains(reason),
+            "{signature}"
+        );
+    }
+}

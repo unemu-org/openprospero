@@ -42,13 +42,22 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mode = opgpu_gcn_spirv::FloatMode::global()?;
     eprintln!("opgpu: OPGPU_FLOAT={}", mode.name());
     let mut args: Vec<_> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a == "inventory") {
+        if args.len() < 4 || args[1] != "--output" {
+            return Err("usage: opgpu inventory --output summary.json <run-dir|opgpu-ibs|capture.opgpdump>...".into());
+        }
+        return opgpu_runtime::inventory::offline(
+            &args[3..].iter().map(Into::into).collect::<Vec<_>>(),
+            args[2].clone().into(),
+        );
+    }
     if args == ["capabilities"] {
         // Build capability only: driver/device/udmabuf access is qualified at startup.
         println!("ram_memfd_dma_buf={}", cfg!(target_os = "linux"));
         return Ok(());
     }
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
-        println!("opgpu vhost (--draws|--no-draw) (--fd FD|--socket PATH) [--window] [--pad-input keyboard] [--frame-interval-ms N]\nPer-output sampling: N=0 is uncapped (window default); file-only default=1000 ms.\n{}",opgpu_runtime::input::HELP);
+        println!("opgpu inventory --output summary.json <run-dir|opgpu-ibs|capture.opgpdump>...\nLive inventory: OPGPU_INVENTORY=/path/to/gpu-requirements.json (unset by default).\nOPGPU_DISCOVERY=1 skips GPU admission gaps; output is not faithful (default inventory: ./gpu-requirements.json).\nopgpu vhost (--draws|--no-draw) (--fd FD|--socket PATH) [--window] [--pad-input keyboard] [--frame-interval-ms N]\nPer-output sampling: N=0 is uncapped (window default); file-only default=1000 ms.\n{}",opgpu_runtime::input::HELP);
         return Ok(());
     }
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -232,6 +241,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             backend.runtime.lane.draws =
                 Some(opgpu_runtime::draw::DrawEngine::with_float_mode(mode));
         }
+        backend.runtime.inventory = opgpu_runtime::inventory::Inventory::from_env()?;
         backend.pad = pad;
         backend.capture = capture;
         backend.verbose = verbose;
@@ -291,6 +301,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if args[1] == "--draws" {
         runtime.lane.draws = Some(opgpu_runtime::draw::DrawEngine::with_float_mode(mode));
     }
+    runtime.inventory = opgpu_runtime::inventory::Inventory::from_env()?;
     let result = dump.replay(
         &mut runtime,
         &mut PageImages::default(),

@@ -4981,7 +4981,7 @@ mod tests {
         assert_eq!(projected.restore_refusal(&view, &pages).unwrap(), None);
         assert_eq!(
             projected.generations.len(),
-            view.planes.iter().map(Vec::len).sum()
+            view.planes.iter().map(Vec::len).sum::<usize>()
         );
         // Even a write to the dropped S8 plane invalidates the producer proof.
         maps.write(&mut pages, 1, 0xc000, &[0]).unwrap();

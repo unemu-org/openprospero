@@ -64,6 +64,65 @@ pub(crate) fn execute(
     op: &Op<'_>,
     at: u64,
 ) -> Result<bool, Fault> {
+    match run(maps, backing, ctx, regs, indirect_base, op, at)? {
+        Some(memory) => {
+            memory.commit()?;
+            Ok(true)
+        }
+        None => Ok(false),
+    }
+}
+
+/// Discovery only (OPGPU_DISCOVERY=1): `Ok(Err(reason))` is a refusal of this
+/// dispatch (launch/initiator/program admission, shader CFG, interpreter or
+/// per-dispatch budget) found before anything was committed, so the caller can
+/// skip it. Memory faults (unmapped/unreadable/unwritable, `BadAddress`) and
+/// commit failures still fail the submit, exactly as in `execute`.
+#[cold]
+pub(crate) fn execute_discovery(
+    maps: &Mappings,
+    backing: &mut impl Backing,
+    ctx: u32,
+    regs: &ShadowRegs,
+    indirect_base: Option<u64>,
+    op: &Op<'_>,
+    at: u64,
+) -> Result<Result<bool, String>, Fault> {
+    match run(maps, backing, ctx, regs, indirect_base, op, at) {
+        Ok(Some(memory)) => {
+            memory.commit()?;
+            Ok(Ok(true))
+        }
+        Ok(None) => Ok(Ok(false)),
+        Err(Fault::BadPacket { reason, .. }) => Ok(Err(reason)),
+        Err(fault) => Err(fault),
+    }
+}
+
+/// Static launch and program admission for decode-only inspection: the same
+/// gates `run` applies, without dispatch dimensions, execution or commit. The
+/// caller supplies the program read (the census revalidates a cached copy).
+pub(crate) fn static_admission_with<P: std::borrow::Borrow<Program>>(
+    regs: &ShadowRegs,
+    read: impl FnOnce(u64) -> Result<P, Fault>,
+) -> Result<(), Fault> {
+    let (launch, _) = launch_admission(regs, 0)?;
+    let code_va = program_address(regs, 0)?;
+    let program = read(code_va)?;
+    admit(program.borrow(), &launch, 0).map(|_| ())
+}
+
+/// Everything before commit. `None` means the dispatch has no work; the
+/// returned transaction holds every store, uncommitted.
+fn run<'a, B: Backing>(
+    maps: &'a Mappings,
+    backing: &'a mut B,
+    ctx: u32,
+    regs: &ShadowRegs,
+    indirect_base: Option<u64>,
+    op: &Op<'_>,
+    at: u64,
+) -> Result<Option<Transaction<'a, B>>, Fault> {
     let initiator = match op {
         Op::DispatchDirect { initiator, .. } | Op::DispatchIndirect { initiator, .. } => *initiator,
         _ => unreachable!("compute receives dispatch packets only"),
@@ -75,7 +134,7 @@ pub(crate) fn execute(
         return Err(Fault::packet(at, "compute unsupported DISPATCH_INITIATOR"));
     }
     if initiator & 1 == 0 {
-        return Ok(false);
+        return Ok(None);
     }
     let end = match op {
         Op::DispatchDirect { x, y, z, .. } => [*x, *y, *z],
@@ -113,38 +172,10 @@ pub(crate) fn execute(
     // AMD/Mesa: DIMs are end coordinates, not counts, when START is nonzero.
     // Empty launches do not fetch a shader or require shader launch state.
     if (0..3).any(|i| start[i] >= end[i]) {
-        return Ok(false);
+        return Ok(None);
     }
-    let rsrc1 = register(regs, reg::COMPUTE_PGM_RSRC1, at)?;
-    let rsrc2 = register(regs, reg::COMPUTE_PGM_RSRC2, at)?;
-    // Scratch and trap/exception delivery have no runtime backing/contract.
-    if rsrc2 & (1 | (1 << 6) | (3 << 13) | (0x7f << 24)) != 0 {
-        return Err(Fault::packet(
-            at,
-            "compute scratch/trap/exception launch is unsupported",
-        ));
-    }
-    if rsrc1 & ((1 << 20) | (1 << 22) | (1 << 25) | (0x3f << 26)) != 0 || rsrc2 & (1 << 31) != 0 {
-        return Err(Fault::packet(
-            at,
-            "compute privileged/debug/reserved launch is unsupported",
-        ));
-    }
-    let threads = [
-        register(regs, reg::COMPUTE_NUM_THREAD_X, at)?,
-        register(regs, reg::COMPUTE_NUM_THREAD_Y, at)?,
-        register(regs, reg::COMPUTE_NUM_THREAD_Z, at)?,
-    ];
-    let launch = launch::compute(rsrc1, rsrc2, threads)
-        .map_err(|e| Fault::packet(at, format!("compute launch: {e}")))?;
+    let (launch, group_size) = launch_admission(regs, at)?;
     let group = launch.group.unwrap();
-    if group.lds_bytes != 0 {
-        return Err(Fault::packet(at, "compute LDS is unsupported (batch 8a)"));
-    }
-    let group_size = group.threads.iter().map(|&v| u64::from(v)).product::<u64>();
-    if group_size > 1024 {
-        return Err(Fault::packet(at, "compute workgroup exceeds 1024 threads"));
-    }
     let groups = (0..3).try_fold(1u64, |n, i| n.checked_mul(u64::from(end[i] - start[i])));
     if groups
         .and_then(|n| n.checked_mul(group_size))
@@ -155,15 +186,7 @@ pub(crate) fn execute(
             "compute dispatch thread budget exhausted",
         ));
     }
-    let lo = register(regs, PGM_LO, at)?;
-    let hi = register(regs, PGM_HI, at)?;
-    if hi & !0xff != 0 {
-        return Err(Fault::packet(
-            at,
-            "compute program exceeds 48-bit PGM field",
-        ));
-    }
-    let code_va = (u64::from(lo) | (u64::from(hi) << 32)) << 8;
+    let code_va = program_address(regs, at)?;
     let program = crate::draw::read_program(maps, backing, ctx, code_va)?;
     let missing_image_coords = admit(&program, &launch, at)?;
     let mut user = Vec::new();
@@ -244,8 +267,54 @@ pub(crate) fn execute(
         }
     }
     drop(images);
-    memory.into_inner().commit()?;
-    Ok(true)
+    Ok(Some(memory.into_inner()))
+}
+
+/// RSRC/thread launch gates, in `run`'s original order.
+fn launch_admission(regs: &ShadowRegs, at: u64) -> Result<(launch::Launch, u64), Fault> {
+    let rsrc1 = register(regs, reg::COMPUTE_PGM_RSRC1, at)?;
+    let rsrc2 = register(regs, reg::COMPUTE_PGM_RSRC2, at)?;
+    // Scratch and trap/exception delivery have no runtime backing/contract.
+    if rsrc2 & (1 | (1 << 6) | (3 << 13) | (0x7f << 24)) != 0 {
+        return Err(Fault::packet(
+            at,
+            "compute scratch/trap/exception launch is unsupported",
+        ));
+    }
+    if rsrc1 & ((1 << 20) | (1 << 22) | (1 << 25) | (0x3f << 26)) != 0 || rsrc2 & (1 << 31) != 0 {
+        return Err(Fault::packet(
+            at,
+            "compute privileged/debug/reserved launch is unsupported",
+        ));
+    }
+    let threads = [
+        register(regs, reg::COMPUTE_NUM_THREAD_X, at)?,
+        register(regs, reg::COMPUTE_NUM_THREAD_Y, at)?,
+        register(regs, reg::COMPUTE_NUM_THREAD_Z, at)?,
+    ];
+    let launch = launch::compute(rsrc1, rsrc2, threads)
+        .map_err(|e| Fault::packet(at, format!("compute launch: {e}")))?;
+    let group = launch.group.unwrap();
+    if group.lds_bytes != 0 {
+        return Err(Fault::packet(at, "compute LDS is unsupported (batch 8a)"));
+    }
+    let group_size = group.threads.iter().map(|&v| u64::from(v)).product::<u64>();
+    if group_size > 1024 {
+        return Err(Fault::packet(at, "compute workgroup exceeds 1024 threads"));
+    }
+    Ok((launch, group_size))
+}
+
+fn program_address(regs: &ShadowRegs, at: u64) -> Result<u64, Fault> {
+    let lo = register(regs, PGM_LO, at)?;
+    let hi = register(regs, PGM_HI, at)?;
+    if hi & !0xff != 0 {
+        return Err(Fault::packet(
+            at,
+            "compute program exceeds 48-bit PGM field",
+        ));
+    }
+    Ok((u64::from(lo) | (u64::from(hi) << 32)) << 8)
 }
 
 fn axis_index(axis: Axis) -> usize {

@@ -144,13 +144,14 @@ pub(crate) fn discover_resident_plan(
     allow_surface_aliases: bool,
     inspect: &mut impl FnMut(usize, &[u32], Option<[u32; 4]>),
 ) -> Result<BTreeMap<usize, Bindings>, Error> {
-    discover_with_read(
+    discover_with_read::<false>(
         shader,
         p,
         dirty_aliases,
         allow_surface_aliases,
         inspect,
         &mut |at, word| maps.read(backing, ctx, at, word),
+        None,
     )
 }
 
@@ -183,26 +184,35 @@ pub(crate) fn needs_host_read_plan(
     pending: &mut impl FnMut(u64, u64) -> bool,
 ) -> bool {
     let mut blocked = false;
-    let _ = discover_with_read(shader, p, &[], false, &mut |_, _, _| {}, &mut |at, word| {
-        if pending(at, word.len() as u64) {
-            blocked = true;
-            return Err(Fault::packet(
-                at,
-                "descriptor read requires pending GPU publication",
-            ));
-        }
-        maps.read(backing, ctx, at, word)
-    });
+    let _ = discover_with_read::<false>(
+        shader,
+        p,
+        &[],
+        false,
+        &mut |_, _, _| {},
+        &mut |at, word| {
+            if pending(at, word.len() as u64) {
+                blocked = true;
+                return Err(Fault::packet(
+                    at,
+                    "descriptor read requires pending GPU publication",
+                ));
+            }
+            maps.read(backing, ctx, at, word)
+        },
+        None,
+    );
     blocked
 }
 
-fn discover_with_read(
+fn discover_with_read<const AUDIT: bool>(
     shader: &Shader,
     p: &crate::shader_analysis::Plan,
     dirty_aliases: &[(u64, u64)],
     allow_surface_aliases: bool,
     inspect: &mut impl FnMut(usize, &[u32], Option<[u32; 4]>),
     read: &mut impl FnMut(u64, &mut [u8]) -> Result<(), Fault>,
+    mut audit: Option<&mut dyn FnMut(usize, &opgpu_gcn::Instruction, &[Option<u32>; 104])>,
 ) -> Result<BTreeMap<usize, Bindings>, Error> {
     if p.relative {
         return Err(Error::Unresolved(
@@ -235,6 +245,16 @@ fn discover_with_read(
         for step in &block.steps {
             let offset = step.offset;
             let i = &step.instruction;
+            if AUDIT {
+                if let Some(observer) = &mut audit {
+                    observer(offset, i, &r);
+                }
+                if matches!(i.body, Body::Mimg { .. }) {
+                    // Inventory admits each actual T#/S# independently. A refused
+                    // site must not conceal later descriptors in this CFG.
+                    continue;
+                }
+            }
             match i.body {
                 Body::Mimg {
                     srsrc, ssamp, r128, ..
@@ -316,22 +336,42 @@ fn discover_with_read(
                                     "skipped_image_descriptor_register_span",
                                 ));
                             }
-                            let at = start + n as u64 * 4;
+                            let at = if AUDIT {
+                                let range = (n as u64)
+                                    .checked_mul(4)
+                                    .and_then(|offset| start.checked_add(offset))
+                                    .filter(|at| at.checked_add(4).is_some());
+                                let Some(at) = range else {
+                                    r[dest] = None;
+                                    continue;
+                                };
+                                at
+                            } else {
+                                // The ordinary fail-stop path never continues
+                                // past its first failed MAP read.
+                                start + n as u64 * 4
+                            };
                             if limit.is_none_or(|end| at + 4 <= end) {
                                 if dirty_aliases.iter().any(|&(lo, hi)| at < hi && at + 4 > lo) {
                                     return Err(Error::Resident);
                                 }
                                 let mut word = [0; 4];
-                                read(at, &mut word).map_err(|e| {
-                                    if unconditional[block_index] {
+                                if let Err(e) = read(at, &mut word) {
+                                    if AUDIT {
+                                        r[dest] = None;
+                                        continue;
+                                    }
+                                    return Err(if unconditional[block_index] {
                                         Error::Memory(e)
                                     } else {
                                         Error::Unresolved(
                                             "skipped_image_descriptor_conditional_memory",
                                         )
-                                    }
-                                })?;
+                                    });
+                                }
                                 r[dest] = Some(u32::from_le_bytes(word));
+                            } else if AUDIT {
+                                r[dest] = None;
                             }
                         }
                     } else {
@@ -689,6 +729,86 @@ mod tests {
     }
 
     #[test]
+    fn scalar_load_audit_never_wraps_and_live_discovery_still_fails_at_first_read() {
+        use opgpu_drawstate::state::Stage;
+        use opgpu_gcn::cfg::{Kind, Program};
+        let p =
+            Program::build(&[0xc0c40100, 0xf0000100, 2 << 16, 0xbf810000], Kind::Shader).unwrap();
+        let mut shader = Shader {
+            stage: Stage::Ps,
+            addr: 0,
+            rsrc1: 0,
+            rsrc2: 16 << 1,
+            user_data: vec![0; 16],
+        };
+        shader.user_data[0] = 0xffff_fffc;
+        shader.user_data[1] = u32::MAX;
+        let plan = crate::shader_analysis::Plan::new(&p);
+        let mut reads = Vec::new();
+        let mut seen = Vec::new();
+        discover_with_read::<true>(
+            &shader,
+            &plan,
+            &[],
+            false,
+            &mut |_, _, _| {},
+            &mut |at, word| {
+                reads.push(at);
+                // A wrapped read would return real-looking descriptor words.
+                if at < 32 {
+                    word.copy_from_slice(&0x1234u32.to_le_bytes());
+                    Ok(())
+                } else {
+                    Err(Fault::BadMessage("unmapped".into()))
+                }
+            },
+            Some(&mut |_, inst, regs| {
+                if matches!(inst.body, Body::Mimg { .. }) {
+                    seen.push(regs[8..16].to_vec());
+                }
+            }),
+        )
+        .unwrap();
+        assert!(reads.is_empty());
+        assert_eq!(seen, [vec![None; 8]]);
+        let error = discover_with_read::<false>(
+            &shader,
+            &plan,
+            &[],
+            false,
+            &mut |_, _, _| {},
+            &mut |at, _| {
+                reads.push(at);
+                Err(Fault::BadMessage("first read".into()))
+            },
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, Error::Memory(Fault::BadMessage(ref reason)) if reason == "first read")
+        );
+        assert_eq!(reads, [u64::MAX - 3]);
+        // A non-overflowing first word can fail too; later words crossing
+        // the end must remain unknown while independent instructions continue.
+        shader.user_data[0] = 0xffff_fff8;
+        reads.clear();
+        discover_with_read::<true>(
+            &shader,
+            &plan,
+            &[],
+            false,
+            &mut |_, _, _| {},
+            &mut |at, _| {
+                reads.push(at);
+                Err(Fault::BadMessage("unmapped".into()))
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(reads, [u64::MAX - 7]);
+    }
+
+    #[test]
     fn admission_observer_keeps_each_raw_resource_sampler_pair_even_on_failure() {
         let t = [
             0x1000,
@@ -791,4 +911,28 @@ mod tests {
         .unwrap();
         assert_eq!(validate_masks(&vcc_literal), Err("skipped_image_exec_mask"));
     }
+}
+
+/// Run the existing conservative scalar discovery without stopping on resource
+/// admission. Missing scalar-load memory poisons its destination, never supplies
+/// a descriptor. CFG loops/calls/relative registers remain explicit unresolveds.
+/// The census caches `plan` with its program (Plan::new of that program).
+pub(crate) fn inspect_descriptors(
+    maps: &Mappings,
+    backing: &impl Backing,
+    ctx: u32,
+    shader: &Shader,
+    plan: &crate::shader_analysis::Plan,
+    observer: &mut dyn FnMut(usize, &opgpu_gcn::Instruction, &[Option<u32>; 104]),
+) -> Result<(), Error> {
+    discover_with_read::<true>(
+        shader,
+        plan,
+        &[],
+        false,
+        &mut |_, _, _| {},
+        &mut |at, word| maps.read(backing, ctx, at, word),
+        Some(observer),
+    )
+    .map(|_| ())
 }

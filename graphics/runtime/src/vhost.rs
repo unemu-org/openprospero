@@ -1811,8 +1811,10 @@ impl<C: Clock + Send> Backend for Session<C> {
         }
         let draws_enabled = self.runtime.lane.draws.is_some();
         let fault_dump = std::mem::take(&mut self.runtime.fault_dump);
+        let inventory = self.runtime.inventory.take();
         self.runtime = Runtime::default();
         self.runtime.fault_dump = fault_dump;
+        self.runtime.inventory = inventory;
         if draws_enabled {
             self.runtime.lane.draws = Some(Default::default());
         }
@@ -2469,7 +2471,11 @@ mod tests {
         use opgpu_vhost::Backend;
         let mut session = Session::new(crate::clock::HostClock::default());
         session.runtime.lane.draws = Some(Default::default());
+        let mut inventory = crate::inventory::Inventory::default();
+        inventory.submits = 7;
+        session.runtime.inventory = Some(inventory);
         session.reset();
+        assert_eq!(session.runtime.inventory.as_ref().unwrap().submits, 7);
         assert!(session.runtime.lane.draws.is_some());
         assert_eq!(
             session.runtime.limits.max_dwords,

@@ -79,6 +79,10 @@ def parser():
     up.add_argument('--window', action='store_true')
     up.add_argument('--stacks-after', type=positive, default=120,
                     help='capture title threads once after this many seconds without a draw on a new launch context (default 120)')
+    up.add_argument('--discovery', action='store_true',
+                    help='skip GPU admission gaps and write inventory; output is not faithful')
+    up.add_argument('--gpu-inventory', action='store_true',
+                    help='write the decode-only GPU requirement inventory in the backend run directory')
     up.add_argument('--profile-sync', action='store_true',
                     help='enable synchronous GPU profiling (affects frame rate)')
     up.add_argument('--label', type=gate.run_id_arg, default='bc250')
@@ -390,7 +394,7 @@ mkdir "$lock/command"
         scripts['image-probe'] = existing() + board_command('image-probe', extra +
             (' --replace' if a.rebuild_image else '')) + '\n'
         scripts['image-save'] = existing() + board_command('image-save', extra) + '\n'
-        cfg = json.dumps(dict(label=a.label, celeste=deploys(a), game=game_of(a), window=a.window, profile_sync=a.profile_sync, diagnostics=diagnostic_environment(os.environ), stacks_after=a.stacks_after, image_key=key if a.image_dir else None, rebuild_image=a.rebuild_image))
+        cfg = json.dumps(dict(label=a.label, celeste=deploys(a), game=game_of(a), window=a.window, profile_sync=a.profile_sync, diagnostics=diagnostic_environment(os.environ), stacks_after=a.stacks_after, gpu_inventory=a.gpu_inventory, discovery=a.discovery, image_key=key if a.image_dir else None, rebuild_image=a.rebuild_image))
         scripts['ready'] = existing() + f"printf '%s\\n' {shlex.quote(cfg)} > \"$r/options.json\"\ntouch \"$r/inputs.ready\"\n"
     else:
         scripts['claim'] = existing() + '''mkdir "$lock/command" || { echo 'dev: another command is active (inspect vm.lock/command)' >&2; exit 3; }
@@ -669,6 +673,17 @@ def environment(run):
     else:
         env.pop('OPGPU_PROFILE_SYNC', None)
         os.environ.pop('OPGPU_PROFILE_SYNC', None)
+    # The backend launcher resolves this opt-in to its actual run directory.
+    if options.get('discovery', False):
+        env['OPGPU_DISCOVERY'] = '1'
+    else:
+        env.pop('OPGPU_DISCOVERY', None)
+        os.environ.pop('OPGPU_DISCOVERY', None)
+    if options.get('gpu_inventory', False) or options.get('discovery', False):
+        env['OPGPU_INVENTORY'] = 'run'
+    else:
+        env.pop('OPGPU_INVENTORY', None)
+        os.environ.pop('OPGPU_INVENTORY', None)
     return env
 
 

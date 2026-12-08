@@ -2450,7 +2450,7 @@ mod tests {
             for en in 0..16u8 {
                 let r = export(col, en, false);
                 if en & carried == carried {
-                    assert_eq!(r.unwrap(), [], "col={col} en={en:#x}");
+                    assert_eq!(r.unwrap(), [0u32; 0], "col={col} en={en:#x}");
                 } else {
                     refused(r, "partial export");
                 }
@@ -2468,8 +2468,8 @@ mod tests {
             refused(export(col, 15, false), "export format");
             refused(export(col, 15, true), "export format");
         }
-        assert_eq!(export(0x19, 15, false).unwrap(), []);
-        assert_eq!(export(0x10, 1, false).unwrap(), []);
+        assert_eq!(export(0x19, 15, false).unwrap(), [0u32; 0]);
+        assert_eq!(export(0x10, 1, false).unwrap(), [0u32; 0]);
         assert_eq!(export(0x40, 15, true).unwrap(), [62, 62]);
     }
 }

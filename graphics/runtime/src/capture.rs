@@ -1824,7 +1824,7 @@ mod tests {
             sizes.push(std::fs::metadata(directory.join(&name)).unwrap().len());
         }
         assert!(sizes[1] < sizes[0] && sizes[2] < sizes[0]);
-        assert_eq!(c.window_written, sizes.iter().sum());
+        assert_eq!(c.window_written, sizes.iter().sum::<u64>());
         drop(c);
         std::fs::remove_dir_all(directory).unwrap();
     }
