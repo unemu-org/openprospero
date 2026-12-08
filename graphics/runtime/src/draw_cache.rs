@@ -198,6 +198,9 @@ impl Translations {
             return Ok(words.clone());
         }
         profile.count(opgpu_vulkan::PrepCounter::TranslationMisses, 1);
+        // The immutable classification belongs to Prepared and is consumed only
+        // on compilation. Cache hits above do no export-check preparation.
+        abi.export_checks = Some(prepared.export_checks);
         let started = Instant::now();
         let result = if abi.cached_vertex() {
             abi.cached_vertex_module()
@@ -375,6 +378,41 @@ mod tests {
             .fields_since(before, 0)
             .contains("prep_translation_fingerprint_bytes=0"));
     }
+    #[test]
+    fn translation_hits_do_no_export_check_preparation() {
+        let p = Program::build(
+            &[
+                0x7e0002f0, 0x7e0202f2, 0x7e040280, 0x7e0602f2, 0xf800180f, 0x03020100, 0xbf068080,
+                0xbf850001, 0xbf800000, 0xbf810000,
+            ],
+            Kind::Shader,
+        )
+        .unwrap();
+        let prepared = super::super::program_cache::Prepared::for_test(&p, &BTreeMap::new());
+        let mut cache = Translations::default();
+        let mut first_abi = abi();
+        let key = first_abi.compilation_key();
+        let first = cache
+            .compile_profiled(&prepared, &mut first_abi, &Default::default())
+            .unwrap();
+        assert!(first_abi.export_checks.is_some());
+        assert_eq!(
+            key,
+            first_abi.compilation_key(),
+            "classification is derived from code, never a new key input"
+        );
+        let mut hit_abi = abi();
+        let hit = cache
+            .compile_profiled(&prepared, &mut hit_abi, &Default::default())
+            .unwrap();
+        assert!(Arc::ptr_eq(&first, &hit));
+        assert!(
+            hit_abi.export_checks.is_none(),
+            "cache hits bypass export-check preparation"
+        );
+        assert_eq!((cache.stats.compiled, cache.stats.hits), (1, 1));
+    }
+
     #[test]
     fn translation_cache_reuses_words_but_observes_code_launch_and_subroutine_changes() {
         // Authored mov/export/end shader, shared with the synthetic draw fixture.

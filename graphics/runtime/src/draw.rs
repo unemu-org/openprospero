@@ -3293,11 +3293,39 @@ impl DrawEngine {
                     }
                 }
             }
-            if mrt && shader.stage == Stage::Ps {
-                if !colour::mrt_exports_admitted(d, &p.output_exports[1..]) {
-                    return skip("skipped_graphics_export_sequence");
+            // Static admission requires only a reachable data export per
+            // required target. Multiplicity, including EXEC-masked exports, is
+            // checked per lane by the compiled shader where it can vary.
+            // PS exports are compacted (mrtK is the K-th slot with an export
+            // format): an attached slot needs its export, and no export may
+            // address a slot past the formatted ones.
+            let (required, beyond) = if shader.stage == Stage::Vs {
+                (1u16, 0u16)
+            } else if mrt {
+                colour::mrt_export_requirement(d)
+            } else {
+                (1 << 1, 0)
+            };
+            for output in 0..9 {
+                let missing = required & (1 << output) != 0 && p.output_exports[output] == 0;
+                let stray = beyond & (1 << output) != 0 && p.output_exports[output] != 0;
+                if !missing && !stray {
+                    continue;
                 }
-            } else if p.output_exports[usize::from(shader.stage != Stage::Vs)] != 1 {
+                let target = if output == 0 {
+                    "pos0".into()
+                } else {
+                    format!("mrt{}", output - 1)
+                };
+                let reason = if missing {
+                    "no reachable static data export"
+                } else {
+                    "export past the formatted MRT slots"
+                };
+                self.report_class(
+                    format!("exports ctx={ctx} {:?} {:#x} {:?} {output} {reason}", shader.stage, shader.addr, p.output_exports),
+                    format!("graphics export sequence refusal ctx={ctx} stage={:?} va={:#x} target={target} static_exports(pos0,mrt0..7)={:?} reason={reason}", shader.stage, shader.addr, p.output_exports),
+                );
                 return skip("skipped_graphics_export_sequence");
             }
         }

@@ -39,7 +39,7 @@ IMAGE_ARTIFACTS = ('openprospero.qcow2', *(name + '.ko' for name in MODULES.spli
 # launch. Do not forward arbitrary OPGPU_* settings or host build/display paths.
 # PROFILE_SYNC remains controlled exclusively by --profile-sync.
 OPGPU_DIAGNOSTIC_ENV = (
-    'OPGPU_CACHE_KEY_DIAGNOSTICS', 'OPGPU_FAULT_DUMP', 'OPGPU_FAULT_DUMP_BYTES',
+    'OPGPU_CACHE_KEY_DIAGNOSTICS', 'OPGPU_CAPTURE_IB_CTX', 'OPGPU_FAULT_DUMP', 'OPGPU_FAULT_DUMP_BYTES',
     'OPGPU_GPU_TIMESTAMPS', 'OPGPU_PROFILE_BUFFER_POOL', 'OPGPU_PROFILE_LIFECYCLE',
     'OPGPU_TRACE_DEPTH_RETENTION', 'OPGPU_TRACK_FILE', 'OPGPU_WRITE_TRACKING',
 )

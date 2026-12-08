@@ -183,6 +183,10 @@ pub enum Fault {
     /// Reserved ABI bit from the original strict LOD profile. General finite
     /// quad gradients now use the documented software precision model.
     ImageLod,
+    /// A surviving graphics invocation ended without a required data export.
+    MissingExport,
+    /// A surviving graphics invocation exported the same target more than once.
+    DuplicateExport,
 }
 
 /// A non-fatal event the translated program reports and then goes on
@@ -199,7 +203,7 @@ pub enum Diagnostic {
 impl Fault {
     /// Every fault emitted by the recompiler, including non-image faults.
     /// Consumers must also report bits outside this catalogue explicitly.
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 15] = [
         Self::DivScale,
         Self::DivFmas,
         Self::NoSubroutine,
@@ -213,6 +217,8 @@ impl Fault {
         Self::ImageQuad,
         Self::ImageCoordinate,
         Self::ImageLod,
+        Self::MissingExport,
+        Self::DuplicateExport,
     ];
 
     /// Bit of the fault in a fault mask.
@@ -231,6 +237,8 @@ impl Fault {
             Fault::ImageQuad => 1 << 12,
             Fault::ImageCoordinate => 1 << 13,
             Fault::ImageLod => 1 << 14,
+            Fault::MissingExport => 1 << 9,
+            Fault::DuplicateExport => 1 << 10,
         }
     }
 }
@@ -441,6 +449,16 @@ pub trait HostAbi {
         _kind: Diagnostic,
         _offset: usize,
         _when: Word,
+    ) -> Result<(), AbiError> {
+        Ok(())
+    }
+
+    /// Inspect immutable program structure before any translation attempts.
+    /// This emits no SPIR-V; derived decisions must be reset for each program.
+    fn prepare_program(
+        &mut self,
+        _program: &opgpu_gcn::cfg::Program,
+        _subroutines: &std::collections::BTreeMap<u64, opgpu_gcn::cfg::Program>,
     ) -> Result<(), AbiError> {
         Ok(())
     }

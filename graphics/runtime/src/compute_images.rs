@@ -220,6 +220,22 @@ fn admit(raw: [u32; 8], r128: bool) -> Result<View, &'static str> {
 }
 
 impl View {
+    /// Address words this view reads from the request's span (bit k = word k):
+    /// x, then y for a 2D view, the DA slice word only for a layered view (a
+    /// non-array T# ignores it, ISA 8.2.5), then the mip id. The span's layout
+    /// is the instruction's; only which words are consumed follows the T#.
+    fn read_words(&self, q: &ImageRequest) -> u8 {
+        let dims = if self.one_d { 1 } else { 2 };
+        let mut read = (1u8 << dims) - 1;
+        if self.layered && q.da {
+            read |= 1 << dims;
+        }
+        if q.name.ends_with("_mip") {
+            read |= 1 << (dims + usize::from(q.da));
+        }
+        read
+    }
+
     /// Guest VA of the addressed element, or None when it is outside the view.
     fn texel(&self, q: &ImageRequest) -> Result<Option<u64>, &'static str> {
         let dims = if self.one_d { 1 } else { 2 };
@@ -434,14 +450,16 @@ impl<B: Backing> Images for Unit<'_, '_, B> {
         // Check before bounds handling or memory access, and on every request:
         // the same instruction can execute with different T# values in a loop.
         // The interpreter checks the actual span's allocation before this hook.
-        if !view.one_d {
-            if let Some(r) = self.missing_image_coords.get(&q.offset) {
-                self.tx.borrow_mut().image_fault(format!(
-                    "compute {} at dword {}: undefined initial register v{r}",
-                    q.name, q.offset
-                ));
-                return Err("compute undefined initial image coordinate");
-            }
+        if let Some(r) = self
+            .missing_image_coords
+            .get(&q.offset)
+            .and_then(|c| c.first_undefined(view.read_words(q)))
+        {
+            self.tx.borrow_mut().image_fault(format!(
+                "compute {} at dword {}: undefined initial register v{r}",
+                q.name, q.offset
+            ));
+            return Err("compute undefined initial image coordinate");
         }
         let Some(va) = view.texel(q)? else {
             // Out of range: stores are dropped, loads read zero in every component.

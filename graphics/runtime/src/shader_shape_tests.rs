@@ -752,6 +752,9 @@ fn memory_graphics_outputs_and_fault_publication_impl(vector: u32, table: bool) 
                 let feedback_hit = dirty && in_words > 2 && mapped && !partial;
                 let want_fault = if bad_map || feedback_hit {
                     Fault::Memory.bit()
+                } else if early_end {
+                    // A live PS ending without color now refuses the draw.
+                    Fault::MissingExport.bit()
                 } else {
                     0
                 } | if feedback_hit {

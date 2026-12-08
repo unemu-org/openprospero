@@ -127,6 +127,35 @@ fn exports_and_messages_are_recorded() {
     );
 }
 
+#[test]
+fn mask_only_export_ignores_disabled_sources_and_done_does_not_end_the_wave() {
+    for (opcode, target, en) in [
+        (0xf8001890, ExportTarget::Null, 0),
+        (0xf800189f, ExportTarget::Null, 15),
+        (0xf8001800, ExportTarget::Mrt(0), 0),
+    ] {
+        // NULL/zero-enable MRT completions with ignored source fields set to
+        // v255; s_mov_b32 s0,7; s_endpgm. Only four VGPRs are allocated.
+        let p = Program::build(&[opcode, u32::MAX, 0xbe800387, 0xbf810000], Kind::Shader).unwrap();
+        for exec in [0, 0b10] {
+            let mut w = Wave {
+                exec,
+                vgpr: vec![[0; interp::LANES]; 4],
+                ..Wave::default()
+            };
+            let mut mem = Zeros;
+            let out = interp::run(&mut w, &p, &mut env(&BTreeMap::new(), &mut mem, None)).unwrap();
+            assert_eq!(w.sgpr[0], 7);
+            let e = &out.exports[0];
+            assert_eq!(
+                (e.target, e.en, e.done, e.vm, e.exec),
+                (target, en, true, true, exec)
+            );
+            assert!(e.data.iter().all(|d| *d == [0; 4]));
+        }
+    }
+}
+
 struct Recorder(Vec<ImageRequest>);
 
 impl Images for Recorder {

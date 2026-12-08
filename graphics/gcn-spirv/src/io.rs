@@ -6,10 +6,10 @@
 //! The recompiler does not decide where an `exp` goes or how a parameter is
 //! interpolated: it hands the ABI the instruction's fields, the raw VGPR words and this
 //! lane's EXEC bit ([`HostAbi::export`], [`HostAbi::interpolate`]). What the
-//! interpreter records for an `exp` (all four source VGPRs, zero outside EXEC; the
-//! fields) is what the ABI receives.
+//! interpreter records for an `exp` (all four source VGPRs, zero outside EXEC or
+//! for NULL/zero-enable completions; the fields) is what the ABI receives.
 
-use opgpu_gcn::decode::{Body, Instruction};
+use opgpu_gcn::decode::{Body, ExportTarget, Instruction};
 use rspirv::spirv::Word;
 
 use crate::abi::{ExportSite, Interp, InterpOp, StateReg};
@@ -29,8 +29,14 @@ pub(crate) fn exp(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
         return Err(unsupported(o, i, "not an EXP body"));
     };
     let mut data = [0; 4];
-    for (k, v) in vsrc.iter().enumerate() {
-        data[k] = c.get(StateReg::Vgpr(*v))?;
+    if en == 0 || target == ExportTarget::Null {
+        // A mask-only completion has no VGPR dependencies, even when its
+        // ignored source fields name registers outside the allocation.
+        data.fill(c.s.u32c(0));
+    } else {
+        for (k, v) in vsrc.iter().enumerate() {
+            data[k] = c.get(StateReg::Vgpr(*v))?;
+        }
     }
     let live = c.live(o)?;
     let site = ExportSite {

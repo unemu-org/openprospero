@@ -26,7 +26,8 @@ pub(super) struct Analyzed {
     pub lds: bool,
     pub conditional: bool,
     pub parameter_exports: BTreeMap<u32, usize>,
-    /// Export instructions to POS0 (index 0) and to `mrt0..7` (1..=8).
+    /// Static `exp` instructions to `pos0` (index 0) and to `mrt0..7` (1..=8),
+    /// Count only data-bearing exports; the decoder visits only reachable code.
     pub output_exports: [usize; 9],
     pub validation: Result<(), &'static str>,
 }
@@ -48,9 +49,13 @@ impl Analyzed {
                     ExportTarget::Param(n) if en == 15 && !compr => {
                         *parameter_exports.entry(u32::from(n)).or_default() += 1;
                     }
-                    ExportTarget::Pos(0) => output_exports[0] += 1,
-                    ExportTarget::Mrt(k) if k < 8 => output_exports[1 + k as usize] += 1,
-                    _ => (),
+                    _ => {
+                        if en != 0 {
+                            if let Some(k) = crate::shader::exports::output_slot(target) {
+                                output_exports[k] += 1;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -115,11 +120,13 @@ pub(super) struct Prepared {
     pub subroutines: BTreeMap<u64, Program>,
     pub subcodes: Vec<Arc<Code>>,
     pub subanalyses: BTreeMap<u64, Arc<crate::shader_analysis::Plan>>,
+    pub export_checks: crate::shader::exports::ExportChecks,
 }
 impl Prepared {
     #[cfg(test)]
     pub fn for_test(main: &Program, subs: &BTreeMap<u64, Program>) -> Self {
         Self {
+            export_checks: crate::shader::exports::ExportChecks::new(main, subs),
             main: Arc::new(Analyzed::new(main.clone())),
             subroutines: subs.clone(),
             subanalyses: subs
@@ -195,16 +202,18 @@ impl Programs {
         if let Some(p) = prepared.get(&key) {
             return p.clone();
         }
+        let subroutines: BTreeMap<_, _> = subs
+            .iter()
+            .map(|(&va, p)| (va, p.program.clone()))
+            .collect();
         let result = Arc::new(Prepared {
+            export_checks: crate::shader::exports::ExportChecks::new(&main, &subroutines),
             subanalyses: subs
                 .iter()
                 .map(|(&va, p)| (va, p.analysis.clone()))
                 .collect(),
             main,
-            subroutines: subs
-                .iter()
-                .map(|(&va, p)| (va, p.program.clone()))
-                .collect(),
+            subroutines,
             subcodes: subs.values().map(|p| p.code.clone()).collect(),
         });
         if prepared.len() >= CAPACITY {
@@ -468,5 +477,75 @@ mod tests {
         assert!(cache
             .read(&maps, &mem, 7, 0x4000, Kind::Shader, 4096)
             .is_err());
+    }
+
+    /// Authored gfx701 shaders (LLVM 23 `llvm-mc -mcpu=gfx701 -show-encoding`),
+    /// shared with tests/draws.rs. Colour moves: v0 = 0.5, v1 = 1, v2 = 0, v3 = 1.
+    const MOVES: [u32; 4] = [0x7e0002f0, 0x7e0202f2, 0x7e040280, 0x7e0602f2];
+    const S_CMP_EQ_0_0: u32 = 0xbf068080;
+    const EXP_MRT0_DONE: [u32; 2] = [0xf800180f, 0x03020100];
+    const EXP_MRT0: [u32; 2] = [0xf800100f, 0x03020100];
+    const END: u32 = 0xbf810000;
+
+    fn outputs(body: &[u32]) -> Analyzed {
+        let code = [&MOVES[..], body].concat();
+        Analyzed::new(Program::build(&code, Kind::Shader).unwrap())
+    }
+
+    #[test]
+    fn static_exports_require_only_reachable_presence() {
+        let straight = outputs(&[EXP_MRT0_DONE[0], EXP_MRT0_DONE[1], END]);
+        assert_eq!(straight.output_exports[1], 1);
+        let double = outputs(&[
+            EXP_MRT0[0],
+            EXP_MRT0[1],
+            EXP_MRT0_DONE[0],
+            EXP_MRT0_DONE[1],
+            END,
+        ]);
+        assert_eq!(double.output_exports[1], 2);
+        // Split the two exports across blocks: only run time decides whether
+        // the lane executes both. SCC=0 takes the fall-through and duplicates.
+        let branchy = outputs(&[
+            EXP_MRT0[0],
+            EXP_MRT0[1],
+            0xbf068180,
+            0xbf850002,
+            EXP_MRT0_DONE[0],
+            EXP_MRT0_DONE[1],
+            END,
+        ]);
+        assert_eq!(branchy.output_exports[1], 2);
+        let absent = outputs(&[0xbf820002, EXP_MRT0_DONE[0], EXP_MRT0_DONE[1], END]);
+        assert_eq!(
+            absent.output_exports[1], 0,
+            "unreachable bytes are not exports"
+        );
+        let completions = outputs(&[0xf800189f, u32::MAX, 0xf8001800, u32::MAX, END]);
+        assert_eq!(completions.output_exports[1], 0);
+    }
+
+    #[test]
+    fn scc_guarded_and_disjoint_exports_need_no_static_path_proof() {
+        // Review 2: s_and_b64 exec,exec,-1; s_cbranch_scc0 END.
+        let guarded = outputs(&[
+            0x87fec17e,
+            0xbf840002,
+            EXP_MRT0_DONE[0],
+            EXP_MRT0_DONE[1],
+            END,
+        ]);
+        assert_eq!(guarded.output_exports[1], 1);
+        let either = outputs(&[
+            S_CMP_EQ_0_0,
+            0xbf850003,
+            EXP_MRT0_DONE[0],
+            EXP_MRT0_DONE[1],
+            0xbf820002,
+            EXP_MRT0_DONE[0],
+            EXP_MRT0_DONE[1],
+            END,
+        ]);
+        assert_eq!(either.output_exports[1], 2);
     }
 }

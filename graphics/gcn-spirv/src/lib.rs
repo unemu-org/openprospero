@@ -139,6 +139,7 @@ pub fn compile_full_shape(
             "a registered subroutine that is a shader",
         ));
     }
+    host.prepare_program(p, subs).map_err(abi(None))?;
     host.prepare_subroutines(&subs.keys().copied().collect::<Vec<_>>())
         .map_err(abi(None))?;
     let launch = Launch {

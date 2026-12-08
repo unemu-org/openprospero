@@ -385,23 +385,25 @@ pub(crate) fn validate_mrt(d: &DrawState, alpha_to_mask: Option<u32>) -> Result<
     Ok(())
 }
 
-/// Pixel export counts (`mrt0..7`, compacted) an MRT draw admits: every
-/// attached slot's export exactly once, any other slot with an export
-/// format at most once, nothing beyond the last such slot.
-pub(crate) fn mrt_exports_admitted(d: &DrawState, counts: &[usize]) -> bool {
+/// Static export requirements of an MRT draw, as output masks (bit `1 + K` =
+/// `mrtK`; exports are compacted, so `mrtK` is the K-th slot with an export
+/// format): `required` holds each attached slot's export, `beyond` every
+/// export index past the last formatted slot. Multiplicity across basic blocks
+/// is checked per invocation by the compiled shader (shader_exports.rs).
+pub(crate) fn mrt_export_requirement(d: &DrawState) -> (u16, u16) {
+    let mut required = 0u16;
     let mut k = 0;
     for slot in 0..8u8 {
         if slot_export(d.io.col_format, slot) == 0 {
             continue;
         }
-        let count = counts.get(k).copied().unwrap_or(0);
-        let attached = mrt_attachments(d).any(|t| t.slot == slot);
-        if count > 1 || (attached && count != 1) {
-            return false;
+        if mrt_attachments(d).any(|t| t.slot == slot) {
+            required |= 1 << (1 + k);
         }
         k += 1;
     }
-    counts.iter().skip(k).all(|&c| c == 0)
+    let beyond = (0x1feu16 >> (1 + k)) << (1 + k);
+    (required, beyond)
 }
 
 #[cfg(test)]

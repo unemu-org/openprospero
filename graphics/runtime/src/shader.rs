@@ -21,6 +21,8 @@ pub(crate) const RECT_CORNERS: [[i8; 3]; 6] = [
     [0, 0, 1],
     [0, 1, 0],
 ];
+#[path = "shader_exports.rs"]
+pub(crate) mod exports;
 #[path = "shader_fault.rs"]
 mod fault_detail;
 #[path = "shader_shape.rs"]
@@ -235,6 +237,11 @@ pub struct GraphicsAbi {
     mrt_outputs: [Word; COLOUR_SLOTS],
     mrt_sites: u32,
     mrt_written: Word,
+    checked_exports: u16,
+    pub(crate) export_checks: Option<exports::ExportChecks>,
+    counted_exports: u16,
+    export_counts: [Word; 9],
+    export_seen: [Word; 9],
     buffer_spans: std::collections::BTreeMap<u8, [Word; 3]>,
     pending_faults: Word,
     subgroup_lane: Word,
@@ -527,6 +534,11 @@ impl GraphicsAbi {
             mrt_outputs: [0; COLOUR_SLOTS],
             mrt_sites: 0,
             mrt_written: 0,
+            checked_exports: 0,
+            export_checks: None,
+            counted_exports: 0,
+            export_counts: [0; 9],
+            export_seen: [0; 9],
             buffer_spans: Default::default(),
             pending_faults: 0,
             subgroup_lane: 0,
@@ -902,6 +914,21 @@ impl HostAbi for GraphicsAbi {
         self.buffer_spans.clear();
         let zero = s.u32c(0);
         self.pending_faults = s.global_init(s.t.u32, StorageClass::Private, zero);
+        self.export_counts = std::array::from_fn(|k| {
+            if self.counted_exports & (1 << k) != 0 {
+                s.global_init(s.t.u32, StorageClass::Private, zero)
+            } else {
+                0
+            }
+        });
+        self.export_seen = std::array::from_fn(|k| {
+            if (self.checked_exports & !self.counted_exports) & (1 << k) != 0 {
+                let no = s.boolc(false);
+                s.global_init(s.t.bool, StorageClass::Private, no)
+            } else {
+                0
+            }
+        });
         self.native_variables.clear();
         for (&(site, resource, _), &(binding, kind)) in &self.native_images {
             if self.native_variables.contains_key(&binding) {
@@ -956,6 +983,15 @@ impl HostAbi for GraphicsAbi {
             );
             s.b.decorate(self.subgroup_lane, Decoration::Flat, []);
             self.interface.push(self.subgroup_lane);
+            self.helper = s.global(s.t.bool, StorageClass::Input);
+            s.b.decorate(
+                self.helper,
+                Decoration::BuiltIn,
+                [Operand::BuiltIn(BuiltIn::HelperInvocation)],
+            );
+            self.interface.push(self.helper);
+        }
+        if self.shader.stage == Stage::Ps && self.checked_exports != 0 && self.helper == 0 {
             self.helper = s.global(s.t.bool, StorageClass::Input);
             s.b.decorate(
                 self.helper,
@@ -1255,6 +1291,14 @@ impl HostAbi for GraphicsAbi {
             },
         )
     }
+    fn prepare_program(
+        &mut self,
+        program: &opgpu_gcn::cfg::Program,
+        subs: &std::collections::BTreeMap<u64, opgpu_gcn::cfg::Program>,
+    ) -> R<()> {
+        self.prepare_export_checks(program, subs);
+        Ok(())
+    }
     fn prepare_subroutines(&mut self, addresses: &[u64]) -> R<()> {
         self.set_subroutines(addresses.iter().copied());
         Ok(())
@@ -1355,6 +1399,19 @@ impl HostAbi for GraphicsAbi {
         Ok(s.load_u32_at(at)?)
     }
     fn export(&mut self, s: &mut Spv, e: &ExportSite, data: [Word; 4], live: Word) -> R<()> {
+        if self.shader.stage == Stage::Ps
+            && (e.target == ExportTarget::Null || (e.target == ExportTarget::Mrt(0) && e.en == 0))
+        {
+            // A NULL/zero-enable completion sends no color. VM updates the final
+            // valid mask, including the all-dead kill/discard completion. DONE
+            // marks the final export; scalar instructions continue to endpgm.
+            if e.vm {
+                let exported = s.load(s.t.bool, self.exported)?;
+                let valid = s.op2(Op::LogicalAnd, s.t.bool, exported, live)?;
+                s.store(self.exported, valid)?;
+            }
+            return Ok(());
+        }
         if let ExportTarget::Param(n) = e.target {
             if self.no_params {
                 return Ok(());
@@ -1400,6 +1457,7 @@ impl HostAbi for GraphicsAbi {
         if e.en & carried != carried || (self.shader.stage == Stage::Vs && e.en != 15) {
             return Err(AbiError::Unsupported("partial export"));
         }
+        self.count_export(s, e.target, live)?;
         let values = if e.compr {
             // FP16_ABGR packs halves (UnpackHalf2x16, GLSL.std.450 62);
             // UNORM16_ABGR packs unorm16 pairs (UnpackUnorm2x16, 61). The
@@ -1512,7 +1570,7 @@ impl HostAbi for GraphicsAbi {
             }
         }
         let value = s.b.composite_construct(self.v4, None, values)?;
-        // The preflight admits no EXEC writes; keeping the guard preserves ABI export semantics.
+        // Image shaders may narrow EXEC: only surviving lanes write outputs.
         let yes = s.b.id();
         let merge = s.b.id();
         s.b.selection_merge(merge, SelectionControl::NONE)?;
@@ -1643,9 +1701,8 @@ impl HostAbi for GraphicsAbi {
         }
         Ok(faulted)
     }
-    fn end(&mut self, _: &mut dyn State) -> R<()> {
-        // All normal and fault returns reach entry's common host epilogue.
-        Ok(())
+    fn end(&mut self, state: &mut dyn State) -> R<()> {
+        self.check_exports(state)
     }
     fn entry(&mut self, s: &mut Spv, main: Word) -> R<()> {
         let model = if self.vertex_mode == VertexMode::Precompute {
@@ -2330,6 +2387,8 @@ mod tests {
             (64, "Format"),
             (128, "Wave"),
             (0x100, "Interp"),
+            (1 << 9, "MissingExport"),
+            (1 << 10, "DuplicateExport"),
             (1 << 11, "ImageDescriptor"),
             (1 << 12, "ImageQuad"),
             (1 << 13, "ImageCoordinate"),
@@ -2348,7 +2407,7 @@ mod tests {
             assert_eq!(known & bit, 0, "duplicate fault bit");
             known |= bit;
         }
-        assert_eq!(known, 0x79ff);
+        assert_eq!(known, 0x7fff);
         assert_eq!(known & (REFUSALS | DIAGNOSTICS), 0);
         for bit in 0..32 {
             let mask = 1u32 << bit;
@@ -2360,7 +2419,7 @@ mod tests {
         }
         assert!(fault_names(0).is_empty());
         assert_eq!(fault_names(u32::MAX).len(), 32);
-        assert_eq!(fault_names(0x310), ["Memory", "Interp", "Unknown(0x200)"]);
+        assert_eq!(fault_names(0x310), ["Memory", "Interp", "MissingExport"]);
         assert!(!opgpu_vulkan::draw_failed(COORDINATE_CONVERTED));
         assert!(opgpu_vulkan::draw_failed(COORDINATE_CONVERTED | 16));
     }
@@ -2518,7 +2577,8 @@ mod tests {
         for (col, carried) in [(1u32, 1u8), (2, 3), (3, 9), (9, 15)] {
             for en in 0..16u8 {
                 let r = export(col, en, false);
-                if en & carried == carried {
+                // EN=0 is a zero-enable completion (no data), not a partial export.
+                if en == 0 || en & carried == carried {
                     assert_eq!(r.unwrap(), [0u32; 0], "col={col} en={en:#x}");
                 } else {
                     refused(r, "partial export");

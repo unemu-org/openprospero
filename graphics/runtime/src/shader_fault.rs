@@ -103,7 +103,14 @@ pub(crate) fn fault_message(flags: u32, detail: &[u8; 12]) -> String {
         message.push_str(&format!(
             " first={fault:?} stage={stage} instruction dword {offset}"
         ));
-        if kind & VALUE != 0 && fault == Fault::ImageCoordinate {
+        if kind & VALUE != 0 && matches!(fault, Fault::MissingExport | Fault::DuplicateExport) {
+            let target = if bits == 0 {
+                "pos0".into()
+            } else {
+                format!("mrt{}", bits - 1)
+            };
+            message.push_str(&format!(" target={target}"));
+        } else if kind & VALUE != 0 && fault == Fault::ImageCoordinate {
             message.push_str(&format!(
                 " value_class={} bits={bits:#010x}",
                 coordinate_class(bits)
@@ -155,13 +162,13 @@ mod tests {
 
     #[test]
     fn other_faults_keep_offsets_and_unknown_status_bits() {
-        let flags = Fault::Memory.bit() | (1 << 10);
+        let flags = Fault::Memory.bit() | (1 << 20);
         let detail: Vec<_> = [Fault::Memory.bit() | VS, 0, 0]
             .into_iter()
             .flat_map(u32::to_le_bytes)
             .collect();
         let message = fault_message(flags, detail.as_slice().try_into().unwrap());
-        assert!(message.contains("Unknown(0x400)"));
+        assert!(message.contains("Unknown(0x100000)"));
         assert!(message.contains("first=Memory stage=VS instruction dword 0 value_class=Memory"));
     }
 }

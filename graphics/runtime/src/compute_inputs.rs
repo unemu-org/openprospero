@@ -18,10 +18,31 @@ const SCC: usize = 362;
 const M0: usize = 363;
 const EXEC: usize = 364;
 
-/// MIMG offsets whose last 2D address VGPR is not definitely initialized (or
-/// allocated), mapped to that VGPR. A TYPE 8 T# does not consume this register.
-/// The image unit must reject these reads whenever the executed T# is 2D.
-pub(crate) type MissingImageCoords = BTreeMap<usize, u16>;
+/// Address words of one MIMG instruction that are not definitely initialized
+/// (or not allocated) at that instruction. Bit `k` of `undefined` is the
+/// address VGPR `vaddr + k` of the instruction's DA span (x, y, slice when DA,
+/// mip id for `_mip`; disasm::mimg_addr_dwords). Word 0 is always read and is
+/// required by admission, so it never appears here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ImageCoords {
+    pub vaddr: u16,
+    pub undefined: u8,
+}
+
+impl ImageCoords {
+    /// The first undefined address VGPR among the words in `read` (bit k =
+    /// word k), the ones the executed T# actually consumes.
+    pub fn first_undefined(self, read: u8) -> Option<u16> {
+        let bad = self.undefined & read;
+        (bad != 0).then(|| self.vaddr + bad.trailing_zeros() as u16)
+    }
+}
+
+/// MIMG offsets with undefined address words beyond word 0. Which words the
+/// hardware reads depends on the executed T# TYPE (a 1D view reads no y, a
+/// non-array view ignores the DA slice word: ISA 8.2.5), so the image unit
+/// rejects a request only when one of the words its view reads is listed.
+pub(crate) type MissingImageCoords = BTreeMap<usize, ImageCoords>;
 
 #[derive(Default)]
 pub(crate) struct Access {
@@ -278,15 +299,27 @@ pub(crate) fn validate(
                 }
             }
             if let Body::Mimg { vaddr, da, .. } = i.body {
-                // Admission checks the minimum (1D) span unconditionally. The
-                // extra word of a 2D span depends on the run-time descriptor,
-                // which can be loaded or changed by the shader. Capture the
-                // same CFG must-proof here, before this load's result writes.
-                let extra = u16::from(vaddr)
-                    + u16::from(opgpu_gcn::disasm::mimg_addr_dwords(i.name(), da))
-                    - 1;
-                if u32::from(extra) >= launch.rsrc1.vgprs || !known.has(104 + usize::from(extra)) {
-                    missing_image_coords.insert(*o, extra);
+                // Admission checks word 0 (x) unconditionally. Every other
+                // word of the DA span is read or ignored depending on the
+                // run-time descriptor, which can be loaded or changed by the
+                // shader. Capture the same CFG must-proof here, before this
+                // load's result writes.
+                let span = opgpu_gcn::disasm::mimg_addr_dwords(i.name(), da);
+                let mut undefined = 0u8;
+                for k in 1..span {
+                    let r = u16::from(vaddr) + u16::from(k);
+                    if u32::from(r) >= launch.rsrc1.vgprs || !known.has(104 + usize::from(r)) {
+                        undefined |= 1 << k;
+                    }
+                }
+                if undefined != 0 {
+                    missing_image_coords.insert(
+                        *o,
+                        ImageCoords {
+                            vaddr: u16::from(vaddr),
+                            undefined,
+                        },
+                    );
                 }
             }
             known.apply(access);

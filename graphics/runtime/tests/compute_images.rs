@@ -565,9 +565,11 @@ fn two_d_coordinates_still_require_definite_initialization() {
                 let mut users = img.t.to_vec();
                 users.extend(vsharp(OUT, 16, 64));
                 let mut code = Vec::new();
-                // The refusal helper supplies v0/v1. Define the minimum 1D
-                // span, but leave the last 2D coordinate undefined.
-                let addr = if da || mip { 0 } else { 1 };
+                // The refusal helper supplies v0/v1. Leave the word a 2D view
+                // reads last undefined: the mip id, or else y. The DA slice
+                // word of a 2D view is ignored (see the test below), so it is
+                // defined here only to isolate the mip word.
+                let addr = if mip { 0 } else { 1 };
                 if da && mip {
                     code.extend(mov(2, 0));
                 }
@@ -579,7 +581,11 @@ fn two_d_coordinates_still_require_definite_initialization() {
                     (true, true) => STORE_MIP,
                 };
                 code.extend(mimg(op, 1, da, addr, 4, 0));
-                let missing = addr + 1 + u32::from(da) + u32::from(mip);
+                let missing = if mip {
+                    addr + 2 + u32::from(da)
+                } else {
+                    addr + 1
+                };
                 refused(
                     &img,
                     &code,
@@ -590,6 +596,64 @@ fn two_d_coordinates_still_require_definite_initialization() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn da_store_on_a_two_d_view_ignores_the_unwritten_slice_word() {
+    // ln14 submit 1967 (`ShaderClear` 0x884bff100): TIDIG_COMP_CNT 1 loads only
+    // v0/v1, the store has DA set and vaddr v0, and the T# is a plain 2D view.
+    // The slice word v2 is never written; a 2D T# ignores it (ISA 8.2.5), so
+    // the dispatch runs and writes texel (x, y).
+    let img = image(4, 4, [8, 8], 8, 9, 1, (0, 0), 1, RGBA);
+    let mut w = Vec::new();
+    launch(&mut w, [8, 8, 1], &img.t, 1, false);
+    direct(&mut w, [1, 1, 1]);
+    label(&mut w, 0x600d);
+    let mut code = index(false); // v6 = y * 8 + x; v2 stays undefined
+    code.extend(mimg(STORE, 1, true, 0, 6, 0));
+    code.push(END);
+    let (mut r, mut p, s) = setup(&w, &code, &img, GPU_READ | GPU_WRITE);
+    let (result, c) = submit(&mut r, &mut p, &s);
+    assert_eq!(result.unwrap().executed_dispatches, 1);
+    assert!(completed(&c));
+    assert_eq!(words(&read(&r, &p, LABEL, 4)), [0x600d]);
+    let plane = linear(&img, &read_image(&r, &p, &img), 0);
+    for y in 0..8 {
+        for x in 0..8 {
+            assert_eq!(words(&texel(&img, &plane, x, y)), [y * 8 + x], "({x},{y})");
+        }
+    }
+    // The same for store_mip: x, y, ignored slice, mip id 0 in v3.
+    let mut code = index(false);
+    code.extend(mov(3, 0));
+    code.extend(mimg(STORE_MIP, 1, true, 0, 6, 0));
+    code.push(END);
+    let (mut r, mut p, s) = setup(&w, &code, &img, GPU_READ | GPU_WRITE);
+    let (result, c) = submit(&mut r, &mut p, &s);
+    result.unwrap();
+    assert!(completed(&c));
+    let plane = linear(&img, &read_image(&r, &p, &img), 0);
+    assert_eq!(words(&texel(&img, &plane, 5, 3)), [29]);
+}
+
+#[test]
+fn array_views_still_require_the_da_slice_word() {
+    // A layered view reads the slice word under DA, also when the view holds a
+    // single slice (its value is read, then range-checked against the view).
+    for view in [(0, 3), (2, 2)] {
+        let img = image(4, 4, [8, 8], 8, 13, 4, view, 1, RGBA);
+        let mut users = img.t.to_vec();
+        users.extend(vsharp(OUT, 16, 64));
+        let code = mimg(STORE, 1, true, 0, 6, 0).to_vec();
+        refused(
+            &img,
+            &code,
+            &users,
+            "undefined initial register v2",
+            GPU_READ | GPU_WRITE,
+            true,
+        );
     }
 }
 

@@ -23,6 +23,9 @@ impl GraphicsAbi {
         (used as usize + 1) * 16
     }
     pub(crate) fn cached_vertex_module(&mut self) -> R<Vec<u32>> {
+        // This module only loads exports validated by the guest prepass.
+        self.checked_exports = 0;
+        self.counted_exports = 0;
         let mut s = Spv::new();
         self.begin(&mut s)?;
         let ty = s.b.type_function(s.t.void, []);

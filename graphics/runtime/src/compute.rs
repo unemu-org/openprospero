@@ -520,7 +520,6 @@ fn admit(
             }
             Body::Mimg {
                 dmask,
-                da,
                 r128,
                 tfe,
                 lwe,
@@ -554,14 +553,11 @@ fn admit(
                     return Err(refuse("image DMASK 0 is unsupported"));
                 }
                 check(Operand::Sgpr(srsrc), if r128 { 4 } else { 8 }, true)?;
-                // Table 8.8: every admitted T# reads at least the 1D span. The
-                // extra 2D word is checked by the image unit against the same
+                // Table 8.8: every admitted T# reads x (word 0). Which further
+                // words it reads (y, the DA slice, the mip id) depends on the
+                // executed T# TYPE; the image unit checks them against the same
                 // initialization proof once the executed descriptor is known.
-                check(
-                    Operand::Vgpr(vaddr),
-                    opgpu_gcn::disasm::mimg_addr_dwords(name, da) - 1,
-                    true,
-                )?;
+                check(Operand::Vgpr(vaddr), 1, true)?;
                 check(
                     Operand::Vgpr(vdata),
                     (dmask & 0xf).count_ones() as u8,

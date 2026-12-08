@@ -1265,6 +1265,170 @@ fn endian_targets_are_refused_with_nonuniform_colour_and_channel_masks() {
     }
 }
 
+/// Authored gfx701 (LLVM 23 `llvm-mc -mcpu=gfx701 -show-encoding`): the fixture's
+/// colour moves v0 = 0.5, v1 = 1, v2 = 0, v3 = 1, then `body`.
+fn export_ps(body: &[u32]) -> Vec<u32> {
+    [&[0x7e0002f0, 0x7e0202f2, 0x7e040280, 0x7e0602f2][..], body].concat()
+}
+/// s_cmp_eq_u32 0,0 (SCC = 1); s_cbranch_scc1 ELSE; exp mrt0 v2,v2,v2,v3 done vm;
+/// s_branch END; ELSE: exp mrt0 v0..v3 done vm; END: s_endpgm. The taken branch
+/// exports the fixture's colour, the other one black. The PS has four VGPRs.
+const PS_IF_ELSE: [u32; 8] = [
+    0xbf068080, 0xbf850003, 0xf800180f, 0x03020202, 0xbf820002, 0xf800180f, 0x03020100, 0xbf810000,
+];
+/// The fixture's fetch, then s_cmp_eq_u32 0,1 (SCC = 0); s_cbranch_scc1 ELSE;
+/// exp pos0 v[4:7] done; s_branch END; ELSE: v_mov v4,0; exp pos0 v4,v4,v4,v7 done;
+/// END: s_endpgm. The fall-through branch exports the fetched position.
+const VS_IF_ELSE: [u32; 12] = [
+    0xe00c2000, 0x80000400, 0xbf8c0f70, 0xbf068180, 0xbf850003, 0xf80008cf, 0x07060504, 0xbf820003,
+    0x7e080280, 0xf80008cf, 0x07040404, 0xbf810000,
+];
+fn with_shaders(vs: Option<&[u32]>, ps: Option<&[u32]>) -> opgpu_runtime::dump::Dump {
+    use opgpu_pm4::words::to_bytes;
+    let mut dump = fixture::fixture();
+    if let Some(vs) = vs {
+        assert!(vs.len() <= 64);
+        page_mut(&mut dump, 0)[..vs.len() * 4].copy_from_slice(&to_bytes(vs));
+    }
+    if let Some(ps) = ps {
+        assert!(ps.len() <= 64);
+        page_mut(&mut dump, 0)[256..256 + ps.len() * 4].copy_from_slice(&to_bytes(ps));
+    }
+    dump
+}
+
+#[test]
+fn static_admission_requires_presence_and_leaves_duplicates_to_runtime() {
+    let exp_mrt0 = [0xf800100f, 0x03020100];
+    let exp_mrt0_done = [0xf800180f, 0x03020100];
+    // Two exports on every path, behind an unrelated branch. Static admission
+    // accepts the shader; the runtime duplicate fault refuses publication.
+    let ps = export_ps(&[
+        0xbf068080,
+        0xbf850001,
+        0x7e040280,
+        exp_mrt0[0],
+        exp_mrt0[1],
+        exp_mrt0_done[0],
+        exp_mrt0_done[1],
+        0xbf810000,
+    ]);
+    compile_frame(with_shaders(None, Some(&ps)));
+    assert_refusal_preserves_pixels_and_eop(
+        with_shaders(None, Some(&[0x7e0002f0, 0xbf810000])),
+        "skipped_graphics_export_sequence",
+    );
+    // VS: two `exp pos0` on the one path also reach runtime.
+    let vs = [
+        0xe00c2000, 0x80000400, 0xbf8c0f70, 0xf80000cf, 0x07060504, 0xf80008cf, 0x07060504,
+        0xbf810000,
+    ];
+    compile_frame(with_shaders(Some(&vs), None));
+}
+
+fn exec_masked_exports_fixture() -> opgpu_runtime::dump::Dump {
+    let mut dump = textured_fixture(false, 13);
+    // Review 3: save EXEC; clear it; export (no live lanes); restore EXEC;
+    // export again. Both static exports are in one block; each lane writes once.
+    let tail = [
+        0xbe80047e, 0xbefe0480, 0xf800100f, 0x07060504, 0xbefe0400, 0xf800180f, 0x07060504,
+        0xbf810000,
+    ];
+    page_mut(&mut dump, 0)[512..512 + tail.len() * 4]
+        .copy_from_slice(&opgpu_pm4::words::to_bytes(&tail));
+    dump
+}
+
+#[test]
+fn same_block_exec_masked_exports_are_admitted_and_validate() {
+    compile_frame(exec_masked_exports_fixture());
+}
+
+/// SCC=0 falls through to the second export: two exports across basic blocks.
+fn branchy_duplicate_ps() -> Vec<u32> {
+    export_ps(&[
+        0xf800100f, 0x03020100, 0xbf068180, 0xbf850002, 0xf800180f, 0x03020100, 0xbf810000,
+    ])
+}
+fn branchy_missing_ps() -> Vec<u32> {
+    export_ps(&[0xbf068080, 0xbf850002, 0xf800180f, 0x03020100, 0xbf810000])
+}
+fn scc_guarded_export_fixture() -> opgpu_runtime::dump::Dump {
+    let mut dump = textured_fixture(false, 13);
+    // Review 2: s_and_b64 exec,exec,-1 leaves EXEC live and SCC=1, so SCC0
+    // never skips this export. The old path proof refused this supported PS.
+    let tail = [0x87fec17e, 0xbf840002, 0xf800180f, 0x07060504, 0xbf810000];
+    page_mut(&mut dump, 0)[512..512 + tail.len() * 4]
+        .copy_from_slice(&opgpu_pm4::words::to_bytes(&tail));
+    dump
+}
+#[test]
+fn branch_dependent_exports_compile_with_runtime_checks() {
+    compile_frame(scc_guarded_export_fixture());
+    compile_frame(with_shaders(None, Some(&branchy_duplicate_ps())));
+    compile_frame(with_shaders(None, Some(&branchy_missing_ps())));
+}
+
+#[test]
+#[ignore = "requires headless Vulkan; export faults refuse pixels and EOP"]
+fn branch_dependent_export_faults_refuse_the_draw() {
+    for (ps, name) in [
+        (branchy_duplicate_ps(), "DuplicateExport"),
+        (branchy_missing_ps(), "MissingExport"),
+    ] {
+        let mut runtime = Runtime::default();
+        runtime.lane.draws = Some(Default::default());
+        let mut pages = PageImages::default();
+        let mut out = Output::default();
+        let error = with_shaders(None, Some(&ps))
+            .replay(&mut runtime, &mut pages, &mut Time, &mut out)
+            .unwrap_err();
+        assert!(format!("{error:?}").contains(name), "{error:?}");
+        assert!(!out
+            .events
+            .iter()
+            .any(|e| matches!(e, Event::Label { .. } | Event::SubmitComplete { .. })));
+        let mut target = vec![0; 16384];
+        runtime
+            .device
+            .mappings
+            .read(&pages, 2, fixture::TARGET, &mut target)
+            .unwrap();
+        assert!(target.iter().all(|&b| b == 17));
+    }
+}
+
+#[test]
+#[ignore = "requires headless Vulkan; SCC guard exports and alpha kills remain legal"]
+fn scc_guarded_export_renders_without_a_runtime_fault() {
+    assert_eq!(
+        execute_synthetic_pixels(scc_guarded_export_fixture()),
+        execute_synthetic_pixels(textured_fixture(false, 13))
+    );
+}
+
+#[test]
+fn exports_on_disjoint_branches_are_admitted_and_validate() {
+    // Admission (program gate) and translation of both stages; spirv-val checks
+    // the two export sites lowered as stores to the same output.
+    compile_frame(with_shaders(
+        Some(&VS_IF_ELSE),
+        Some(&export_ps(&PS_IF_ELSE)),
+    ));
+}
+
+#[test]
+#[ignore = "requires headless Vulkan; branch exports render as the straight-line fixture"]
+fn exports_on_disjoint_branches_render_the_executed_branch() {
+    let expected = execute_synthetic_pixels(fixture::fixture());
+    let pixels = execute_synthetic_pixels(with_shaders(
+        Some(&VS_IF_ELSE),
+        Some(&export_ps(&PS_IF_ELSE)),
+    ));
+    assert_eq!(pixels, expected);
+    assert!(pixels.as_chunks::<4>().0.contains(&[0, 255, 128, 255]));
+}
+
 fn lane_descriptor_fixture(dynamic: bool, add_tid: bool) -> opgpu_runtime::dump::Dump {
     use opgpu_drawstate::regs::reg;
     use opgpu_pm4::words::to_bytes;
@@ -3381,6 +3545,137 @@ fn textured_descriptor_discovery_and_native_spill_modules_validate() {
     for filtered in [false, true] {
         compile_frame(textured_fixture(filtered, 13));
     }
+}
+
+/// Authored Celeste-like alpha test over the sampled alpha. The texture's left
+/// half has alpha zero; its right half has alpha one. The final export is either
+/// skipped under empty EXEC or paired with a NULL/DONE discard completion.
+fn alpha_test_fixture(null_completion: bool, ln_if_else: bool) -> opgpu_runtime::dump::Dump {
+    use opgpu_pm4::words::to_bytes;
+    let mut dump = textured_fixture(false, 13);
+    let mut tail = vec![0x7c220ef0]; // v_cmpx_lt_f32_e32 vcc,0.5,v7
+    if null_completion {
+        // execz DONE; exp mrt0 v[4:7]; DONE: exp null off,off,off,off done vm.
+        tail.extend([0xbf880002, 0xf800000f, 0x07060504, 0xf8001890, 0]);
+    } else if ln_if_else {
+        // execz END; s_cmp_eq 0,0; s_cbranch_scc1 ELSE;
+        // exp mrt0 v[4:7] done; s_branch END; ELSE: same color export.
+        tail.extend([
+            0xbf880007, 0xbf068080, 0xbf850003, 0xf800080f, 0x07060504, 0xbf820002, 0xf800080f,
+            0x07060504,
+        ]);
+    } else {
+        tail.extend([0xbf880002, 0xf800080f, 0x07060504]);
+    }
+    tail.push(0xbf810000);
+    // Replace the authored fixture's terminal export at dword 64.
+    page_mut(&mut dump, 0)[512..512 + tail.len() * 4].copy_from_slice(&to_bytes(&tail));
+    // TYPE 9, tile 13, 64x64 RGBA8 UNORM, matching textured_fixture.
+    let layout = opgpu_tiling::Layout::new(
+        &opgpu_tiling::Tables::liverpool(opgpu_tiling::RowSize::Kib2),
+        opgpu_tiling::Surface {
+            tile_index: 13,
+            element_bytes: 4,
+            pitch: 64,
+            height: 64,
+        },
+    )
+    .unwrap();
+    let texture = page_mut(&mut dump, 3);
+    for y in 0..64 {
+        for x in 0..64 {
+            let at = layout.offset(x, y, 0) as usize;
+            texture[at + 3] = if x < 32 { 0 } else { 255 };
+        }
+    }
+    dump
+}
+
+#[test]
+fn alpha_test_shaders_and_ln_if_else_validate_with_discard_exits() {
+    for (null, ln) in [(false, false), (true, false), (false, true)] {
+        compile_frame(alpha_test_fixture(null, ln));
+    }
+    compile_frame(alpha_test_mrt_completion_fixture());
+    let mut null = alpha_test_fixture(true, false);
+    // All four source fields are disabled. Their ignored encodings may name
+    // registers outside this shader's allocation without creating a read.
+    page_mut(&mut null, 0)[532..536].copy_from_slice(&u32::MAX.to_le_bytes());
+    compile_frame(null.clone());
+    // NULL never sends color, including when its data enable bits are set.
+    page_mut(&mut null, 0)[528..532].copy_from_slice(&0xf800189fu32.to_le_bytes());
+    compile_frame(null);
+}
+
+fn alpha_test_mrt_completion_fixture() -> opgpu_runtime::dump::Dump {
+    let mut dump = alpha_test_fixture(true, false);
+    // The final valid mask may also be sent with zero data enables on MRT0.
+    page_mut(&mut dump, 0)[528..532].copy_from_slice(&0xf8001800u32.to_le_bytes());
+    page_mut(&mut dump, 0)[532..536].copy_from_slice(&u32::MAX.to_le_bytes());
+    dump
+}
+
+#[test]
+fn alpha_test_cpu_oracle_exports_only_surviving_pixels() {
+    let queries = [[8, 55], [8, 8], [55, 55], [55, 8]];
+    for (null, ln) in [(false, false), (true, false), (false, true)] {
+        let dump = alpha_test_fixture(null, ln);
+        let (runtime, pages, states) = rectangle_capture_states(&dump);
+        let stats = draw_probe::colours_at(
+            &runtime.device.mappings,
+            &pages,
+            states.last().unwrap(),
+            Some(&queries),
+        );
+        assert_eq!(stats.points.len(), 2);
+        for (point, (xy, rgba)) in stats
+            .points
+            .iter()
+            .zip([([55, 55], [0., 1., 0., 1.]), ([55, 8], [1.; 4])])
+        {
+            assert_eq!(point.xy, xy);
+            assert_eq!(point.rgba, rgba);
+        }
+    }
+    // LLVM kill-all lowering: clear EXEC, send NULL/DONE, end the wave.
+    // No MRT export is needed on this path and the CPU oracle produces none.
+    let mut killed = alpha_test_fixture(true, false);
+    page_mut(&mut killed, 0)[512..528].copy_from_slice(&opgpu_pm4::words::to_bytes(&[
+        0xbefe0480, 0xf8001890, 0, 0xbf810000,
+    ]));
+    compile_frame(killed.clone());
+    let (runtime, pages, states) = rectangle_capture_states(&killed);
+    let stats = draw_probe::colours_at(
+        &runtime.device.mappings,
+        &pages,
+        states.last().unwrap(),
+        Some(&queries),
+    );
+    assert!(stats.points.is_empty());
+}
+
+#[test]
+#[ignore = "requires headless Vulkan; alpha-test survivors render and discarded pixels preserve the target"]
+fn alpha_test_shaders_and_ln_if_else_render_survivors_and_preserve_discarded_pixels() {
+    let expected = execute_synthetic_pixels(alpha_test_fixture(false, false));
+    for (x, y, color) in [
+        (8, 55, [17; 4]),
+        (8, 8, [17; 4]),
+        (55, 55, [0, 255, 0, 255]),
+        (55, 8, [255; 4]),
+    ] {
+        assert_eq!(&expected[(y * 64 + x) * 4..(y * 64 + x + 1) * 4], &color);
+    }
+    for (null, ln) in [(true, false), (false, true)] {
+        assert_eq!(
+            execute_synthetic_pixels(alpha_test_fixture(null, ln)),
+            expected
+        );
+    }
+    assert_eq!(
+        execute_synthetic_pixels(alpha_test_mrt_completion_fixture()),
+        expected
+    );
 }
 
 #[test]

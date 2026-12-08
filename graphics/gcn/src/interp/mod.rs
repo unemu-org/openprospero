@@ -234,7 +234,7 @@ pub struct Export {
     pub vm: bool,
     /// EXEC when the export ran: only these lanes export.
     pub exec: u64,
-    /// The four source VGPRs of each lane (0 for lanes outside `exec`).
+    /// The four source VGPRs of each lane (0 outside `exec`, for NULL or `en` 0).
     pub data: Vec<[u32; 4]>,
 }
 
@@ -749,13 +749,16 @@ impl Exec<'_, '_, '_> {
         else {
             unreachable!()
         };
-        for v in vsrc {
-            self.vgpr_ok(o, i, v as usize)?;
+        let data_enabled = en != 0 && target != ExportTarget::Null;
+        if data_enabled {
+            for v in vsrc {
+                self.vgpr_ok(o, i, v as usize)?;
+            }
         }
         let exec = self.w.exec;
         let data = (0..LANES)
             .map(|l| {
-                if exec >> l & 1 == 1 {
+                if data_enabled && exec >> l & 1 == 1 {
                     vsrc.map(|v| self.w.vgpr[v as usize][l])
                 } else {
                     [0; 4]

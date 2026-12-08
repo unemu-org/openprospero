@@ -973,7 +973,7 @@ class DiagnosticEnvironment(unittest.TestCase):
         caller = {key: value for key in dev.OPGPU_DIAGNOSTIC_ENV}
         caller.update(OPGPU_FLOAT='fast', OPGPU_VULKAN_LIB='/host/lib',
                       OPGPU_UNKNOWN='secret', OPGPU_PROFILE_SYNC='1',
-                      OPGPU_CAPTURE_IB_CTX='3', UNRELATED='secret')
+                      UNRELATED='secret')
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, caller, clear=True):
             run = Path(tmp)/'op-gate/dev-test'
             run.mkdir(parents=True)
@@ -988,6 +988,8 @@ class DiagnosticEnvironment(unittest.TestCase):
             subprocess.run(['bash', '-c', script], env={'HOME': tmp, 'PATH': os.defpath}, check=True)
             saved = json.loads((run/'options.json').read_text())
             self.assertEqual(saved['diagnostics'], {key: value for key in dev.OPGPU_DIAGNOSTIC_ENV})
+            # The capture context filter must reach the backend (ln14 captured only ctx2).
+            self.assertIn('OPGPU_CAPTURE_IB_CTX', saved['diagnostics'])
             # Filtering is repeated on the board: even edited options cannot
             # inject settings outside the diagnostic allow-list.
             saved['diagnostics']['OPGPU_UNKNOWN'] = 'secret'
