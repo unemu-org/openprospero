@@ -617,7 +617,7 @@ fn memory_graphics_outputs_and_fault_publication_impl(vector: u32, table: bool) 
                     continue;
                 }
                 let mut a = abi();
-                // Old destination words are defined launch inputs, including OOB.
+                // Poison initialized destinations as well as testing fresh temporaries.
                 let mut user = vec![0; 13];
                 user[0] = base;
                 user[2] = records;
@@ -716,8 +716,6 @@ fn memory_graphics_outputs_and_fault_publication_impl(vector: u32, table: bool) 
                 let feedback_hit = dirty && in_words > 2 && mapped && !partial;
                 let want_fault = if bad_map || feedback_hit {
                     Fault::Memory.bit()
-                } else if undefined_destination && in_words < 4 {
-                    crate::shader::UNDEFINED_SCALAR_OOB
                 } else {
                     0
                 } | if feedback_hit {
@@ -776,8 +774,6 @@ fn memory_graphics_outputs_and_fault_publication_impl(vector: u32, table: bool) 
                         .map(|k| {
                             if k < final_words as usize {
                                 data[(base as usize & 4095) / 4 + if table { 8 } else { 0 } + k]
-                            } else if vector == 0 {
-                                user[8 + k]
                             } else {
                                 0
                             }
@@ -1838,6 +1834,119 @@ fn real_pattern_instruction_counts_for_segmented_runtime_fetches() {
                     .collect::<Vec<_>>(),
             )
             .unwrap();
+        }
+    }
+}
+
+#[test]
+fn full_range_varying_interfaces_match_and_compact_sparse_offsets() {
+    use opgpu_gcn_spirv::rspirv::{
+        dr::{load_words, Operand},
+        spirv::{Decoration, StorageClass},
+    };
+    fn locations(words: &[u32], class: StorageClass) -> Vec<u32> {
+        let module = load_words(words).unwrap();
+        let mut locations: Vec<_> = module.annotations.iter().filter_map(|i| {
+            let [Operand::IdRef(var), Operand::Decoration(Decoration::Location), Operand::LiteralBit32(location)] = i.operands.as_slice() else { return None };
+            module.types_global_values.iter().any(|v| v.result_id == Some(*var)
+                && v.operands.first() == Some(&Operand::StorageClass(class)))
+                .then_some(*location)
+        }).collect();
+        locations.sort_unstable();
+        locations
+    }
+    for offsets in [
+        (0..6).collect::<Vec<_>>(),
+        (0..16).collect(),
+        (0..17).collect(),
+        (0..32).collect(),
+        vec![0, 2, 3, 5],
+        vec![31; 17],
+    ] {
+        for rect in [false, true] {
+            let mut io = vertex_abi().io.unwrap();
+            io.vs_out_config = 31 << 1;
+            io.ps_in_control = offsets.len() as u32;
+            for (ctl, offset) in io.ps_input_cntl.iter_mut().zip(&offsets) {
+                *ctl = offset | 1 << 10; // also exercise RECTLIST flat locations
+            }
+            let mut vs_code = initial();
+            vs_code.extend(mov(7, 1f32.to_bits()));
+            vs_code.extend([0xf80000cf, 0x07060504]); // exp pos0
+            for param in 0..32 {
+                vs_code.extend([0xf800000f | (32 + param) << 4, 0x07060504]);
+            }
+            vs_code.push(END);
+            let vs = build(
+                &vs_code,
+                &mut vertex_abi().with_io(io).with_rectlist(rect, false),
+            );
+            let mut ps_code = initial();
+            ps_code.push(0xbefc0380); // s_mov_b32 m0,0
+            for attr in 0..offsets.len() {
+                // v_interp_mov_f32 v4,p0,attr.x; attr31 must remain addressable.
+                ps_code.push(0xc8020002 | 4 << 18 | (attr as u32) << 10);
+            }
+            let ps = build(
+                &finish(ps_code),
+                &mut abi().with_io(io).with_rectlist(rect, false),
+            );
+            let used = offsets
+                .iter()
+                .copied()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len() as u32;
+            let expected: Vec<_> = (0..used * (if rect { 4 } else { 3 }) + 2).collect();
+            assert_eq!(locations(&vs.words, StorageClass::Output), expected);
+            assert_eq!(locations(&ps.words, StorageClass::Input), expected);
+            // Execute the fragment module with distinguishable hardware
+            // parameter values. Sparse offsets must keep their original meaning
+            // after compaction, including input slot/parameter 31.
+            let mut cpu = spirv_cpu::Cpu::new(&ps.words);
+            let mut push = vec![0; 24];
+            push[2] = 0x1000_0000;
+            cpu.storage(StorageClass::PushConstant, spirv_cpu::Value::words(&push));
+            cpu.memory = vec![(0x1000_0000, vec![0])];
+            let parameters: Vec<_> = offsets
+                .iter()
+                .copied()
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            for i in cpu.module.annotations.clone() {
+                let [Operand::IdRef(var), Operand::Decoration(Decoration::Location), Operand::LiteralBit32(location)] =
+                    i.operands.as_slice()
+                else {
+                    continue;
+                };
+                if *location < used * 3 || rect && *location >= used * 3 + 2 {
+                    let param = if *location < used * 3 {
+                        *location / 3
+                    } else {
+                        *location - used * 3 - 2
+                    };
+                    let bits = ((parameters[param as usize] + 1) as f32).to_bits();
+                    cpu.variables
+                        .insert(*var, spirv_cpu::Value::words(&[bits; 4]));
+                }
+            }
+            cpu.run();
+            assert_eq!(cpu.read32(0x1000_0000), 0);
+            let output = cpu
+                .module
+                .types_global_values
+                .iter()
+                .find(|i| {
+                    i.class.opcode == opgpu_gcn_spirv::rspirv::spirv::Op::Variable
+                        && i.operands.first() == Some(&Operand::StorageClass(StorageClass::Output))
+                })
+                .unwrap()
+                .result_id
+                .unwrap();
+            assert_eq!(
+                cpu.variables[&output].at(&[0]).int() as u32,
+                ((*offsets.last().unwrap() + 1) as f32).to_bits()
+            );
         }
     }
 }

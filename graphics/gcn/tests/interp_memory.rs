@@ -345,9 +345,8 @@ fn ds_f64_operands_are_two_vgprs() {
 }
 
 /// B5: `s_buffer_load_dword m0`, `s_buffer_load_dword vcc_hi, s[4:7], 1`, and
-/// `s_buffer_load_dwordx2 vcc` / `exec` with num_records 4: "the operation is not performed
-/// for any Dwords that are out-of-range" (7.4), whatever SDST is. Before the fix the special
-/// destinations were loaded without the check.
+/// `s_buffer_load_dwordx2 vcc` / `exec` with num_records 4: out-of-range
+/// dwords return zero without accessing memory, whatever SDST is.
 #[test]
 fn scalar_buffer_loads_to_special_registers_are_range_checked() {
     let mut m = Regions::default();
@@ -363,19 +362,58 @@ fn scalar_buffer_loads_to_special_registers_are_range_checked() {
     // num_records 4: dword 0 in range, dword 1 not.
     let mut a = w.clone();
     run(&[0xc275_0500], &mut a, &mut m).unwrap();
-    assert_eq!(a.vcc, 0xcccc_cccc_1111_1111);
+    assert_eq!(a.vcc, 0x1111_1111);
     let mut a = w.clone();
     run(&[0xc27f_0500], &mut a, &mut m).unwrap();
-    assert_eq!(a.exec, 0xffff_ffff_1111_1111);
+    assert_eq!(a.exec, 0x1111_1111);
     let mut a = w.clone();
     run(&[0xc235_8501], &mut a, &mut m).unwrap();
-    assert_eq!(a.vcc, 0xcccc_cccc_dddd_dddd);
+    assert_eq!(a.vcc, 0xdddd_dddd);
     // num_records 0: nothing is loaded.
     let mut a = w.clone();
     a.sgpr[6] = 0;
     run(&[0xc23e_0500], &mut a, &mut m).unwrap();
-    assert_eq!(a.m0, 0xaaaa_aaaa);
+    assert_eq!(a.m0, 0);
     a.sgpr[6] = 4;
     run(&[0xc23e_0500], &mut a, &mut m).unwrap();
     assert_eq!(a.m0, 0x1111_1111);
+}
+
+#[test]
+fn every_scalar_buffer_width_zero_fills_without_reading_clamped_memory() {
+    struct OneWord;
+    impl Memory for OneWord {
+        fn read(&mut self, va: u64, out: &mut [u8]) -> Result<(), interp::MemFault> {
+            assert_eq!((va, out.len()), (0x10000, 4), "OOB must not access memory");
+            out.copy_from_slice(&0x12345678u32.to_le_bytes());
+            Ok(())
+        }
+        fn write(&mut self, _: u64, _: &[u8]) -> Result<(), interp::MemFault> {
+            panic!("load must not write memory")
+        }
+    }
+    for (opcode, width) in [(8, 1), (9, 2), (10, 4), (11, 8), (12, 16)] {
+        for records in [0, 4] {
+            let mut w = wave();
+            w.sgpr[0] = 0x10000;
+            w.sgpr[2] = records;
+            w.sgpr[16..16 + width].fill(0xdeadbeef);
+            run(
+                &[0xc0000100 | opcode << 22 | 16 << 15],
+                &mut w,
+                &mut OneWord,
+            )
+            .unwrap();
+            for k in 0..width {
+                assert_eq!(
+                    w.sgpr[16 + k],
+                    if k == 0 && records != 0 {
+                        0x12345678
+                    } else {
+                        0
+                    }
+                );
+            }
+        }
+    }
 }

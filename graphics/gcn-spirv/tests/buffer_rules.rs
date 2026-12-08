@@ -345,8 +345,8 @@ fn hostile_addresses_and_descriptors() {
         w_st.vgpr[0][l] = if l == 0 { 0x3fff } else { 0x103 + 4 * l as u32 };
     }
     agree(&vk, SHORT_ST, &w_st, &mem);
-    // s_buffer_load_dwordx4 with only two dwords in range: the other two SGPRs keep their
-    // values; s_load of an unmapped address: every invocation faults.
+    // s_buffer_load_dwordx4 with only two dwords in range: the other two SGPRs return
+    // zero; s_load of an unmapped address: every invocation faults.
     agree(&vk, SBUF4, &wave(0x1_0000, 8, u64::MAX), &mem);
     let mut w = wave(0x1_0000, 8, half);
     w.sgpr[0] = 0x9_0000;
@@ -810,10 +810,10 @@ fn scalar_load_after_a_division_step_is_refused() {
 }
 
 /// B5: `s_buffer_load_dwordx2 vcc` / `exec`, `s_buffer_load_dword vcc_hi, s[4:7], 1` and
-/// `s_buffer_load_dword m0` with num_records 4 and 0: dwords out of range are not loaded
-/// whatever SDST is (7.4), on both sides.
+/// `s_buffer_load_dword m0` with num_records 4 and 0: dwords out of range return
+/// zero without memory accesses, whatever SDST is, on both sides.
 #[test]
-fn scalar_buffer_loads_keep_out_of_range_dwords() {
+fn scalar_buffer_loads_zero_out_of_range_dwords() {
     let vk = support::gpu();
     let mem = base_mem();
     for records in [0, 4, 8] {

@@ -337,7 +337,7 @@ C("s_load_dword.sgpr_byte_offset", "12-47", "s_load_dword s2, s[0:1], s4", {"s0"
 C("s_load_dword.literal_offset", "7-2", "s_load_dword s2, s[0:1], 0x100", {"s0": 0x2000, "region": (0x2400, 4), "mem": (0x2400, [0x77])}, {"s2": 0x77}, "Q-smrd-literal-units")
 C("s_load_dword.unmapped", "12-47", "s_load_dword s2, s[0:1], 0x0", {"s0": 0x9000}, {"error": "memory"})
 C("s_buffer_load_dwordx4.out_of_range", "12-45", "s_buffer_load_dwordx4 s[8:11], s[4:7], 0x0",
-  {**sgprs(4, vsharp(0x3000, num=8)), "s10": 0xAA, "s11": 0xBB, "region": (0x3000, 16), "mem": (0x3000, [5, 6, 7, 8])}, {"s8": 5, "s9": 6, "s10": 0xAA, "s11": 0xBB}, "Q-sbuffer-range")
+  {**sgprs(4, vsharp(0x3000, num=8)), "s10": 0xAA, "s11": 0xBB, "region": (0x3000, 16), "mem": (0x3000, [5, 6, 7, 8])}, {"s8": 5, "s9": 6, "s10": 0, "s11": 0})
 C("s_memtime", "12-48", "s_memtime s[0:1]", {}, {"s0": 0, "s1": 0})
 # ---------------------------------------------------------------- MUBUF/MTBUF (8.1, 12-149)
 C("buffer_load_dword.offen", "8-7", "buffer_load_dword v1, v0, s[4:7], 0 offen offset:4",

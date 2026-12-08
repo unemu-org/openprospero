@@ -1019,3 +1019,59 @@ fn bounded_scalar_loop_defines_its_inputs_before_use() {
         .unwrap();
     assert_eq!(read(&r, &p, DATA, 2), [10, 0xa5a5a5a5]);
 }
+
+#[test]
+fn scalar_buffer_loads_define_fresh_sgprs_and_zero_clamped_words() {
+    // All five CI scalar buffer widths, fresh s16 onward, including an empty
+    // descriptor, a partial load and a complete load. The output buffer and
+    // label make both admission and the interpreter observable.
+    for (opcode, width) in [(8, 1), (9, 2), (10, 4), (11, 8), (12, 16)] {
+        for available in [0, 1, width] {
+            let mut users = descriptor(DATA, 0, available * 4).to_vec();
+            users.extend(descriptor(DATA + 0x1000, 0, 64));
+            let mut words = launch([1, 1, 1], &users, 0);
+            sh(&mut words, 0x2e12, &[1 | 3 << 6]); // 32 SGPRs
+            let source: Vec<_> = (0..width).map(|k| 0x1234_0000 + k).collect();
+            write(&mut words, DATA, &source);
+            direct(&mut words, [1, 1, 1]);
+            label(&mut words, 0x76543210);
+            let mut code = vec![0xc0000100 | opcode << 22 | 16 << 15];
+            for k in 0..width {
+                code.push(mov(1, 16 + k));
+                code.extend(store(1, 0, 4, k as u16 * 4));
+            }
+            code.push(END);
+            let (mut r, mut p, submit) = setup(&words, &code);
+            r.submit(&submit, &mut p, &mut Time, &mut Capture::default())
+                .unwrap();
+            let want: Vec<_> = (0..width)
+                .map(|k| if k < available { source[k as usize] } else { 0 })
+                .collect();
+            assert_eq!(
+                read(&r, &p, DATA + 0x1000, width as usize),
+                want,
+                "opcode={opcode} available={available}"
+            );
+            assert_eq!(read(&r, &p, LABEL, 1), [0x76543210]);
+        }
+    }
+}
+
+#[test]
+fn scalar_buffer_admission_still_requires_descriptor_and_offset_inputs() {
+    for (instruction, missing) in [
+        (0xc2080900, "s8"),  // s_buffer_load_dword s16, s[8:11], 0
+        (0xc208000f, "s15"), // s_buffer_load_dword s16, s[0:3], s15
+    ] {
+        let mut words = launch([1, 1, 1], &descriptor(DATA, 0, 4), 0);
+        sh(&mut words, 0x2e12, &[1 | 3 << 6]);
+        direct(&mut words, [1, 1, 1]);
+        let (mut r, mut p, submit) = setup(&words, &[instruction, END]);
+        failed(
+            &mut r,
+            &mut p,
+            &submit,
+            &format!("undefined initial register {missing}"),
+        );
+    }
+}

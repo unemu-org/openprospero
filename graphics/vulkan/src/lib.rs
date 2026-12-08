@@ -293,6 +293,14 @@ impl Vk {
             .advance_interval();
     }
 
+    /// Device limits for the translated VS-to-PS interface.
+    pub fn graphics_interface_limits(&self) -> (u32, u32) {
+        (
+            self.limits.max_vertex_output_components,
+            self.limits.max_fragment_input_components,
+        )
+    }
+
     /// Current SUBMIT only; unlike PhaseStats, cleared by begin_submit().
     pub fn wait_origin_summary(&self) -> String {
         self.lane.wait_attribution.lock().unwrap().summary()

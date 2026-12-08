@@ -430,7 +430,7 @@ fn rectlist_nonflat_interp_mov_is_refused_before_gpu_work() {
 }
 
 #[test]
-fn rectlist_varying_budget_counts_barycentric_locations_in_full() {
+fn rectlist_state_gate_defers_varying_budget_to_actual_host_limits() {
     for flat_count in [2, 3] {
         let mut dump = rect_fixture(true, false);
         inject_setup_context(
@@ -448,14 +448,9 @@ fn rectlist_varying_budget_counts_barycentric_locations_in_full() {
                 (reg::SPI_PS_INPUT_CNTL_0 + 4, 0),
             ],
         );
-        assert_eq!(
-            state_refusal(&dump),
-            if flat_count == 3 {
-                Some("skipped_rectangle_varying_budget")
-            } else {
-                None
-            }
-        );
+        // The fixed-function gate has no host device. Interface capacity is
+        // checked against its reported limits during execution.
+        assert_eq!(state_refusal(&dump), None);
     }
 }
 

@@ -1994,7 +1994,7 @@ init s0 0x9000
 expect error memory
 end
 case s_buffer_load_dwordx4.out_of_range
-ref 12-45 open Q-sbuffer-range
+ref 12-45
 asm s_buffer_load_dwordx4 s[8:11], s[4:7], 0x0
 code c2840500 bf810000
 init s4 0x3000
@@ -2007,8 +2007,8 @@ init region 0x3000 16
 init mem 0x3000 0x5 0x6 0x7 0x8
 expect s8 0x5
 expect s9 0x6
-expect s10 0xaa
-expect s11 0xbb
+expect s10 0x0
+expect s11 0x0
 end
 case s_memtime
 ref 12-48

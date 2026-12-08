@@ -232,10 +232,8 @@ impl Exec<'_, '_, '_> {
                 self.w.sgpr[sb + 2],
                 self.w.sgpr[sb + 3],
             ]);
-            // 12-44 gives m_size = (stride == 0) ? 1 : num_records, which cannot be a byte
-            // size; here the buffer is num_records bytes (stride 0) or num_records * stride
-            // bytes, and dwords past it are not loaded (7.4: "the operation is not
-            // performed for any Dwords that are out-of-range"). Open question.
+            // Scalar buffer loads clamp per dword. Out-of-range words return
+            // zero without accessing memory, including special destinations.
             let size = if v.stride == 0 {
                 u64::from(v.num_records)
             } else {
@@ -256,44 +254,31 @@ impl Exec<'_, '_, '_> {
             };
             (a & !3, None)
         };
-        // "If the memory address is out-of-range (clamped), the operation is not performed
-        // for any Dwords that are out-of-range" (7.4), whatever SDST is (review 8d round 2,
-        // B5).
         let in_range = |a: u64| limit.is_none_or(|(base, size)| a + 4 <= base + size);
+        let read_word = |this: &mut Self, a| -> Result<u32, InterpError> {
+            if !in_range(a) {
+                return Ok(0);
+            }
+            let b = this.mread(o, a, 4)?;
+            Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        };
         let Operand::Sgpr(d) = sdst else {
             if n == 1 {
-                if !in_range(addr) {
-                    return Ok(());
-                }
-                let b = self.mread(o, addr, 4)?;
-                let v = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                let v = read_word(self, addr)?;
                 return self.swrite(o, i, sdst, v);
             }
             if n == 2 {
-                let mut v = self.sread64(o, i, sdst, super::Wide::Zero)?;
-                for k in 0..2 {
-                    let a = addr.wrapping_add(4 * k);
-                    if !in_range(a) {
-                        continue;
-                    }
-                    let b = self.mread(o, a, 4)?;
-                    let w = u64::from(u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
-                    v = v & !(0xffff_ffff << (32 * k)) | w << (32 * k);
-                }
-                return self.swrite64(o, i, sdst, v);
+                let lo = u64::from(read_word(self, addr)?);
+                let hi = u64::from(read_word(self, addr.wrapping_add(4))?);
+                return self.swrite64(o, i, sdst, lo | hi << 32);
             }
             return Err(unsupported(o, i, "SMRD wide load to a special register"));
         };
         for k in 0..n {
             let a = addr.wrapping_add(4 * k as u64);
-            if !in_range(a) {
-                continue;
-            }
-            let b = self.mread(o, a, 4)?;
-            // "If SDST is out-of-range, the instruction is not executed" (7.4).
-            if let Some(r) = self.w.sgpr.get_mut(d as usize + k) {
-                *r = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-            }
+            let v = read_word(self, a)?;
+            // Every destination was checked against the wave's allocation above.
+            self.w.sgpr[d as usize + k] = v;
         }
         Ok(())
     }

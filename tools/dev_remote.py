@@ -35,6 +35,20 @@ IMAGE_INPUTS = ('kernel', 'runtime', 'tests/orbis/images', 'tests/orbis/build.py
                 'tests/orbis/syscore_explore.py', 'tests/orbis/title_guest.py', 'config', 'contracts',
                 'tools/build', 'tools/contracts', 'tools/pins')
 IMAGE_ARTIFACTS = ('openprospero.qcow2', *(name + '.ko' for name in MODULES.split()))
+# Caller diagnostics are saved with the session, then restored for every backend
+# launch. Do not forward arbitrary OPGPU_* settings or host build/display paths.
+# PROFILE_SYNC remains controlled exclusively by --profile-sync.
+OPGPU_DIAGNOSTIC_ENV = (
+    'OPGPU_CACHE_KEY_DIAGNOSTICS', 'OPGPU_FAULT_DUMP', 'OPGPU_FAULT_DUMP_BYTES',
+    'OPGPU_GPU_TIMESTAMPS', 'OPGPU_PROFILE_BUFFER_POOL', 'OPGPU_PROFILE_LIFECYCLE',
+    'OPGPU_TRACE_DEPTH_RETENTION', 'OPGPU_TRACK_FILE', 'OPGPU_WRITE_TRACKING',
+)
+
+
+def diagnostic_environment(env):
+    return {key: env[key] for key in OPGPU_DIAGNOSTIC_ENV if key in env}
+
+
 # Board policy (op-1y2.42): reserve guest RAM plus 3 GiB for the backend's
 # scene-load peak. Require MemFree, not just reclaimable MemAvailable, so
 # reclaim occurs before the guest watchdog and FPS measurement can run.
@@ -376,7 +390,7 @@ mkdir "$lock/command"
         scripts['image-probe'] = existing() + board_command('image-probe', extra +
             (' --replace' if a.rebuild_image else '')) + '\n'
         scripts['image-save'] = existing() + board_command('image-save', extra) + '\n'
-        cfg = json.dumps(dict(label=a.label, celeste=deploys(a), game=game_of(a), window=a.window, profile_sync=a.profile_sync, stacks_after=a.stacks_after, image_key=key if a.image_dir else None, rebuild_image=a.rebuild_image))
+        cfg = json.dumps(dict(label=a.label, celeste=deploys(a), game=game_of(a), window=a.window, profile_sync=a.profile_sync, diagnostics=diagnostic_environment(os.environ), stacks_after=a.stacks_after, image_key=key if a.image_dir else None, rebuild_image=a.rebuild_image))
         scripts['ready'] = existing() + f"printf '%s\\n' {shlex.quote(cfg)} > \"$r/options.json\"\ntouch \"$r/inputs.ready\"\n"
     else:
         scripts['claim'] = existing() + '''mkdir "$lock/command" || { echo 'dev: another command is active (inspect vm.lock/command)' >&2; exit 3; }
@@ -649,6 +663,7 @@ def environment(run):
     # Presence enables profiling, even when the value is '0'. Ignore stale
     # board defaults and restore the mode saved for this session.
     options = json.loads((run/'options.json').read_text()) if (run/'options.json').exists() else {}
+    env.update(diagnostic_environment(options.get('diagnostics', {})))
     if options.get('profile_sync', False):
         env['OPGPU_PROFILE_SYNC'] = '1'
     else:

@@ -38,19 +38,46 @@ pub(crate) enum VertexMode {
     Cached,
 }
 
+// SPI_PS_INPUT_CNTL offsets name parameters independently of their input slot.
+// Compact only the stage interface; private VS storage retains hardware indices.
+pub(crate) fn parameter_mask(io: &ShaderIo) -> u32 {
+    io.ps_input_cntl[..io.ps_inputs().min(32) as usize]
+        .iter()
+        .fold(0, |mask, ctl| mask | (1 << (ctl & 31)))
+}
+
+/// Components required by the corner interface, including location padding and
+/// builtins (Position in VS; FragCoord and FrontFacing in PS).
+pub(crate) fn varying_components(io: &ShaderIo, rectlist: bool) -> (u32, u32) {
+    if io.ps_inputs() == 0 {
+        return (4, 5);
+    }
+    let used = parameter_mask(io).count_ones();
+    let flat = if rectlist {
+        io.ps_input_cntl[..io.ps_inputs().min(32) as usize]
+            .iter()
+            .filter(|ctl| **ctl & (1 << 10) != 0)
+            .fold(0u32, |mask, ctl| mask | (1 << (ctl & 31)))
+            .count_ones()
+    } else {
+        0
+    };
+    // Two vec2 barycentrics each consume a Location; their four unused
+    // components cover Position, but FragCoord + FrontFacing need five.
+    let locations = used * 3 + 2 + flat;
+    (locations * 4, locations * 4 + 1)
+}
+
 // Executor refusal bits, separate from the recompiler's program-fault bits.
 pub(crate) const LANE_DESCRIPTOR: u32 = 1 << 30;
 pub(crate) const NONFINITE_POSITION: u32 = 1 << 31;
 pub(crate) const RESIDENT_FEEDBACK: u32 = 1 << 29;
-pub(crate) const UNDEFINED_SCALAR_OOB: u32 = 1 << 28;
-pub(crate) const REFUSALS: u32 =
-    LANE_DESCRIPTOR | NONFINITE_POSITION | RESIDENT_FEEDBACK | UNDEFINED_SCALAR_OOB;
+pub(crate) const REFUSALS: u32 = LANE_DESCRIPTOR | NONFINITE_POSITION | RESIDENT_FEEDBACK;
 
 /// Name every set status bit. Reserved or otherwise unknown bits retain their
 /// exact masks instead of producing an empty or incomplete diagnostic.
 pub(crate) fn fault_names(flags: u32) -> Vec<String> {
     let refusals = [
-        (UNDEFINED_SCALAR_OOB, "UndefinedScalarOob"),
         (RESIDENT_FEEDBACK, "ResidentFeedback"),
         (LANE_DESCRIPTOR, "LaneDescriptor"),
         (NONFINITE_POSITION, "NonfinitePosition"),
@@ -597,8 +624,10 @@ impl GraphicsAbi {
             s.b.branch_conditional(yes, write, merge, [])?;
             s.b.begin_block(Some(write))?;
             for (param, vars) in self.params.iter().zip(&self.corners) {
-                let value = s.load(self.v4, *param)?;
-                s.store(vars[corner], value)?;
+                if vars[corner] != 0 {
+                    let value = s.load(self.v4, *param)?;
+                    s.store(vars[corner], value)?;
+                }
             }
             s.b.branch(merge)?;
             s.b.begin_block(Some(merge))?;
@@ -882,20 +911,16 @@ impl HostAbi for GraphicsAbi {
         if self.shader.stage == Stage::Vs {
             self.corner_vertex = s.global(s.t.u32, StorageClass::Private);
         }
+        if self.io.is_some_and(|io| io.ps_inputs() > 32) {
+            return Err(AbiError::Unsupported("graphics parameter allocation"));
+        }
         if self.rectlist && !compute {
             let io = self.io.unwrap();
             for ctl in &io.ps_input_cntl[..io.ps_inputs() as usize] {
                 let param = ctl & 31;
                 if ctl & (1 << 10) != 0 && !self.rect_flat.contains_key(&param) {
-                    let used = io.ps_input_cntl[..io.ps_inputs() as usize]
-                        .iter()
-                        .map(|v| (v & 31) + 1)
-                        .max()
-                        .unwrap_or(0);
+                    let used = parameter_mask(&io).count_ones();
                     let location = used * 3 + 2 + self.rect_flat.len() as u32;
-                    if location >= 16 {
-                        return Err(AbiError::Unsupported("RECTLIST varying interface limit"));
-                    }
                     let var = self.varying(s, self.v4, location, true, false);
                     self.rect_flat.insert(param, var);
                 }
@@ -907,31 +932,25 @@ impl HostAbi for GraphicsAbi {
                 .as_ref()
                 .ok_or(AbiError::Unsupported("missing interpolation state"))?;
             let count = ((io.vs_out_config >> 1) & 31) + 1;
-            if count > 5 || io.ps_inputs() > 5 {
-                return Err(AbiError::Unsupported("graphics parameter allocation"));
-            }
-            // Only parameters consumed by the PS cross the stage boundary.
-            // All VS exports still have private storage. At most four triples
-            // plus two barycentric pairs fit the Vulkan minimum interface.
-            let used = io.ps_input_cntl[..io.ps_inputs() as usize]
-                .iter()
-                .map(|ctl| (ctl & 31) + 1)
-                .max()
-                .unwrap_or(0);
-            if used > 4 {
-                return Err(AbiError::Unsupported("graphics varying interface limit"));
-            }
+            // Only distinct parameters consumed by the PS cross the stage boundary.
+            let mask = parameter_mask(io);
+            let used = mask.count_ones();
+            let last = 32 - mask.leading_zeros();
+            let mut location = 0;
             let v2 = s.b.type_vector(s.t.f32, 2);
             for n in 0..count {
                 self.params.push(s.global(self.v4, StorageClass::Private));
-                if n >= used {
+                if n >= last {
                     continue;
                 }
                 let mut vars = [0; 3];
-                for (k, var) in vars.iter_mut().enumerate() {
-                    if !compute {
-                        *var = self.varying(s, self.v4, n * 3 + k as u32, true, false);
+                if mask & (1 << n) != 0 {
+                    for (k, var) in vars.iter_mut().enumerate() {
+                        if !compute {
+                            *var = self.varying(s, self.v4, location * 3 + k as u32, true, false);
+                        }
                     }
+                    location += 1;
                 }
                 self.corners.push(vars);
             }
@@ -1037,42 +1056,6 @@ impl HostAbi for GraphicsAbi {
             return Ok(s.load(s.t.u32, self.subgroup_lane)?);
         }
         Ok(s.u32c(0))
-    }
-    fn scalar_load_old(
-        &mut self,
-        s: &mut Spv,
-        reg: StateReg,
-        in_range: Word,
-        spread: Spread,
-    ) -> R<Option<Word>> {
-        let StateReg::Sgpr(n) = reg else {
-            return Ok(None);
-        };
-        if spread == Spread::Wave
-            && (n < self.launch.user_sgprs
-                || self
-                    .launch
-                    .sgprs
-                    .iter()
-                    .any(|(r, input)| *r == n && *input == SgprInput::PrimMask))
-        {
-            return Ok(None);
-        }
-        let bad = s.op1(Op::LogicalNot, s.t.bool, in_range)?;
-        self.record(s, UNDEFINED_SCALAR_OOB, bad)?;
-        let stop = s.b.id();
-        let go = s.b.id();
-        s.b.selection_merge(go, SelectionControl::NONE)?;
-        s.b.branch_conditional(bad, stop, go, [])?;
-        s.b.begin_block(Some(stop))?;
-        let zero = s.b.constant_bit32(s.t.f32, 0);
-        let one = s.b.constant_bit32(s.t.f32, 1f32.to_bits());
-        let safe =
-            s.b.composite_construct(self.v4, None, [zero, zero, zero, one])?;
-        s.store(self.output, safe)?;
-        s.b.ret()?;
-        s.b.begin_block(Some(go))?;
-        Ok(Some(s.u32c(0)))
     }
     fn buffer_live(&mut self, s: &mut Spv, descriptor: [Word; 4], live: Word) -> R<Word> {
         let mask = s.u32c(1 << 23); // V#.ADD_TID_ENABLE, including loaded V#s.
@@ -1877,7 +1860,7 @@ mod tests {
             (1 << 12, "ImageQuad"),
             (1 << 13, "ImageCoordinate"),
             (1 << 14, "ImageLod"),
-            (1 << 28, "UndefinedScalarOob"),
+            (1 << 28, "Unknown(0x10000000)"),
             (1 << 29, "ResidentFeedback"),
             (1 << 30, "LaneDescriptor"),
             (1 << 31, "NonfinitePosition"),

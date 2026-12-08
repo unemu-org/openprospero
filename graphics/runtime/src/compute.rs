@@ -387,11 +387,6 @@ fn admit(program: &Program, launch: &launch::Launch, at: u64) -> Result<(), Faul
                     check(r, 1, true)?;
                 }
                 check(sdst, widths::mem_data(name), false)?;
-                // Out-of-range scalar buffer loads preserve old destination
-                // words. Without a range proof they cannot initialize them.
-                if name.starts_with("s_buffer_load") {
-                    check(sdst, widths::mem_data(name), true)?;
-                }
             }
             Body::Buffer {
                 srsrc,

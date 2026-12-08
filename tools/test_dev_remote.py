@@ -965,6 +965,45 @@ class ProfileSync(unittest.TestCase):
                 self.assertEqual(saved['profile_sync'], enabled)
 
 
+class DiagnosticEnvironment(unittest.TestCase):
+    def test_caller_diagnostics_reach_saved_backend_environment(self):
+        # Execute the generated options write locally, then load it just as the
+        # board helper does before launching syscore and its runtime child.
+        value = "board path with spaces/'quotes'; $(must_not_execute)\nsecond line"
+        caller = {key: value for key in dev.OPGPU_DIAGNOSTIC_ENV}
+        caller.update(OPGPU_FLOAT='fast', OPGPU_VULKAN_LIB='/host/lib',
+                      OPGPU_UNKNOWN='secret', OPGPU_PROFILE_SYNC='1',
+                      OPGPU_CAPTURE_IB_CTX='3', UNRELATED='secret')
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, caller, clear=True):
+            run = Path(tmp)/'op-gate/dev-test'
+            run.mkdir(parents=True)
+            lock = run.parent/'vm.lock'
+            lock.mkdir()
+            (lock/'owner').write_text('dev-test')
+            (lock/'kind').write_text('dev test')
+            (lock/'command-token').write_text('session')
+            a = dev.parser().parse_args(['up'])
+            command = dev.commands(a, Path('/tmp/transport'), 'dev-test', 'session')['ready']
+            script = shlex.split(command[-1])[2]
+            subprocess.run(['bash', '-c', script], env={'HOME': tmp, 'PATH': os.defpath}, check=True)
+            saved = json.loads((run/'options.json').read_text())
+            self.assertEqual(saved['diagnostics'], {key: value for key in dev.OPGPU_DIAGNOSTIC_ENV})
+            # Filtering is repeated on the board: even edited options cannot
+            # inject settings outside the diagnostic allow-list.
+            saved['diagnostics']['OPGPU_UNKNOWN'] = 'secret'
+            (run/'options.json').write_text(json.dumps(saved))
+            with patch.object(gate, 'board_environment', return_value={'BOARD_SETTING': 'kept'}):
+                env = dev.environment(run)
+            self.assertEqual(env, {'BOARD_SETTING': 'kept', **{key: value for key in dev.OPGPU_DIAGNOSTIC_ENV}})
+            self.assertNotIn('OPGPU_PROFILE_SYNC', os.environ)
+
+    def test_no_diagnostics_is_the_existing_default(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {}, clear=True), \
+             patch.object(gate, 'board_environment', return_value={'BOARD_SETTING': 'kept'}):
+            self.assertEqual(dev.diagnostic_environment(os.environ), {})
+            self.assertEqual(dev.environment(Path(tmp)), {'BOARD_SETTING': 'kept'})
+
+
 class BoardBuilds(unittest.TestCase):
     def test_preflight_refusal_prevents_vm_launch_and_publishes_failure(self):
         with tempfile.TemporaryDirectory() as tmp:

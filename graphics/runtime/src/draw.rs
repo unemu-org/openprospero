@@ -3290,6 +3290,15 @@ impl DrawEngine {
         if self.gpu.is_none() && backing.shared_regions().is_some() {
             self.gpu = Some(self.create_gpu()?);
         }
+        // Up to four parameters fit Vulkan's guaranteed minimum interface.
+        // Keep small triangle draws on their existing preparation path.
+        if d.io.ps_inputs() > 4 || d.primitive_type == 17 {
+            if self.gpu.is_none() {
+                self.gpu = Some(self.create_gpu()?);
+            }
+            let (vs, ps) = self.gpu.as_ref().unwrap().graphics_interface_limits();
+            validate_varying_limits(&d.io, d.primitive_type == 17, vs, ps)?;
+        }
         let mut native_bindings = [Vec::new(), Vec::new()];
         let mut vertex_prepass = None;
         let mut vertex_prepass_shape = None;
@@ -4823,9 +4832,6 @@ impl DrawEngine {
                 .map_err(gpu_fault)?;
             return Err(gpu_fault(crate::shader::fault_message(flags, &detail)));
         }
-        if flags & crate::shader::UNDEFINED_SCALAR_OOB != 0 {
-            return skip("skipped_undefined_scalar_buffer_oob");
-        }
         if flags & crate::shader::LANE_DESCRIPTOR != 0 {
             return skip("skipped_graphics_ADD_TID_ENABLE");
         }
@@ -5380,6 +5386,22 @@ fn map_detail(m: &crate::Map) -> String {
     )
 }
 
+fn validate_varying_limits(
+    io: &state::ShaderIo,
+    rectlist: bool,
+    vertex_limit: u32,
+    fragment_limit: u32,
+) -> Result<(), DrawError> {
+    let (vertex, fragment) = crate::shader::varying_components(io, rectlist);
+    if vertex > vertex_limit {
+        return skip("skipped_maxVertexOutputComponents");
+    }
+    if fragment > fragment_limit {
+        return skip("skipped_maxFragmentInputComponents");
+    }
+    Ok(())
+}
+
 fn validate_state(regs: &opgpu_pm4::ShadowRegs, d: &DrawState) -> Result<(), DrawError> {
     // Depth register formats are immaterial with every DB test/write disabled;
     // PS inputs may be allocated but unread. Every effective raster/scissor input
@@ -5505,24 +5527,7 @@ fn validate_state(regs: &opgpu_pm4::ShadowRegs, d: &DrawState) -> Result<(), Dra
         }
         opgpu_vulkan::BlendState::decode(t.blend, !t.blend_enabled()).map_err(DrawError::Skip)?;
     }
-    if d.primitive_type == 17 && d.io.ps_inputs() <= 5 {
-        let used = d.io.ps_input_cntl[..d.io.ps_inputs() as usize]
-            .iter()
-            .map(|v| (v & 31) + 1)
-            .max()
-            .unwrap_or(0);
-        let flat: BTreeSet<_> = d.io.ps_input_cntl[..d.io.ps_inputs() as usize]
-            .iter()
-            .filter(|v| **v & (1 << 10) != 0)
-            .map(|v| v & 31)
-            .collect();
-        // Each vec2 consumes a whole interface location. Two barycentric
-        // vec2s occupy 8 location components even though only 4 are written.
-        if used * 12 + 8 + flat.len() as u32 * 4 > 64 {
-            return skip("skipped_rectangle_varying_budget");
-        }
-    }
-    if d.io.ps_inputs() > 5
+    if d.io.ps_inputs() > 32
         || d.io.pos_format != 4
         || d.io.z_format != 0
         || !matches!(d.io.col_format, 4 | 9)
@@ -5534,7 +5539,6 @@ fn validate_state(regs: &opgpu_pm4::ShadowRegs, d: &DrawState) -> Result<(), Dra
     }
     if d.io.ps_inputs() != 0 {
         if d.io.vs_out_config & !0x3e != 0
-            || (d.io.vs_out_config >> 1) & 31 > 4
             || d.io.ps_in_control & !0x403f != 0
             || d.io.baryc_cntl & !(1 << 24) != 0
             || d.raster.su_sc_mode_cntl & (1 << 20) != 0

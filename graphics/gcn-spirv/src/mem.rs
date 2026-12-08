@@ -2185,10 +2185,7 @@ fn scalar_words(
         )
         .map_err(abi(Some(o)))?;
     let bad = c.s.b.composite_extract(c.s.t.bool, None, result, [2])?;
-    // A scalar V# base/size and its offset cannot wrap u64: clamping
-    // leaves a suffix of old destinations, never a later in-range access.
-    // Thus no scalar_load_old refusal can precede this Memory fault. After a
-    // fault the ABI's end-state registers are unspecified (HostAbi::end).
+    // After a fault the ABI's end-state registers are unspecified (HostAbi::end).
     c.fault_stop(Fault::Memory, o, bad)?;
     let mask = c.s.b.composite_extract(t, None, result, [1])?;
     let words = (0..n)
@@ -2290,8 +2287,8 @@ fn smrd_load(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
         (align4(&mut c.s, a)?, None)
     };
     let yes = c.s.boolc(true);
-    // "If the memory address is out-of-range (clamped), the operation is not performed for
-    // any Dwords that are out-of-range" (7.4, whatever SDST is: review round 2, B5).
+    // Out-of-range scalar buffer words return zero. The guarded memory helpers
+    // supply zero without translating or reading the out-of-range address.
     let in_range = |c: &mut Ctx, a: Word| -> CResult<Word> {
         Ok(match limit {
             Some(end) => {
@@ -2303,39 +2300,19 @@ fn smrd_load(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
         })
     };
     let Operand::Sgpr(d) = sdst else {
-        // A special register: one or two dwords. The old value is read only when a dword
-        // may be out of range (`s_buffer_load`): `s_load` into VCC after a `v_cmp` must not
-        // read the per-lane mask (review round 3, C4).
+        // A special register: one or two dwords, with the same zero-fill rule.
         if n == 1 {
             let inr = in_range(c, addr)?;
             let w = load_word(c, o, addr, inr, sbase)?;
-            let w = if limit.is_some() {
-                let old = c.src(o, i, sdst)?;
-                let u32 = c.s.t.u32;
-                c.s.select(u32, inr, w, old)?
-            } else {
-                w
-            };
             return c.dst(o, i, sdst, w);
         }
         if n == 2 {
-            let old = if limit.is_some() {
-                let old = c.src64(o, i, sdst, crate::regs::Wide::Zero)?;
-                Some(c.s.split(old)?)
-            } else {
-                None
-            };
-            let u32 = c.s.t.u32;
             let inr0 = in_range(c, addr)?;
-            let mut w0 = load_word(c, o, addr, inr0, sbase)?;
+            let w0 = load_word(c, o, addr, inr0, sbase)?;
             let k4 = c.s.u64c(4);
             let a1 = c.s.add(u64, addr, k4)?;
             let inr1 = in_range(c, a1)?;
-            let mut w1 = load_word(c, o, a1, inr1, sbase)?;
-            if let Some((old0, old1)) = old {
-                w0 = c.s.select(u32, inr0, w0, old0)?;
-                w1 = c.s.select(u32, inr1, w1, old1)?;
-            }
+            let w1 = load_word(c, o, a1, inr1, sbase)?;
             let v = c.s.pack(w0, w1)?;
             return c.dst64(o, i, sdst, v);
         }
@@ -2351,39 +2328,13 @@ fn smrd_load(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
             d.checked_add(k as u8)
                 .ok_or_else(|| unsupported(o, i, "SGPR outside the wave's allocation"))?,
         );
-        let (w, inr) = if let Some((words, mask)) = &range {
-            let bit = c.s.u32c(1 << k);
-            let bit = c.s.and(c.s.t.u32, *mask, bit)?;
-            (words[k as usize], c.s.nz(bit)?)
+        let w = if let Some((words, _)) = &range {
+            words[k as usize]
         } else {
             let inr = in_range(c, addr)?;
-            (load_word(c, o, addr, inr, sbase)?, inr)
+            load_word(c, o, addr, inr, sbase)?
         };
-        let nv = if limit.is_some() {
-            // The old value matters only on OOB. An ABI may refuse that path
-            // before supplying an unreachable placeholder, including when the
-            // previous destination held a mask. Otherwise the normal W2/W3
-            // scalar read rules apply; no whole-wave mask is fabricated.
-            let supplied =
-                if !c.regs.definite.contains(&r) || c.spread(r) != crate::abi::Spread::Wave {
-                    let spread = c.spread(r);
-                    c.abi
-                        .scalar_load_old(&mut c.s, r, inr, spread)
-                        .map_err(abi(Some(o)))?
-                } else {
-                    None
-                };
-            let old = if let Some(old) = supplied {
-                old
-            } else {
-                c.get(r)?
-            };
-            let u32 = c.s.t.u32;
-            c.s.select(u32, inr, w, old)?
-        } else {
-            w
-        };
-        c.set(r, nv)?;
+        c.set(r, w)?;
     }
     Ok(())
 }

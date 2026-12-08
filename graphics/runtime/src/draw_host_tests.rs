@@ -3772,3 +3772,61 @@ fn mirror_refresh_preserves_incremental_uploads_and_revokes_failed_preparation()
         "failed refresh revokes the certificate"
     );
 }
+
+#[test]
+fn varying_state_accepts_hardware_counts_and_checks_actual_host_limits() {
+    let (_, _, mut snapshots) =
+        crate::capture_states::rectangle_capture_snapshots(&fixture::fixture());
+    let (mut regs, packets, packet) = snapshots.remove(0);
+    let mut d = state::derive(&regs, &packets, packet);
+    for count in [6, 16, 17, 32] {
+        // Derive every control register, including slot 31, from real shadow
+        // state rather than constructing the decoded array only.
+        regs.write(reg::SPI_VS_OUT_CONFIG, [(count - 1) << 1])
+            .unwrap();
+        regs.write(reg::SPI_PS_IN_CONTROL, [count]).unwrap();
+        regs.write(reg::SPI_PS_INPUT_CNTL_0, 0..count).unwrap();
+        d = state::derive(
+            &regs,
+            &packets,
+            DrawPacket {
+                kind: d.draw.kind,
+                count: d.draw.count,
+                initiator: d.draw.initiator,
+                predicate: d.draw.predicate,
+            },
+        );
+        assert_eq!(d.io.ps_inputs(), count);
+        assert_eq!(
+            &d.io.ps_input_cntl[..count as usize],
+            &(0..count).collect::<Vec<_>>()
+        );
+        assert!(validate_state(&regs, &d).is_ok());
+        let (vs, ps) = crate::shader::varying_components(&d.io, false);
+        assert_eq!((vs, ps), (count * 12 + 8, count * 12 + 9));
+        assert!(validate_varying_limits(&d.io, false, vs, ps).is_ok());
+        assert!(matches!(
+            validate_varying_limits(&d.io, false, vs - 1, ps),
+            Err(DrawError::Skip("skipped_maxVertexOutputComponents"))
+        ));
+        assert!(matches!(
+            validate_varying_limits(&d.io, false, vs, ps - 1),
+            Err(DrawError::Skip("skipped_maxFragmentInputComponents"))
+        ));
+    }
+    d.io.ps_in_control = 33;
+    assert!(matches!(
+        validate_state(&regs, &d),
+        Err(DrawError::Skip("skipped_graphics_io"))
+    ));
+    // Many inputs may reuse a few high-numbered VS parameters. Charge unique
+    // consumed parameters, not the highest offset or the input count.
+    d.io.ps_in_control = 17;
+    for (n, ctl) in d.io.ps_input_cntl.iter_mut().enumerate() {
+        *ctl = if n % 2 == 0 { 0 } else { 31 };
+    }
+    assert!(validate_varying_limits(&d.io, false, 64, 64).is_ok());
+    d.io.ps_input_cntl[0] |= 1 << 10;
+    let (vs, ps) = crate::shader::varying_components(&d.io, true);
+    assert_eq!((vs, ps), (36, 37));
+}
