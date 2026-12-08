@@ -180,6 +180,8 @@ fn admit(raw: [u32; 8], r128: bool) -> Result<View, &'static str> {
         return Err("compute image BASE_ARRAY/LAST_ARRAY outside DEPTH");
     }
     let surface = resolve::image(&tables, &t).map_err(|r| r.reason())?;
+    // ImageRsrc::base drops the L2 memory type (word1[7:6]); a nonzero
+    // word1[5:0] is an address at or above 2^40 and stays refused.
     if surface.range().end > 1 << 40 {
         return Err("compute image range exceeds the 40-bit guest VA space");
     }

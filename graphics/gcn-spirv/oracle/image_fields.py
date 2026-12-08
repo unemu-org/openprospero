@@ -6,7 +6,9 @@
 Usage: python3 oracle/image_fields.py /path/to/mesa/src/amd/registers/gfx7.json
        > tests/data/image_fields.txt
 No captured descriptors or external build dependency. All words are fixed-seed
-random inputs, zeros or ones. Field locations come solely from Mesa's register DB.
+random inputs, zeros or ones. Field locations come solely from Mesa's register DB,
+with one Liverpool rule on top: the T# base is 38 bits, so only BASE_ADDRESS_HI[5:0]
+are address bits; [7:6] is the L2 memory type (docs/research/s35-tsharp-address.md).
 """
 import json
 import random
@@ -21,7 +23,8 @@ def field(words, kind, word, name):
     return words[word] >> lo & ((1 << (hi - lo + 1)) - 1)
 
 
-print("# Synthetic oracle, generated from Mesa gfx7.json (MIT), sid.h S/G_008F14..3C fields.")
+print("# Synthetic oracle, generated from Mesa gfx7.json (MIT), sid.h S/G_008F14..3C fields;")
+print("# base keeps BASE_ADDRESS_HI[5:0] only (Liverpool 38-bit T# base).")
 print("# Resource: raw[8] then base,min_lod,dfmt,nfmt,width,height,dst[4],base_level,last_level,tile,pow2,type,depth,pitch,base_array,last_array.")
 print("# Sampler: raw[4] then clamp[3],aniso,compare,unnorm,cube,lod_min,lod_max,bias,filters[4],border_type,border_ptr.")
 rng = random.Random(0x8E_2026)
@@ -30,7 +33,7 @@ for i in range(34):
         w = [0 if i == 0 else 0xffffffff if i == 1 else rng.getrandbits(32) for _ in range(count)]
         get = lambda n, name: field(w, kind, n, name)
         if kind == "RSRC":
-            vals = [((w[0] | get(1, "BASE_ADDRESS_HI") << 32) << 8),
+            vals = [((w[0] | (get(1, "BASE_ADDRESS_HI") & 0x3f) << 32) << 8),
                     get(1, "MIN_LOD"), get(1, "DATA_FORMAT"), get(1, "NUM_FORMAT"),
                     get(2, "WIDTH") + 1, get(2, "HEIGHT") + 1]
             vals += [get(3, f"DST_SEL_{c}") for c in "XYZW"]

@@ -755,6 +755,34 @@ fn every_implemented_instruction_validates_and_the_interpreter_reads_raw_descrip
 }
 
 #[test]
+fn l2_memory_type_bits_are_not_address_bits() {
+    // T# word1[7:6] is the L2 memory type (Little Nightmares sets 0x40 with
+    // MTYPE[1:0] = 3); word1[5:0] are address bits 45:40, outside the 40-bit VA
+    // (docs/research/s35-tsharp-address.md).
+    let raw = descriptor(14, 4, 7, 0);
+    let plain = Resource::new(&raw).unwrap();
+    for hi in [0x40, 0x80, 0xc0] {
+        let mut words = raw;
+        words[1] |= hi | 3 << 30;
+        let r = Resource::new(&words).unwrap();
+        assert_eq!(r.descriptor().base(), BASE, "word1[7:0]={hi:#x}");
+        assert_eq!(r.surface(), plain.surface(), "word1[7:0]={hi:#x}");
+        assert_eq!(r.words(), &words[..], "raw words are kept for the key");
+    }
+    for hi in [0x01, 0x20, 0x41, 0xff] {
+        let mut words = raw;
+        words[1] |= hi;
+        assert!(
+            Resource::new(&words)
+                .unwrap_err()
+                .reason()
+                .contains("exceeds the 40-bit guest VA space"),
+            "word1[7:0]={hi:#x}"
+        );
+    }
+}
+
+#[test]
 fn sid_h_descriptor_fields_and_named_admission_errors() {
     let raw = descriptor(14, 4, 7, 0);
     let r = Resource::new(&raw).unwrap();

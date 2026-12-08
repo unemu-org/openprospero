@@ -197,6 +197,8 @@ impl Resource {
         if !super::address::Plan::shared_split(&plans) {
             return Err(U("image tiling: split plane masks differ between mip levels"));
         }
+        // ImageRsrc::base drops the L2 memory type (word1[7:6]); a nonzero
+        // word1[5:0] is an address at or above 2^40 and stays refused.
         if surface.range().end > 1 << 40 {
             return Err(U("image range exceeds the 40-bit guest VA space"));
         }

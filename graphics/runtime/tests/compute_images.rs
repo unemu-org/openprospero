@@ -366,6 +366,34 @@ fn store_load_round_trips_per_format_linear_and_tiled() {
 }
 
 #[test]
+fn l2_memory_type_bits_do_not_move_the_image() {
+    // Little Nightmares compute T#s carry word1[7:0] = 0x40 with MTYPE[1:0] = 3
+    // (ln17). word1[7:6] is the L2 memory type, so the image is the mapping at
+    // the 40-bit base; nothing is mapped at bit 46 or 47
+    // (docs/research/s35-tsharp-address.md).
+    let input: Vec<[u32; 4]> = (0..64u32).map(|i| [i, i + 1, i + 2, i + 3]).collect();
+    for hi in [0x40, 0x80, 0xc0] {
+        for tile in [8, 13] {
+            let mut img = image(10, 4, [8, 8], tile, 9, 1, (0, 0), 1, RGBA);
+            img.t[1] |= hi | 3 << 30;
+            let (r, p, out) = round_trip(&img, &input);
+            assert_eq!(out, input, "word1[7:0]={hi:#x} tile={tile}");
+            let memory = read(&r, &p, IMG, img.surface.bytes as usize);
+            let plane = linear(&img, &memory, 0);
+            for (i, sent) in input.iter().enumerate() {
+                let (x, y) = (i as u32 % 8, i as u32 / 8);
+                let bytes: Vec<u8> = sent.iter().map(|&c| c as u8).collect();
+                assert_eq!(
+                    texel(&img, &plane, x, y),
+                    bytes,
+                    "word1[7:0]={hi:#x} tile={tile}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn element_bytes_and_placement_are_exact() {
     // Hand-derived element encodings, placed through the bulk detiler.
     let one = 1f32.to_bits();
@@ -1075,6 +1103,11 @@ fn descriptor_refusals_are_named_and_publish_nothing() {
         ),
         (
             patched(1, 0xff, 1),
+            "compute image range exceeds the 40-bit guest VA space",
+        ),
+        // The L2 memory type in word1[7:6] does not hide address bits 45:40.
+        (
+            patched(1, 0xff, 0xc0 | 0x20),
             "compute image range exceeds the 40-bit guest VA space",
         ),
     ] {

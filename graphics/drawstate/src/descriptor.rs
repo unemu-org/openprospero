@@ -6,8 +6,9 @@
 //! Pure bit decoding of the `SQ_BUF_RSRC_WORD*`, `SQ_IMG_RSRC_WORD*` and
 //! `SQ_IMG_SAMP_WORD*` layouts in Mesa gfx7.json. Descriptors live in guest memory;
 //! [`fetch`] reads one through the caller's [`Memory`], which owns address translation.
-//! Buffer bases use Liverpool's 40-bit byte address. Image bases retain their
-//! separate, shifted descriptor layout.
+//! Buffer bases use Liverpool's 40-bit byte address. Image bases use the
+//! Liverpool T# layout: a 38-bit base in 256-byte units, then a two-bit L2
+//! memory type (docs/research/s35-tsharp-address.md).
 
 use opgpu_pm4::{Memory, MemoryError};
 
@@ -88,11 +89,14 @@ impl BufferRsrc {
 pub struct ImageRsrc(pub [u32; 8]);
 
 impl ImageRsrc {
-    /// Base address: (word0 | `WORD1.BASE_ADDRESS_HI` << 32) << 8.
+    /// Byte base: (word0 | word1[5:0] << 32) << 8. The Liverpool T# base is 38
+    /// bits in 256-byte units (address bits 45:8); word1[7:6] is the L2 memory
+    /// type, a cache policy, not address. The generic Mesa `BASE_ADDRESS_HI`
+    /// field spans word1[7:0]. Bits 45:40 stay in the result, so a base outside
+    /// the 40-bit VA still reaches the callers' range refusals. Sources and
+    /// measurements: docs/research/s35-tsharp-address.md.
     pub fn base(&self) -> u64 {
-        (u64::from(self.0[0])
-            | u64::from(f::sq_img_rsrc_word1::BASE_ADDRESS_HI.get(self.0[1])) << 32)
-            << 8
+        (u64::from(self.0[0]) | u64::from(self.0[1] & 0x3f) << 32) << 8
     }
     /// `MIN_LOD` (4.8 fixed point).
     pub fn min_lod(&self) -> u32 {
@@ -270,6 +274,23 @@ mod tests {
     }
 
     #[test]
+    fn liverpool_image_base_excludes_the_l2_memory_type() {
+        // Little Nightmares compute T# (ln17): word1 0xc0a00040 names the colour
+        // target the same title programs as CB_COLOR0_BASE 0x88bd480.
+        let ln = ImageRsrc([0x088b_d480, 0xc0a0_0040, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(ln.base(), 0x8_8bd4_8000);
+        assert_eq!((ln.data_format(), ln.num_format()), (10, 0));
+        for hi in 0..=255u32 {
+            let t = ImageRsrc([0xffff_ffff, hi | 0xfff << 8, 0, 0, 0, 0, 0, 0]);
+            let expected = (0xffff_ffffu64 | u64::from(hi & 0x3f) << 32) << 8;
+            assert_eq!(t.base(), expected, "word1[7:0] = {hi:#x}");
+            assert_eq!(t.min_lod(), 0xfff);
+            // Only word1[5:0] can move the base past the 40-bit VA.
+            assert_eq!(t.base() < 1 << 40, hi & 0x3f == 0, "word1[7:0] = {hi:#x}");
+        }
+    }
+
+    #[test]
     fn tsharp_fields() {
         // Celeste splash atlas (unemups4 task-155): word4 0xf3e000 is PITCH 1951 -> 1952.
         let t = ImageRsrc([
@@ -284,8 +305,8 @@ mod tests {
         ]);
         assert_eq!(
             t.base(),
-            0x4000_1234_0000,
-            "BASE_ADDRESS_HI is kept, no aperture folding"
+            0x1234_0000,
+            "word1[7:6] is the L2 memory type, not address"
         );
         assert_eq!((t.width(), t.height()), (1922, 1080));
         assert_eq!(t.pitch(), 1952);
