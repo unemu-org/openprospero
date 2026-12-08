@@ -2039,6 +2039,236 @@ fn normal_verbosity_keeps_named_refusal_counters_without_formatted_catalogues() 
     );
 }
 
+/// A depth or stencil clear enable is DB output: without targets and with its
+/// test off the draw is refused by the clear's own named reason, never as a
+/// draw without output (S35 ln10 hypothesis for skipped_no_output_contract).
+#[test]
+fn clear_enables_without_tests_are_named_clear_refusals_not_missing_output() {
+    let (runtime, mut pages, _) =
+        crate::capture_states::rectangle_capture_states(&fixture::fixture());
+    for (render_control, want) in [
+        (1, "skipped_depth_clear_without_writable_target"),
+        (2, "skipped_stencil_clear_without_writable_target"),
+        (0, "skipped_no_output_contract"),
+    ] {
+        let mut regs = runtime.state(fixture::CTX).unwrap().regs.clone();
+        regs.write(reg::CB_TARGET_MASK, [0]).unwrap();
+        regs.write(reg::DB_RENDER_CONTROL, [render_control])
+            .unwrap();
+        regs.write(reg::DB_DEPTH_CONTROL, [0]).unwrap();
+        let packets = PacketState {
+            num_instances: Some(1),
+            ..Default::default()
+        };
+        let packet = DrawPacket {
+            kind: DrawKind::Auto,
+            count: 3,
+            initiator: 2,
+            predicate: false,
+        };
+        let d = state::derive(&regs, &packets, packet);
+        assert_eq!(db_output(&d), render_control != 0);
+        assert!(!db_active(&d));
+        let reason = DrawEngine::default()
+            .execute(
+                &runtime.device.mappings,
+                &mut pages,
+                fixture::CTX,
+                &regs,
+                &packets,
+                packet,
+            )
+            .unwrap();
+        assert_eq!(reason, want, "DB_RENDER_CONTROL={render_control}");
+    }
+}
+
+#[test]
+fn refusal_state_key_excludes_markers_and_names_shaders_masks_and_formats() {
+    let (runtime, _, draws) = crate::capture_states::rectangle_capture_states(&fixture::fixture());
+    let mut regs = runtime.state(fixture::CTX).unwrap().regs.clone();
+    regs.write(reg::CB_TARGET_MASK, [0]).unwrap();
+    regs.write(reg::CB_SHADER_MASK, [0xf]).unwrap();
+    let mut d = draws.last().unwrap().clone();
+    d.depth.render_control = 0x10;
+    let mut summaries = refusal_summary::Summaries::default();
+    let words = |w: &[u32]| opgpu_pm4::words::to_bytes(w);
+    let push = |name: &[u8]| {
+        let mut bytes = words(&[0x6875_0001]);
+        bytes.extend_from_slice(name);
+        bytes.resize(bytes.len().next_multiple_of(4) + 4, 0);
+        bytes
+    };
+    for body in [push(b"Frame"), push(b"DecompressDepth"), words(&[0x1234])] {
+        summaries.note_nop(3, opgpu_pm4::Words::new(&body).unwrap());
+    }
+    // Another context's markers stay separate.
+    summaries.note_nop(2, opgpu_pm4::Words::new(&push(b"Compositor")).unwrap());
+    assert!(
+        refusal_summary::draw_state_signature(3, "skipped_draw_class", &regs, &d)
+            .is_none()
+    );
+    assert_eq!(summaries.marker(3), "Frame/DecompressDepth");
+    let line = refusal_summary::draw_state_signature(
+        3,
+        "skipped_depth_render_control",
+        &regs,
+        &d,
+    )
+    .unwrap();
+    assert!(line.starts_with(
+        "draw refusal state ctx=3 reason=skipped_depth_render_control ps=present null_ps=false cb_target_mask=0x0 cb_shader_mask=0xf cb_mode=1"
+    ), "{line}");
+    for field in [
+        " db_render_control=0x10 ",
+        &format!(" db_depth_control={:#x} ", d.depth.depth_control),
+        &format!(" stages_en={:#x} ", d.stages_en.0),
+        &format!(" pos_format={:#x} ", d.io.pos_format),
+        &format!(" col_format={:#x} ", d.io.col_format),
+        &format!(" ps_inputs={} ", d.io.ps_inputs()),
+        &format!(" Ps={:#x}", d.shaders[1].addr),
+    ] {
+        assert!(line.contains(field), "{field} in {line}");
+    }
+    summaries.note_nop(3, opgpu_pm4::Words::new(&words(&[0x6875_0002])).unwrap());
+    assert_eq!(summaries.marker(3), "Frame");
+    summaries.note_nop(3, opgpu_pm4::Words::new(&words(&[0x6875_0002])).unwrap());
+    summaries.note_nop(3, opgpu_pm4::Words::new(&words(&[0x6875_0002])).unwrap());
+    assert_eq!(summaries.marker(3), "-");
+    assert_eq!(summaries.marker(2), "Compositor");
+}
+
+/// Celeste's single RGBA8 target compiles the historical pixel shader: no
+/// export rounding, so its shader compilation key and module are unchanged.
+#[test]
+fn rgba8_targets_need_no_export_rounding() {
+    let (_, _, draws) = crate::capture_states::rectangle_capture_states(&fixture::fixture());
+    let d = draws.last().unwrap();
+    assert_eq!(
+        colour::target_storage(&d.targets[0]),
+        Some(opgpu_vulkan::ColourFormat::Bgra8)
+    );
+    assert_eq!(colour::export_rounding(d), crate::shader::EXPORT_ROUND_NONE);
+}
+
+/// Narrow-float blending (owner decision 2026-12-08, option A): a blending
+/// narrow-float slot exports full precision (GCN blends the unrounded
+/// source; the host blend converts), an unblended one keeps the shader's
+/// truncation. The per-slot rounding nibble, and so the pixel shader's
+/// compilation key, tells them apart; single target and MRT slots alike.
+#[test]
+fn blended_narrow_float_slots_export_unrounded() {
+    use crate::shader::{GraphicsAbi, EXPORT_ROUND_UFLOAT_11_11_10_TRUNCATE as UFLOAT};
+    use crate::shader::{EXPORT_ROUND_HALF_TRUNCATE as HALF, EXPORT_ROUND_NONE as NONE};
+    use opgpu_drawstate::regs::enums::{
+        color_format as c, spi_shader_ex_format as e, surface_number as n,
+    };
+    let (_, _, draws) = crate::capture_states::rectangle_capture_states(&fixture::fixture());
+    let base = draws.last().unwrap().clone();
+    let info = |format: u32| format << 2 | n::NUMBER_FLOAT << 8 | 1 << 18;
+    let one_one = 1 << 30 | 1 | 1 << 8;
+    let key = |d: &DrawState| {
+        GraphicsAbi::new(
+            d.shader(Stage::Ps).unwrap().clone(),
+            d.launch(Stage::Ps).unwrap(),
+            d.io.col_format,
+            true,
+        )
+        .with_export_rounding(colour::export_rounding(d))
+        .compilation_key()
+    };
+    // Single RGBA16F target with a 32_ABGR export.
+    let mut single = base.clone();
+    single.targets[0].info = info(c::COLOR_16_16_16_16);
+    single.targets[0].blend = 0;
+    single.io.col_format = e::SPI_SHADER_32_ABGR;
+    assert_eq!(colour::export_rounding(&single), HALF);
+    let mut blended = single.clone();
+    blended.targets[0].blend = one_one;
+    assert_eq!(colour::export_rounding(&blended), NONE);
+    assert_ne!(key(&single), key(&blended));
+    // BLEND_BYPASS disables blending: the shader truncates again.
+    let mut bypass = blended.clone();
+    bypass.targets[0].info |= 1 << 16;
+    assert_eq!(colour::export_rounding(&bypass), HALF);
+    assert_eq!(key(&single), key(&bypass));
+    // MRT: per slot. Slot 1 RGBA16F/32_ABGR, slot 2 B10G11R11/FP16.
+    let mut mrt = single.clone();
+    mrt.targets[0].info = base.targets[0].info;
+    let mut half = single.targets[0];
+    half.slot = 1;
+    let mut small = half;
+    small.slot = 2;
+    small.info = info(c::COLOR_10_11_11);
+    mrt.targets.extend([half, small]);
+    mrt.io.col_format =
+        e::SPI_SHADER_32_ABGR | e::SPI_SHADER_32_ABGR << 4 | e::SPI_SHADER_FP16_ABGR << 8;
+    assert!(colour::is_mrt(&mrt));
+    assert_eq!(colour::export_rounding(&mrt), HALF << 4 | UFLOAT << 8);
+    let unblended_key = key(&mrt);
+    mrt.targets[1].blend = one_one;
+    assert_eq!(colour::export_rounding(&mrt), UFLOAT << 8);
+    let half_blended_key = key(&mrt);
+    mrt.targets[2].blend = one_one;
+    assert_eq!(colour::export_rounding(&mrt), NONE);
+    assert_ne!(unblended_key, half_blended_key);
+    assert_ne!(half_blended_key, key(&mrt));
+    // Blending an RGBA8 slot changes nothing (it never rounds).
+    mrt.targets[0].blend = one_one;
+    assert_eq!(colour::export_rounding(&mrt), NONE);
+}
+
+/// MRT refusals come from per-slot rules whose reason does not name the
+/// slot: every refusal of an MRT draw gets the state line with one entry per
+/// bound slot (format, CB state, export nibble, effective write mask) and the
+/// alpha-to-mask state; single-target colour refusals keep their old lines.
+#[test]
+fn refusal_state_line_covers_mrt_refusals_per_slot() {
+    let (runtime, _, draws) = crate::capture_states::rectangle_capture_states(&fixture::fixture());
+    let regs = runtime.state(fixture::CTX).unwrap().regs.clone();
+    let mut d = draws.last().unwrap().clone();
+    assert!(refusal_summary::draw_state_signature(
+        3,
+        "skipped_CB_COLOR0_INFO_ROUND_MODE",
+        &regs,
+        &d
+    )
+    .is_none());
+    let mut second = d.targets[0].clone();
+    second.slot = 1;
+    second.attrib = 8 | 1 << 17;
+    d.targets.push(second);
+    d.io.col_format = 0x49;
+    for reason in [
+        "skipped_CB_COLOR0_INFO_ROUND_MODE",
+        "skipped_mrt_alpha_to_mask",
+    ] {
+        let line = refusal_summary::draw_state_signature(3, reason, &regs, &d).unwrap();
+        assert!(
+            line.starts_with(&format!("draw refusal state ctx=3 reason={reason} ")),
+            "{line}"
+        );
+        for field in [
+            " col_format=0x49 ".to_string(),
+            format!(" db_shader_control={:#x}", d.depth.shader_control),
+            format!(
+                " [slot=0 format={} number_type={} comp_swap={} info={:#x} attrib={:#x} blend={:#x} export=0x9 ",
+                d.targets[0].format(),
+                d.targets[0].number_type(),
+                d.targets[0].comp_swap(),
+                d.targets[0].info,
+                d.targets[0].attrib,
+                d.targets[0].blend,
+            ),
+            format!(" [slot=1 format={} ", d.targets[0].format()),
+            " attrib=0x20008 ".to_string(),
+            " export=0x4 ".to_string(),
+        ] {
+            assert!(line.contains(&field), "{field:?} not in {line}");
+        }
+    }
+}
+
 #[test]
 fn compact_refusal_signatures_include_decisive_draw_target_and_depth_fields() {
     let (runtime, _, draws) = crate::capture_states::rectangle_capture_states(&fixture::fixture());

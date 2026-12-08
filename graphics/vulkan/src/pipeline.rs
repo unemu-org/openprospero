@@ -13,7 +13,7 @@ use std::{
 #[path = "pipeline_batch.rs"]
 mod batch;
 use batch::Creation;
-pub(super) use batch::{GraphicsRecipe, PipelineRef, COMPILE_FAILURE};
+pub(super) use batch::{GraphicsRecipe, MrtLayout, PipelineRef, COMPILE_FAILURE};
 #[path = "pipeline_diagnostics.rs"]
 mod diagnostics;
 
@@ -61,9 +61,20 @@ pub struct PipelineCompilation {
 /// shader words in the module cache: hash collisions cannot alias shaders.
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub(super) struct PipelineKey(Vec<u64>);
+/// Marks the colour attachment formats of an MRT key ("MRT\0").
+const MRT_KEY_TAG: u64 = 0x4d52_5400;
 impl PipelineKey {
     pub(super) fn texture_counts(&mut self, counts: [u32; 2]) {
         self.0.extend(counts.map(u64::from));
+    }
+    /// Render-pass compatibility of a multiple-render-target pipeline: the
+    /// format of every colour attachment location (UNDEFINED = unused).
+    /// Appended after the texture counts, only for MRT pipelines, so every
+    /// single-attachment key is unchanged.
+    pub(super) fn colour_attachments(&mut self, formats: &[vk::Format]) {
+        self.0.push(MRT_KEY_TAG);
+        self.0.push(formats.len() as u64);
+        self.0.extend(formats.iter().map(|f| f.as_raw() as u64));
     }
     #[allow(clippy::too_many_arguments)]
     /// # Safety
@@ -79,9 +90,11 @@ impl PipelineKey {
         blend: &vk::PipelineColorBlendStateCreateInfo<'_>,
         depth: &vk::PipelineDepthStencilStateCreateInfo<'_>,
         dynamic: &vk::PipelineDynamicStateCreateInfo<'_>,
+        colour_attachment: vk::Format,
         depth_attachment: Option<vk::Format>,
     ) -> Self {
-        // This backend's immutable render-pass/layout contract: BGRA8, optional
+        // This backend's immutable render-pass/layout contract: one colour
+        // attachment of `colour_attachment` (BGRA8 for RGBA8 targets), optional
         // depth/stencil format, one subpass, one sample, no resolves/input/preserve attachments,
         // 96 push bytes for VS|PS|CS, entry main. prepare appends the per-stage
         // combined-image-sampler layout cardinalities to this complete key. No
@@ -89,7 +102,7 @@ impl PipelineKey {
         // Load/store ops, layouts, dimensions and framebuffer handles do not
         // affect render-pass compatibility. Extend this recipe if that changes.
         let mut k = vec![
-            vk::Format::B8G8R8A8_UNORM.as_raw() as u64,
+            colour_attachment.as_raw() as u64,
             depth_attachment.map_or(0, |format| format.as_raw() as u64),
             0,
             1,
@@ -402,10 +415,17 @@ impl PipelineKey {
         }
         take("float_mode".into())?;
         drop(take);
-        if at + 2 == self.0.len() {
+        if at + 2 <= self.0.len() {
             fields.push(("textures.vs".into(), self.0[at]));
             fields.push(("textures.ps".into(), self.0[at + 1]));
             at += 2;
+        }
+        if self.0.get(at) == Some(&MRT_KEY_TAG) {
+            let n = *self.0.get(at + 1)? as usize;
+            for i in 0..n {
+                fields.push((format!("colour_attachment.{i}"), *self.0.get(at + 2 + i)?));
+            }
+            at += 2 + n;
         }
         if at == self.0.len() {
             Some(fields)
@@ -1118,6 +1138,7 @@ mod tests {
         blend: vk::PipelineColorBlendStateCreateInfo<'a>,
         depth: vk::PipelineDepthStencilStateCreateInfo<'a>,
         dynamic: vk::PipelineDynamicStateCreateInfo<'a>,
+        colour_attachment: vk::Format,
         depth_attachment: Option<vk::Format>,
     }
     impl Recipe<'_> {
@@ -1134,6 +1155,7 @@ mod tests {
                     &self.blend,
                     &self.depth,
                     &self.dynamic,
+                    self.colour_attachment,
                     self.depth_attachment,
                 )
             }
@@ -1531,6 +1553,13 @@ mod tests {
         changed.depth_attachment = Some(vk::Format::D32_SFLOAT_S8_UINT);
         assert_ne!(d32, changed.key());
         assert_ne!(key, changed.key());
+        // Render-pass compatibility includes the colour attachment format.
+        let mut colours = std::collections::BTreeSet::new();
+        for format in crate::ColourFormat::ALL {
+            let mut changed = base.clone();
+            changed.colour_attachment = format.vk();
+            assert!(colours.insert(changed.key().0));
+        }
         let bindings = [vk::VertexInputBindingDescription {
             binding: 1,
             stride: 16,

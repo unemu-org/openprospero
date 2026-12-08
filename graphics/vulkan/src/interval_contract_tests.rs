@@ -26,6 +26,7 @@ fn interval(gpu: &Vk, heap: &Buffer<'_>, flag: u32, payload: u32) {
     batch.commands.push(Command::Draw {
         prepared: Prepared {
             blend: Default::default(),
+            mrt_blend: None,
             blend_constants: [0.; 4],
             stencil_reference: [0; 2],
             profile_key: 0,
@@ -55,7 +56,7 @@ fn target(gpu: &Vk) {
     gpu.lane.target_cache.lock().unwrap().active = Some(CachedTarget {
         front: CachedImage::take(&mut Objects::new(gpu)),
         scratch: CachedImage::take(&mut Objects::new(gpu)),
-        key: target_cache::Key::colour(1, 1),
+        key: target_cache::Key::colour(1, 1, ColourFormat::Bgra8),
         initialized: true,
     });
 }

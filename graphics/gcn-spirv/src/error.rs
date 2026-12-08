@@ -57,6 +57,17 @@ impl CompileError {
             CompileError::Spirv(_) => "spirv builder",
         }
     }
+
+    /// The instruction a refusal names: its dword offset and opcode name, when the
+    /// refusal has one. Callers that hold the program bytes use it to print the raw
+    /// instruction words (S35 diagnostics).
+    pub fn instruction(&self) -> Option<(usize, &'static str)> {
+        match self {
+            CompileError::Unimplemented { offset, name, .. }
+            | CompileError::Unsupported { offset, name, .. } => Some((*offset, name)),
+            _ => None,
+        }
+    }
 }
 
 impl std::fmt::Display for CompileError {

@@ -163,8 +163,20 @@ pub(super) fn attachment_loads_overlap(
     d: &DrawState,
     htile: Option<htile::Layout>,
 ) -> Result<bool, DrawError> {
+    attachments_overlap(maps, ctx, colour.as_slice(), depth, d, htile)
+}
+/// Whether any two attachment planes (every colour target, Z, stencil and
+/// HTILE) share physical bytes. Used for multiple render targets as well.
+pub(super) fn attachments_overlap(
+    maps: &Mappings,
+    ctx: u32,
+    colours: &[&opgpu_surface::resolve::Resolved],
+    depth: Option<&opgpu_surface::resolve::Resolved>,
+    d: &DrawState,
+    htile: Option<htile::Layout>,
+) -> Result<bool, DrawError> {
     let mut planes = Vec::new();
-    if let Some(c) = colour {
+    for c in colours {
         planes.push(maps.read_segments(ctx, c.base, c.bytes as usize)?);
     }
     if let Some(z) = depth {
@@ -709,7 +721,13 @@ impl DrawEngine {
                 .map(opgpu_vulkan::SurfaceSource::Imported)
         };
         plan.attachment = Some(cached.output);
-        plan.swap_rb = swap == 0;
+        if let Err(e) = super::colour::plan_colour(&mut plan, surface, swap) {
+            if cross_submit {
+                self.discard_cross_submit(cached.output, "plan_validation");
+                return Ok(());
+            }
+            return Err(Fault::packet(0, e));
+        }
         let aliases = maps.read_aliases(ctx, surface.base, surface.bytes as usize)?;
         let gpu = self.gpu.as_ref().unwrap();
         gpu.set_deferred(true);
@@ -2146,7 +2164,8 @@ impl DrawEngine {
             let mut plan =
                 opgpu_vulkan::TransferPlan::new(level.layout, level.pitch, level.height, 1)
                     .map_err(|e| Fault::packet(0, e))?;
-            plan.swap_rb = swap == 0;
+            super::colour::plan_colour(&mut plan, &r.surface, swap)
+                .map_err(|e| Fault::packet(0, e))?;
             plan.source = r.result.map(opgpu_vulkan::SurfaceSource::Native);
             let aliases = maps.read_aliases(ctx, surface.base, surface.bytes as usize)?;
             let gpu = self.gpu.as_ref().unwrap();
@@ -2326,7 +2345,8 @@ impl DrawEngine {
                 let mut plan =
                     opgpu_vulkan::TransferPlan::new(level.layout, level.pitch, level.height, 1)
                         .map_err(|e| Fault::packet(0, e))?;
-                plan.swap_rb = target.comp_swap == 0;
+                super::colour::plan_colour(&mut plan, &target.surface, target.comp_swap)
+                    .map_err(|e| Fault::packet(0, e))?;
                 let gpu = self.gpu.as_ref().unwrap();
                 let token = gpu
                     .snapshot_target_tiled(&plan, &target.baseline)

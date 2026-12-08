@@ -23,11 +23,11 @@ pub(super) struct Key {
     pub samples: vk::SampleCountFlags,
 }
 impl Key {
-    pub fn colour(width: u32, height: u32) -> Self {
+    pub fn colour(width: u32, height: u32, format: ColourFormat) -> Self {
         Self {
             width,
             height,
-            format: vk::Format::B8G8R8A8_UNORM,
+            format: format.vk(),
             usage: vk::ImageUsageFlags::COLOR_ATTACHMENT
                 | vk::ImageUsageFlags::TRANSFER_SRC
                 | vk::ImageUsageFlags::TRANSFER_DST,
@@ -142,6 +142,15 @@ mod tests {
     use ash::vk::Handle;
     use std::mem::ManuallyDrop;
 
+    #[test]
+    fn colour_keys_distinguish_storage_formats() {
+        let keys: std::collections::BTreeSet<_> = crate::ColourFormat::ALL
+            .into_iter()
+            .map(|f| format!("{:?}", Key::colour(8, 8, f)))
+            .collect();
+        assert_eq!(keys.len(), crate::ColourFormat::ALL.len());
+    }
+
     fn handles(gpu: &Vk) -> [[u64; 5]; 2] {
         let cache = gpu.lane.target_cache.lock().unwrap();
         let t = cache.active.as_ref().unwrap();
@@ -236,7 +245,7 @@ mod tests {
         CachedTarget {
             front: image(),
             scratch: image(),
-            key: Key::colour(width, 1),
+            key: Key::colour(width, 1, ColourFormat::Bgra8),
             initialized: true,
         }
     }
@@ -265,7 +274,7 @@ mod tests {
         assert_eq!(widths(&cache.put(synthetic(3, 100 * MIB))), [1]);
         assert_eq!(idle_widths(&cache), [2, 3]);
         // A hit refreshes recency and releases its bytes from the idle total.
-        let hit = cache.take(Key::colour(2, 1)).unwrap();
+        let hit = cache.take(Key::colour(2, 1, ColourFormat::Bgra8)).unwrap();
         assert_eq!(cache.idle_bytes, 100 * MIB);
         assert!(cache.put(hit).is_empty());
         assert_eq!(idle_widths(&cache), [3, 2]);
@@ -391,7 +400,7 @@ mod tests {
         gpu.discard_batch();
         load(&gpu, 3, 1, 2);
         gpu.discard_batch();
-        let key = Key::colour(2, 1);
+        let key = Key::colour(2, 1, ColourFormat::Bgra8);
         {
             let mut cache = gpu.lane.target_cache.lock().unwrap();
             for changed in [

@@ -26,7 +26,8 @@ pub(super) struct Analyzed {
     pub lds: bool,
     pub conditional: bool,
     pub parameter_exports: BTreeMap<u32, usize>,
-    pub output_exports: [usize; 2],
+    /// Export instructions to POS0 (index 0) and to `mrt0..7` (1..=8).
+    pub output_exports: [usize; 9],
     pub validation: Result<(), &'static str>,
 }
 impl Analyzed {
@@ -37,7 +38,7 @@ impl Analyzed {
             Err(DrawError::Fault(_)) => unreachable!("program validation is byte-only"),
         };
         let mut parameter_exports = BTreeMap::new();
-        let mut output_exports = [0; 2];
+        let mut output_exports = [0; 9];
         for (_, instruction) in &program.insts {
             if let Body::Exp {
                 target, en, compr, ..
@@ -48,7 +49,7 @@ impl Analyzed {
                         *parameter_exports.entry(u32::from(n)).or_default() += 1;
                     }
                     ExportTarget::Pos(0) => output_exports[0] += 1,
-                    ExportTarget::Mrt(0) => output_exports[1] += 1,
+                    ExportTarget::Mrt(k) if k < 8 => output_exports[1 + k as usize] += 1,
                     _ => (),
                 }
             }

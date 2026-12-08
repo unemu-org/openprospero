@@ -177,6 +177,18 @@ pub fn types(name: &str) -> Option<Types> {
         // the two data sources. The predicate remains a mask, and there is
         // no floating result conversion (NaNs/denormals retain their bits).
         "v_cndmask_b32" => ty(0b011, 0, false, false),
+        // MOV copies bits as well. Its e64 encoding with ABS/NEG on src0 is a
+        // sign-bit operation on the 32-bit pattern (ABS clears bit 31, NEG flips
+        // it, ABS first), the same source-modifier path as every f32 source; no
+        // flushing or NaN canonicalisation (the guide: "Allows denorms in and out,
+        // regardless of denorm mode", 12-96). The CI guide places ABS/NEG on
+        // "floating-point inputs" without naming MOV; the RDNA2 guide states it
+        // ("Floating-point modifiers are valid for this instruction if S0.u is a
+        // 32-bit floating point value"), and Sony's compiler emits the form for
+        // GFX7 (S35, Little Nightmares). ASSUMED for GFX7 until a console probe;
+        // see S35-LN-SMALL handoff. The result is untyped: CLAMP/OMOD stay
+        // refused.
+        "v_mov_b32" => ty(0b001, 0, false, false),
         // conversions (12-77 to 12-87)
         "v_cvt_f32_i32" | "v_cvt_f32_u32" | "v_cvt_off_f32_i4" | "v_cvt_f32_ubyte0"
         | "v_cvt_f32_ubyte1" | "v_cvt_f32_ubyte2" | "v_cvt_f32_ubyte3" => ty(0, 0, true, false),
@@ -287,7 +299,6 @@ pub fn types(name: &str) -> Option<Types> {
         | "v_qsad_pk_u16_u8"
         | "v_cvt_pk_u16_u32"
         | "v_cvt_pk_i16_i32"
-        | "v_mov_b32"
         | "v_movreld_b32"
         | "v_movrels_b32"
         | "v_movrelsd_b32"

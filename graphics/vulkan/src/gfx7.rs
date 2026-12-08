@@ -206,6 +206,115 @@ impl StencilState {
     }
 }
 
+/// Host storage of an admitted colour attachment (S35 batches 3a and 3b).
+///
+/// Every variant except `Bgra8` stores the guest's raw texel bits: the GFX7
+/// CB format with `COMP_SWAP` = `SWAP_STD` has component 0 in the lowest bits
+/// (Mesa `ac_translate_colorswap`), which is exactly the Vulkan component
+/// order of the matching format. Upload, readback, tiling and native copies
+/// are therefore raw byte moves. `Bgra8` keeps the historical BGRA image and
+/// its `TransferPlan::swap_rb` permutation for `SWAP_STD` RGBA8.
+///
+/// The packed 3b formats follow the same rule: Mesa `ac_get_cb_format` maps
+/// `PIPE_FORMAT_R11G11B10_FLOAT` (R in bits 0..10) to `COLOR_10_11_11` and
+/// `PIPE_FORMAT_R10G10B10A2_UNORM` (R in bits 0..9, A in 30..31) to
+/// `COLOR_2_10_10_10`, both with `SWAP_STD`; these are the bit layouts of
+/// Vulkan `B10G11R11_UFLOAT_PACK32` and `A2B10G10R10_UNORM_PACK32`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ColourFormat {
+    /// `COLOR_8_8_8_8` UNORM, `SWAP_STD` or `SWAP_ALT`.
+    #[default]
+    Bgra8,
+    /// `COLOR_8` UNORM, `SWAP_STD`.
+    R8Unorm,
+    /// `COLOR_16` FLOAT, `SWAP_STD`.
+    R16Float,
+    /// `COLOR_16_16` UNORM, `SWAP_STD`.
+    Rg16Unorm,
+    /// `COLOR_32` FLOAT, `SWAP_STD`.
+    R32Float,
+    /// `COLOR_16_16_16_16` FLOAT, `SWAP_STD`.
+    Rgba16Float,
+    /// `COLOR_16_16` FLOAT, `SWAP_STD`.
+    Rg16Float,
+    /// `COLOR_10_11_11` FLOAT, `SWAP_STD` (unsigned 11/11/10-bit floats).
+    B10G11R11Float,
+    /// `COLOR_2_10_10_10` UNORM, `SWAP_STD`.
+    A2B10G10R10Unorm,
+    /// `COLOR_32_32` FLOAT, `SWAP_STD`.
+    Rg32Float,
+    /// `COLOR_32_32_32_32` FLOAT, `SWAP_STD`.
+    Rgba32Float,
+}
+impl ColourFormat {
+    pub const ALL: [Self; 11] = [
+        Self::Bgra8,
+        Self::R8Unorm,
+        Self::R16Float,
+        Self::Rg16Unorm,
+        Self::R32Float,
+        Self::Rgba16Float,
+        Self::Rg16Float,
+        Self::B10G11R11Float,
+        Self::A2B10G10R10Unorm,
+        Self::Rg32Float,
+        Self::Rgba32Float,
+    ];
+    /// Bytes per texel; equal to the GFX7 CB element size of the source format.
+    pub fn bytes(self) -> usize {
+        match self {
+            Self::R8Unorm => 1,
+            Self::R16Float => 2,
+            Self::Bgra8
+            | Self::Rg16Unorm
+            | Self::R32Float
+            | Self::Rg16Float
+            | Self::B10G11R11Float
+            | Self::A2B10G10R10Unorm => 4,
+            Self::Rgba16Float | Self::Rg32Float => 8,
+            Self::Rgba32Float => 16,
+        }
+    }
+    pub fn vk(self) -> vk::Format {
+        match self {
+            Self::Bgra8 => vk::Format::B8G8R8A8_UNORM,
+            Self::R8Unorm => vk::Format::R8_UNORM,
+            Self::R16Float => vk::Format::R16_SFLOAT,
+            Self::Rg16Unorm => vk::Format::R16G16_UNORM,
+            Self::R32Float => vk::Format::R32_SFLOAT,
+            Self::Rgba16Float => vk::Format::R16G16B16A16_SFLOAT,
+            Self::Rg16Float => vk::Format::R16G16_SFLOAT,
+            Self::B10G11R11Float => vk::Format::B10G11R11_UFLOAT_PACK32,
+            Self::A2B10G10R10Unorm => vk::Format::A2B10G10R10_UNORM_PACK32,
+            Self::Rg32Float => vk::Format::R32G32_SFLOAT,
+            Self::Rgba32Float => vk::Format::R32G32B32A32_SFLOAT,
+        }
+    }
+    /// Whether the attachment stores an alpha component.
+    pub fn has_alpha(self) -> bool {
+        matches!(
+            self,
+            Self::Bgra8 | Self::Rgba16Float | Self::A2B10G10R10Unorm | Self::Rgba32Float
+        )
+    }
+    /// Floating-point (no clamping when blending) rather than fixed-point.
+    pub fn is_float(self) -> bool {
+        matches!(
+            self,
+            Self::R16Float
+                | Self::R32Float
+                | Self::Rgba16Float
+                | Self::Rg16Float
+                | Self::B10G11R11Float
+                | Self::Rg32Float
+                | Self::Rgba32Float
+        )
+    }
+    pub(crate) fn index(self) -> usize {
+        Self::ALL.iter().position(|f| *f == self).unwrap()
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DepthFormat {
     D16,
@@ -251,6 +360,32 @@ impl DepthFormat {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn colour_formats_map_to_distinct_vulkan_storage_of_the_cb_element_size() {
+        use ColourFormat as F;
+        assert_eq!(F::default(), F::Bgra8);
+        let expected = [
+            (F::Bgra8, vk::Format::B8G8R8A8_UNORM, 4, true, false),
+            (F::R8Unorm, vk::Format::R8_UNORM, 1, false, false),
+            (F::R16Float, vk::Format::R16_SFLOAT, 2, false, true),
+            (F::Rg16Unorm, vk::Format::R16G16_UNORM, 4, false, false),
+            (F::R32Float, vk::Format::R32_SFLOAT, 4, false, true),
+            (F::Rgba16Float, vk::Format::R16G16B16A16_SFLOAT, 8, true, true),
+            (F::Rg16Float, vk::Format::R16G16_SFLOAT, 4, false, true),
+            (F::B10G11R11Float, vk::Format::B10G11R11_UFLOAT_PACK32, 4, false, true),
+            (F::A2B10G10R10Unorm, vk::Format::A2B10G10R10_UNORM_PACK32, 4, true, false),
+            (F::Rg32Float, vk::Format::R32G32_SFLOAT, 8, false, true),
+            (F::Rgba32Float, vk::Format::R32G32B32A32_SFLOAT, 16, true, true),
+        ];
+        assert_eq!(F::ALL.len(), expected.len());
+        for (i, (f, vk, bytes, alpha, float)) in expected.into_iter().enumerate() {
+            assert_eq!(F::ALL[i], f);
+            assert_eq!(f.index(), i);
+            assert_eq!((f.vk(), f.bytes(), f.has_alpha(), f.is_float()), (vk, bytes, alpha, float));
+        }
+        let distinct: std::collections::BTreeSet<_> = F::ALL.iter().map(|f| f.vk()).collect();
+        assert_eq!(distinct.len(), F::ALL.len());
+    }
     #[test]
     fn combined_depth_stencil_copies_use_distinct_aspects_and_planar_offsets() {
         let regions = DepthFormat::D32S8.regions(64, 32, 128);

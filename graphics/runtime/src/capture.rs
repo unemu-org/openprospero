@@ -35,6 +35,9 @@ pub struct Capture {
     scoped_windows: Vec<ScopedWindow>,
     window_budget: u64,
     window_written: u64,
+    /// Record IBs (`captures.jsonl`) of this context only; other contexts would
+    /// fill the 4096-record budget first (S35 ln10: ctx2 before the title).
+    ib_context: Option<u32>,
 }
 
 /// Explicit, bounded full-admission capture; no class or texture deduplication.
@@ -389,7 +392,15 @@ impl Capture {
             scoped_windows: Vec::new(),
             window_budget: 0,
             window_written: 0,
+            ib_context: None,
         })
+    }
+    /// Limit the IB records to context `ctx`. Fault dumps, dependency
+    /// captures and windows are unaffected.
+    pub fn ib_context(mut self, ctx: u32) -> Self {
+        eprintln!("opgpu: capture IB records limited to ctx={ctx}");
+        self.ib_context = Some(ctx);
+        self
     }
     pub fn select_rectangles(mut self) -> Self {
         self.rectangles = true;
@@ -796,7 +807,7 @@ impl Capture {
             }
         }
         for (index, ib) in packets.iter().enumerate() {
-            if self.records == 4096 {
+            if self.records == 4096 || self.ib_context.is_some_and(|c| c != ctx) {
                 break;
             }
             let size = ib.dwords as usize * 4;
@@ -2410,6 +2421,68 @@ mod tests {
         ] {
             assert!(invalid.parse::<WindowRange>().is_err(), "{invalid}");
         }
+    }
+
+    #[test]
+    fn ib_context_filter_records_only_the_selected_context() {
+        let directory = std::env::temp_dir().join(format!(
+            "opgpu-capture-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut capture = Capture::new(directory.clone()).unwrap().ib_context(3);
+        let mut runtime = Runtime::default();
+        let mut pages = PageImages::default();
+        for (ctx, backing) in [(2, 9), (3, 10)] {
+            runtime.create(ctx).unwrap();
+            runtime
+                .device
+                .mappings
+                .map(
+                    ctx,
+                    Map {
+                        va: 0x10000,
+                        size: 4096,
+                        attr: GPU_READ,
+                        backing,
+                        backing_offset: 0,
+                    },
+                )
+                .unwrap();
+            pages.insert(backing, 0, vec![ctx as u8; 4096]).unwrap();
+        }
+        for (ctx, submit_id) in [(2u32, 1u64), (3, 2), (2, 3)] {
+            let submit = Submit {
+                ctx,
+                queue: 0,
+                submit_id,
+                flip_token: 0,
+                flags: 0,
+                ibs: vec![
+                    Ib {
+                        va: 0x10000,
+                        dwords: 16,
+                        kind: 0
+                    };
+                    2
+                ],
+            };
+            capture
+                .observe(
+                    &runtime,
+                    &pages,
+                    &dump::submit_message(&submit, submit_id as u32),
+                )
+                .unwrap();
+        }
+        assert_eq!(capture.records, 2);
+        let manifest = std::fs::read_to_string(directory.join("captures.jsonl")).unwrap();
+        assert_eq!(manifest.lines().count(), 2);
+        assert!(manifest.lines().all(|l| l.contains("\"ctx\":3")));
+        assert_eq!(
+            std::fs::read(directory.join("ib-0000.bin")).unwrap(),
+            vec![3; 64]
+        );
     }
 
     #[test]

@@ -17,7 +17,7 @@ pub use cpu_profile::{PrepCounter, PrepMark, PrepPhase, PrepStats, PreparationPr
 mod gfx7;
 pub mod profile_log;
 pub mod trace;
-pub use gfx7::{BlendState, DepthFormat, StencilState};
+pub use gfx7::{BlendState, ColourFormat, DepthFormat, StencilState};
 mod guest_surface;
 pub use guest_surface::{
     ResidencyReservation, SurfaceResult, SurfaceSource, NATIVE_RESIDENCY_LIMIT,
@@ -32,6 +32,8 @@ pub use host_import::{
     HostImportFallbackStats, HostImportStats, ImportedRange, SharedImportStatus, SharedRegion,
 };
 mod depth_image_pool;
+mod mrt;
+pub use mrt::{mrt_needs_independent_blend, MrtAttachment, MrtOutput, MAX_COLOUR_TARGETS};
 mod pipeline;
 mod preparation;
 mod reuse;
@@ -102,11 +104,26 @@ pub struct Device {
     descriptor_pool: std::sync::Arc<Mutex<reuse::Pool<u32, vk::DescriptorPool>>>,
     command_cache: command_reuse::Shared,
     pipelines: Mutex<PipelineStore>,
-    depth_renderpasses:
-        Mutex<preparation::Cache<vk::Format, std::sync::Arc<preparation::RenderPass>, 8>>,
+    depth_renderpasses: Mutex<
+        preparation::Cache<(vk::Format, vk::Format), std::sync::Arc<preparation::RenderPass>, 8>,
+    >,
+    /// Multiple-render-target passes keyed by per-location colour formats
+    /// (UNDEFINED = unused) and the depth format (UNDEFINED = none).
+    mrt_renderpasses: Mutex<
+        preparation::Cache<
+            (Vec<vk::Format>, vk::Format),
+            std::sync::Arc<preparation::RenderPass>,
+            16,
+        >,
+    >,
+    /// `independentBlend`: MRT attachments may use different blend states
+    /// and write masks (enabled whenever the device reports it).
+    independent_blend: bool,
     textures: Mutex<texture::Textures>,
     compute: Mutex<tiling::ComputeStore>,
     depth_formats: [bool; 3],
+    /// Optimal-tiling features per `ColourFormat::ALL` entry.
+    colour_formats: [vk::FormatFeatureFlags; ColourFormat::ALL.len()],
     sampled_formats: std::collections::HashMap<i32, vk::FormatFeatureFlags>,
     bda: ash::khr::buffer_device_address::Device,
     external_host: Option<ash::ext::external_memory_host::Device>,
@@ -741,6 +758,7 @@ impl Vk {
                 .texture_compression_bc(feats.texture_compression_bc != 0)
                 // Cube-array views (S35); without it they refuse by name.
                 .image_cube_array(feats.image_cube_array != 0)
+                .independent_blend(feats.independent_blend != 0)
                 .shader_int64(true)
                 .fragment_stores_and_atomics(true)
                 .vertex_pipeline_stores_and_atomics(true);
@@ -831,6 +849,11 @@ impl Vk {
                             | vk::FormatFeatureFlags::TRANSFER_DST,
                     )
             });
+            let colour_formats = ColourFormat::ALL.map(|f| {
+                instance
+                    .get_physical_device_format_properties(pd, f.vk())
+                    .optimal_tiling_features
+            });
             #[cfg(target_os = "linux")]
             let dma_import = udmabuf_device.map(|file| udmabuf::Importer {
                 file,
@@ -867,8 +890,11 @@ impl Vk {
                     compute: Default::default(),
                     sampled_formats,
                     depth_formats,
+                    colour_formats,
                     pipelines: Mutex::new(pipelines),
                     depth_renderpasses: Mutex::default(),
+                    mrt_renderpasses: Mutex::default(),
+                    independent_blend: feats.independent_blend != 0,
                     bda,
                     external_host,
                     dynamic_blend,
@@ -904,9 +930,11 @@ impl Vk {
         &self,
         info: &Draw<'_>,
         renderpass: vk::RenderPass,
+        colour_format: vk::Format,
         shader_owners: Option<&[std::sync::Arc<[u32]>]>,
         prepass: Option<(&[u32], usize)>,
         defer: bool,
+        mrt: Option<&std::sync::Arc<pipeline::MrtLayout>>,
     ) -> Result<Prepared, String> {
         let mut prep = self.lane.preparation_profile.mark();
         let d = &self.device;
@@ -1011,7 +1039,9 @@ impl Vk {
                 modules,
                 layout,
                 renderpass,
+                colour_format,
                 self.dynamic_blend.is_some(),
+                mrt.cloned(),
             );
             self.lane
                 .preparation_profile
@@ -1032,6 +1062,7 @@ impl Vk {
                     .blend
                     .0
                     .color_write_mask(vk::ColorComponentFlags::from_raw(info.write_mask)),
+                mrt_blend: mrt.map(|m| m.blend.as_slice().into()),
                 blend_constants: info.blend_constants,
                 stencil_reference: [stencil.front.reference, stencil.back.reference],
                 profile_key: info.profile_key,
@@ -1210,41 +1241,7 @@ impl Vk {
             .submission
             .lock()
             .map_err(|_| "Vulkan queue mutex poisoned")?;
-        let limits = &self.limits;
-        let vp = info.viewport;
-        let bound = limits.viewport_bounds_range;
-        if info.width == 0
-            || info.height == 0
-            || info.width
-                > limits
-                    .max_framebuffer_width
-                    .min(limits.max_image_dimension2_d)
-            || info.height
-                > limits
-                    .max_framebuffer_height
-                    .min(limits.max_image_dimension2_d)
-            || vp.iter().any(|x| !x.is_finite())
-            || vp[2] <= 0.0
-            || vp[3] == 0.0
-            || vp[2] > limits.max_viewport_dimensions[0] as f32
-            || vp[3].abs() > limits.max_viewport_dimensions[1] as f32
-            || [vp[0], vp[0] + vp[2], vp[1], vp[1] + vp[3]]
-                .iter()
-                .any(|v| *v < bound[0] || *v > bound[1])
-            || info.scissor[0]
-                .checked_add(info.scissor[2])
-                .is_none_or(|v| v > limits.max_framebuffer_width)
-            || info.scissor[1]
-                .checked_add(info.scissor[3])
-                .is_none_or(|v| v > limits.max_framebuffer_height)
-        {
-            return Err("draw exceeds Vulkan device raster limits".into());
-        }
-        if let Some(depth) = info.depth_buffer {
-            if !self.supports_depth(depth.format) {
-                return Err("unsupported Vulkan depth attachment format".into());
-            }
-        }
+        self.check_draw_limits(info)?;
         let d = &self.device;
         if info.push.len() != 96 {
             return Err("draw ABI extent".into());
@@ -1321,6 +1318,7 @@ impl Vk {
                 let key = preparation::FramebufferKey {
                     color: destination.view,
                     depth: depth.view,
+                    colour_format: target.key.format,
                     format: info.depth_buffer.unwrap().format.vk(),
                     width: info.width,
                     height: info.height,
@@ -1336,7 +1334,15 @@ impl Vk {
             self.lane
                 .preparation_profile
                 .finish(prep, PrepPhase::DrawAttachment, 0);
-            let mut prepared = self.prepare(info, renderpass, shader_owners, prepass, true)?;
+            let mut prepared = self.prepare(
+                info,
+                renderpass,
+                target.key.format,
+                shader_owners,
+                prepass,
+                true,
+                None,
+            )?;
             let enqueue = self.lane.preparation_profile.mark();
             prepared.launch = launch;
             let mut batch = self.lane.batch.lock().map_err(|_| "batch poisoned")?;
@@ -1438,7 +1444,10 @@ impl Vk {
         // reverse dependency order. Commands complete before any resource is retired.
         unsafe {
             let (renderpass, framebuffer) = if info.depth_buffer.is_some() {
-                let pass = self.depth_renderpass(info.depth_buffer.unwrap().format.vk())?;
+                let pass = self.depth_renderpass_for(
+                    target.key.format,
+                    info.depth_buffer.unwrap().format.vk(),
+                )?;
                 objects.shared_renderpass = Some(pass.clone());
                 let views = [target.scratch.view, objects.view];
                 objects.framebuffer = d
@@ -1461,7 +1470,15 @@ impl Vk {
                 PrepPhase::ImmediateAttachment,
                 0,
             );
-            let prepared = self.prepare(info, renderpass, shader_owners, prepass, false)?;
+            let prepared = self.prepare(
+                info,
+                renderpass,
+                target.key.format,
+                shader_owners,
+                prepass,
+                false,
+                None,
+            )?;
             let immediate_record = self.lane.preparation_profile.mark();
             self.lane.batch.lock().unwrap().stats.command_buffers += 1;
             let cmd = objects.begin_commands(
@@ -1726,14 +1743,71 @@ impl Vk {
             .finish(immediate_readback, PrepPhase::ImmediateReadback, 0);
         result
     }
+    /// Raster extents, viewport and scissor against the device limits, and
+    /// the depth attachment format. Shared by single and MRT draws.
+    fn check_draw_limits(&self, info: &Draw<'_>) -> Result<(), String> {
+        let limits = &self.limits;
+        let vp = info.viewport;
+        let bound = limits.viewport_bounds_range;
+        if info.width == 0
+            || info.height == 0
+            || info.width
+                > limits
+                    .max_framebuffer_width
+                    .min(limits.max_image_dimension2_d)
+            || info.height
+                > limits
+                    .max_framebuffer_height
+                    .min(limits.max_image_dimension2_d)
+            || vp.iter().any(|x| !x.is_finite())
+            || vp[2] <= 0.0
+            || vp[3] == 0.0
+            || vp[2] > limits.max_viewport_dimensions[0] as f32
+            || vp[3].abs() > limits.max_viewport_dimensions[1] as f32
+            || [vp[0], vp[0] + vp[2], vp[1], vp[1] + vp[3]]
+                .iter()
+                .any(|v| *v < bound[0] || *v > bound[1])
+            || info.scissor[0]
+                .checked_add(info.scissor[2])
+                .is_none_or(|v| v > limits.max_framebuffer_width)
+            || info.scissor[1]
+                .checked_add(info.scissor[3])
+                .is_none_or(|v| v > limits.max_framebuffer_height)
+        {
+            return Err("draw exceeds Vulkan device raster limits".into());
+        }
+        if let Some(depth) = info.depth_buffer {
+            if !self.supports_depth(depth.format) {
+                return Err("unsupported Vulkan depth attachment format".into());
+            }
+        }
+        Ok(())
+    }
     /// Synchronous target upload. Call only on first use or after a CPU-visible
     /// boundary; the committed image is otherwise retained between draws.
     pub fn load_target(&self, width: u32, height: u32, pixels: &[u8]) -> Result<(), String> {
-        self.load_target_data(width, height, pixels, None, false)
+        self.load_target_format(ColourFormat::Bgra8, width, height, pixels)
+    }
+    /// Linear raw texels of `format` (BGRA order for `Bgra8`).
+    pub fn load_target_format(
+        &self,
+        format: ColourFormat,
+        width: u32,
+        height: u32,
+        pixels: &[u8],
+    ) -> Result<(), String> {
+        self.load_target_data(format, width, height, pixels, None, false)
     }
     pub fn load_target_tiled(&self, plan: &TransferPlan, pixels: &[u8]) -> Result<(), String> {
         self.validate_attachment_load(plan, None)?;
-        self.load_target_data(plan.width, plan.height, pixels, Some(plan.clone()), false)
+        self.load_target_data(
+            plan.colour,
+            plan.width,
+            plan.height,
+            pixels,
+            Some(plan.clone()),
+            false,
+        )
     }
     /// Zero private colour scratch for a depth-only interval, without staging
     /// a host allocation. This image has no guest publication destination.
@@ -1741,10 +1815,22 @@ impl Vk {
         if !self.deferred() {
             return Err("private clear requires a command batch".into());
         }
-        self.load_target_data(width, height, &[], None, true)
+        self.load_target_data(ColourFormat::Bgra8, width, height, &[], None, true)
+    }
+    /// Host colour attachment capability for an admitted guest target format.
+    /// Blending additionally needs COLOR_ATTACHMENT_BLEND (not mandatory for
+    /// R32_SFLOAT in Vulkan's required format table).
+    pub fn supports_colour(&self, format: ColourFormat, blend: bool) -> bool {
+        let required = vk::FormatFeatureFlags::COLOR_ATTACHMENT
+            | vk::FormatFeatureFlags::TRANSFER_SRC
+            | vk::FormatFeatureFlags::TRANSFER_DST;
+        let features = self.colour_formats[format.index()];
+        features.contains(required)
+            && (!blend || features.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT_BLEND))
     }
     fn load_target_data(
         &self,
+        format: ColourFormat,
         width: u32,
         height: u32,
         pixels: &[u8],
@@ -1765,7 +1851,11 @@ impl Vk {
                     .unwrap_or(pixels.len())
                     != tiling
                         .as_ref()
-                        .map_or(width as usize * height as usize * 4, |p| p.tiled_bytes()))
+                        .map_or(width as usize * height as usize * format.bytes(), |p| {
+                            p.tiled_bytes()
+                        }))
+            || (clear && format != ColourFormat::Bgra8)
+            || tiling.as_ref().is_some_and(|p| p.colour != format)
         {
             return Err("target upload extent".into());
         }
@@ -1774,7 +1864,7 @@ impl Vk {
             .target_cache
             .lock()
             .map_err(|_| "target cache poisoned")?;
-        let key = target_cache::Key::colour(width, height);
+        let key = target_cache::Key::colour(width, height, format);
         if cache.active.as_ref().is_some_and(|t| t.key == key) {
             // Continuation of the current resident, with the same ordering and
             // recovery rules as before. Inactive storage is checked out below.
@@ -1814,8 +1904,8 @@ impl Vk {
                     .enabled()
                     .then(std::time::Instant::now);
                 let create = || {
-                    let mut front = self.target_objects(width, height)?;
-                    let mut scratch = self.target_objects(width, height)?;
+                    let mut front = self.target_objects(width, height, format)?;
+                    let mut scratch = self.target_objects(width, height, format)?;
                     Ok::<_, String>(CachedTarget {
                         front: CachedImage::take(&mut front),
                         scratch: CachedImage::take(&mut scratch),
@@ -1937,7 +2027,12 @@ impl Vk {
             .lock()
             .map_err(|_| "target cache poisoned")?;
         let target = guard.active.as_ref().ok_or("no resident target")?;
-        if pixels.len() as u64 != u64::from(target.key.width) * u64::from(target.key.height) * 4 {
+        let texel = ColourFormat::ALL
+            .into_iter()
+            .find(|f| f.vk() == target.key.format)
+            .ok_or("resident target format")?
+            .bytes() as u64;
+        if pixels.len() as u64 != u64::from(target.key.width) * u64::from(target.key.height) * texel {
             return Err("target readback extent".into());
         }
         let mut readback = Buffer::scratch(self, pixels.len(), vk::BufferUsageFlags::TRANSFER_DST)?;
@@ -2229,9 +2324,14 @@ impl Vk {
         }
         Ok(objects)
     }
-    fn target_objects(&self, width: u32, height: u32) -> Result<Objects, String> {
+    fn target_objects(
+        &self,
+        width: u32,
+        height: u32,
+        format: ColourFormat,
+    ) -> Result<Objects, String> {
         let d = &self.device;
-        let key = target_cache::Key::colour(width, height);
+        let key = target_cache::Key::colour(width, height, format);
         let mut objects = self.image_objects(
             width,
             height,
@@ -3499,8 +3599,11 @@ mod tests {
                     compute: Default::default(),
                     sampled_formats: Default::default(),
                     depth_formats: [false; 3],
+                    colour_formats: [vk::FormatFeatureFlags::empty(); ColourFormat::ALL.len()],
                     pipelines: Mutex::new(PipelineStore::empty_for_teardown_test()),
                     depth_renderpasses: Mutex::default(),
+                    mrt_renderpasses: Mutex::default(),
+                    independent_blend: false,
                     bda,
                     external_host: None,
                     dynamic_blend: None,

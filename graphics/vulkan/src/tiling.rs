@@ -19,6 +19,9 @@ pub struct TransferPlan {
     pub height: u32,
     pub slices: u32,
     pub swap_rb: bool,
+    /// Host colour attachment storage for colour LOAD/STORE/native plans.
+    /// Only `Bgra8` admits `swap_rb`; other formats move raw texel bits.
+    pub colour: ColourFormat,
     /// Native four-component expansion. None means a raw bit permutation.
     pub conversion: Option<TransferConversion>,
     /// Optional independent S8 guest plane following depth in both buffers.
@@ -83,6 +86,7 @@ impl TransferPlan {
             height,
             slices,
             swap_rb: false,
+            colour: ColourFormat::Bgra8,
             conversion: None,
             stencil_layout: None,
             depth_clear: None,
@@ -161,7 +165,7 @@ impl TransferPlan {
                 || (self.source.is_none() && self.plane_sources.is_empty())
                 || (self.role != TransferRole::Depth
                     && (self.role != TransferRole::Other
-                        || self.layout.surface().element_bytes != 4
+                        || self.layout.surface().element_bytes as usize != self.colour.bytes()
                         || self.slices != 1
                         || self.conversion.is_some()
                         || self.stencil_layout.is_some()
@@ -170,6 +174,9 @@ impl TransferPlan {
             return Err("native attachment baseline profile".into());
         }
         let s = self.layout.surface();
+        if self.swap_rb && self.colour != ColourFormat::Bgra8 {
+            return Err("component swap requires a BGRA8 colour plan".into());
+        }
         if !self.plane_sources.is_empty() {
             let mut end = 0usize;
             for &(offset, range) in &self.plane_sources {
@@ -1046,6 +1053,79 @@ mod depth_tests {
         .unwrap()
     }
 
+    #[test]
+    fn colour_plans_permute_components_only_for_bgra8() {
+        for (format, bytes) in [
+            (ColourFormat::R8Unorm, 1),
+            (ColourFormat::R16Float, 2),
+            (ColourFormat::Rg16Unorm, 4),
+            (ColourFormat::R32Float, 4),
+            (ColourFormat::Rgba16Float, 8),
+            (ColourFormat::Rg16Float, 4),
+            (ColourFormat::B10G11R11Float, 4),
+            (ColourFormat::A2B10G10R10Unorm, 4),
+            (ColourFormat::Rg32Float, 8),
+            (ColourFormat::Rgba32Float, 16),
+        ] {
+            let mut p = TransferPlan::new(layout(RowSize::Kib2, 13, bytes, 13, 9, 0), 13, 9, 1).unwrap();
+            assert_eq!(p.colour, ColourFormat::Bgra8);
+            p.colour = format;
+            assert_eq!(p.linear_bytes(), 13 * 9 * bytes as usize);
+            p.key(0).unwrap();
+            p.swap_rb = true;
+            assert!(p.key(0).is_err(), "{format:?}");
+        }
+        let mut p = TransferPlan::new(layout(RowSize::Kib2, 13, 4, 13, 9, 0), 13, 9, 1).unwrap();
+        p.swap_rb = true;
+        p.key(0).unwrap();
+    }
+    #[test]
+    #[ignore = "requires Vulkan; typed linear upload and readback of every colour storage format"]
+    fn gpu_colour_formats_round_trip_authored_texels() {
+        let gpu = Vk::new().unwrap();
+        for format in ColourFormat::ALL {
+            let (w, h) = (5, 3);
+            // Distinct bytes per channel and texel, including HDR halves
+            // (0x7bff = 65504) and NaN-free f32 patterns.
+            // Packed unsigned floats keep every exponent below 31 (no
+            // Inf/NaN): 11-bit R/G and 10-bit B with distinct mantissas.
+            let texels: Vec<u8> = (0..w * h * format.bytes())
+                .map(|i| match format {
+                    ColourFormat::R32Float
+                    | ColourFormat::Rg32Float
+                    | ColourFormat::Rgba32Float => [0x00, 0x00, 0x50, 0x40][i % 4] ^ (i / 4) as u8,
+                    ColourFormat::R16Float
+                    | ColourFormat::Rg16Float
+                    | ColourFormat::Rgba16Float => {
+                        [0xff, 0x7b, 0x80, 0x42][i % 4] ^ (i / 4) as u8 & 0x0f
+                    }
+                    ColourFormat::B10G11R11Float => {
+                        let t = (i / 4) as u32;
+                        let word = (t % 30 + 1) << 6
+                            | t % 64
+                            | ((t + 7) % 30 + 1) << 17
+                            | ((t * 3) % 64) << 11
+                            | ((t + 13) % 30 + 1) << 27
+                            | ((t * 5) % 32) << 22;
+                        word.to_le_bytes()[i % 4]
+                    }
+                    _ => (i * 37 + 11) as u8,
+                })
+                .collect();
+            if !gpu.supports_colour(format, false) {
+                eprintln!("skip {format:?}: no host colour attachment support");
+                continue;
+            }
+            gpu.load_target_format(format, w as u32, h as u32, &texels).unwrap();
+            let mut back = vec![0; texels.len()];
+            gpu.read_target(&mut back).unwrap();
+            assert_eq!(back, texels, "{format:?}");
+            // A wrong-size extent is refused for the format's texel size.
+            assert!(gpu
+                .load_target_format(format, w as u32, h as u32, &texels[1..])
+                .is_err());
+        }
+    }
     #[test]
     fn depth_plan_checks_independent_planes_extents_and_formats() {
         let z = layout(RowSize::Kib2, 0, 4, 13, 9, 0);

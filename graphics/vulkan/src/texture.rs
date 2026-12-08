@@ -1892,7 +1892,7 @@ pub(super) mod tests {
         gpu.lane.target_cache.lock().unwrap().active = Some(CachedTarget {
             front: CachedImage::take(&mut Objects::new(&gpu)),
             scratch: CachedImage::take(&mut Objects::new(&gpu)),
-            key: target_cache::Key::colour(1, 1),
+            key: target_cache::Key::colour(1, 1, ColourFormat::Bgra8),
             initialized: true,
         });
         gpu.set_deferred(true);

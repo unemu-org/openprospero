@@ -20,6 +20,10 @@ mod cache;
 mod draw_backing;
 #[path = "draw_clock.rs"]
 mod draw_clock;
+#[path = "draw_colour.rs"]
+pub(crate) mod colour;
+#[path = "draw_depth_block.rs"]
+mod depth_block;
 #[path = "draw_geometry.rs"]
 mod geometry;
 #[path = "draw_programs.rs"]
@@ -32,6 +36,9 @@ mod colour_block;
 mod host_tests;
 #[path = "draw_htile.rs"]
 mod htile;
+#[path = "draw_mrt.rs"]
+mod mrt;
+use mrt::{mrt_capabilities, mrt_extent};
 #[cfg(test)]
 #[path = "draw_preparation_tests.rs"]
 mod preparation_tests;
@@ -436,6 +443,11 @@ impl DrawEngine {
 
     pub fn float_mode(&self) -> opgpu_gcn_spirv::FloatMode {
         self.translations.float_mode
+    }
+
+    /// A NOP packet body of context `ctx`: pass markers for refusal diagnostics.
+    pub fn note_nop(&mut self, ctx: u32, body: opgpu_pm4::Words<'_>) {
+        self.refusal_summary.note_nop(ctx, body);
     }
 
     pub(crate) fn fault_dump_snapshot(&self) -> (u64, usize, usize) {
@@ -1413,7 +1425,9 @@ impl DrawEngine {
             } else if target.gpu_tiled {
                 target.baseline.len()
             } else {
-                level.pitch as usize * level.height as usize * 4
+                level.pitch as usize
+                    * level.height as usize
+                    * target.surface.format.element.bytes as usize
             }
         ];
         let pending = std::mem::take(&mut self.pending);
@@ -2505,7 +2519,9 @@ impl DrawEngine {
             pixels
         } else {
             let started = self.phase_clock();
-            convert_component_order(&mut pixels, target.comp_swap);
+            if colour::swaps_components(&target.surface, target.comp_swap) {
+                convert_component_order(&mut pixels, target.comp_swap);
+            }
             let mut tiled = target.baseline.clone();
             level
                 .layout
@@ -2653,16 +2669,24 @@ impl DrawEngine {
         if self.draws_by_packet.len() < 256 || self.draws_by_packet.contains_key(&key) {
             *self.draws_by_packet.entry(key).or_default() += 1;
         }
-        // CB_COLOR_CONTROL.MODE decides the draw class before any shader read:
-        // a colour-block operation ignores the pixel shader (often null, VA 0).
-        let mut outcome = match colour_block::operation(&d) {
-            Some(mode) => match self.colour_block(maps, backing, ctx, regs, &d, mode) {
+        // DB_RENDER_CONTROL's compress-disable bits make the draw an in-place
+        // DB decompress of the bound depth/stencil surface; CB_COLOR_CONTROL.MODE
+        // decides a colour-block operation. Neither reads the pixel shader.
+        let mut outcome = if depth_block::operation(&d) {
+            match self.depth_block(maps, backing, ctx, regs, &d) {
                 Ok(action) => return Ok(action),
                 Err(error) => Err(error),
-            },
-            None => self
-                .expand_before_draw(maps, backing, ctx, regs, &d)
-                .and_then(|()| self.run(maps, backing, ctx, regs, &d)),
+            }
+        } else {
+            match colour_block::operation(&d) {
+                Some(mode) => match self.colour_block(maps, backing, ctx, regs, &d, mode) {
+                    Ok(action) => return Ok(action),
+                    Err(error) => Err(error),
+                },
+                None => self
+                    .expand_before_draw(maps, backing, ctx, regs, &d)
+                    .and_then(|()| self.run(maps, backing, ctx, regs, &d)),
+            }
         };
         if matches!(outcome, Err(DrawError::Skip("retry_resident_feedback"))) {
             self.feedback_retries += 1;
@@ -2702,6 +2726,11 @@ impl DrawEngine {
                 self.refusal_summary.record_refusal(ctx, reason);
                 if let Some(signature) = refusal_summary::draw_signature(ctx, reason, regs, &d) {
                     self.refusal_summary.report(signature);
+                }
+                if let Some(signature) =
+                    refusal_summary::draw_state_signature(ctx, reason, regs, &d)
+                {
+                    self.refusal_summary.report_draw_state(ctx, signature);
                 }
                 if self.verbose && self.reported.len() < 256 {
                     let log_started = self.phase_clock();
@@ -3182,6 +3211,9 @@ impl DrawEngine {
             prepared.push(self.programs.prepare(p.clone(), subs));
         }
         let subroutines: Vec<_> = prepared.iter().map(|p| &p.subroutines).collect();
+        // Multiple render targets run as one immediate, self-contained draw
+        // (S35 MRT). Single-target draws pay only this check.
+        let mrt = colour::is_mrt(d);
         for (shader, p) in d.shaders.iter().zip(&programs) {
             if shader.stage == Stage::Vs && d.io.ps_inputs() != 0 {
                 if p.conditional {
@@ -3193,12 +3225,15 @@ impl DrawEngine {
                     }
                 }
             }
-            let output = usize::from(shader.stage != Stage::Vs);
-            if p.output_exports[output] != 1 {
+            if mrt && shader.stage == Stage::Ps {
+                if !colour::mrt_exports_admitted(d, &p.output_exports[1..]) {
+                    return skip("skipped_graphics_export_sequence");
+                }
+            } else if p.output_exports[usize::from(shader.stage != Stage::Vs)] != 1 {
                 return skip("skipped_graphics_export_sequence");
             }
         }
-        if d.targets.is_empty() && !db_active(d) {
+        if d.targets.is_empty() && !db_output(d) {
             // Absence of attachments does not prove supported shaders or valid
             // memory accesses. Until full no-effect execution is implemented,
             // keep this an explicit refusal, including for otherwise valid code.
@@ -3228,6 +3263,11 @@ impl DrawEngine {
         if t.is_some() && (surface.metadata.htile || surface.bytes > 128 * 1024 * 1024) {
             return skip("skipped_target_metadata_or_extent");
         }
+        let mrt_targets = if mrt {
+            self.mrt_targets(maps, ctx, d, depth_surface.as_ref(), htile_layout)?
+        } else {
+            Vec::new()
+        };
         // A depth-only pass uses a private BGRA scratch image; it is not a
         // guest colour target and must not inherit CB's 128 MiB plane cap.
         if t.is_none()
@@ -3555,6 +3595,7 @@ impl DrawEngine {
                             != 0,
                     )
                     .with_depth_clear(z_clear(d).then_some(d.depth.depth_clear))
+                    .with_export_rounding(colour::export_rounding(d))
                     .with_images(image_bindings)
                     .with_native_images(native_routes)
                     .with_native_reasons(native_reasons);
@@ -3578,13 +3619,27 @@ impl DrawEngine {
                 .map_err(|e| {
                     let n = self.shader_refusals.entry(e.reason()).or_default();
                     *n += 1;
+                    let class = format!(
+                        "compiler ctx={ctx} stage={:?} va={:#x} {e}",
+                        shader.stage, shader.addr
+                    );
+                    // Only the first report of a class reads the instruction bytes.
+                    let insn = if self.reported.contains(&class) {
+                        String::new()
+                    } else {
+                        refused_instruction(
+                            maps,
+                            backing,
+                            ctx,
+                            shader.addr,
+                            &prepared[shaders.len()].main,
+                            &e,
+                        )
+                    };
                     self.report_class(
+                        class,
                         format!(
-                            "compiler ctx={ctx} stage={:?} va={:#x} {e}",
-                            shader.stage, shader.addr
-                        ),
-                        format!(
-                            "shader compile refusal ctx={ctx} stage={:?} va={:#x} error={e}",
+                            "shader compile refusal ctx={ctx} stage={:?} va={:#x} error={e}{insn}",
                             shader.stage, shader.addr
                         ),
                     );
@@ -3641,7 +3696,7 @@ impl DrawEngine {
             *self.htile_fallbacks.entry(reason).or_default() += 1;
             self.flush_draw("htile_immediate_fallback", maps, backing, false)?;
         }
-        let defer = self.batching && htile_fallback.is_none();
+        let defer = self.batching && htile_fallback.is_none() && !mrt;
         // Admit the next interval before creating its LOAD snapshots or native
         // versions. An individually oversized target may run alone, but cannot
         // accumulate with earlier intervals below a pixels-only budget.
@@ -3654,10 +3709,16 @@ impl DrawEngine {
                 defer,
             )
         });
+        // Colour targets hold their CB element per texel; depth-only scratch is BGRA8.
+        let texel = if t.is_some() {
+            surface.format.element.bytes as usize
+        } else {
+            4
+        };
         let mut allocation = if new_colour {
             opgpu_vulkan::Vk::attachment_recording_bytes(
                 surface.bytes as usize,
-                surface.levels[0].pitch as usize * surface.levels[0].height as usize * 4,
+                surface.levels[0].pitch as usize * surface.levels[0].height as usize * texel,
             )
         } else {
             0
@@ -3695,7 +3756,14 @@ impl DrawEngine {
         if !defer
             || self.mode == GpuMode::Resident && (self.cpu_tiling || self.cpu_depth_stencil_tiling)
         {
-            self.flush_draw("immediate_or_cpu_tiling", maps, backing, false)?;
+            // An MRT draw reads every target from guest memory: publish and
+            // materialise all retained attachments first (not a lazy boundary).
+            let reason = if mrt {
+                "multiple_colour_targets"
+            } else {
+                "immediate_or_cpu_tiling"
+            };
+            self.flush_draw(reason, maps, backing, false)?;
         }
         if self.verbose && self.reported_maps.len() < 128 {
             let log_started = self.phase_clock();
@@ -4235,6 +4303,18 @@ impl DrawEngine {
         if db_active(d) && !gpu.supports_depth(depth_format(d)) {
             return skip("skipped_host_depth_attachment_format");
         }
+        // RGBA8 (B8G8R8A8_UNORM) is the backend's baseline attachment; only
+        // the S35 formats need a host capability query.
+        if mrt {
+            mrt_capabilities(gpu, &mrt_targets)?;
+        } else if let Some((t, format)) = t
+            .and_then(|t| Some((t, colour::target_storage(t)?)))
+            .filter(|(_, f)| *f != opgpu_vulkan::ColourFormat::Bgra8)
+        {
+            if !gpu.supports_colour(format, t.blend_enabled()) {
+                return skip("skipped_host_colour_attachment_format");
+            }
+        }
         if self.disable_host_import {
             gpu.record_host_import_fallback("disabled", 0);
         } else if self.cpu_tiling {
@@ -4282,12 +4362,23 @@ impl DrawEngine {
         if defer && self.mode == GpuMode::Faithful {
             self.restore_published_colour(maps, backing, ctx, &surface, t.map(|t| t.comp_swap()))?;
         }
-        let gpu = self.gpu.as_ref().unwrap();
         let device_load = self.prep_mark();
+        let mut mrt_loads = Vec::with_capacity(mrt_targets.len());
+        if mrt {
+            debug_assert!(self.resident.is_none(), "MRT flush keeps no resident");
+            for target in &mrt_targets {
+                mrt_loads.push(self.mrt_load(maps, backing, ctx, target)?);
+            }
+        }
+        let gpu = self.gpu.as_ref().unwrap();
         let level = &surface.levels[0];
-        let width = level.pitch;
-        let height = level.height;
-        if let Some(t) = t {
+        let (width, height) = if mrt {
+            mrt_extent(&mrt_targets)
+        } else {
+            (level.pitch, level.height)
+        };
+        // MRT targets are loaded above, outside the device borrow.
+        if let Some(t) = t.filter(|_| !mrt) {
             if self.resident.is_none() {
                 let size = surface.bytes as usize;
                 maps.check_write(backing, ctx, surface.base, size)?;
@@ -4322,25 +4413,31 @@ impl DrawEngine {
                     self.host.refresh_us += elapsed;
                     self.host.target_load_read_us += elapsed;
                 }
+                let storage = colour::target_storage(t)
+                    .ok_or(DrawError::Skip("skipped_target_format_or_blend"))?;
                 let pixels = if gpu_tiled {
                     let mut plan = opgpu_vulkan::TransferPlan::new(level.layout, width, height, 1)
                         .map_err(gpu_fault)?;
-                    plan.swap_rb = t.comp_swap() == 0;
+                    colour::plan_colour(&mut plan, &surface, t.comp_swap()).map_err(gpu_fault)?;
                     plan.source = imported.map(opgpu_vulkan::SurfaceSource::Imported);
                     gpu.load_target_tiled(&plan, &tiled).map_err(gpu_fault)?;
                     tiled.clone()
                 } else {
-                    let mut pixels = vec![0; width as usize * height as usize * 4];
+                    let mut pixels =
+                        vec![0; width as usize * height as usize * storage.bytes()];
                     let tiling_started = self.phase_clock();
                     level
                         .layout
                         .detile(&tiled, width, height, 1, &mut pixels)
                         .map_err(|_| DrawError::Skip("skipped_target_detile"))?;
-                    convert_component_order(&mut pixels, t.comp_swap());
+                    if colour::swaps_components(&surface, t.comp_swap()) {
+                        convert_component_order(&mut pixels, t.comp_swap());
+                    }
                     let elapsed = tiling_started.elapsed().as_micros() as u64;
                     self.host.tiling_us += elapsed;
                     self.host.colour_detile_us += elapsed;
-                    gpu.load_target(width, height, &pixels).map_err(gpu_fault)?;
+                    gpu.load_target_format(storage, width, height, &pixels)
+                        .map_err(gpu_fault)?;
                     pixels
                 };
                 let (versions, revision) = target_freshness(
@@ -4384,7 +4481,7 @@ impl DrawEngine {
                 }
                 self.target_loads += 1;
             }
-        } else if self.resident.is_none() {
+        } else if !mrt && self.resident.is_none() {
             if defer {
                 gpu.clear_private_target(width, height).map_err(gpu_fault)?;
             } else {
@@ -4620,7 +4717,11 @@ impl DrawEngine {
         let draw_state = self.prep_mark();
         let viewport = raster_viewport(regs, d)?;
         let (near, far) = d.viewport.depth_range();
-        let scissor = effective_scissor(d);
+        let scissor = if mrt {
+            scissor_within(d, width, height)
+        } else {
+            effective_scissor(d)
+        };
         let target_ready = self.phase_clock();
         let mut depth_frame = if defer {
             None
@@ -4769,14 +4870,36 @@ impl DrawEngine {
         if self.preparation_epoch.invalidated(preparation_epoch) {
             return skip("retry_preparation");
         }
-        let draw_result = gpu.draw_resident_launch_owned(
-            &info,
-            vertex_prepass
-                .as_ref()
-                .map(|(words, stride)| (words.as_ref(), *stride)),
-            launch,
-            Some(&shaders),
-        );
+        let mut mrt_output = Vec::new();
+        let draw_result = if mrt {
+            let force_kill = regs.get(0xa003).unwrap_or(0) & (1 << 10) != 0;
+            let attachments: Vec<_> = mrt_targets
+                .iter()
+                .zip(&mrt_loads)
+                .map(|(target, load)| target.attachment(load, force_kill))
+                .collect::<Result<_, _>>()?;
+            gpu.draw_mrt(
+                &info,
+                &attachments,
+                vertex_prepass
+                    .as_ref()
+                    .map(|(words, stride)| (words.as_ref(), *stride)),
+                Some(&shaders),
+            )
+            .map(|out| {
+                mrt_output = out.colour;
+                out.depth
+            })
+        } else {
+            gpu.draw_resident_launch_owned(
+                &info,
+                vertex_prepass
+                    .as_ref()
+                    .map(|(words, stride)| (words.as_ref(), *stride)),
+                launch,
+                Some(&shaders),
+            )
+        };
         if let Some(before) = before_compiles {
             let stats = gpu.pipeline_stats();
             if stats.pipelines_created + stats.pipeline_failures != before {
@@ -4838,6 +4961,9 @@ impl DrawEngine {
         if flags & crate::shader::NONFINITE_POSITION != 0 {
             return skip("skipped_PA_CL_NANINF_CNTL_nonfinite_position");
         }
+        if flags & crate::shader::PARTIAL_MRT_EXPORT != 0 {
+            return skip("skipped_mrt_partial_export");
+        }
         self.prep_finish(draw_call, PrepPhase::DrawCall);
         self.finish_other(mark, 5);
         self.prep_finish(prep, PrepPhase::Draw);
@@ -4862,7 +4988,9 @@ impl DrawEngine {
                 self.immediate_store_us += start.elapsed().as_micros() as u64;
             }
         }
-        gpu.commit_target().map_err(gpu_fault)?;
+        if !mrt {
+            gpu.commit_target().map_err(gpu_fault)?;
+        }
         self.last_textured = has_images;
         self.textured_executed += u64::from(has_images);
         if let Some(resident) = &mut self.resident {
@@ -4915,6 +5043,13 @@ impl DrawEngine {
             heap,
         ));
         drop(prepared);
+        // MRT colour publication, after depth (stored above) and after the
+        // draw heap is released: the same CPU-wins merge a flush applies to
+        // a resident colour target.
+        for ((target, load), pixels) in mrt_targets.into_iter().zip(mrt_loads).zip(mrt_output) {
+            let resident = target.resident(ctx, load, backing.revision());
+            self.publish_target(maps, backing.inner, resident, pixels)?;
+        }
         self.prep_finish(cleanup, PrepPhase::RunCleanup);
         if let Some(before) = detail_before {
             let log = self.phase_clock();
@@ -5075,7 +5210,8 @@ fn read_set_impl(
         );
     }
     let mut attachments = crate::buffer_ranges::ReadSet::default();
-    if let Some(target) = d.targets.first() {
+    // Every bound target is read (LOAD) and may be written (MRT).
+    for target in &d.targets {
         let surface =
             opgpu_surface::resolve::color_target(&Tables::liverpool(RowSize::Kib2), target)
                 .map_err(|_| DrawError::Skip("skipped_target_layout"))?;
@@ -5363,7 +5499,7 @@ fn refusal_detail(
     }
     if matches!(
         reason,
-        "skipped_no_colour_target" | "skipped_multiple_colour_targets"
+        "skipped_no_colour_target" | "skipped_mrt_no_written_target"
     ) {
         for slot in 0..8 {
             let info = opgpu_drawstate::catalog::cb_color(reg::CB_COLOR0_INFO, slot);
@@ -5487,32 +5623,39 @@ fn validate_state(regs: &opgpu_pm4::ShadowRegs, d: &DrawState) -> Result<(), Dra
     stencil_state(d)?;
     resolve_depth(d)?;
     htile::Layout::resolve(regs, d)?;
-    if d.targets.is_empty() && !db_active(d) {
+    if d.targets.is_empty() && !db_output(d) {
         return Ok(());
     }
-    if d.targets.len() > 1 {
-        return skip("skipped_multiple_colour_targets");
+    let mrt = colour::is_mrt(d);
+    if mrt {
+        colour::validate_mrt(d, regs.get(0xa2dc))?;
     }
-    if let Some(t) = d.targets.first() {
+    // Host storage of the one admitted colour attachment (RGBA8 or S35 3a).
+    let storage = d
+        .targets
+        .first()
+        .filter(|_| !mrt)
+        .and_then(colour::target_storage);
+    if let Some(t) = d.targets.first().filter(|_| !mrt) {
         if t.info & 3 != 0 {
             return skip("skipped_CB_COLOR0_INFO_ENDIAN");
         }
         // GFX7 ROUND_MODE=1 is ROUND_TRUNCATE. Vulkan's UNORM conversion
-        // cannot implement it (e.g. 0.5 must become 127, not 128).
-        if t.info & (1 << 18) != 0 {
+        // cannot implement it (e.g. 0.5 must become 127, not 128). Mesa sets
+        // it for every non-normalized type. Half-float conversion and blend
+        // rounding are checked separately in the non-RGBA8 admission below.
+        if t.info & (1 << 18) != 0 && !storage.is_some_and(|f| f.is_float()) {
             return skip("skipped_CB_COLOR0_INFO_ROUND_MODE");
         }
         if t.slot != 0
-            || t.format() != 10
-            || t.number_type() != 0
-            || !matches!(t.comp_swap(), 0 | 1)
+            || storage.is_none()
             || t.slices() != (0, 1)
             || d.blend.color_control != 0xcc0010
         {
             return skip("skipped_target_format_or_blend");
         }
     }
-    if let Some(t) = d.targets.first() {
+    if let Some(t) = d.targets.first().filter(|_| !mrt) {
         // READ: CIK CB_COLOR0_INFO.BLEND_OPT_DONT_RD_DST[22:20] and
         // BLEND_OPT_DISCARD_PIXEL[25:23]. AUTO (0) and FORCE_OPT_DISABLE (1)
         // preserve Vulkan's ordinary blend equation. Modes 2..7 force extra
@@ -5527,12 +5670,33 @@ fn validate_state(regs: &opgpu_pm4::ShadowRegs, d: &DrawState) -> Result<(), Dra
         }
         opgpu_vulkan::BlendState::decode(t.blend, !t.blend_enabled()).map_err(DrawError::Skip)?;
     }
-    if d.io.ps_inputs() > 32
-        || d.io.pos_format != 4
-        || d.io.z_format != 0
-        || !matches!(d.io.col_format, 4 | 9)
-    {
-        return skip("skipped_graphics_io");
+    match (d.targets.first(), storage) {
+        // validate_mrt checked every attached slot's export format.
+        _ if mrt => {
+            if d.io.ps_inputs() > 32 || d.io.pos_format != 4 || d.io.z_format != 0 {
+                return skip("skipped_graphics_io");
+            }
+        }
+        (Some(t), Some(format)) if format != opgpu_vulkan::ColourFormat::Bgra8 => {
+            colour::validate(
+                t,
+                format,
+                d.io.col_format,
+                colour::effective_alpha_to_mask(d, regs.get(0xa2dc)),
+            )?;
+            if d.io.ps_inputs() > 32 || d.io.pos_format != 4 || d.io.z_format != 0 {
+                return skip("skipped_graphics_io");
+            }
+        }
+        _ => {
+            if d.io.ps_inputs() > 32
+                || d.io.pos_format != 4
+                || d.io.z_format != 0
+                || !matches!(d.io.col_format, 4 | 9)
+            {
+                return skip("skipped_graphics_io");
+            }
+        }
     }
     if d.io.ps_input_ena & 0xf00 != 0 && d.io.baryc_cntl & ((3 << 16) | (1 << 20)) != 0 {
         return skip("skipped_pixel_position_location");
@@ -5642,6 +5806,16 @@ fn validate_raster(r: &state::Raster) -> Result<(), DrawError> {
     Ok(())
 }
 fn effective_scissor(d: &DrawState) -> [u32; 4] {
+    let (width, height) = if let Some(t) = d.targets.first() {
+        (t.pitch_px(), t.height_px())
+    } else {
+        let depth = d.depth.target.as_ref().unwrap();
+        (depth.pitch_px(), depth.height_px())
+    };
+    scissor_within(d, width, height)
+}
+/// The guest scissor rectangles clamped to a `width` x `height` framebuffer.
+fn scissor_within(d: &DrawState, width: u32, height: u32) -> [u32; 4] {
     let mut s = d
         .scissors
         .screen
@@ -5650,12 +5824,6 @@ fn effective_scissor(d: &DrawState) -> [u32; 4] {
     if d.scissors.viewport_enable {
         s = s.intersect(d.scissors.viewport);
     }
-    let (width, height) = if let Some(t) = d.targets.first() {
-        (t.pitch_px(), t.height_px())
-    } else {
-        let depth = d.depth.target.as_ref().unwrap();
-        (depth.pitch_px(), depth.height_px())
-    };
     s.x1 = s.x1.min(width);
     s.y1 = s.y1.min(height);
     [
@@ -5770,19 +5938,24 @@ fn validate_db_render(d: &DrawState, regs: &opgpu_pm4::ShadowRegs) -> Result<(),
     if d.depth.shader_control & ((1 << 6) | (1 << 12)) != 0 {
         return skip("skipped_depth_clear_shader_order");
     }
+    if !db_render_override_inert(regs) {
+        return skip("skipped_depth_clear_render_override");
+    }
+    Ok(())
+}
+
+/// Whether DB_RENDER_OVERRIDE/OVERRIDE2 hold only controls that do not change
+/// what a DB clear or in-place decompress writes.
+fn db_render_override_inert(regs: &opgpu_pm4::ShadowRegs) -> bool {
     let over = regs.get(0xa003).unwrap_or(0);
     let over2 = regs.get(0xa004).unwrap_or(0);
     // Only optimization/queue controls and FORCE_COLOR_KILL are inert here.
     // FORCE_SHADER_Z_ORDER, viewport-clamp disabling and forced validity/dirty
     // or compression preservation need further contracts, so remain named.
     let allowed = 0x3f | (0x1ff << 7) | (0x1ff << 17);
-    if over & !allowed != 0
+    !(over & !allowed != 0
         || [0, 2, 4, 13].iter().any(|shift| (over >> shift) & 3 == 3)
-        || over2 & !(0x7f | (1 << 8) | (1 << 10) | (1 << 23)) != 0
-    {
-        return skip("skipped_depth_clear_render_override");
-    }
-    Ok(())
+        || over2 & !(0x7f | (1 << 8) | (1 << 10) | (1 << 23)) != 0)
 }
 
 fn resolve_depth(d: &DrawState) -> Result<Option<opgpu_surface::resolve::Resolved>, DrawError> {
@@ -5890,6 +6063,13 @@ fn stencil_used(d: &DrawState) -> bool {
 }
 fn db_active(d: &DrawState) -> bool {
     z_test(d) || s_test(d)
+}
+/// Whether the DB produces any output: an enabled test, or a depth/stencil
+/// clear enable. `validate_db_render` admits a clear only together with its
+/// writable test, so the clear terms decide nothing today; they keep a clear
+/// draw from ever reading as a draw without output (S35 ln10).
+fn db_output(d: &DrawState) -> bool {
+    db_active(d) || z_clear(d) || s_clear(d)
 }
 fn db_writes(d: &DrawState) -> bool {
     (z_test(d) && z_write(d)) || stencil_writes(d)
@@ -6550,6 +6730,44 @@ fn read_program_prefix(
 ) -> Result<Option<Program>, Fault> {
     Ok(read_program_prefix_words(maps, backing, ctx, va, kind, limit)?.map(|(program, _)| program))
 }
+/// The raw words (current guest bytes) and VOP3 fields of the instruction a
+/// compile refusal names, when it lies in the main program at `va`. A refusal
+/// inside a subroutine has another base; its opcode name then differs or the
+/// offset is absent, and nothing is printed.
+fn refused_instruction(
+    maps: &Mappings,
+    backing: &impl Backing,
+    ctx: u32,
+    va: u64,
+    program: &Program,
+    e: &opgpu_gcn_spirv::CompileError,
+) -> String {
+    let Some((offset, name)) = e.instruction() else {
+        return String::new();
+    };
+    let Ok(k) = program.insts.binary_search_by_key(&offset, |(o, _)| *o) else {
+        return String::new();
+    };
+    let i = &program.insts[k].1;
+    if i.name() != name {
+        return String::new();
+    }
+    let mut bytes = vec![0; usize::from(i.dwords) * 4];
+    if maps
+        .read(backing, ctx, va + offset as u64 * 4, &mut bytes)
+        .is_err()
+    {
+        return " insn_words=unreadable".into();
+    }
+    let words: Vec<u32> = bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|w| u32::from_le_bytes(*w))
+        .collect();
+    refusal_summary::instruction_detail(&words, i)
+}
+
 fn read_program_prefix_words(
     maps: &Mappings,
     backing: &impl Backing,

@@ -69,6 +69,8 @@ impl PartialEq for ShaderIdentity {
 pub(super) struct FramebufferKey {
     pub color: vk::ImageView,
     pub depth: vk::ImageView,
+    /// Colour attachment format; selects the render pass with `format`.
+    pub colour_format: vk::Format,
     pub format: vk::Format,
     pub width: u32,
     pub height: u32,
@@ -78,6 +80,12 @@ pub(super) struct RenderPass {
     device: ash::Device,
     pub handle: vk::RenderPass,
 }
+impl RenderPass {
+    /// Takes ownership of `handle`, destroyed with the last reference.
+    pub(super) fn new(device: ash::Device, handle: vk::RenderPass) -> Self {
+        Self { device, handle }
+    }
+}
 impl Drop for RenderPass {
     fn drop(&mut self) {
         unsafe {
@@ -86,19 +94,28 @@ impl Drop for RenderPass {
     }
 }
 impl Vk {
+    #[cfg(test)]
     pub(super) fn depth_renderpass(&self, format: vk::Format) -> Result<Arc<RenderPass>, String> {
+        self.depth_renderpass_for(ColourFormat::Bgra8.vk(), format)
+    }
+    pub(super) fn depth_renderpass_for(
+        &self,
+        colour: vk::Format,
+        format: vk::Format,
+    ) -> Result<Arc<RenderPass>, String> {
         let mut cache = self
             .depth_renderpasses
             .lock()
             .map_err(|_| "renderpass cache poisoned")?;
-        if let Some(pass) = cache.get(&format) {
+        if let Some(pass) = cache.get(&(colour, format)) {
             return Ok(pass);
         }
-        // READ: graphics/vulkan/src/pipeline.rs:77 fixes BGRA8 + depth.
-        // This constructor fixes all remaining recipe inputs:
+        // READ: graphics/vulkan/src/pipeline.rs PipelineKey::new keys the
+        // colour and depth attachment formats. This constructor fixes all
+        // remaining recipe inputs:
         // LOAD/STORE including stencil, GENERAL, one sample/subpass/layer,
         // no dependencies, extensions, resolves or input attachments.
-        let att = [vk::Format::B8G8R8A8_UNORM, format].map(|format| {
+        let att = [colour, format].map(|format| {
             vk::AttachmentDescription::default()
                 .format(format)
                 .samples(vk::SampleCountFlags::TYPE_1)
@@ -132,7 +149,7 @@ impl Vk {
             device: self.device.clone(),
             handle,
         });
-        cache.insert(format, pass.clone());
+        cache.insert((colour, format), pass.clone());
         Ok(pass)
     }
     pub(super) fn depth_framebuffer(
@@ -143,7 +160,7 @@ impl Vk {
         if let Some(found) = batch.framebuffers.get(&key) {
             return Ok(found);
         }
-        let pass = self.depth_renderpass(key.format)?;
+        let pass = self.depth_renderpass_for(key.colour_format, key.format)?;
         let mut attachment = Objects::new(self);
         attachment.shared_renderpass = Some(pass.clone());
         attachment.framebuffer = unsafe {
@@ -228,6 +245,7 @@ mod tests {
         let key = FramebufferKey {
             color: vk::ImageView::from_raw(1),
             depth: vk::ImageView::from_raw(2),
+            colour_format: vk::Format::B8G8R8A8_UNORM,
             format: vk::Format::D16_UNORM,
             width: 32,
             height: 16,
@@ -246,6 +264,10 @@ mod tests {
             },
             FramebufferKey {
                 format: vk::Format::D32_SFLOAT,
+                ..key
+            },
+            FramebufferKey {
+                colour_format: vk::Format::R16G16B16A16_SFLOAT,
                 ..key
             },
             FramebufferKey { width: 64, ..key },

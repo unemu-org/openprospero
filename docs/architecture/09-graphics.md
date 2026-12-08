@@ -833,6 +833,16 @@ Strategy: S10 (`op-5ry.14`).
   retry cannot discard the only upload obligation. Existing dependency, alias,
   faithful/resident/verify, fault-prefix and publication rules remain authoritative.
   Default off and hardware qualification requirements are in ADR-020.
+- **Amendment 2026-12-08 (S35 Little Nightmares, op-1y2.22, owner decision): blending on narrow
+  float targets.** A GCN colour block converts a 32-bit export into a 16-bit float (or 11/10-bit
+  float) target with `CB_COLORn_INFO.ROUND_MODE`; Little Nightmares and Mesa program
+  `ROUND_TRUNCATE` for float formats. Without blending, the recompiled pixel shader performs that
+  truncation itself, so the stored bits are exact. With blending, the conversion happens after the
+  host's fixed-function blend, and Vulkan leaves its rounding undefined. The owner accepted this as
+  a named gap (2026-12-08, option A): blended draws into RGBA16F, RG16F, R16F and B10G11R11 targets
+  are admitted, and their stored value may differ from GCN by at most one unit in the last place of
+  the target format per channel. Unblended narrow-float draws stay exact. `ROUND_MODE=0`
+  (round-by-half) still refuses until its tie rule is measured. The gap is recorded in ADR-019.
 
 ## Elements
 

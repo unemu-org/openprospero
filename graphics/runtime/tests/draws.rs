@@ -4267,9 +4267,10 @@ fn absent_colour_is_admitted_and_multiple_targets_have_a_named_refusal() {
     regs.write(reg::CB_TARGET_MASK, [255]).unwrap();
     regs.write(reg::CB_SHADER_MASK, [255]).unwrap();
     assert_eq!(derive(&regs, &packets, draw).targets.len(), 2);
+    // S35 MRT: slot 1 has no SPI_SHADER_COL_FORMAT export (tests/mrt.rs).
     assert_eq!(
         opgpu_runtime::draw::DrawEngine::state_refusal(&regs, &packets, draw),
-        Some("skipped_multiple_colour_targets")
+        Some("skipped_mrt_target_without_export")
     );
 }
 

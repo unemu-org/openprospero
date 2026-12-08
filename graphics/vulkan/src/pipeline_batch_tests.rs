@@ -66,6 +66,7 @@ unsafe extern "system" fn graphics(
             &*i.p_color_blend_state,
             &*i.p_depth_stencil_state,
             &*i.p_dynamic_state,
+            vk::Format::B8G8R8A8_UNORM,
             None,
         )
     };
@@ -132,6 +133,7 @@ fn recipe(module: u64) -> GraphicsRecipe {
         modules: [vk::ShaderModule::from_raw(module); 2],
         layout: vk::PipelineLayout::from_raw(1),
         renderpass: vk::RenderPass::from_raw(1),
+        colour_format: vk::Format::B8G8R8A8_UNORM,
         counts: [0; 2],
         raster_discard: false,
         cull: 0,
@@ -143,6 +145,7 @@ fn recipe(module: u64) -> GraphicsRecipe {
         depth_test: false,
         depth_write: false,
         depth_compare: 7,
+        mrt: None,
     }
 }
 fn pending(recipe: GraphicsRecipe, fallback: Fallback) -> PipelineRef {
@@ -591,7 +594,9 @@ fn dynamic_blend_collapses_blend_variants_and_static_fallback_keeps_them_distinc
                 [vk::ShaderModule::from_raw(1); 2],
                 vk::PipelineLayout::from_raw(1),
                 vk::RenderPass::from_raw(1),
+                vk::Format::B8G8R8A8_UNORM,
                 dynamic,
+                None,
             )
         };
         let (ar, br) = (make(&a), make(&b));
@@ -720,6 +725,55 @@ fn pipeline_key_diagnostics_are_opt_in_and_name_the_nearest_same_module_split() 
 }
 
 #[test]
+fn mrt_keys_append_attachment_formats_and_leave_single_target_keys_unchanged() {
+    let a = draw_info(&[1]);
+    let make = |mrt, dynamic| {
+        GraphicsRecipe::new(
+            &a,
+            [vk::ShaderModule::from_raw(1); 2],
+            vk::PipelineLayout::from_raw(1),
+            vk::RenderPass::from_raw(1),
+            vk::Format::B8G8R8A8_UNORM,
+            dynamic,
+            mrt,
+        )
+    };
+    let layout = |formats: Vec<vk::Format>| {
+        let blend = vec![
+            vk::PipelineColorBlendAttachmentState::default()
+                .color_write_mask(vk::ColorComponentFlags::RGBA);
+            formats.len()
+        ];
+        Some(Arc::new(MrtLayout { formats, blend }))
+    };
+    for dynamic in [false, true] {
+        let single = make(None, dynamic);
+        let fields: BTreeMap<_, _> = single.key().field_values().unwrap().into_iter().collect();
+        assert!(!fields.keys().any(|k| k.starts_with("colour_attachment")));
+        assert_eq!(fields["blend.attachment_count"], 1);
+        let formats = vec![
+            vk::Format::B8G8R8A8_UNORM,
+            vk::Format::UNDEFINED,
+            vk::Format::R16G16B16A16_SFLOAT,
+        ];
+        let mrt = make(layout(formats.clone()), dynamic);
+        let key = mrt.key();
+        assert_ne!(key, single.key());
+        let fields: BTreeMap<_, _> = key.field_values().unwrap().into_iter().collect();
+        assert_eq!(fields["blend.attachment_count"], 3);
+        for (i, f) in formats.iter().enumerate() {
+            assert_eq!(fields[&format!("colour_attachment.{i}")], f.as_raw() as u64);
+        }
+        // A different attachment list is a different pipeline.
+        let other = make(
+            layout(vec![vk::Format::B8G8R8A8_UNORM, vk::Format::R32_SFLOAT]),
+            dynamic,
+        );
+        assert_ne!(other.key(), key);
+    }
+}
+
+#[test]
 fn blend_only_keys_keep_the_fixed_attachment_contract_and_other_state_distinctions() {
     let a = draw_info(&[1]);
     let make = |info, dynamic| {
@@ -728,7 +782,9 @@ fn blend_only_keys_keep_the_fixed_attachment_contract_and_other_state_distinctio
             [vk::ShaderModule::from_raw(1); 2],
             vk::PipelineLayout::from_raw(1),
             vk::RenderPass::from_raw(1),
+            vk::Format::B8G8R8A8_UNORM,
             dynamic,
+            None,
         )
     };
     let r = make(&a, true);
@@ -753,6 +809,11 @@ fn blend_only_keys_keep_the_fixed_attachment_contract_and_other_state_distinctio
         "compatible handles are not identity"
     );
     for (name, changed) in [
+        ("colour_format", {
+            let mut r = r.clone();
+            r.colour_format = vk::Format::R16G16B16A16_SFLOAT;
+            r
+        }),
         ("depth_format", {
             let mut r = r.clone();
             r.depth_format = Some(vk::Format::D32_SFLOAT);
@@ -844,6 +905,7 @@ fn cold_eager_prefix_and_later_graphics_and_prepass_join_one_compile_phase() {
     let command = |pipeline, vertex_prepass| crate::Command::Draw {
         prepared: crate::Prepared {
             blend: Default::default(),
+            mrt_blend: None,
             blend_constants: [0.; 4],
             stencil_reference: [0; 2],
             profile_key: 0,

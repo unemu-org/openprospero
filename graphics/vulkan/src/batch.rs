@@ -640,6 +640,9 @@ impl LaunchSnapshot {
 }
 pub(super) struct Prepared {
     pub blend: vk::PipelineColorBlendAttachmentState,
+    /// Per-location guest blend states of an MRT pipeline (S35 MRT); None
+    /// for the single colour attachment, which uses `blend`.
+    pub mrt_blend: Option<std::sync::Arc<[vk::PipelineColorBlendAttachmentState]>>,
     pub blend_constants: [f32; 4],
     pub stencil_reference: [u32; 2],
     pub profile_key: u64,
@@ -747,7 +750,26 @@ impl Prepared {
             d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.pipeline.handle());
             // Set all three states on EVERY draw, including replays and draws
             // sharing a handle. Never inherit values from a preceding draw.
-            if let Some(blend) = blend {
+            if let (Some(blend), Some(states)) = (blend, &self.mrt_blend) {
+                // Every location of the MRT pipeline, unused ones included.
+                let enables: Vec<_> = states.iter().map(|b| b.blend_enable).collect();
+                let equations: Vec<_> = states
+                    .iter()
+                    .map(|b| {
+                        vk::ColorBlendEquationEXT::default()
+                            .src_color_blend_factor(b.src_color_blend_factor)
+                            .dst_color_blend_factor(b.dst_color_blend_factor)
+                            .color_blend_op(b.color_blend_op)
+                            .src_alpha_blend_factor(b.src_alpha_blend_factor)
+                            .dst_alpha_blend_factor(b.dst_alpha_blend_factor)
+                            .alpha_blend_op(b.alpha_blend_op)
+                    })
+                    .collect();
+                let masks: Vec<_> = states.iter().map(|b| b.color_write_mask).collect();
+                blend.cmd_set_color_blend_enable(cmd, 0, &enables);
+                blend.cmd_set_color_blend_equation(cmd, 0, &equations);
+                blend.cmd_set_color_write_mask(cmd, 0, &masks);
+            } else if let Some(blend) = blend {
                 let b = self.blend;
                 blend.cmd_set_color_blend_enable(cmd, 0, &[b.blend_enable]);
                 blend.cmd_set_color_blend_equation(
@@ -1720,9 +1742,19 @@ impl Vk {
                     scratch,
                     width,
                     height,
+                    clear,
                     ..
                 } => {
-                    let linear = *width as usize * *height as usize * 4;
+                    // An untiled non-clear LOAD carries exactly one linear image
+                    // (load_target_data checks the extent per colour format).
+                    // Private clears are BGRA8 depth-only scratch.
+                    let linear = if tiling.is_none() && !*clear {
+                        pixels.len()
+                    } else {
+                        *width as usize
+                            * *height as usize
+                            * tiling.as_ref().map_or(4, |p| p.colour.bytes())
+                    };
                     let images = seen.image(*front, linear) + seen.image(*scratch, linear);
                     active.bytes = active.bytes.saturating_add(images);
                     charge.attachment_image_bytes += images;
@@ -3371,7 +3403,7 @@ impl Vk {
             let image = self.image_objects(
                 plan.width,
                 plan.height,
-                format.map_or(vk::Format::B8G8R8A8_UNORM, |f| f.vk()),
+                format.map_or(plan.colour.vk(), |f| f.vk()),
                 format.map_or(vk::ImageAspectFlags::COLOR, |f| f.aspect()),
                 format.map_or(vk::ImageUsageFlags::COLOR_ATTACHMENT, |_| {
                     vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
@@ -5149,6 +5181,7 @@ mod tests {
         Command::Draw {
             prepared: Prepared {
                 blend: Default::default(),
+                mrt_blend: None,
                 blend_constants: [0.; 4],
                 stencil_reference: [0; 2],
                 profile_key: 0,

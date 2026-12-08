@@ -522,11 +522,14 @@ impl Vk {
         } else {
             plan.key(0)?;
             if !self.deferred()
-                || plan.layout.surface().element_bytes != 4
+                || plan.layout.surface().element_bytes as usize != plan.colour.bytes()
                 || plan.slices != 1
                 || plan.conversion.is_some()
             {
-                return Err("tiled colour LOAD requires a valid four-byte batch surface".into());
+                return Err(
+                    "tiled colour LOAD requires a batch surface of the attachment texel size"
+                        .into(),
+                );
             }
         }
         if plan.width > self.limits.max_image_dimension2_d
@@ -569,6 +572,7 @@ impl Vk {
                 || native.htile_bytes != plan.htile_bytes
                 || native.role != plan.role
                 || native.swap_rb != plan.swap_rb
+                || native.colour != plan.colour
                 || plan.conversion.is_some()
             {
                 return Err("native surface plan mismatch".into());
@@ -671,7 +675,7 @@ impl Vk {
         let image = self.image_objects(
             plan.width,
             plan.height,
-            format.map_or(vk::Format::B8G8R8A8_UNORM, |f| f.vk()),
+            format.map_or(plan.colour.vk(), |f| f.vk()),
             format.map_or(vk::ImageAspectFlags::COLOR, |f| f.aspect()),
             format.map_or(vk::ImageUsageFlags::COLOR_ATTACHMENT, |_| {
                 vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
@@ -954,16 +958,20 @@ impl Vk {
         if !self.deferred() || bytes.len() != plan.tiled_bytes() {
             return Err("native snapshot admission".into());
         }
-        let image = self
+        let (image, format) = self
             .lane
             .target_cache
             .lock()
             .unwrap()
             .active
             .as_ref()
-            .ok_or("snapshot target missing")?
-            .front
-            .image;
+            .map(|t| (t.front.image, t.key.format))
+            .ok_or("snapshot target missing")?;
+        if format != plan.colour.vk()
+            || plan.layout.surface().element_bytes as usize != plan.colour.bytes()
+        {
+            return Err("native snapshot format".into());
+        }
         self.snapshot_image_tiled(plan, bytes, image, None)
     }
     pub fn snapshot_depth_tiled(
@@ -2022,7 +2030,10 @@ fn native_texture_plan_compatible(
 ) -> bool {
     let mut surface = plan.layout.surface();
     surface.height = source.layout.surface().height;
+    // Only the BGRA8 attachment has a proven raw RGBA8_UINT copy (and swap
+    // view). Other colour formats publish and sample through guest memory.
     depth.is_none()
+        && source.colour == ColourFormat::Bgra8
         && format == vk::Format::R8G8B8A8_UINT.as_raw()
         && plan.conversion.is_none()
         && source.conversion.is_none()

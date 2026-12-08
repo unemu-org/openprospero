@@ -147,8 +147,18 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 "--capture-draw-class/--capture-after-submit/--capture-window requires --capture DIR".into(),
             );
         }
+        // OPGPU_CAPTURE_IB_CTX=N records only context N's IBs (S35 diagnostics).
+        let ib_context = std::env::var("OPGPU_CAPTURE_IB_CTX")
+            .ok()
+            .map(|v| v.parse::<u32>())
+            .transpose()
+            .map_err(|_| "OPGPU_CAPTURE_IB_CTX requires a context number")?;
         let capture = capture.map(|c| {
             let c = c.after_submit(after_submit.unwrap_or(0));
+            let c = match ib_context {
+                Some(ctx) => c.ib_context(ctx),
+                None => c,
+            };
             let c = if let Some(range) = capture_window {
                 c.with_window(range, capture_budget.unwrap_or(4 * 1024 * 1024 * 1024))
             } else {

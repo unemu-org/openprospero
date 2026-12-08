@@ -7,14 +7,60 @@ use opgpu_drawstate::{
 };
 use opgpu_pm4::ShadowRegs;
 use std::collections::BTreeMap;
+#[cfg(test)]
+#[path = "../tests/support/draw_fixture.rs"]
+mod fixture;
 
 #[derive(Default)]
 pub(super) struct Summaries {
     // Lifetime counts: batch boundaries must not restart the signature limiter.
     signatures: BTreeMap<String, u64>,
     batch: BTreeMap<u32, BTreeMap<&'static str, u64>>,
+    /// Open pass-name markers per context, innermost last (diagnostics only).
+    markers: BTreeMap<u32, Vec<String>>,
 }
+
+/// GNM's pass markers are NOP packets: a push carries this dword and then a
+/// NUL-terminated name, a pop only the dword. READ: the S35 ln10 PM4 decoder
+/// (private `s35/ln10-work/draws.py`) on Little Nightmares command buffers.
+const MARKER_PUSH: u32 = 0x6875_0001;
+const MARKER_POP: u32 = 0x6875_0002;
+/// Bounds of the diagnostic marker stack and of one name.
+const MARKER_DEPTH: usize = 16;
+const MARKER_NAME: usize = 64;
+
 impl Summaries {
+    /// Track a NOP body's pass marker. Any other NOP costs one dword compare.
+    pub(super) fn note_nop(&mut self, ctx: u32, body: opgpu_pm4::Words<'_>) {
+        match body.get(0) {
+            Some(MARKER_PUSH) => {
+                let bytes = body.skip(1).as_bytes();
+                let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+                let name: String = bytes[..end.min(MARKER_NAME)]
+                    .iter()
+                    .map(|&b| if b.is_ascii_graphic() { b as char } else { '_' })
+                    .collect();
+                let stack = self.markers.entry(ctx).or_default();
+                if stack.len() == MARKER_DEPTH {
+                    stack.remove(0);
+                }
+                stack.push(name);
+            }
+            Some(MARKER_POP) => {
+                if let Some(stack) = self.markers.get_mut(&ctx) {
+                    stack.pop();
+                }
+            }
+            _ => {}
+        }
+    }
+    /// The open markers of `ctx`, outermost first, `/`-joined; `-` when none.
+    pub(super) fn marker(&self, ctx: u32) -> String {
+        match self.markers.get(&ctx) {
+            Some(stack) if !stack.is_empty() => stack.join("/"),
+            _ => "-".into(),
+        }
+    }
     fn occurrence(&mut self, signature: &str) -> Option<u64> {
         let count = self.signatures.entry(signature.to_owned()).or_default();
         *count += 1;
@@ -23,6 +69,16 @@ impl Summaries {
     pub(super) fn report(&mut self, signature: String) {
         if let Some(count) = self.occurrence(&signature) {
             eprintln!("opgpu: {signature} occurrences={count}");
+        }
+    }
+    /// Markers describe this occurrence, not the retained identity of a draw.
+    /// Attach the current marker only after applying the lifetime limiter.
+    pub(super) fn report_draw_state(&mut self, ctx: u32, signature: String) {
+        if let Some(count) = self.occurrence(&signature) {
+            eprintln!(
+                "opgpu: {signature} marker={} occurrences={count}",
+                self.marker(ctx)
+            );
         }
     }
     pub(super) fn record_refusal(&mut self, ctx: u32, reason: &'static str) {
@@ -64,13 +120,18 @@ pub(super) fn draw_signature(
             d.draw.initiator, d.draw.count, d.draw.instances, d.primitive_type, d.draw.predicate,
         ));
     } else if reason.starts_with("skipped_blend_")
+        || reason.starts_with("skipped_target_")
+        || reason.starts_with("skipped_mrt_")
         || matches!(
             reason,
             "skipped_target_format_or_blend"
-                | "skipped_multiple_colour_targets"
                 | "skipped_CB_COLOR0_INFO_ENDIAN"
                 | "skipped_CB_COLOR0_INFO_ROUND_MODE"
                 | "skipped_CB_COLOR0_INFO_BLEND_OPT"
+                | "skipped_CB_COLOR0_INFO_BLEND_CLAMP"
+                | "skipped_CB_COLOR0_ATTRIB_FORCE_DST_ALPHA_1"
+                | "skipped_host_colour_attachment_format"
+                | "skipped_host_independent_blend"
         )
     {
         signature.push_str(&format!(" targets={}", d.targets.len()));
@@ -81,6 +142,33 @@ pub(super) fn draw_signature(
             ));
         }
         signature.push_str(&format!(" color_control={:#010x}", d.blend.color_control));
+        if reason.starts_with("skipped_target_export") {
+            signature.push_str(&format!(" col_format={:#x}", d.io.col_format));
+        }
+        if reason == "skipped_CB_COLOR0_INFO_ROUND_MODE" {
+            signature.push_str(&format!(" col_format={:#x}", d.io.col_format));
+        }
+        if reason == "skipped_CB_COLOR0_ATTRIB_FORCE_DST_ALPHA_1" {
+            for t in &d.targets {
+                signature.push_str(&format!(" attrib={:#010x}", t.attrib));
+            }
+        }
+        if matches!(
+            reason,
+            "skipped_target_alpha_to_mask" | "skipped_mrt_alpha_to_mask"
+        ) {
+            signature.push_str(&format!(
+                " DB_ALPHA_TO_MASK={:x?} shader_control={:#010x}",
+                regs.get(0xa2dc),
+                d.depth.shader_control,
+            ));
+        }
+        if reason.starts_with("skipped_mrt_") {
+            signature.push_str(&format!(
+                " col_format={:#x} target_mask={:#x} shader_mask={:#x}",
+                d.io.col_format, d.blend.target_mask, d.blend.shader_mask
+            ));
+        }
     } else if reason.starts_with("skipped_depth_")
         || reason.starts_with("skipped_htile_")
         || reason.starts_with("skipped_stencil_")
@@ -173,6 +261,113 @@ pub(super) fn draw_signature(
     Some(signature)
 }
 
+/// One state line for the refusals whose class alone does not name the draw
+/// (S35 ln10: no-output, stage and I/O refusals, and DB render controls) and
+/// for every refusal of a multiple-render-target draw, which adds one entry
+/// per bound slot (the per-slot rules name a reason, not the slot). It reads
+/// only registers and decoded state, and only for a refused draw. Changing
+/// markers are excluded from this retained key and attached when reporting.
+pub(super) fn draw_state_signature(
+    ctx: u32,
+    reason: &str,
+    regs: &ShadowRegs,
+    d: &DrawState,
+) -> Option<String> {
+    let mrt = super::colour::is_mrt(d);
+    if !mrt
+        && !matches!(
+            reason,
+            "skipped_no_output_contract"
+                | "skipped_graphics_stage"
+                | "skipped_graphics_io"
+                | "skipped_depth_render_control"
+        )
+    {
+        return None;
+    }
+    let reg = |r: u32| {
+        regs.get(r)
+            .map_or("none".to_string(), |v| format!("{v:#x}"))
+    };
+    let ps = d
+        .shaders
+        .iter()
+        .find(|s| s.stage == Stage::Ps)
+        .map_or("absent", |s| if s.addr == 0 { "null" } else { "present" });
+    let mut line = format!(
+        "draw refusal state ctx={ctx} reason={reason} ps={ps} null_ps={} \
+         cb_target_mask={} cb_shader_mask={} cb_mode={} targets={} \
+         db_render_control={:#x} db_depth_control={:#x} db_z_info={} db_stencil_info={} \
+         stages_en={:#x} gs_mode={} pos_format={:#x} z_format={:#x} col_format={:#x} \
+         ps_inputs={} primitive_type={}",
+        d.null_ps,
+        reg(reg::CB_TARGET_MASK),
+        reg(reg::CB_SHADER_MASK),
+        d.blend.mode(),
+        d.targets.len(),
+        d.depth.render_control,
+        d.depth.depth_control,
+        reg(reg::DB_Z_INFO),
+        reg(reg::DB_STENCIL_INFO),
+        d.stages_en.0,
+        reg(reg::VGT_GS_MODE),
+        d.io.pos_format,
+        d.io.z_format,
+        d.io.col_format,
+        d.io.ps_inputs(),
+        d.primitive_type,
+    );
+    for s in &d.shaders {
+        line.push_str(&format!(" {:?}={:#x}", s.stage, s.addr));
+    }
+    if mrt {
+        line.push_str(&format!(
+            " db_alpha_to_mask={} db_shader_control={:#x}",
+            reg(0xa2dc),
+            d.depth.shader_control,
+        ));
+        for t in &d.targets {
+            line.push_str(&format!(
+                " [slot={} format={} number_type={} comp_swap={} info={:#x} attrib={:#x} \
+                 blend={:#x} export={:#x} write_mask={:#x}]",
+                t.slot,
+                t.format(),
+                t.number_type(),
+                t.comp_swap(),
+                t.info,
+                t.attrib,
+                t.blend,
+                super::colour::slot_export(d.io.col_format, t.slot),
+                super::colour::slot_write_mask(d, t),
+            ));
+        }
+    }
+    Some(line)
+}
+
+/// The raw words of a refused instruction and, for VOP3, which modifier fields
+/// are set (S35: the compile refusal line names the exact encoding).
+pub(super) fn instruction_detail(words: &[u32], i: &opgpu_gcn::decode::Instruction) -> String {
+    let hex: Vec<_> = words.iter().map(|w| format!("{w:#010x}")).collect();
+    let mut detail = format!(" insn_words=[{}]", hex.join(","));
+    if let opgpu_gcn::decode::Body::Vop3 {
+        abs,
+        neg,
+        clamp,
+        omod,
+        sdst,
+        ..
+    } = i.body
+    {
+        detail.push_str(&format!(
+            " vop3{} abs={abs:#05b} neg={neg:#05b} clamp={} omod={omod}",
+            if sdst.is_some() { "b" } else { "a" },
+            u8::from(clamp),
+        ));
+    }
+    detail
+}
+
 pub(super) fn image_signature(
     ctx: u32,
     stage: Stage,
@@ -225,6 +420,50 @@ mod tests {
             assert_eq!(summaries.occurrence("ctx=3 reason=a"), None);
         }
         assert_eq!(summaries.occurrence("ctx=3 reason=a"), Some(2000));
+    }
+
+    #[test]
+    fn changing_markers_share_one_signature_and_lifetime_throttle() {
+        let (_, _, draws) =
+            crate::capture_states::rectangle_capture_states(&super::fixture::fixture());
+        let d = draws.last().unwrap();
+        let regs = ShadowRegs::new();
+        let mut summaries = Summaries::default();
+        for frame in 1..=2000 {
+            let mut push = opgpu_pm4::words::to_bytes(&[MARKER_PUSH]);
+            push.extend_from_slice(format!("Frame_{frame}").as_bytes());
+            push.resize(push.len().next_multiple_of(4) + 4, 0);
+            summaries.note_nop(3, opgpu_pm4::Words::new(&push).unwrap());
+            assert_eq!(summaries.marker(3), format!("Frame_{frame}"));
+            let key = draw_state_signature(3, "skipped_graphics_io", &regs, d).unwrap();
+            assert_eq!(
+                summaries.occurrence(&key),
+                (frame == 1 || frame % 1000 == 0).then_some(frame),
+                "frame {frame}"
+            );
+            assert_eq!(summaries.signatures.len(), 1);
+            let pop = opgpu_pm4::words::to_bytes(&[MARKER_POP]);
+            summaries.note_nop(3, opgpu_pm4::Words::new(&pop).unwrap());
+            if frame % 250 == 0 {
+                summaries.end_batch();
+            }
+        }
+    }
+
+    #[test]
+    fn instruction_detail_prints_raw_words_and_vop3_modifier_fields() {
+        // v_mov_b32_e64 v4, -|v0| clamp: ABS bit 0, NEG bit 0, CLAMP.
+        let words = [0xd302_0904, 0x2000_0100];
+        let i = opgpu_gcn::decode::decode(&words).unwrap();
+        assert_eq!(i.name(), "v_mov_b32");
+        assert_eq!(
+            instruction_detail(&words, &i),
+            " insn_words=[0xd3020904,0x20000100] vop3a abs=0b001 neg=0b001 clamp=1 omod=0"
+        );
+        // A VOP1 move has no modifier fields.
+        let words = [0x7e08_0300];
+        let i = opgpu_gcn::decode::decode(&words).unwrap();
+        assert_eq!(instruction_detail(&words, &i), " insn_words=[0x7e080300]");
     }
 
     #[test]

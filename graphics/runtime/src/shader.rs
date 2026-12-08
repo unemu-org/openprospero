@@ -72,12 +72,90 @@ pub(crate) fn varying_components(io: &ShaderIo, rectlist: bool) -> (u32, u32) {
 pub(crate) const LANE_DESCRIPTOR: u32 = 1 << 30;
 pub(crate) const NONFINITE_POSITION: u32 = 1 << 31;
 pub(crate) const RESIDENT_FEEDBACK: u32 = 1 << 29;
-pub(crate) const REFUSALS: u32 = LANE_DESCRIPTOR | NONFINITE_POSITION | RESIDENT_FEEDBACK;
+/// A fragment executed some but not all of its MRT exports (S35 MRT): the
+/// CB slots it skipped would receive undefined values.
+pub(crate) const PARTIAL_MRT_EXPORT: u32 = 1 << 27;
+pub(crate) const REFUSALS: u32 = LANE_DESCRIPTOR
+    | NONFINITE_POSITION
+    | RESIDENT_FEEDBACK
+    | PARTIAL_MRT_EXPORT;
+
+/// Export rounding per CB slot: none (the target stores the export as is).
+pub(crate) const EXPORT_ROUND_NONE: u32 = 0;
+/// GCN `CB_COLOR*_INFO.ROUND_MODE` = 1 (ROUND_TRUNCATE) into binary16: every
+/// carried component is truncated toward zero to a 10-bit mantissa.
+pub(crate) const EXPORT_ROUND_HALF_TRUNCATE: u32 = 1;
+/// ROUND_TRUNCATE into the unsigned 11/11/10-bit floats of COLOR_10_11_11
+/// (R and G 6-bit, B 5-bit mantissas; alpha is not stored).
+pub(crate) const EXPORT_ROUND_UFLOAT_11_11_10_TRUNCATE: u32 = 2;
+
+/// Round-toward-zero of an f32 (bits as `u32`) to a binary float with a
+/// 5-bit exponent (bias 15, like binary16 and the unsigned 11/10-bit
+/// floats) and `mantissa` bits, returned as f32 bits whose value the
+/// narrow format represents exactly. Integer operations only, so no host
+/// float mode is involved. NaN and infinities pass unchanged; finite
+/// magnitudes above the largest finite value become that value (RTZ, the
+/// same as Mesa's `_mesa_float_to_half_rtz_slow`, i.e. v_cvt_pkrtz); results
+/// below the smallest denormal become a signed zero. The sign is kept:
+/// Vulkan converts negative values to zero for unsigned formats.
+pub(crate) fn truncate_to_narrow_float(s: &mut Spv, bits: Word, mantissa: u32) -> R<Word> {
+    debug_assert!((1..=10).contains(&mantissa));
+    let u32t = s.t.u32;
+    let sign_mask = s.u32c(0x8000_0000);
+    let sign = s.and(u32t, bits, sign_mask)?;
+    let mag_mask = s.u32c(0x7fff_ffff);
+    let mag = s.and(u32t, bits, mag_mask)?;
+    // Biased f32 exponent 113 = 2^-14, the smallest normal of the format:
+    // above it the format keeps `mantissa` bits, below it the quantum is
+    // fixed at 2^-(14+mantissa), i.e. 136 - mantissa - E low bits go.
+    let exponent = {
+        let shift = s.u32c(23);
+        s.shr(u32t, mag, shift)?
+    };
+    let min_normal = s.u32c(113);
+    let normal = s.cmp(Op::UGreaterThanEqual, exponent, min_normal)?;
+    let normal_clear = s.u32c(23 - mantissa);
+    let denormal_base = s.u32c(136 - mantissa);
+    let denormal_clear = s.sub(u32t, denormal_base, exponent)?;
+    let clear = s.select(u32t, normal, normal_clear, denormal_clear)?;
+    let all = s.u32c(24);
+    let zero = s.cmp(Op::UGreaterThanEqual, clear, all)?;
+    let none = s.u32c(0);
+    let clear = s.select(u32t, zero, none, clear)?;
+    let one = s.u32c(1);
+    let low = s.shl(u32t, one, clear)?;
+    let low = s.sub(u32t, low, one)?;
+    let keep = s.not(u32t, low)?;
+    let truncated = s.and(u32t, mag, keep)?;
+    let truncated = s.select(u32t, zero, none, truncated)?;
+    let max = s.u32c((142 << 23) | (((1 << mantissa) - 1) << (23 - mantissa)));
+    let over = s.cmp(Op::UGreaterThanEqual, mag, max)?;
+    let truncated = s.select(u32t, over, max, truncated)?;
+    let infinity = s.u32c(0x7f80_0000);
+    let special = s.cmp(Op::UGreaterThanEqual, mag, infinity)?;
+    let result = s.select(u32t, special, mag, truncated)?;
+    Ok(s.or(u32t, sign, result)?)
+}
+
+/// Number of CB colour slots (`CB_COLOR0..7`).
+pub(crate) const COLOUR_SLOTS: usize = 8;
+
+/// CB slot and SPI_SHADER_COL_FORMAT nibble of PS export `mrt{k}`. Exports
+/// are compacted: `mrtK` addresses the K-th slot whose format is not
+/// SPI_SHADER_ZERO (Mesa ac_nir_lower_ps_late.c get_ps_color_export_target,
+/// radeonsi si_shader_llvm_ps.c; slots with format ZERO take no export).
+pub(crate) fn mrt_slot(col_format: u32, k: usize) -> Option<(usize, u32)> {
+    (0..COLOUR_SLOTS)
+        .map(|slot| (slot, (col_format >> (4 * slot)) & 0xf))
+        .filter(|(_, nibble)| *nibble != 0)
+        .nth(k)
+}
 
 /// Name every set status bit. Reserved or otherwise unknown bits retain their
 /// exact masks instead of producing an empty or incomplete diagnostic.
 pub(crate) fn fault_names(flags: u32) -> Vec<String> {
     let refusals = [
+        (PARTIAL_MRT_EXPORT, "PartialMrtExport"),
         (RESIDENT_FEEDBACK, "ResidentFeedback"),
         (LANE_DESCRIPTOR, "LaneDescriptor"),
         (NONFINITE_POSITION, "NonfinitePosition"),
@@ -126,6 +204,10 @@ pub struct GraphicsAbi {
     dx_clip: bool,
     depth_before_shader: bool,
     depth_clear: Option<u32>,
+    /// Per CB slot (one nibble each, like SPI_SHADER_COL_FORMAT): the GCN
+    /// CB conversion the pixel export performs in the shader, so the host
+    /// attachment stores the value exactly. See `EXPORT_ROUND_*`.
+    export_rounding: u32,
     params: Vec<Word>,
     corners: Vec<[Word; 3]>,
     rect_flat: std::collections::BTreeMap<u32, Word>,
@@ -141,6 +223,12 @@ pub struct GraphicsAbi {
     native_variables: std::collections::BTreeMap<u32, (Word, Word)>,
     subroutines: Vec<u64>,
     exported: Word,
+    /// MRT shaders (any CB slot above 0 has an export format): one output
+    /// per slot at Location = slot (slot 0 is `output`), the slots whose
+    /// export sites were compiled, and a private bit set of executed ones.
+    mrt_outputs: [Word; COLOUR_SLOTS],
+    mrt_sites: u32,
+    mrt_written: Word,
     buffer_spans: std::collections::BTreeMap<u8, [Word; 3]>,
     pending_faults: Word,
     subgroup_lane: Word,
@@ -166,6 +254,7 @@ pub(crate) struct AbiKey {
     dx_clip: bool,
     depth_before_shader: bool,
     depth_clear: Option<u32>,
+    export_rounding: u32,
     images: Vec<(usize, Vec<Vec<u32>>, Vec<Vec<u32>>)>,
 }
 impl GraphicsAbi {
@@ -189,6 +278,11 @@ impl GraphicsAbi {
             dx_clip: self.shader.stage == Stage::Vs && self.dx_clip,
             depth_before_shader: self.shader.stage == Stage::Ps && self.depth_before_shader,
             depth_clear: self.depth_clear,
+            export_rounding: if self.shader.stage == Stage::Ps {
+                self.export_rounding
+            } else {
+                0
+            },
             io: self.io.map(|i| {
                 let mut words = vec![];
                 if self.shader.stage == Stage::Ps {
@@ -382,6 +476,14 @@ impl GraphicsAbi {
         )
     }
 
+    /// A pixel shader whose SPI_SHADER_COL_FORMAT gives any slot above 0 an
+    /// export format. Single-slot shaders keep their exact module.
+    fn is_mrt(&self) -> bool {
+        self.shader.stage == Stage::Ps
+            && self.vertex_mode != VertexMode::Precompute
+            && self.col_format >> 4 != 0
+    }
+
     pub fn new(shader: Shader, launch: Launch, col_format: u32, no_params: bool) -> Self {
         Self {
             shape: Default::default(),
@@ -400,6 +502,7 @@ impl GraphicsAbi {
             dx_clip: false,
             depth_before_shader: false,
             depth_clear: None,
+            export_rounding: 0,
             params: vec![],
             corners: vec![],
             rect_flat: Default::default(),
@@ -415,6 +518,9 @@ impl GraphicsAbi {
             native_variables: Default::default(),
             subroutines: Vec::new(),
             exported: 0,
+            mrt_outputs: [0; COLOUR_SLOTS],
+            mrt_sites: 0,
+            mrt_written: 0,
             buffer_spans: Default::default(),
             pending_faults: 0,
             subgroup_lane: 0,
@@ -450,6 +556,17 @@ impl GraphicsAbi {
         self.depth_clear = value
             .filter(|_| self.shader.stage == Stage::Ps)
             .map(f32::to_bits);
+        self
+    }
+    /// GCN CB conversion of pixel exports per slot (`EXPORT_ROUND_*`
+    /// nibbles); admission (draw_colour.rs) decides it. Zero for every
+    /// target that stores the exported value unchanged (RGBA8 included).
+    pub fn with_export_rounding(mut self, rounding: u32) -> Self {
+        self.export_rounding = if self.shader.stage == Stage::Ps {
+            rounding
+        } else {
+            0
+        };
         self
     }
     pub fn with_images(
@@ -818,6 +935,9 @@ impl HostAbi for GraphicsAbi {
             self.native_variables.insert(binding, (var, ty));
         }
         self.exported = s.global(s.t.bool, StorageClass::Private);
+        self.mrt_outputs = [0; COLOUR_SLOTS];
+        self.mrt_sites = 0;
+        self.mrt_written = 0;
         self.subgroup_lane = 0;
         self.helper = 0;
         if !self.images.is_empty() && self.shader.stage == Stage::Ps {
@@ -912,6 +1032,23 @@ impl HostAbi for GraphicsAbi {
                 Decoration::Location,
                 [Operand::LiteralBit32(0)],
             );
+            if self.is_mrt() {
+                self.mrt_outputs[0] = self.output;
+                for slot in 1..COLOUR_SLOTS {
+                    if (self.col_format >> (4 * slot)) & 0xf == 0 {
+                        continue;
+                    }
+                    let out = s.global(self.v4, StorageClass::Output);
+                    s.b.decorate(
+                        out,
+                        Decoration::Location,
+                        [Operand::LiteralBit32(slot as u32)],
+                    );
+                    self.interface.push(out);
+                    self.mrt_outputs[slot] = out;
+                }
+                self.mrt_written = s.global(s.t.u32, StorageClass::Private);
+            }
         }
         self.params.clear();
         self.corners.clear();
@@ -1170,24 +1307,49 @@ impl HostAbi for GraphicsAbi {
             s.store(dest, value)?;
             return Ok(());
         }
-        if !matches!(
-            (self.shader.stage, e.target),
-            (Stage::Vs, ExportTarget::Pos(0)) | (Stage::Ps, ExportTarget::Mrt(0))
-        ) {
-            return Err(AbiError::Unsupported("export target"));
-        }
-        if e.en != 15 {
+        // Pixel exports: the CB slot and its export format nibble. A
+        // single-slot shader keeps slot 0 and the plain register value.
+        let (slot, nibble) = match (self.shader.stage, e.target) {
+            (Stage::Vs, ExportTarget::Pos(0)) => (0, 0),
+            (Stage::Ps, ExportTarget::Mrt(0)) if !self.is_mrt() => (0, self.col_format),
+            (Stage::Ps, ExportTarget::Mrt(k)) if self.is_mrt() => {
+                mrt_slot(self.col_format, k as usize)
+                    .ok_or(AbiError::Unsupported("export target"))?
+            }
+            _ => return Err(AbiError::Unsupported("export target")),
+        };
+        // SPI_SHADER_COL_FORMAT selects which export components reach the CB
+        // (Mesa ac_nir_lower_ps_late.c, GFX6-9: 32_R = X, 32_GR = XY,
+        // 32_AR = X and W, the 16-bit and 32_ABGR formats all four). Every
+        // component the format carries must be enabled; EN bits outside it
+        // are not delivered. VS POS0 keeps the complete four-component rule.
+        let carried = match (self.shader.stage, nibble) {
+            (Stage::Ps, 1) => 0x1,
+            (Stage::Ps, 2) => 0x3,
+            (Stage::Ps, 3) => 0x9,
+            (Stage::Ps, 4 | 5 | 9) | (Stage::Vs, _) => 0xf,
+            _ => return Err(AbiError::Unsupported("export format")),
+        };
+        if e.en & carried != carried || (self.shader.stage == Stage::Vs && e.en != 15) {
             return Err(AbiError::Unsupported("partial export"));
         }
         let values = if e.compr {
-            if self.shader.stage != Stage::Ps || self.col_format != 4 {
-                return Err(AbiError::Unsupported("compressed export format"));
+            // FP16_ABGR packs halves (UnpackHalf2x16, GLSL.std.450 62);
+            // UNORM16_ABGR packs unorm16 pairs (UnpackUnorm2x16, 61). The
+            // low half of each VGPR is R (B), the high half G (A).
+            let unpack = match (self.shader.stage, nibble) {
+                (Stage::Ps, 4) => 62,
+                (Stage::Ps, 5) => 61,
+                _ => return Err(AbiError::Unsupported("compressed export format")),
+            };
+            if e.en != 15 {
+                return Err(AbiError::Unsupported("partial export"));
             }
             let v2 = s.b.type_vector(s.t.f32, 2);
             let a =
-                s.b.ext_inst(v2, None, s.glsl, 62, [Operand::IdRef(data[0])])?;
+                s.b.ext_inst(v2, None, s.glsl, unpack, [Operand::IdRef(data[0])])?;
             let b =
-                s.b.ext_inst(v2, None, s.glsl, 62, [Operand::IdRef(data[1])])?;
+                s.b.ext_inst(v2, None, s.glsl, unpack, [Operand::IdRef(data[1])])?;
             let mut out = [0; 4];
             for (i, value) in out.iter_mut().enumerate() {
                 *value = s.b.composite_extract(
@@ -1199,16 +1361,45 @@ impl HostAbi for GraphicsAbi {
             }
             out
         } else {
-            if self.shader.stage == Stage::Ps && self.col_format != 9 {
+            if self.shader.stage == Stage::Ps && !matches!(nibble, 1 | 2 | 3 | 9) {
                 return Err(AbiError::Unsupported("32-bit export format"));
             }
+            // Components outside a partial 32-bit format do not exist for
+            // the CB; their attachments (single/dual channel) have no such
+            // component, and admission refuses blending that reads the
+            // missing source alpha. Write a defined zero. Four-component
+            // exports emit exactly the previous module (no extra constant).
             let mut out = [0; 4];
-            for i in 0..4 {
-                out[i] = s.op1(Op::Bitcast, s.t.f32, data[i])?;
+            for (i, value) in out.iter_mut().enumerate() {
+                *value = if carried & (1 << i) != 0 {
+                    s.op1(Op::Bitcast, s.t.f32, data[i])?
+                } else {
+                    s.b.constant_bit32(s.t.f32, 0)
+                };
             }
             out
         };
         let mut values = values;
+        // GCN CB conversion that Vulkan leaves undefined ("Floating-Point
+        // Format Conversions"): round here, so the attachment receives a
+        // value it represents exactly (exact values convert exactly).
+        if self.shader.stage == Stage::Ps {
+            let rounding = (self.export_rounding >> (4 * slot)) & 0xf;
+            for (i, value) in values.iter_mut().enumerate() {
+                let mantissa = match (rounding, i) {
+                    (EXPORT_ROUND_NONE, _) => break,
+                    _ if carried & (1 << i) == 0 => continue,
+                    (EXPORT_ROUND_HALF_TRUNCATE, _) => 10,
+                    (EXPORT_ROUND_UFLOAT_11_11_10_TRUNCATE, 0 | 1) => 6,
+                    (EXPORT_ROUND_UFLOAT_11_11_10_TRUNCATE, 2) => 5,
+                    (EXPORT_ROUND_UFLOAT_11_11_10_TRUNCATE, _) => continue,
+                    _ => return Err(AbiError::Unsupported("export rounding")),
+                };
+                let bits = s.op1(Op::Bitcast, s.t.u32, *value)?;
+                let bits = truncate_to_narrow_float(s, bits, mantissa)?;
+                *value = s.op1(Op::Bitcast, s.t.f32, bits)?;
+            }
+        }
         if self.shader.stage == Stage::Vs {
             // Until PA_CL_NANINF_CNTL is implemented, refuse nonfinite
             // positions and reciprocal/projection edge cases before publication.
@@ -1260,10 +1451,22 @@ impl HostAbi for GraphicsAbi {
         s.b.selection_merge(merge, SelectionControl::NONE)?;
         s.b.branch_conditional(live, yes, merge, [])?;
         s.b.begin_block(Some(yes))?;
-        s.store(self.output, value)?;
+        let output = if self.mrt_written != 0 {
+            self.mrt_outputs[slot]
+        } else {
+            self.output
+        };
+        s.store(output, value)?;
         if self.shader.stage == Stage::Ps {
             let yes = s.boolc(true);
             s.store(self.exported, yes)?;
+        }
+        if self.mrt_written != 0 {
+            self.mrt_sites |= 1 << slot;
+            let bits = s.load(s.t.u32, self.mrt_written)?;
+            let bit = s.u32c(1 << slot);
+            let bits = s.op2(Op::BitwiseOr, s.t.u32, bits, bit)?;
+            s.store(self.mrt_written, bits)?;
         }
         s.b.branch(merge)?;
         s.b.begin_block(Some(merge))?;
@@ -1397,7 +1600,22 @@ impl HostAbi for GraphicsAbi {
             s.b.begin_block(None)?;
             let no = s.boolc(false);
             s.store(self.exported, no)?;
+            if self.mrt_written != 0 {
+                let none = s.u32c(0);
+                s.store(self.mrt_written, none)?;
+            }
             s.b.function_call(void, None, main, [])?;
+            if self.mrt_written != 0 {
+                // Every compiled MRT export or none (the latter keeps the
+                // CB through the kill below). A partial set is refused.
+                let bits = s.load(s.t.u32, self.mrt_written)?;
+                let none = s.u32c(0);
+                let all = s.u32c(self.mrt_sites);
+                let some = s.op2(Op::INotEqual, s.t.bool, bits, none)?;
+                let short = s.op2(Op::INotEqual, s.t.bool, bits, all)?;
+                let partial = s.op2(Op::LogicalAnd, s.t.bool, some, short)?;
+                self.record(s, PARTIAL_MRT_EXPORT, partial)?;
+            }
             // Publish even when no export occurred, before OpKill can exit.
             self.publish_faults(s)?;
             let live = s.load(s.t.bool, self.exported)?;
@@ -1651,7 +1869,176 @@ impl GraphicsAbi {
 }
 
 #[cfg(test)]
+mod export_rounding_tests {
+    use super::*;
+    use opgpu_gcn_spirv::rspirv::dr::Module;
+
+    /// `truncate_to_narrow_float` as a one-parameter function, evaluated on
+    /// the CPU (integer instructions only, like the emitter promises).
+    fn module(mantissa: u32) -> (Module, Vec<u32>) {
+        let mut s = Spv::new();
+        let t = s.t.u32;
+        let ty = s.b.type_function(t, [t]);
+        s.b.begin_function(t, None, FunctionControl::NONE, ty)
+            .unwrap();
+        let p = s.b.function_parameter(t).unwrap();
+        s.b.begin_block(None).unwrap();
+        let r = truncate_to_narrow_float(&mut s, p, mantissa).unwrap();
+        s.b.ret_value(r).unwrap();
+        s.b.end_function().unwrap();
+        let m = s.b.module();
+        let mut constants = vec![0; m.header.as_ref().unwrap().bound as usize];
+        for i in &m.types_global_values {
+            if let (Op::Constant, Some(id), Some(Operand::LiteralBit32(x))) =
+                (i.class.opcode, i.result_id, i.operands.first())
+            {
+                constants[id as usize] = *x;
+            }
+        }
+        (m, constants)
+    }
+
+    fn eval(m: &Module, constants: &[u32], arg: u32) -> u32 {
+        let mut v = constants.to_vec();
+        let f = &m.functions[0];
+        v[f.parameters[0].result_id.unwrap() as usize] = arg;
+        assert_eq!(f.blocks.len(), 1);
+        for i in &f.blocks[0].instructions {
+            let a = |k: usize| match i.operands[k] {
+                Operand::IdRef(id) => v[id as usize],
+                _ => panic!("{i:?}"),
+            };
+            let x = match i.class.opcode {
+                Op::ReturnValue => return a(0),
+                Op::ISub => a(0).wrapping_sub(a(1)),
+                Op::BitwiseAnd => a(0) & a(1),
+                Op::BitwiseOr => a(0) | a(1),
+                Op::Not => !a(0),
+                Op::ShiftLeftLogical => a(0).checked_shl(a(1)).expect("defined u32 shift"),
+                Op::ShiftRightLogical => a(0).checked_shr(a(1)).expect("defined u32 shift"),
+                Op::UGreaterThanEqual => u32::from(a(0) >= a(1)),
+                Op::Select => {
+                    if a(0) != 0 {
+                        a(1)
+                    } else {
+                        a(2)
+                    }
+                }
+                op => panic!("unexpected instruction {op:?}: only integer operations"),
+            };
+            v[i.result_id.unwrap() as usize] = x;
+        }
+        panic!("missing return")
+    }
+
+    /// Independent oracle: the largest finite value of the format (5-bit
+    /// exponent, bias 15, `mantissa` bits) not above |x|, found by search
+    /// over the encodings; NaN and infinities unchanged; the sign kept.
+    fn oracle(bits: u32, mantissa: u32) -> u32 {
+        let x = f32::from_bits(bits);
+        if !x.is_finite() {
+            return bits;
+        }
+        let decode = |e: u32| -> f64 {
+            let (exp, m) = (e >> mantissa, e & ((1 << mantissa) - 1));
+            let frac = f64::from(m) / f64::from(1u32 << mantissa);
+            if exp == 0 {
+                frac * 2f64.powi(-14)
+            } else {
+                (1.0 + frac) * 2f64.powi(exp as i32 - 15)
+            }
+        };
+        let magnitude = f64::from(x).abs();
+        let finite = (31u32 << mantissa) - 1;
+        // Binary search: decode is monotonic in the encoding.
+        let (mut lo, mut hi) = (0u32, finite);
+        while lo < hi {
+            let mid = (lo + hi).div_ceil(2);
+            if decode(mid) <= magnitude {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        let value = decode(lo) as f32;
+        assert_eq!(f64::from(value), decode(lo), "f32 holds every narrow value");
+        value.to_bits() | (bits & 0x8000_0000)
+    }
+
+    #[test]
+    fn truncation_matches_a_search_oracle_without_gpu() {
+        let mut inputs = vec![
+            0,
+            1,
+            0x0080_0000,
+            0x3380_0000, // 2^-24, smallest binary16 denormal
+            0x337f_ffff,
+            0x3880_0000, // 2^-14
+            0x387f_ffff,
+            0x3f80_1800, // 1 + 3 * 2^-12 (review 1: truncate 0x3c00)
+            0x3dcc_cccd, // 0.1
+            0x477f_e000, // 65504
+            0x477f_efff,
+            0x477f_f000,
+            0x4780_0000,
+            0x4f80_0000,
+            0x7f7f_ffff,
+            0x7f80_0000,
+            0x7fc0_0000,
+            0x7f80_0001,
+        ];
+        let mut x = 0x1234_5678u32;
+        for _ in 0..4000 {
+            // xorshift32: deterministic samples over every exponent.
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            inputs.push(x);
+        }
+        for e in 0..=255u32 {
+            inputs.push(e << 23 | 0x0055_5555);
+        }
+        let signed: Vec<u32> = inputs.iter().map(|v| v | 0x8000_0000).collect();
+        inputs.extend(signed);
+        for mantissa in [10, 6, 5] {
+            let (m, constants) = module(mantissa);
+            for &bits in &inputs {
+                assert_eq!(
+                    eval(&m, &constants, bits),
+                    oracle(bits, mantissa),
+                    "bits={bits:#010x} mantissa={mantissa}"
+                );
+            }
+        }
+        // Binary16 spot checks against v_cvt_pkrtz semantics.
+        let (m, constants) = module(10);
+        assert_eq!(eval(&m, &constants, 0x3f80_1800), 1f32.to_bits());
+        assert_eq!(eval(&m, &constants, 70000f32.to_bits()), 65504f32.to_bits());
+        assert_eq!(
+            eval(&m, &constants, (-1.0e9f32).to_bits()),
+            (-65504f32).to_bits()
+        );
+        assert_eq!(
+            eval(&m, &constants, 3.0e-6f32.to_bits()),
+            (50.0f32 * 2f32.powi(-24)).to_bits()
+        );
+    }
+}
+
+#[cfg(test)]
 mod tests {
+    #[test]
+    fn mrt_exports_compact_over_slots_with_an_export_format() {
+        // Slots 0 and 2 (slot 1 ZERO): mrt0 -> 0, mrt1 -> 2, no mrt2.
+        assert_eq!(mrt_slot(0x904, 0), Some((0, 4)));
+        assert_eq!(mrt_slot(0x904, 1), Some((2, 9)));
+        assert_eq!(mrt_slot(0x904, 2), None);
+        // Slot 0 ZERO: mrt0 is the first slot with a format.
+        assert_eq!(mrt_slot(0x10, 0), Some((1, 1)));
+        assert_eq!(mrt_slot(0x9000_0000, 0), Some((7, 9)));
+        assert_eq!(mrt_slot(0, 0), None);
+    }
+
     use super::*;
     use std::collections::BTreeMap;
     #[test]
@@ -1699,6 +2086,18 @@ mod tests {
             assert_ne!(key, changed.compilation_key(), stringify!($field));
         )* }; }
         distinct! { col_format = 4, no_params = false, depth_before_shader = true, depth_clear = Some(0.75f32.to_bits()) }
+        // GCN CB export rounding changes the module; zero (RGBA8 and every
+        // target storing exports as is) is the historical key.
+        distinct! { export_rounding = EXPORT_ROUND_HALF_TRUNCATE }
+        assert_eq!(key, make().with_export_rounding(0).compilation_key());
+        assert_ne!(
+            make()
+                .with_export_rounding(EXPORT_ROUND_HALF_TRUNCATE)
+                .compilation_key(),
+            make()
+                .with_export_rounding(EXPORT_ROUND_UFLOAT_11_11_10_TRUNCATE)
+                .compilation_key()
+        );
         assert_ne!(
             make().with_depth_clear(Some(0.25)).compilation_key(),
             make().with_depth_clear(Some(0.75)).compilation_key()
@@ -1994,6 +2393,84 @@ mod tests {
             }
         }
         assert_eq!(output.unwrap(), [0.25f32, 0.5, 0.75, 1.].map(f32::to_bits));
+    }
+
+    /// MRT0 export lowering per SPI_SHADER_COL_FORMAT (Mesa
+    /// ac_nir_lower_ps_late.c): each format needs its carried components,
+    /// compression only for FP16/UNORM16, and others are refused by name.
+    #[test]
+    fn mrt0_export_formats_require_their_components_and_unpack() {
+        let export = |col_format: u32, en: u8, compr: bool| {
+            let shader = Shader {
+                stage: Stage::Ps,
+                addr: 0,
+                rsrc1: 0x002c0001,
+                rsrc2: 0,
+                user_data: vec![],
+            };
+            let launch = opgpu_drawstate::launch::pixel(shader.rsrc1, 0, 2, 2).unwrap();
+            let mut abi = GraphicsAbi::new(shader, launch, col_format, true);
+            let mut s = Spv::new();
+            abi.begin(&mut s).unwrap();
+            let ty = s.b.type_function(s.t.void, []);
+            s.b.begin_function(s.t.void, None, FunctionControl::NONE, ty)
+                .unwrap();
+            s.b.begin_block(None).unwrap();
+            let inputs = [1, 2, 3, 4].map(|bits| s.u32c(bits));
+            let live = s.boolc(true);
+            let site = ExportSite {
+                offset: 0,
+                index: 0,
+                target: ExportTarget::Mrt(0),
+                en,
+                compr,
+                done: true,
+                vm: true,
+            };
+            abi.export(&mut s, &site, inputs, live).map(|()| {
+                let module = s.b.module();
+                module
+                    .functions
+                    .iter()
+                    .flat_map(|f| &f.blocks)
+                    .flat_map(|b| &b.instructions)
+                    .filter(|i| i.class.opcode == Op::ExtInst)
+                    .map(|i| match i.operands[1] {
+                        Operand::LiteralExtInstInteger(n) => n,
+                        _ => panic!("ext inst"),
+                    })
+                    .collect::<Vec<_>>()
+            })
+        };
+        let refused = |r: Result<Vec<u32>, AbiError>, why: &str| {
+            assert!(matches!(r, Err(AbiError::Unsupported(w)) if w == why), "{why}")
+        };
+        // 32_R / 32_GR / 32_AR / 32_ABGR: carried components must be enabled.
+        for (col, carried) in [(1u32, 1u8), (2, 3), (3, 9), (9, 15)] {
+            for en in 0..16u8 {
+                let r = export(col, en, false);
+                if en & carried == carried {
+                    assert_eq!(r.unwrap(), [], "col={col} en={en:#x}");
+                } else {
+                    refused(r, "partial export");
+                }
+            }
+            refused(export(col, 15, true), "compressed export format");
+        }
+        // FP16_ABGR unpacks halves (62), UNORM16_ABGR unorm16 pairs (61).
+        assert_eq!(export(4, 15, true).unwrap(), [62, 62]);
+        assert_eq!(export(5, 15, true).unwrap(), [61, 61]);
+        refused(export(4, 3, true), "partial export");
+        refused(export(4, 15, false), "32-bit export format");
+        refused(export(5, 15, false), "32-bit export format");
+        // Slot 1 (MRT) formats compact: with slot 0 ZERO, mrt0 is slot 1.
+        for col in [0, 6, 7, 8, 0x60] {
+            refused(export(col, 15, false), "export format");
+            refused(export(col, 15, true), "export format");
+        }
+        assert_eq!(export(0x19, 15, false).unwrap(), []);
+        assert_eq!(export(0x10, 1, false).unwrap(), []);
+        assert_eq!(export(0x40, 15, true).unwrap(), [62, 62]);
     }
 }
 

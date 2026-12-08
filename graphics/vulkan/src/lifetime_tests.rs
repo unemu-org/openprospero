@@ -844,6 +844,7 @@ fn draw_reference_alone_keeps_replaced_device_address_heap_alive() {
     gpu.lane.batch.lock().unwrap().commands.push(Command::Draw {
         prepared: Prepared {
             blend: Default::default(),
+            mrt_blend: None,
             blend_constants: [0.; 4],
             stencil_reference: [0; 2],
             profile_key: 0,
@@ -926,6 +927,7 @@ fn framebuffer_key() -> preparation::FramebufferKey {
     preparation::FramebufferKey {
         color: vk::ImageView::from_raw(31),
         depth: vk::ImageView::from_raw(32),
+        colour_format: vk::Format::B8G8R8A8_UNORM,
         format: vk::Format::D16_UNORM,
         width: 16,
         height: 16,
@@ -1763,6 +1765,7 @@ fn recovery_ownership(context_eviction: bool) {
         commands.push(Command::Draw {
             prepared: Prepared {
                 blend: Default::default(),
+                mrt_blend: None,
                 blend_constants: [0.; 4],
                 stencil_reference: [0; 2],
                 profile_key: 0,
@@ -1798,7 +1801,7 @@ fn recovery_ownership(context_eviction: bool) {
     gpu.lane.target_cache.lock().unwrap().active = Some(CachedTarget {
         front: CachedImage::take(&mut Objects::new(&gpu)),
         scratch: CachedImage::take(&mut Objects::new(&gpu)),
-        key: target_cache::Key::colour(1, 1),
+        key: target_cache::Key::colour(1, 1, ColourFormat::Bgra8),
         initialized: true,
     });
     gpu.set_deferred(true);
@@ -2168,6 +2171,7 @@ fn depth_pool_waits_for_framebuffer_and_recovery_owners_then_drains_before_devic
             preparation::FramebufferKey {
                 color: vk::ImageView::from_raw(999),
                 depth: view,
+                colour_format: vk::Format::B8G8R8A8_UNORM,
                 format: DepthFormat::D32.vk(),
                 width: 2,
                 height: 2,
@@ -2496,9 +2500,11 @@ fn shared_dynamic_blend_pipeline_sets_exact_guest_state_on_every_draw_and_replay
                 textures: [&[], &[]],
             },
             vk::RenderPass::null(),
+            vk::Format::B8G8R8A8_UNORM,
             None,
             None,
             false,
+            None,
         )
         .unwrap()
     };

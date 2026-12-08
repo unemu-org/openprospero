@@ -192,6 +192,14 @@ fn valu_refusals_are_named() {
     let half_src = "VOP3 ABS/NEG on a half-precision source (the guide places them for f32)";
     assert_eq!(refusal(&[0xd316_000a, 0x2000_0100], d), half_src);
     assert_eq!(refusal(&[0xd316_010a, 0x0000_0100], d), half_src);
+    // v_mov_b32_e64: ABS/NEG on src0 are sign-bit operations (S35); CLAMP, OMOD and
+    // modifiers on the sources a VOP1 opcode does not have stay refused, as in
+    // `gcn::interp`.
+    assert!(compile(&program(&[0xd302_0104, 0x2000_0100, END]), d).is_ok());
+    assert_eq!(refusal(&[0xd302_0804, 0x0000_0100], d), int_mod);
+    assert_eq!(refusal(&[0xd302_0004, 0x0800_0100], d), int_mod);
+    assert_eq!(refusal(&[0xd302_0204, 0x0000_0100], d), int_mod);
+    assert_eq!(refusal(&[0xd302_0004, 0x4000_0100], d), int_mod);
     // NEG on the f32 source of v_cvt_f16_f32 is fine.
     assert!(compile(&program(&[0xd314_000a, 0x2000_0100, END]), d).is_ok());
     // s_setreg_b32 hwreg(MODE, 0, 4), s0; v_mul_f32: the float fields are not known.

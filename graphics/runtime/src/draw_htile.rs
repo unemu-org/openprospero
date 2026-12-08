@@ -24,6 +24,15 @@ impl Layout {
         let Some(t) = d.depth.target.filter(|t| db_active(d) && t.htile()) else {
             return Ok(None);
         };
+        Self::resolve_target(regs, &t).map(Some)
+    }
+
+    /// The metadata layout of an HTILE-enabled target, whatever the DB tests
+    /// (the in-place decompress runs with every test off).
+    pub fn resolve_target(
+        regs: &opgpu_pm4::ShadowRegs,
+        t: &state::DepthTarget,
+    ) -> Result<Self, DrawError> {
         // READ: gfx7.json DB_STENCIL_INFO.TILE_STENCIL_DISABLE selects Z-only
         // metadata even with a valid S8 plane. Combined Z/S words need a separate
         // SMEM codec; never interpret their shared bits as MINZ/MAXZ.
@@ -60,11 +69,23 @@ impl Layout {
         if !base.is_multiple_of(2048) {
             return skip("skipped_htile_base_swizzle");
         }
-        Ok(Some(Self {
+        Ok(Self {
             base,
             bytes: bytes as usize,
             clear_value: regs.get(reg::DB_DEPTH_CLEAR),
-        }))
+        })
+    }
+
+    /// The DB_DEPTH_CLEAR bits a ZMASK=0 tile reads as, when admitted.
+    pub fn clear_bits(&self) -> Result<u32, DrawError> {
+        let bits = self
+            .clear_value
+            .ok_or(DrawError::Skip("skipped_htile_clear_register_missing"))?;
+        let value = f32::from_bits(bits);
+        if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+            return skip("skipped_htile_clear_value_range");
+        }
+        Ok(bits)
     }
 }
 
@@ -153,14 +174,7 @@ impl Frame {
         let mut bytes = vec![0; layout.bytes];
         maps.read(backing, ctx, layout.base, &mut bytes)?;
         let clear = if uniform_clear(&bytes)? {
-            let bits = layout
-                .clear_value
-                .ok_or(DrawError::Skip("skipped_htile_clear_register_missing"))?;
-            let value = f32::from_bits(bits);
-            if !value.is_finite() || !(0.0..=1.0).contains(&value) {
-                return skip("skipped_htile_clear_value_range");
-            }
-            Some(bits)
+            Some(layout.clear_bits()?)
         } else {
             None
         };

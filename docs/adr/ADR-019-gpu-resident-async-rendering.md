@@ -151,6 +151,12 @@ eager publication:
   alias probe. This changes the backing mechanism, not publication, observed completion or the CPU
   release-store policy. The Apple-only direct GPU-label path stays Apple-only. A pass on one APU admits
   neither discrete GPUs nor other drivers. `OPGPU_HOST_IMPORT=off` remains the global copy-path control.
+- **Amendment 2026-12-08 (accepted numeric gap, owner decision, op-1y2.22):** blending into a
+  narrow float colour target (16-bit or 11/10-bit float formats) runs in the host's fixed-function
+  blend unit, whose final float conversion Vulkan leaves undefined, while GCN truncates per
+  `CB_COLORn_INFO.ROUND_MODE`. Such draws are admitted with a stored-value difference of at most one
+  unit in the last place per channel; this is an accepted gap, not a faithful result. Unblended exports keep the exact shader-side truncation (chapter 09
+  amendment 2026-12-08). Programmable blending would close the gap and is not planned.
 
 ## Sources
 

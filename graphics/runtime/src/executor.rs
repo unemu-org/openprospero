@@ -1273,9 +1273,12 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
             return Err(Fault::packet(at, "incorrect PM4 body length"));
         }
         match op {
-            Op::Nop { .. } => {
+            Op::Nop { body } => {
                 self.sum.nops += 1;
                 log.action = "nop";
+                if let Some(engine) = self.draws.as_mut() {
+                    engine.note_nop(self.submit.ctx, body);
+                }
             }
             Op::SetReg(s) => {
                 // GFX7's indexed SET_UCONFIG_REG VGT_PRIMITIVE_TYPE form is

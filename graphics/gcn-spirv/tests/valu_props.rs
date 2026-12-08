@@ -554,6 +554,107 @@ fn mask_programs() {
     }
 }
 
+/// Authored `v_mov_b32_e64 v4, m(v0)` with ABS bits `abs` and NEG bits `neg` on src0
+/// (VOP3 opcode 385 = 384 + VOP1 1, CI guide 13-30).
+fn mov_e64(abs: u32, neg: u32) -> Program {
+    Program::build(
+        &[
+            0xd000_0000 | 385 << 17 | abs << 8 | 4,
+            256 | neg << 29,
+            0xbf81_0000,
+        ],
+        Kind::Shader,
+    )
+    .unwrap()
+}
+
+/// Float payloads whose bits a flush or canonicalisation would change.
+const MOV_PAYLOADS: [u32; 8] = [
+    0xffc1_2345, // negative quiet NaN with payload
+    0x7f80_0001, // signalling NaN
+    0x8000_0001, // negative denormal
+    0x0000_0001, // positive denormal
+    0x8000_0000, // -0
+    0x0000_0000, // +0
+    0xbf80_0000, // -1.0
+    0x7f80_0000, // +inf
+];
+
+fn mov_wave() -> Wave {
+    let mut w = Wave {
+        exec: u64::MAX,
+        ..Default::default()
+    };
+    for lane in 0..64 {
+        w.vgpr[0][lane] = MOV_PAYLOADS[lane % MOV_PAYLOADS.len()];
+        w.vgpr[4][lane] = 0x5a5a_5a5a;
+    }
+    w
+}
+
+/// The sign-bit semantics: ABS clears bit 31, NEG flips it, ABS first.
+fn mov_expected(x: u32, abs: bool, neg: bool) -> u32 {
+    let x = if abs { x & 0x7fff_ffff } else { x };
+    if neg {
+        x ^ 0x8000_0000
+    } else {
+        x
+    }
+}
+
+#[test]
+fn mov_e64_sign_modifiers_are_bit_operations() {
+    for (abs, neg) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+        for mode in [0, 0xc0, 0x100, 0x200, 0x301] {
+            let p = mov_e64(abs, neg);
+            let mut w = mov_wave();
+            w.mode = mode;
+            let (expected, outcome) =
+                support::run_interp_subs(w.clone(), Regions::default(), &p, &BTreeMap::new());
+            outcome.unwrap();
+            for lane in 0..64 {
+                assert_eq!(
+                    expected.vgpr[4][lane],
+                    mov_expected(w.vgpr[0][lane], abs == 1, neg == 1),
+                    "abs={abs} neg={neg} mode={mode:#x} lane {lane}"
+                );
+            }
+            let mut a = StateAbi::for_wave(&w);
+            let words = compile_with(&p, &mut a, &support::options()).unwrap();
+            support::spirv_val("mov_e64_modifiers", &words).unwrap();
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires Vulkan/Metal; MOV e64 sign modifiers match the interpreter bit for bit"]
+fn mov_e64_sign_modifiers_match_interpreter_on_gpu() {
+    let vk = support::gpu();
+    for (abs, neg) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+        for mode in [0, 0xc0, 0x100, 0x200, 0x301] {
+            let p = mov_e64(abs, neg);
+            let mut w = mov_wave();
+            w.mode = mode;
+            let (expected, out) =
+                support::run_interp_subs(w.clone(), Regions::default(), &p, &BTreeMap::new());
+            let mut a = StateAbi::for_wave(&w);
+            let words = compile_with(&p, &mut a, &support::options()).unwrap();
+            let (inp, lds) = support::inputs(&w);
+            let got = vk
+                .run(&words, &[&inp, &lds], OUT_REC as usize * 64)
+                .unwrap();
+            support::compare(
+                &got,
+                &a.spread,
+                &expected,
+                &out.unwrap(),
+                opgpu_gcn_spirv::NanMode::Gcn,
+            )
+            .unwrap();
+        }
+    }
+}
+
 fn setup_cndmask_fixture() -> (Program, Wave) {
     // Authored e64 CNDMASK: abs(src0), -src1, VCC. It copies data bits;
     // source modifiers do not flush denormals or canonicalize NaN payloads.

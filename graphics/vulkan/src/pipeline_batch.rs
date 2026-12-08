@@ -7,11 +7,22 @@ use std::sync::{Arc, OnceLock, Weak};
 type Fallback = Option<fn(&[u32]) -> Result<Vec<u32>, String>>;
 pub(crate) type Creation = Result<Vec<vk::Pipeline>, (Vec<vk::Pipeline>, vk::Result)>;
 
+/// Colour attachments of a multiple-render-target pipeline (S35 MRT): one
+/// entry per fragment output location (= CB slot = subpass colour attachment
+/// index). `vk::Format::UNDEFINED` marks a location without an attachment
+/// (`VK_ATTACHMENT_UNUSED`); its blend state has an empty write mask.
+#[derive(Clone, Debug)]
+pub(crate) struct MrtLayout {
+    pub formats: Vec<vk::Format>,
+    pub blend: Vec<vk::PipelineColorBlendAttachmentState>,
+}
+
 #[derive(Clone)]
 pub(crate) struct GraphicsRecipe {
     modules: [vk::ShaderModule; 2],
     layout: vk::PipelineLayout,
     renderpass: vk::RenderPass,
+    colour_format: vk::Format,
     counts: [u32; 2],
     raster_discard: bool,
     cull: u32,
@@ -23,6 +34,9 @@ pub(crate) struct GraphicsRecipe {
     depth_test: bool,
     depth_write: bool,
     depth_compare: i32,
+    /// None for the single colour attachment of every other draw, whose
+    /// create info and key stay exactly as before.
+    mrt: Option<Arc<MrtLayout>>,
 }
 impl GraphicsRecipe {
     pub fn new(
@@ -30,12 +44,16 @@ impl GraphicsRecipe {
         modules: [vk::ShaderModule; 2],
         layout: vk::PipelineLayout,
         renderpass: vk::RenderPass,
+        colour_format: vk::Format,
         dynamic_blend: bool,
+        mrt: Option<Arc<MrtLayout>>,
     ) -> Self {
         Self {
+            mrt,
             modules,
             layout,
             renderpass,
+            colour_format,
             counts: info.textures.map(|s| s.len() as u32),
             raster_discard: info.raster_discard,
             cull: info.cull,
@@ -87,7 +105,18 @@ impl GraphicsRecipe {
         let ms = vk::PipelineMultisampleStateCreateInfo::default()
             .rasterization_samples(vk::SampleCountFlags::TYPE_1);
         let blend = [self.blend];
-        let cb = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend);
+        // MRT: one state per location. Dynamic blend canonicalizes them like
+        // the single attachment; Prepared keeps the guest values.
+        let canonical;
+        let blend: &[vk::PipelineColorBlendAttachmentState] = match &self.mrt {
+            None => &blend,
+            Some(m) if self.dynamic_blend => {
+                canonical = vec![Default::default(); m.formats.len()];
+                &canonical
+            }
+            Some(m) => &m.blend,
+        };
+        let cb = vk::PipelineColorBlendStateCreateInfo::default().attachments(blend);
         let depth = vk::PipelineDepthStencilStateCreateInfo::default()
             .depth_test_enable(self.depth_test)
             .depth_write_enable(self.depth_write)
@@ -136,10 +165,14 @@ impl GraphicsRecipe {
                     &*i.p_color_blend_state,
                     &*i.p_depth_stencil_state,
                     &*i.p_dynamic_state,
+                    self.colour_format,
                     self.depth_format,
                 )
             };
             key.texture_counts(self.counts);
+            if let Some(m) = &self.mrt {
+                key.colour_attachments(&m.formats);
+            }
             key
         })
     }

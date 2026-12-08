@@ -12,7 +12,17 @@ use opgpu_runtime::{
 };
 pub const CTX: u32 = 2;
 pub const TARGET: u64 = 0x1_0002_0000;
+#[allow(dead_code)]
 pub fn fixture() -> Dump {
+    fixture_with(16384, &[])
+}
+/// The same fixture with another TARGET mapping size (filled with 17), for
+/// colour formats of other texel sizes, and authored register overrides.
+#[allow(dead_code)]
+pub fn fixture_with_target_bytes(target_bytes: usize) -> Dump {
+    fixture_with(target_bytes, &[])
+}
+pub fn fixture_with(target_bytes: usize, overrides: &[(u32, u32)]) -> Dump {
     let vs_va = 0x1_0000_4000u64;
     let ps_va = vs_va + 256;
     let vertices = vs_va + 512;
@@ -82,6 +92,9 @@ pub fn fixture() -> Dump {
     ] {
         put(r, v);
     }
+    for &(r, v) in overrides {
+        put(r, v);
+    }
     let packet = DrawPacket {
         kind: DrawKind::Auto,
         count: 3,
@@ -144,7 +157,7 @@ pub fn fixture() -> Dump {
     for (id, (va, bytes)) in [
         (vs_va, shader_page),
         (ib_va, ib_page),
-        (TARGET, vec![17; 16384]),
+        (TARGET, vec![17; target_bytes]),
     ]
     .into_iter()
     .enumerate()
@@ -153,7 +166,7 @@ pub fn fixture() -> Dump {
             CTX,
             &Map {
                 va,
-                size: 16384,
+                size: bytes.len() as u64,
                 attr: GPU_READ | GPU_WRITE,
                 backing: id as u32,
                 backing_offset: 0,
