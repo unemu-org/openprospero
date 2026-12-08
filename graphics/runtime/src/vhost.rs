@@ -1180,6 +1180,7 @@ impl<C: Clock> Session<C> {
             if h.ty == 0x10 && bytes.len() == 28 {
                 self.pids
                     .insert(ctx, u32::from_le_bytes(bytes[20..24].try_into().unwrap()));
+                profile_println!("opgpu: phase=context_create ctx={ctx} pid={}", self.pids[&ctx]);
             } else if h.ty == 0x11 {
                 self.pids.remove(&ctx);
             }

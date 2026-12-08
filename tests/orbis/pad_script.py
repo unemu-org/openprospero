@@ -215,10 +215,17 @@ pad_check_heartbeat() {
     } END {exit !lost}' "$PAD_TERMINAL"; then
         echo 'pad-login ShellUI heartbeat lost: capturing kernel stacks'
         # Resolve only the ShellUI title and ShellCore in this Sony jail.
-        pad_pids=$(timeout -k 2 10 ps -axww -o jid= -o pid= -o comm= -o args= |
+        pad_pids=$(timeout -k 2 10 ps -axww -o jid= -o pid= -o comm= |
             awk -v j="$JID" '$1==j && $2~/^[0-9]+$/ &&
-                (($3=="eboot.bin" && $0 ~ /\/NPXS20001\/eboot[.]bin([[:space:]]|$)/) ||
-                 $3=="SceShellCore" || $3=="SceShellCore.elf") {print $2}' | head -2)
+                ($3=="eboot.bin" || $3=="SceShellCore" || $3=="SceShellCore.elf") {print $2, $3}' |
+            head -32 | while read -r pad_pid pad_comm; do
+                if [ "$pad_comm" = eboot.bin ]; then
+                    timeout -k 2 2 procstat -b "$pad_pid" 2>/dev/null |
+                        awk -v p="$pad_pid" '$1==p && $NF ~ /\/NPXS20001\/eboot[.]bin$/ {print p}'
+                else
+                    echo "$pad_pid"
+                fi
+            done)
         if [ -n "$pad_pids" ]; then
             (ulimit -f 2048; timeout -k 2 10 procstat -kk $pad_pids) 2>&1
             echo "pad-login heartbeat procstat-rc=$?"

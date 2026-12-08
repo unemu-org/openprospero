@@ -463,9 +463,33 @@ class ImageCache(unittest.TestCase):
 
 
 class Commands(unittest.TestCase):
+    def test_stack_controls_and_saved_watchdog_budget(self):
+        a = dev.parser().parse_args(['up', '--game', 'CUSA05952', '--stacks-after', '45'])
+        ready = shlex.split(dev.commands(a, Path('/tmp/build'), 'dev-test', 'session')['ready'][-1])[2]
+        self.assertIn('"stacks_after": 45', ready)
+        self.assertIn('"celeste": true', ready)
+        self.assertIn('"game": "CUSA05952"', ready)
+        argv = dev.up_args(Path('/tmp/run'), dict(window=False, game='CUSA05952', stacks_after=45), 'test',
+                           private=Path('/private'), env=dict(CARGO_TARGET_DIR='/target', OP_PS4_FW='/fw'))
+        self.assertEqual(argv[argv.index('--stacks-after') + 1], '45')
+        self.assertEqual(argv[argv.index('--share-app') + 1], Path('/private/games/CUSA05952'))
+        output = io.StringIO()
+        with patch.object(dev, 'execute') as execute, contextlib.redirect_stdout(output):
+            self.assertEqual(dev.client(dev.parser().parse_args(['stacks'])), 0)
+        scripts = [shlex.split(c.args[0][-1])[2] for c in execute.call_args_list]
+        self.assertEqual(len(scripts), 3)
+        self.assertIn('--board stacks', scripts[1])
+        self.assertIn('rmdir "$lock/command"', scripts[2])
+
     def test_options_and_gate_dispatch(self):
         a = dev.parser().parse_args(['--host', 'other', 'up', '--celeste', '--window', '--label', 'test'])
         self.assertEqual((a.host, a.celeste, a.window, a.label), ('other', True, True, 'test'))
+        self.assertEqual((dev.deploys(a), dev.game_of(a)), (True, 'CUSA11302'))
+        g = dev.parser().parse_args(['up', '--game', 'CUSA05952'])
+        self.assertEqual((dev.deploys(g), dev.game_of(g)), (True, 'CUSA05952'))
+        self.assertFalse(dev.deploys(dev.parser().parse_args(['up'])))
+        with self.assertRaises(SystemExit), patch('sys.stderr'):
+            dev.parser().parse_args(['up', '--game', '../x'])
         self.assertEqual(dev.parser().parse_args(['fps', '--host', 'board']).host, 'board')
         self.assertEqual(dev.parser().parse_args(['fps']).seconds, 120)
         with patch.object(dev, 'main', return_value=7) as main:
@@ -485,7 +509,8 @@ class Commands(unittest.TestCase):
              patch.object(dev, 'image_key', return_value='a'*64), \
              patch.object(Path, 'write_text', side_effect=AssertionError('write')), \
              patch.object(Path, 'mkdir', side_effect=AssertionError('mkdir')):
-            for args in (['up', '--celeste', '--window'], ['backend'], ['fps'],
+            for args in (['up', '--celeste', '--window'], ['up', '--game', 'CUSA05952'],
+                         ['backend'], ['fps'], ['stacks'],
                          ['reload-kernel', '/tmp/orbis.ko'], ['down']):
                 output = io.StringIO()
                 with contextlib.redirect_stdout(output):
@@ -501,6 +526,11 @@ class Commands(unittest.TestCase):
                     self.assertNotIn('smoke.py', output.getvalue())
                     self.assertIn('BOARD: reuse last-good image', output.getvalue())
                     self.assertNotIn('REMOTE image:', output.getvalue())
+                    if '--game' in args:
+                        self.assertIn('--share-app "$HOME/op-private/games/CUSA05952"', output.getvalue())
+                        self.assertIn('dev deploy "$HOME/op-private/games/CUSA05952"', output.getvalue())
+                        self.assertIn('report title running, no draw yet', output.getvalue())
+                        self.assertNotIn('wait ctx3 draw_batch', output.getvalue())
 
     def test_generated_shell_and_systemd_properties(self):
         for args in (['up', '--window', '--celeste'], ['backend'], ['fps'],
@@ -533,6 +563,32 @@ class Commands(unittest.TestCase):
 
 
 class Status(unittest.TestCase):
+    def test_game_client_returns_without_draw_or_cancellation(self):
+        a = dev.parser().parse_args(['up', '--game', 'CUSA05952', '--stacks-after', '37'])
+        scripts = []
+        def execute(command, *, capture=False):
+            if command[0] != 'ssh':
+                return
+            script = shlex.split(command[-1])[2]
+            scripts.append(script)
+            if '--board status' in script:
+                return 'OPDEV: ' + json.dumps(dict(state='ready', run='/run', ctx3_batches=0,
+                                                  title_status='title running, no draw yet'))
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, MAKEOBJDIRPREFIX=tmp), \
+             patch.object(gate, 'source_commit', return_value='a'*40), \
+             patch.object(gate, 'write_bundle'), patch.object(dev, 'execute', side_effect=execute), \
+             patch.object(dev.time, 'sleep', side_effect=AssertionError('unexpected draw wait')), \
+             contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(dev.client(a), 0)
+        self.assertIn('title running, no draw yet', output.getvalue())
+        self.assertFalse(any('systemctl --user stop' in script for script in scripts))
+
+    def test_ready_title_without_draw_does_not_wait_or_cancel(self):
+        state = dict(state='ready', run='/run', ctx3_batches=0, title_status='title running, no draw yet')
+        with patch.object(dev, 'execute', return_value='OPDEV: ' + json.dumps(state)), \
+             patch.object(dev.time, 'sleep', side_effect=AssertionError('unexpected draw wait')):
+            self.assertEqual(dev.wait_status([], 60), state)
+
     def test_strict_status_parser(self):
         ready = {'state': 'ready', 'run': '/private/run', 'ctx3_batches': 12}
         self.assertEqual(dev.parse_status('noise\nOPDEV: ' + json.dumps(ready)), ready)
@@ -645,7 +701,10 @@ if mode in ('successor', 'replacement'):
         for enabled in (False, True):
             self.check_board_launch_and_reload(enabled)
 
-    def check_board_launch_and_reload(self, enabled):
+    def test_board_ready_without_a_first_draw_keeps_session_up(self):
+        self.check_board_launch_and_reload(False, draws=False)
+
+    def check_board_launch_and_reload(self, enabled, *, draws=True):
         with self.subTest(profile_sync=enabled), \
              patch.object(dev, 'memory_preflight'), \
              tempfile.TemporaryDirectory() as tmp, patch.object(Path, 'home', return_value=Path(tmp)), \
@@ -663,7 +722,7 @@ if mode in ('successor', 'replacement'):
             backend.mkdir(parents=True)
             (backend/'opgpu-backend.log').write_text(
                 'opgpu: phase=draw_batch ctx=3\n'
-                'opgpu: phase=submit ctx=3 submit=1 flip_token=0 t_us=1000 execute_us=25 result=ok\n')
+                'opgpu: phase=submit ctx=3 submit=1 flip_token=0 t_us=1000 execute_us=25 result=ok\n' if draws else '')
             for action, job in (('up', 'session'), ('backend', 'update'), ('reload-kernel', 'reload')):
                 a = SimpleNamespace(run=run, board=action, job=job)
                 watching = False
@@ -698,7 +757,9 @@ if mode in ('successor', 'replacement'):
                     self.assertEqual(calls[0], ['/usr/bin/cargo', 'build', '--release'])
                     self.assertIn('--opgpu-window', calls[1])
                 self.assertIn('deploy', calls[-1])
-                self.assertEqual(json.loads((run/(job + '.status')).read_text())['state'], 'ready')
+                status = json.loads((run/(job + '.status')).read_text())
+                self.assertEqual(status['state'], 'ready')
+                self.assertEqual(status['title_status'], 'title drawing' if draws else 'title running, no draw yet')
             self.assertEqual(json.loads((run/'options.json').read_text())['module'], str(run/'inputs/reload.ko'))
 
     def test_fps_releases_command_reservation_once(self):

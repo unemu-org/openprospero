@@ -43,6 +43,94 @@ class DevStopRequested(RuntimeError):
     pass
 
 
+class TitleWatchdog:
+    """One read-only capture per successful deploy; the dev worker owns the timer.
+
+    Follow contexts created beyond the cursor between prepare and launch.
+    Only a positive draw count on one of those contexts disarms the timer.
+    """
+    def __init__(self, directory):
+        self.directory = Path(directory)
+        self.generation = None
+        self.offset = 0
+        self.done = False
+        self.next_poll = 0
+        self.contexts = set()
+
+    def poll(self, *, on_idle=None):
+        now = time.monotonic()
+        if now < self.next_poll:
+            return
+        self.next_poll = now + 1
+        try:
+            with operation(self.directory):
+                state = json.loads((self.directory / 'state.json').read_text())
+                if state['phase'] != 'ready':
+                    return
+                path = self.directory / 'title-watch.json'
+                if not path.exists():
+                    return
+                record = json.loads(path.read_text())
+                if record['generation'] != self.generation:
+                    self.generation = record['generation']
+                    self.offset = record['offset']
+                    self.done = False
+                    self.contexts.clear()
+                if self.done:
+                    return
+                log = Path(record['run_dir']) / 'opgpu-backend.log'
+                try:
+                    with log.open('rb') as stream:
+                        if log.stat().st_size < self.offset:
+                            self.offset = 0
+                            self.contexts.clear()
+                        stream.seek(self.offset)
+                        while line := stream.readline():
+                            if not line.endswith(b'\n'):
+                                break
+                            self.offset = stream.tell()
+                            created = re.search(rb'^opgpu: phase=context_create ctx=([0-9]+)\b', line)
+                            if created:
+                                self.contexts.add(int(created[1]))
+                            draw = re.search(rb'^opgpu: phase=draw_batch ctx=([0-9]+)\b', line)
+                            count = re.search(rb'\bdraws=([0-9]+)(?:\s|$)', line)
+                            if (draw and int(draw[1]) in self.contexts and count and
+                                    int(count[1]) > 0):
+                                self.done = True
+                                return
+                except FileNotFoundError:
+                    pass
+                if now < record['deadline']:
+                    return
+                self.done = True  # A failed/incomplete diagnostic never kills the session or retries forever.
+                capture_stacks(self.directory, record, reason='no-draw', on_idle=on_idle)
+        except ValueError as error:
+            if str(error) != 'another dev command is active':
+                raise
+
+
+def capture_stacks(directory, state, *, reason='requested', on_idle=None):
+    destination = Path(state['run_dir']) / ('stacks-' + reason + '-' + secrets.token_hex(4) + '.txt')
+    try:
+        output = shell(directory, 'sh /mnt/dev-guest.sh stacks', timeout=150, guest_timeout=120,
+                       max_output=8 * 1024 * 1024, on_idle=on_idle)
+    except (OSError, RuntimeError, TimeoutError) as error:
+        destination.write_text(f'dev-stacks {reason} incomplete: {error}\n')
+        raise
+    destination.write_text(f'dev-stacks reason={reason}\n' + output)
+    return destination, output
+
+
+def stacks(a, harness):
+    directory = Path(a.out, 'dev').resolve()
+    with operation(directory):
+        state = read_state(directory, harness)
+        destination, output = capture_stacks(directory, state)
+        print(output, end='')
+        print(f'dev stacks: {destination}')
+    return 0
+
+
 def update_state(directory, **changes):
     path = directory / 'state.json'
     state = json.loads(path.read_text())
@@ -197,16 +285,16 @@ def wait_ready(console, channel, terminal, timeout):
         console.pump(min(left, 0.1))
 
 
-def wait_for_exit(console, channel, backend=None, *, terminal=None, timeout=None):
+def wait_for_exit(console, channel, backend=None, *, terminal=None, timeout=None, watchdog=None):
     # The root shell echoes "echo S24-GUEST-EXIT=$?" when starting guest.sh.
     # Only its eventual numeric output ends the persistent session.
     deadline = time.monotonic() + timeout if timeout is not None else None
-    while not guest_exited(console):
+    def drain(timeout=0):
         if terminal:
             terminal.read(channel)
         if deadline is not None and time.monotonic() >= deadline:
             raise TimeoutError('dev guest teardown deadline')
-        console.pump(0.1)
+        console.pump(timeout)
         channel.check_panic('development session')
         if backend and backend.process.poll() is not None:
             raise RuntimeError(f'opgpu backend exited during development session (returncode {backend.process.returncode}; negative = signal)')
@@ -215,6 +303,13 @@ def wait_for_exit(console, channel, backend=None, *, terminal=None, timeout=None
             console.pos = 0
             channel.cpos = 0
             del console.lines[:-8192]
+    while not guest_exited(console):
+        drain(0.1)
+        if watchdog:
+            try:
+                watchdog.poll(on_idle=drain)
+            except (OSError, RuntimeError, TimeoutError) as error:
+                print(f'dev automatic stacks incomplete: {error}', flush=True)
 
 
 def stop_failed_start(directory, console, channel, terminal, *, deadline=None):
@@ -356,12 +451,15 @@ def shutdown_vm(console, directory, run):
         return True
 
 
-def shell(directory, command, *, timeout=240, guest_timeout=180, max_output=1024 * 1024, on_line=None):
+def shell(directory, command, *, timeout=240, guest_timeout=180, max_output=1024 * 1024,
+          on_line=None, on_idle=None):
     """Run one bounded prison0 command through stock sh on the command port
     (amd64: the COM2 results port; arm64: virtio serial port 2).
 
     A fresh marker rejects stale/partial replies. UART pacing matches Console;
     the helper is on the boot ISO so the command itself fits the small FIFO.
+    on_idle keeps the worker's console/terminal draining during both paced
+    transmission and quiet receives, without extending the command deadline.
     """
     token = 'DEV-' + secrets.token_hex(12)
     body = (f'timeout --foreground -k 2 {guest_timeout} sh -c {shlex.quote("exec " + command)} < /dev/null; '
@@ -387,13 +485,22 @@ def shell(directory, command, *, timeout=240, guest_timeout=180, max_output=1024
             channel.settimeout(remaining())
             channel.connect(str(directory / 'control.sock'))
             for byte in wire.encode():
+                if on_idle is not None:
+                    on_idle()
                 channel.settimeout(remaining())
                 channel.sendall(bytes([byte]))
                 time.sleep(0.01)
             pattern = re.compile(rb'(?:^|\n)' + token.encode() + rb':([0-9]+)\r?\n')
             while True:
-                channel.settimeout(remaining())
-                part = channel.recv(65536)
+                if on_idle is not None:
+                    on_idle()
+                channel.settimeout(min(remaining(), 0.1) if on_idle is not None else remaining())
+                try:
+                    part = channel.recv(65536)
+                except socket.timeout:
+                    if on_idle is None:
+                        raise
+                    continue
                 if not part:
                     raise RuntimeError('dev serial disconnected before command completion:\n'
                                        + diagnostic())
@@ -447,6 +554,8 @@ def validate_up(a, harness):
         raise ValueError('dev up does not accept scheduled launches, baseline saving or bounded observers')
     if a.wait < 1:
         raise ValueError('--wait must be positive (home/pad readiness budget)')
+    if not 1 <= getattr(a, 'stacks_after', 120) <= 86400:
+        raise ValueError('--stacks-after must be 1..86400 seconds')
     # Validate the requester without scheduling a launch at boot.
     request = Namespace(**vars(a))
     request.launch_title, request.launch_at = next(iter(apps)), 0
@@ -475,6 +584,7 @@ def up(a, harness):
     state = dict(version=2, arch=getattr(a, 'arch', 'amd64'), phase='starting', owner='', qemu_owner='',
                  run_dir=str(Path(a.out, 'runs', a.label).resolve()),
                  apps=shared_apps(a, harness), audio=bool(getattr(a, 'audio', None)),
+                 stacks_after=getattr(a, 'stacks_after', 120),
                  restart=dict(argv=remembered, cwd=os.getcwd(), environment=environment))
     # Preserve exact argv/options/environment, including --private-lock.
     argv = [sys.executable, '-B', str(Path(harness.HERE, 'syscore_explore.py')),
@@ -658,18 +768,30 @@ def deploy(a, harness):
         generation = directory / ('deploy-' + secrets.token_hex(8))
         generation.mkdir()
         (generation / 'source.json').write_text(json.dumps(apps, indent=2) + '\n')
+        # Disarm the previous generation before a stop/relaunch, including failures.
+        (directory / 'title-watch.json').unlink(missing_ok=True)
         try:
-            command = f'sh /mnt/dev-guest.sh deploy {title} {generation.name}'
+            command = f'sh /mnt/dev-guest.sh deploy-prepare {title} {generation.name}'
             if observer:
                 (generation / 'observer-plan.json').write_text(json.dumps(
                     dict(source=observer['path'], seconds=observer['seconds']), indent=2) + '\n')
                 send_deploy_observer(directory, observer)
                 command += f" {observer['seconds']}"
             output = shell(directory, command)
+            # Preparation has stopped the previous title. Keep fast launch draws
+            # by fencing before the separate launch command reaches the guest.
+            backend_log = Path(state['run_dir']) / 'opgpu-backend.log'
+            offset = backend_log.stat().st_size if backend_log.exists() else 0
+            output += shell(directory, f'sh /mnt/dev-guest.sh deploy-launch {title} {generation.name}')
         except (OSError, RuntimeError, TimeoutError) as error:
             (generation / 'result.txt').write_text(str(error) + '\n')
             raise
         (generation / 'result.txt').write_text(output)
+        watch = dict(generation=generation.name, run_dir=state['run_dir'], offset=offset,
+                     deadline=time.monotonic() + state.get('stacks_after', 120))
+        temporary = directory / 'title-watch.new'
+        temporary.write_text(json.dumps(watch) + '\n')
+        temporary.replace(directory / 'title-watch.json')
         print(output, end='')
         print(f'dev deployed {title}; {generation}')
     return 0
@@ -981,7 +1103,7 @@ def main(a, harness):
     try:
         if a.dev_cmd == 'up':
             return worker(a, harness) if a.dev_worker else up(a, harness)
-        return {'deploy': deploy, 'pad': pad, 'down': down, 'logs': logs,
+        return {'deploy': deploy, 'pad': pad, 'stacks': stacks, 'down': down, 'logs': logs,
                 'reload-kernel': reload_kernel}[a.dev_cmd](a, harness)
     except (ValueError, OSError, RuntimeError, TimeoutError, subprocess.SubprocessError) as error:
         print(f'syscore_explore dev: {error}', file=sys.stderr)

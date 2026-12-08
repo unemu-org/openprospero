@@ -18,6 +18,110 @@ audio_snapshot() {
     cat "$R/dev-sndstat-$1.txt"
 }
 
+# Each stock diagnostic runs off the command UART, with time and size limits.
+# No ptrace, gcore, debugger or signals to a title. Prefer the original launch
+# service's PID: procstat -b may not resolve executable vnodes on p9fs.
+stacks() {
+    stacks_title=$(cat "$R/dev-active-title") || { echo 'stacks: no launched title'; return 1; }
+    case $stacks_title in
+    [A-Z][A-Z][A-Z][A-Z][0-9][0-9][0-9][0-9][0-9]) ;;
+    *) echo 'stacks: invalid active title'; return 1 ;;
+    esac
+    stacks_jid=$(jls -j sony jid) || return 1
+    case $stacks_jid in ''|*[!0-9]*|0) echo 'stacks: invalid Sony jail ID'; return 1 ;; esac
+    stacks_dir=$(mktemp -d "$R/thread-stacks.XXXXXX") || return 1
+    echo "dev-stacks begin title=$stacks_title jail=$stacks_jid"
+    shutdown_probe "$stacks_dir/inventory" ps -ax -o jid= -o pid= -o comm=
+    echo '=== dev-stacks inventory ==='
+    cat "$stacks_dir/inventory"
+    # Refuse an incomplete inventory, rather than capture a service.
+    if ! grep -qx 'probe-status=0' "$stacks_dir/inventory"; then
+        echo 'dev-stacks incomplete inventory'; return 1
+    fi
+    stacks_terminal=${PAD_TERMINAL:-/var/log/orbis-sony-console.log}
+    shutdown_probe "$stacks_dir/service" awk -v title="$stacks_title" '
+        function pid(s,    h,n,i) {
+            if (!match(s, /pid=0[xX][[:xdigit:]]+/)) return 0
+            h=tolower(substr(s,RSTART+6,RLENGTH-6)); n=0
+            for (i=1;i<=length(h);i++) n=n*16+index("0123456789abcdef",substr(h,i,1))-1
+            return n>1 && n<=2147483647 ? n : 0
+        }
+        /\[Syscore App\] createApp / {
+            app=$0; sub(/^.*\[Syscore App\] createApp /,"",app)
+            sub(/[^A-Z0-9].*$/,"",app)
+            pending=(app==title)
+            if (pending) selected=0
+        }
+        pending && (/\[Syscore App\] new pid=0[xX]/ || /\[AppMgr Trace\]: New Process, pid=0[xX]/) {
+            selected=pid($0); pending=0
+        }
+        /\[Syscore App\] EVFILT_PROC NOTE_EXIT received/ {
+            if (pid($0)==selected) selected=0
+        }
+        END {if (selected) printf "%.0f\n",selected}
+    ' "$stacks_terminal"
+    echo "=== dev-stacks launch service source=$stacks_terminal ==="
+    cat "$stacks_dir/service"
+    stacks_service_pid=
+    if grep -qx 'probe-status=0' "$stacks_dir/service"; then
+        stacks_service_pid=$(awk '/^[0-9]+$/ {print}' "$stacks_dir/service")
+    fi
+    echo "dev-stacks service-pid=${stacks_service_pid:-unavailable} (requires jail=$stacks_jid)"
+    # Try the service PID first, cross-checked against the live jail inventory.
+    # Fallback checks every jail process, without assuming its comm or argv.
+    awk -v j="$stacks_jid" -v p="$stacks_service_pid" '
+        $1==j && $2~/^[0-9]+$/ && $2>1 {if ($2==p) first=$2; else rest=rest $2 "\n"}
+        END {if (first) print first; printf "%s",rest}
+    ' \
+        "$stacks_dir/inventory" > "$stacks_dir/pids"
+    stacks_count=0
+    while read -r stacks_pid; do
+        shutdown_probe "$stacks_dir/bin-$stacks_pid" procstat -b "$stacks_pid"
+        echo "=== dev-stacks executable pid=$stacks_pid ==="
+        cat "$stacks_dir/bin-$stacks_pid"
+        if grep -qx 'probe-status=0' "$stacks_dir/bin-$stacks_pid" &&
+            awk -v p="$stacks_pid" -v s="$stacks_service_pid" -v t="/$stacks_title/eboot.bin" \
+                '$1==p && (substr($NF,length($NF)-length(t)+1)==t || (p==s)) {found=1}
+                 END {exit !found}' \
+                "$stacks_dir/bin-$stacks_pid"; then
+            stacks_count=$((stacks_count + 1))
+            echo "dev-stacks target pid=$stacks_pid title=$stacks_title"
+            shutdown_probe "$stacks_dir/kernel-$stacks_pid" procstat -kk "$stacks_pid"
+            shutdown_probe "$stacks_dir/threads-$stacks_pid" procstat -t "$stacks_pid"
+            shutdown_probe "$stacks_dir/waits-$stacks_pid" ps -H -p "$stacks_pid" \
+                -o pid,tid,tdname,state,wchan,lockname
+            shutdown_probe "$stacks_dir/fds-$stacks_pid" procstat -f "$stacks_pid"
+            for stacks_part in kernel threads waits fds; do
+                echo "=== dev-stacks $stacks_part pid=$stacks_pid ==="
+                cat "$stacks_dir/$stacks_part-$stacks_pid"
+            done
+            case $(sysctl -n hw.machine_arch) in
+            amd64)
+                # Same non-stopping observer as syscore_stacks.sh. Scheduled
+                # threads only: sleeping threads may have no PC sample at all.
+                cat > "$stacks_dir/pc.d" <<'EOF'
+#pragma D option quiet
+#pragma D option bufsize=1m
+#pragma D option dynvarsize=4m
+profile-97, sched:::off-cpu
+/pid == $1 && !pc_seen[tid] && pc_count[cpu] < 4096/ {
+ pc_seen[tid] = 1; pc_count[cpu]++;
+ printf("dev-stacks guest-pc sampled pid=%d tid=%d pc=0x%x\n", pid, tid, uregs[R_RIP]);
+}
+tick-1s { exit(0); }
+EOF
+                echo 'dev-stacks native PCs: scheduled threads only; compare TIDs with procstat -t for unsampled sleepers'
+                shutdown_probe "$stacks_dir/pc-$stacks_pid" dtrace -Z -s "$stacks_dir/pc.d" "$stacks_pid"
+                cat "$stacks_dir/pc-$stacks_pid" ;;
+            *) echo 'dev-stacks guest-pc unavailable: no existing read-only per-thread XI PC snapshot interface' ;;
+            esac
+            [ "$stacks_pid" != "$stacks_service_pid" ] || break
+        fi
+    done < "$stacks_dir/pids"
+    echo "dev-stacks end title=$stacks_title processes=$stacks_count"
+    [ "$stacks_count" -gt 0 ] || { echo 'dev-stacks title exited or executable identity unavailable'; return 1; }
+}
+
 pad_source() {
     pad_idle || return 1
     case $1 in
@@ -199,7 +303,7 @@ terminal() {
 shutdown_probe() {
     probe_log=$1; shift
     printf 'command: %s\n' "$*" > "$probe_log"
-    timeout --foreground -k 1 2 "$@" < /dev/null >> "$probe_log" 2>&1 & probe_pid=$!
+    (ulimit -f 2048; exec timeout --foreground -k 1 2 "$@") < /dev/null >> "$probe_log" 2>&1 & probe_pid=$!
     probe_ticks=0
     while kill -0 "$probe_pid" 2>/dev/null && [ "$probe_ticks" -lt 30 ]; do
         sleep 0.1; probe_ticks=$((probe_ticks + 1))
@@ -593,6 +697,8 @@ deploy() {
     title=$1
     generation=$2
     observer_seconds=${3:-0}
+    prepare_only=${4:-0}
+    rm -f "$R/dev-prepared"
     case $observer_seconds in ''|*[!0-9]*) echo 'invalid observer duration'; return 1 ;; esac
     [ "$observer_seconds" -ge 0 ] && [ "$observer_seconds" -le 1800 ] || return 1
     case $title in
@@ -617,6 +723,7 @@ deploy() {
     step locate sh "$0" locate "$title" || return 1
     target=$(cat "$R/dev-target")
     # A failed stop must never lead to changing the mount beneath a live title.
+    rm -f "$R/dev-active-title"
     stop_title || return 1
     echo "dev-stopped $title"
     # A cancelled mount_nullfs may have mounted without writing the marker.
@@ -652,11 +759,26 @@ deploy() {
     *) echo 'invalid trophy path state'; return 1 ;;
     esac
     echo "dev-installed $title $generation $target p9fs ro"
+    printf '%s %s %s\n' "$title" "$generation" "$observer_seconds" > "$R/dev-prepared"
+    [ "$prepare_only" = 0 ] || return 0
+    deploy_launch "$title" "$generation"
+}
+
+deploy_launch() {
+    # A failed or stale preparation cannot launch a different generation.
+    prepared=$(cat "$R/dev-prepared") || return 1
+    [ "${prepared% *}" = "$1 $2" ] || { echo 'deploy preparation mismatch'; return 1; }
+    title=$1
+    generation=$2
+    observer_seconds=${prepared##* }
+    rm -f "$R/dev-prepared"
     if [ "$observer_seconds" -ne 0 ]; then
         observer_start "$observer_seconds" || return 1
     fi
     audio_snapshot launch || return 1
     kick launch || return 1
+    printf '%s\n' "$title" > "$R/dev-active-title.new"
+    mv -f "$R/dev-active-title.new" "$R/dev-active-title"
     echo "dev-launched $title"
 }
 
@@ -680,9 +802,12 @@ case ${1:-} in
 fallback-candidates) fallback_candidates ;;
 fallback-signal) [ "$#" -eq 4 ]; fallback_signal "$2" "$3" "$4" ;;
 terminal) terminal ;;
+stacks) stacks ;;
 shutdown-diagnostics) shutdown_diagnostics ;;
 serve) serve ;;
 deploy) [ "$#" -eq 3 ] || [ "$#" -eq 4 ]; deploy "$2" "$3" "${4:-0}" ;;
+deploy-prepare) [ "$#" -eq 3 ] || [ "$#" -eq 4 ]; deploy "$2" "$3" "${4:-0}" 1 ;;
+deploy-launch) [ "$#" -eq 3 ]; deploy_launch "$2" "$3" ;;
 pad-source)
     if [ "$2" = ready ]; then [ "$#" -eq 2 ]; else [ "$#" -eq 3 ]; fi
     pad_source "$2" "${3:-}" ;;

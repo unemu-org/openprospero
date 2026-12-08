@@ -60,8 +60,11 @@ def parser():
     p.add_argument('--allow-dirty', action='store_true', help='send HEAD only; exclude local changes')
     sub = p.add_subparsers(dest='command', required=True)
     up = sub.add_parser('up', parents=[common])
-    up.add_argument('--celeste', action='store_true')
+    up.add_argument('--celeste', action='store_true', help='deploy Celeste (same as --game CUSA11302)')
+    up.add_argument('--game', type=title_id, help='deploy this title id from ~/op-private/games on the board')
     up.add_argument('--window', action='store_true')
+    up.add_argument('--stacks-after', type=positive, default=120,
+                    help='capture title threads once after this many seconds without a draw on a new launch context (default 120)')
     up.add_argument('--profile-sync', action='store_true',
                     help='enable synchronous GPU profiling (affects frame rate)')
     up.add_argument('--label', type=gate.run_id_arg, default='bc250')
@@ -72,6 +75,7 @@ def parser():
     fps = sub.add_parser('fps', parents=[common])
     fps.add_argument('--seconds', type=positive, default=120)
     sub.add_parser('backend', parents=[common], help='rebuild and reboot session; no backend reattachment')
+    sub.add_parser('stacks', parents=[common], help='capture the launched title threads without stopping it')
     reload = sub.add_parser('reload-kernel', parents=[common])
     reload.add_argument('module', type=Path, help='newly built orbis.ko from this worktree')
     sub.add_parser('down', parents=[common])
@@ -372,7 +376,7 @@ mkdir "$lock/command"
         scripts['image-probe'] = existing() + board_command('image-probe', extra +
             (' --replace' if a.rebuild_image else '')) + '\n'
         scripts['image-save'] = existing() + board_command('image-save', extra) + '\n'
-        cfg = json.dumps(dict(label=a.label, celeste=a.celeste, window=a.window, profile_sync=a.profile_sync, image_key=key if a.image_dir else None, rebuild_image=a.rebuild_image))
+        cfg = json.dumps(dict(label=a.label, celeste=deploys(a), game=game_of(a), window=a.window, profile_sync=a.profile_sync, stacks_after=a.stacks_after, image_key=key if a.image_dir else None, rebuild_image=a.rebuild_image))
         scripts['ready'] = existing() + f"printf '%s\\n' {shlex.quote(cfg)} > \"$r/options.json\"\ntouch \"$r/inputs.ready\"\n"
     else:
         scripts['claim'] = existing() + '''mkdir "$lock/command" || { echo 'dev: another command is active (inspect vm.lock/command)' >&2; exit 3; }
@@ -385,6 +389,8 @@ mkdir "$lock/command"
             scripts['start'] = existing() + service('reload-kernel', job)
         elif a.command == 'fps':
             scripts['fps'] = existing() + board_command('fps', f'--seconds {a.seconds}') + '\n'
+        elif a.command == 'stacks':
+            scripts['stacks'] = existing() + board_command('stacks') + '\n'
         elif a.command == 'down':
             scripts['down'] = existing() + '''systemctl --user stop "op-$owner-session.service"
 ''' + fallback_cleanup()
@@ -461,6 +467,23 @@ def execute(command, *, capture=False):
     subprocess.run(command, check=True)
 
 
+CELESTE = 'CUSA11302'
+
+
+def title_id(value):
+    if not re.fullmatch(r'(CUSA|PPSA)[0-9]{5}', value):
+        raise argparse.ArgumentTypeError('title id must look like CUSA12345')
+    return value
+
+
+def deploys(a):
+    return bool(getattr(a, 'celeste', False) or getattr(a, 'game', None))
+
+
+def game_of(a):
+    return getattr(a, 'game', None) or CELESTE
+
+
 def wait_status(cmd, seconds, celeste=False):
     deadline = time.monotonic() + seconds
     while True:
@@ -492,7 +515,8 @@ def client(a):
                     *(('image-probe', *uploads) if getattr(a, 'image_dir', None) else ()), 'ready', 'poll', 'release'),
              'backend': ('claim', 'pause', 'source', 'checkout', 'start', 'poll', 'release'),
              'reload-kernel': ('claim', 'module', 'start', 'poll', 'release'),
-             'fps': ('claim', 'fps', 'release'), 'down': ('claim', 'down')}[a.command]
+             'fps': ('claim', 'fps', 'release'), 'stacks': ('claim', 'stacks', 'release'),
+             'down': ('claim', 'down')}[a.command]
     if a.dry_run:
         print('DRY RUN: no commands, host contact or file writes.')
         if a.command in ('up', 'backend'):
@@ -536,11 +560,13 @@ def client(a):
                 if on_board:
                     print('image: on board')
             elif name == 'poll':
-                state = wait_status(cmds[name], 23400, getattr(a, 'celeste', False))
+                state = wait_status(cmds[name], 23400)
                 if a.command == 'up' and state.get('image_reused') is not None:
                     print(f'image: {"reused" if state["image_reused"] else "built"} on board {state["image_key"]}')
                 print(f'dev ready: {state["run"]} ctx3_batches={state["ctx3_batches"]} '
                       f'profile_sync={state.get("profile_sync", "unknown")}')
+                if state.get('title_status'):
+                    print(state['title_status'])
             else:
                 execute(cmds[name])
             reserved |= name == 'reserve'
@@ -566,6 +592,8 @@ def client(a):
 def board_plan(a, *, key=None):
     """Readable expansion of the board Python operations used by dry-run."""
     base = '/usr/bin/python3 -B "$repo/tests/orbis/syscore_explore.py" --out "$r/session" '
+    if a.command == 'stacks':
+        return base + 'dev stacks; bounded read-only procstat/ps capture in results.log and stacks-*.txt'
     if a.command == 'fps':
         return ('wait for 3000 ctx3 batches, take latest profile timestamp as from_us, '
                 f'then wait for the next {a.seconds} seconds of backend time; '
@@ -577,7 +605,7 @@ def board_plan(a, *, key=None):
         return (base + 'dev down; purge inputs, all run ISO trees/images/overlays; preserve the 2-entry image cache; '
                 'move "$r" to "$HOME/op-private/runs/"; release own vm.lock')
     if a.command == 'reload-kernel':
-        return base + 'dev reload-kernel "$r/inputs/reload.ko"; optional saved Celeste launch and draw wait'
+        return base + 'dev reload-kernel "$r/inputs/reload.ko"; optional saved game launch; report title running, no draw yet; watchdog captures threads if no draw on a new launch context'
     def quote(arg):
         for prefix, variable in (('RUN', 'r'), ('REPO', 'repo'), ('HOME', 'HOME')):
             if str(arg).startswith(prefix + '/'):
@@ -585,7 +613,8 @@ def board_plan(a, *, key=None):
         if str(arg).startswith('$'):
             return '"' + str(arg) + '"'
         return shlex.quote(str(arg))
-    options = dict(window=getattr(a, 'window', False))
+    options = dict(window=getattr(a, 'window', False), game=game_of(a),
+                   stacks_after=getattr(a, 'stacks_after', 120))
     launch = ' '.join(quote(arg) for arg in syscore(Path('REPO'), Path('RUN/session'),
                       *up_args(Path('RUN'), options, getattr(a, 'label', 'saved-label-new-generation'),
                                private=Path('HOME/op-private'),
@@ -595,14 +624,14 @@ def board_plan(a, *, key=None):
         launch = launch.replace('"$r/inputs/' + name + '"', cache + '/image/' + name + '"')
     for name in ('opgpu.ko', 's24_pad_test.ko'):
         launch = launch.replace('"$r/inputs/' + name + '"', cache + '/image/stage/boot/kernel/' + name + '"')
-    return (('wait inputs.ready (30 min); ' if a.command == 'up' else 'read saved window/Celeste/module options; ')
+    return (('wait inputs.ready (30 min); ' if a.command == 'up' else 'read saved window/game/module/stacks_after options; ')
             + 'source "$HOME/op-gate/env.sh"; cd "$repo/graphics/runtime"; '
             '"$CARGO" build --release; '
             'require MemFree/MemAvailable >= guest RAM + 3 GiB; if low, sudo -n sync, '
             'sudo -n sh -c \'echo 1 > /proc/sys/vm/drop_caches\', recheck or refuse; '
             'with the sourced build, display and pipeline-cache environment: ' + launch
-            + ('; ' + base + 'dev deploy "$HOME/op-private/games/CUSA11302"; wait ctx3 draw_batch'
-               if getattr(a, 'celeste', False) else '; saved Celeste option applies on backend restart'))
+            + ('; ' + base + 'dev deploy "$HOME/op-private/games/' + game_of(a) + '"; report title running, no draw yet; watchdog captures threads if no draw on a new launch context'
+               if deploys(a) else '; saved game option applies on backend restart'))
 
 
 def paths(run):
@@ -654,9 +683,10 @@ def up_args(run, options, label, *, private=None, env=None):
         payload = {name: inputs/name for name in (*IMAGE_ARTIFACTS, 'retail')}
     args = ['dev', 'up', '--label', label, '--image', inputs/'openprospero.qcow2',
             '--retail-dir', inputs/'retail', '--baseline', private/'baselines/home-menu3',
-            '--launch', 'mini', '--wait', '900', '--share-app', private/'games/CUSA11302',
+            '--launch', 'mini', '--wait', '900', '--share-app', private/'games'/options.get('game', CELESTE),
             '--lnc-kick', private/'lnc-kick-dev/eboot.bin', '--pad-module', payload['s24_pad_test.ko'],
             '--pad-login', '--opgpu-draws', '--opgpu-module', payload['opgpu.ko'],
+            '--stacks-after', str(options.get('stacks_after', 120)),
             '--opgpu-backend', Path(env['CARGO_TARGET_DIR'])/'release/opgpu',
             '--firmware', Path(env['OP_PS4_FW'])]
     if options['window']:
@@ -862,6 +892,8 @@ def board(a):
             state = current(repo, out)
             _, batches, _ = log_progress(Path(state['run_dir'])/'opgpu-backend.log')
             row.update(run=state['run_dir'], ctx3_batches=batches)
+            if row.get('title_status'):
+                row['title_status'] = 'title drawing' if batches else 'title running, no draw yet'
         print('OPDEV: ' + json.dumps(row))
         return 0
     if (lock/'owner').read_text().strip() != run.name or not (lock/'kind').read_text().startswith('dev '):
@@ -882,6 +914,9 @@ def board(a):
             return 1
         subprocess.run(['/usr/bin/python3', str(repo/'tests/orbis/flip_cadence.py'),
                         '--ctx', '3', '--from-us', str(start), '--to-us', str(end), str(log)], check=True)
+        return 0
+    if a.board == 'stacks':
+        subprocess.run(syscore(repo, out, 'dev', 'stacks'), check=True)
         return 0
     job = 'session' if a.board == 'up' else a.job
     try:
@@ -915,13 +950,15 @@ def board(a):
             options['module'] = str(run/'inputs/reload.ko')
             (run/'options.json').write_text(json.dumps(options) + '\n')
         if options['celeste']:
-            subprocess.run(syscore(repo, out, 'dev', 'deploy', Path.home()/'op-private/games/CUSA11302'),
+            subprocess.run(syscore(repo, out, 'dev', 'deploy', Path.home()/'op-private/games'/options.get('game', CELESTE)),
                            cwd=repo, env=env, check=True)
-            wait_draws(repo, out)
         state = current(repo, out)
-        publish(run, job, state='ready', run=state['run_dir'], ctx3_batches=0,
+        _, batches, _ = log_progress(Path(state['run_dir'])/'opgpu-backend.log')
+        publish(run, job, state='ready', run=state['run_dir'], ctx3_batches=batches,
                 image_key=options.get('image_key'), image_reused=options.get('image_reused'),
-                profile_sync=options.get('profile_sync', False))
+                profile_sync=options.get('profile_sync', False),
+                title_status=('title drawing' if batches else 'title running, no draw yet')
+                if options['celeste'] else None)
         return 0
     except BaseException as error:
         publish(run, job, state='failed', error=str(error))
@@ -933,7 +970,7 @@ def main(argv=None):
     if argv and argv[0] == '--board':
         p = argparse.ArgumentParser()
         p.add_argument('--board', choices=('up', 'backend', 'reload-kernel', 'status', 'fps', 'pause',
-                                          'down', 'image-probe', 'image-save'), required=True)
+                                          'down', 'stacks', 'image-probe', 'image-save'), required=True)
         p.add_argument('--run', type=Path, required=True)
         p.add_argument('--job', type=gate.run_id_arg, default='session')
         p.add_argument('--seconds', type=positive, default=120)

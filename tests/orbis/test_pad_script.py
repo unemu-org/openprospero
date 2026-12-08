@@ -167,13 +167,20 @@ sysctl() {
 }
 sleep() { :; }
 ps() {
-    echo '42 101 eboot.bin /system_ex/app/NPXS20001/eboot.bin'
+    echo '42 101 eboot.bin eboot.bin'
     echo '42 102 SceShellCore.elf /system/sys/SceShellCore.elf'
     echo '42 103 eboot.bin /user/app/OTHER0001/eboot.bin'
     echo '99 104 eboot.bin /system_ex/app/NPXS20001/eboot.bin'
 }
 timeout() { echo "timeout $*" >&2; shift 3; "$@"; }
-procstat() { echo "procstat $*"; return "$STACK_RC"; }
+procstat() {
+    if [ "$1" = -b ]; then
+        case $2 in
+        101) echo '101 eboot.bin 1500000 /jails/sony/system_ex/app/NPXS20001/eboot.bin' ;;
+        *) echo "$2 eboot.bin 1500000 /user/app/OTHER0001/eboot.bin" ;;
+        esac
+    else echo "procstat $*"; return "$STACK_RC"; fi
+}
 '''
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

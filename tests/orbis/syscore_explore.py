@@ -1352,7 +1352,8 @@ def _run(a):
                 else:
                     cleanup_deadline = time.monotonic() + 30
                 syscore_dev.wait_for_exit(c, ch, backend, terminal=terminal,
-                                          timeout=None if ready else 30)
+                                          timeout=None if ready else 30,
+                                          watchdog=syscore_dev.TitleWatchdog(a.dev_directory) if ready else None)
                 deadline = time.monotonic() + (900 if ready else 30)
             if observer:
                 receive_observer(ch, d, deadline)
@@ -1556,6 +1557,8 @@ def main():
     up = commands.add_parser('up', parents=[r], add_help=False,
                              help='boot once; run options, --wait bounds home/pad readiness')
     up.add_argument('--dev-worker', action='store_true', help=argparse.SUPPRESS)
+    up.add_argument('--stacks-after', type=int, default=120,
+                    help='capture title thread state once after N seconds without a draw on a new launch context (1..86400)')
     up.add_argument('--share-app', type=Path, action='append',
                     help='export a complete app tree read-only using virtio-9p; no copy or registration '
                          '(repeatable); declare every deploy source at up')
@@ -1572,6 +1575,7 @@ def main():
     logs = commands.add_parser('logs', help='stream console/klog and guest results; Ctrl-C detaches')
     logs.add_argument('--observer', action='store_true', help='wait for and fetch the latest deploy observer')
     commands.add_parser('down', help='stop Sony processes and power off cleanly')
+    commands.add_parser('stacks', help='read-only thread state of the most recently launched title')
     reload_kernel = commands.add_parser('reload-kernel', help='clean down/up with a new orbis.ko and remembered options')
     reload_kernel.add_argument('module', type=Path)
     a = ap.parse_args()

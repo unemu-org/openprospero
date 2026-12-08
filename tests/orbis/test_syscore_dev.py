@@ -263,7 +263,7 @@ class DevHost(unittest.TestCase):
                 patch.object(dev, 'shell', return_value='deployed\n') as shell:
             self.assertEqual(dev.deploy(self.args, harness), 0)
         self.assertRegex(shell.call_args.args[1],
-                         r'^sh /mnt/dev-guest.sh deploy TMPS10071 deploy-[a-z0-9-]+$')
+                         r'^sh /mnt/dev-guest.sh deploy-launch TMPS10071 deploy-[a-z0-9-]+$')
         guest = Path(harness.HERE, 'syscore_guest.sh').read_text()
         dev_guest = Path(harness.HERE, 'syscore_dev_guest.sh').read_text()
         self.assertLess(guest.index('debug.sce_xlate.exec_translate_all=1'),
@@ -375,19 +375,26 @@ class DevHost(unittest.TestCase):
         self.assertTrue(opened)
         iso.assert_not_called()
         copy.assert_not_called()
-        self.assertEqual(shell.call_count, 1)
-        command = shell.call_args.args[1]
-        self.assertTrue(command.startswith('sh /mnt/dev-guest.sh deploy TMPS10071 deploy-'))
+        self.assertEqual(shell.call_count, 2)
+        command = shell.call_args_list[0].args[1]
+        self.assertTrue(command.startswith('sh /mnt/dev-guest.sh deploy-prepare TMPS10071 deploy-'))
         self.assertNotIn('eboot.bin', command)
         generation = next(self.directory.glob('deploy-*'))
         self.assertEqual(sorted(p.name for p in generation.iterdir()), ['result.txt', 'source.json'])
+        watch = json.loads((self.directory / 'title-watch.json').read_text())
+        self.assertEqual(watch['generation'], generation.name)
+        self.assertEqual(watch['run_dir'], self.state['run_dir'])
+        self.assertEqual(watch['offset'], 0)
+        self.assertGreater(watch['deadline'], time.monotonic())
 
     def test_deploy_refuses_new_ids_or_paths_and_records_guest_failure(self):
+        (self.directory / 'title-watch.json').write_text('{}')
         with patch.object(harness, 'owner_alive', return_value=True), patch.object(
                 dev, 'shell', side_effect=RuntimeError('mount failed')) as shell:
             with self.assertRaisesRegex(RuntimeError, 'mount failed'):
                 dev.deploy(self.args, harness)
             self.assertIn('mount failed', next(self.directory.glob('deploy-*/result.txt')).read_text())
+            self.assertFalse((self.directory / 'title-watch.json').exists())
             for title in ('TMPS10071', 'TMPS10072'):
                 self.args.app_dir = package(self.root / title, title)
                 (self.args.app_dir / 'eboot.bin').chmod(0o755)
@@ -444,7 +451,7 @@ class DevHost(unittest.TestCase):
             self.assertEqual(dev.deploy(self.args, harness), 0)
         commands = [call.args[1] for call in shell.call_args_list]
         chunks = []
-        for i, command in enumerate(commands[:-2]):
+        for i, command in enumerate(commands[:-3]):
             prefix = 'sh /mnt/dev-guest.sh observer-source ' + ('reset' if i == 0 else 'append') + ' '
             self.assertTrue(command.startswith(prefix))
             chunk = command.removeprefix(prefix)
@@ -452,8 +459,62 @@ class DevHost(unittest.TestCase):
             chunks.append(chunk)
         self.assertGreater(len(chunks), 1)
         self.assertEqual(gzip.decompress(base64.b64decode(''.join(chunks))), data)
-        self.assertEqual(commands[-2], 'sh /mnt/dev-guest.sh observer-source ready')
-        self.assertRegex(commands[-1], r'^sh /mnt/dev-guest.sh deploy TMPS10071 deploy-[a-f0-9]+ 7$')
+        self.assertEqual(commands[-3], 'sh /mnt/dev-guest.sh observer-source ready')
+        self.assertRegex(commands[-2], r'^sh /mnt/dev-guest.sh deploy-prepare TMPS10071 deploy-[a-f0-9]+ 7$')
+        self.assertRegex(commands[-1], r'^sh /mnt/dev-guest.sh deploy-launch TMPS10071 deploy-[a-f0-9]+$')
+
+    def test_deploy_cursor_excludes_draws_during_stop_and_keeps_fast_launch_draw(self):
+        run = Path(self.state['run_dir'])
+        run.mkdir(parents=True)
+        log = run / 'opgpu-backend.log'
+        old = b'opgpu: phase=context_create ctx=3 pid=100\nopgpu: phase=draw_batch ctx=3 draws=5\n'
+        new = b'opgpu: phase=context_create ctx=4 pid=200\nopgpu: phase=draw_batch ctx=4 draws=2\n'
+        def reply(directory, command, **kwargs):
+            if 'deploy-prepare ' in command:
+                log.write_bytes(old)
+                return 'prepared\n'
+            self.assertIn('deploy-launch ', command)
+            with log.open('ab') as stream:
+                stream.write(new)
+            return 'launched\n'
+        with patch.object(harness, 'owner_alive', return_value=True), patch.object(
+                dev, 'shell', side_effect=reply):
+            dev.deploy(self.args, harness)
+        watch = json.loads((self.directory / 'title-watch.json').read_text())
+        self.assertEqual(watch['offset'], len(old))
+        self.assertEqual(next(self.directory.glob('deploy-*/result.txt')).read_text(), 'prepared\nlaunched\n')
+        watchdog = dev.TitleWatchdog(self.directory)
+        with patch.object(dev, 'capture_stacks') as capture, patch.object(
+                dev.time, 'monotonic', return_value=watch['deadline'] + 1):
+            watchdog.poll()
+            self.assertTrue(watchdog.done)
+            self.assertEqual(watchdog.contexts, {4})
+            capture.assert_not_called()
+
+    def test_failed_launch_disarms_watchdog(self):
+        with patch.object(harness, 'owner_alive', return_value=True), patch.object(
+                dev, 'shell', side_effect=['prepared\n', RuntimeError('launch failed')]):
+            with self.assertRaisesRegex(RuntimeError, 'launch failed'):
+                dev.deploy(self.args, harness)
+        self.assertFalse((self.directory / 'title-watch.json').exists())
+
+    def test_draws_before_stop_do_not_hide_a_replacement_with_no_draws(self):
+        run = Path(self.state['run_dir'])
+        run.mkdir(parents=True)
+        log = run / 'opgpu-backend.log'
+        def reply(directory, command, **kwargs):
+            if 'deploy-prepare ' in command:
+                log.write_bytes(b'opgpu: phase=context_create ctx=3 pid=100\n'
+                                b'opgpu: phase=draw_batch ctx=3 draws=20\n')
+            return 'ok\n'
+        with patch.object(harness, 'owner_alive', return_value=True), patch.object(
+                dev, 'shell', side_effect=reply):
+            dev.deploy(self.args, harness)
+        record = json.loads((self.directory / 'title-watch.json').read_text())
+        with patch.object(dev.time, 'monotonic', return_value=record['deadline']), patch.object(
+                dev, 'capture_stacks') as capture:
+            dev.TitleWatchdog(self.directory).poll()
+            capture.assert_called_once()
 
     def test_cli_pad_and_sending_reports_the_authored_steps(self):
         script = '0:attach,0:press:cross,0:release:cross'
@@ -2252,6 +2313,25 @@ echo "kernel stack pid=$2"
         self.assertLess(install, launch)
         self.assertFalse(any('mount -t nullfs' in call for call in calls))
         self.assertIn(f'umount {self.j}/system_ex/app/TMPS10071', calls)
+
+    def test_prepare_stops_without_launch_and_launch_requires_matching_generation(self):
+        result = self.guest_command('deploy-prepare', 'TMPS10071', 'deploy-abc')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('dev-stopped TMPS10071', result.stdout)
+        self.assertNotIn('dev-launched', result.stdout)
+        self.assertNotIn('launch TMPS10071', (self.r / 'calls').read_text())
+        for title, generation in (('TMPS10072', 'deploy-abc'), ('TMPS10071', 'deploy-old')):
+            result = self.guest_command('deploy-launch', title, generation)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('deploy preparation mismatch', result.stdout)
+        result = self.guest_command('deploy-launch', 'TMPS10071', 'deploy-abc')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('dev-launched TMPS10071', result.stdout)
+        self.assertEqual((self.r / 'dev-active-title').read_text(), 'TMPS10071\n')
+        self.assertFalse((self.r / 'dev-prepared').exists())
+        result = self.guest_command('deploy-launch', 'TMPS10071', 'deploy-abc')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual((self.r / 'calls').read_text().splitlines().count('launch TMPS10071'), 1)
 
     def test_trophy_policy_mounts_after_verify_and_unmounts_first_on_redeploy(self):
         target = self.j / 'system_ex/app/TMPS10071'
