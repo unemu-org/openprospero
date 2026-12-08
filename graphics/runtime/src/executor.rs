@@ -7,7 +7,7 @@ use crate::{
 };
 use opgpu_pm4::{
     opcode,
-    packet::{Engine, Op},
+    packet::{Engine, Jump, Op},
     Applied, Item, ShadowRegs, Walker,
 };
 use std::{
@@ -24,7 +24,7 @@ pub struct Ib {
     pub dwords: u32,
     pub kind: u32,
 }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Submit {
     pub ctx: u32,
     pub queue: u32,
@@ -41,6 +41,12 @@ pub struct Limits {
     /// LABEL events per submit; completion or Error needs one additional slot.
     pub max_labels: u64,
     pub wait_polls: u32,
+    /// Service rounds without producer progress a graphics WAIT_REG_MEM may
+    /// spend on its context's compute queues before it is unsatisfiable. Only
+    /// used when that context has a mapped compute queue (S35 batch 11).
+    pub queue_wait_rounds: u32,
+    /// Sleep between such rounds, so a guest thread can satisfy a queued wait.
+    pub queue_wait_sleep_us: u32,
 }
 impl Default for Limits {
     fn default() -> Self {
@@ -49,6 +55,9 @@ impl Default for Limits {
             max_dwords: 1 << 22,
             max_labels: 1 << 22,
             wait_polls: 1024,
+            // ASSUMED: about one second without any producer progress.
+            queue_wait_rounds: 20_000,
+            queue_wait_sleep_us: 50,
         }
     }
 }
@@ -220,6 +229,8 @@ pub struct Lane {
     /// None is synchronization-only mode; Some enables faithful draw admission.
     pub draws: Option<crate::draw::DrawEngine>,
     checkpoints: VecDeque<DrawCheckpoint>,
+    /// Compute rings run on this lane, serially with its graphics submits.
+    pub queues: crate::compute_queue::Queues,
 }
 
 #[derive(Default)]
@@ -231,9 +242,26 @@ pub struct Runtime {
     pub limits: Limits,
     pub last_summary: Summary,
     pub(crate) fault_dump: crate::fault_dump::FaultDump,
+    // Live transport yields memory waits; replay keeps its synchronous API.
+    pub(crate) defer_waits: bool,
+    pending: BTreeMap<u32, GraphicsResume>,
+}
+
+struct GraphicsResume {
+    submit: Submit,
+    roots: Vec<RootCommands>,
+    stacks: Vec<Vec<Frame>>,
+    done: Vec<bool>,
+    sum: Summary,
+    budget: u64,
+    trace: Option<std::cell::RefCell<crate::fault_dump::Trace>>,
 }
 
 impl Runtime {
+    pub(crate) fn submit_pending(&self, ctx: u32) -> bool {
+        self.pending.contains_key(&ctx)
+    }
+
     pub fn create(&mut self, ctx: u32) -> Result<(), Fault> {
         self.device.mappings.create(ctx)?;
         self.lane.states.insert(
@@ -254,8 +282,38 @@ impl Runtime {
             engine.forget_context(ctx);
         }
         self.lane.states.remove(&ctx);
+        self.pending.remove(&ctx);
+        self.lane.queues.destroy(ctx);
         self.display.destroy(ctx);
         Ok(())
+    }
+    /// QUEUE_MAP: record a compute ring. Nothing is read until a service point.
+    pub fn queue_map(
+        &mut self,
+        ctx: u32,
+        map: crate::compute_queue::QueueMap,
+    ) -> Result<(), Fault> {
+        if !self.lane.states.contains_key(&ctx) {
+            return Err(Fault::NoContext(ctx));
+        }
+        self.lane.queues.map(ctx, map)
+    }
+    /// QUEUE_UNMAP: stop watching the ring and abandon its unexecuted work.
+    pub fn queue_unmap(&mut self, ctx: u32, queue: u32) -> Result<(), Fault> {
+        if !self.lane.states.contains_key(&ctx) {
+            return Err(Fault::NoContext(ctx));
+        }
+        self.lane.queues.unmap(ctx, queue)
+    }
+    pub fn queue_status(&self, ctx: u32, queue: u32) -> Option<crate::compute_queue::QueueStatus> {
+        self.lane.queues.status(ctx, queue)
+    }
+    /// Announce the write pointer acquired before this kick's MAP snapshot.
+    pub fn queue_doorbell(&mut self, ctx: u32, queue: u32, wptr: u32) -> Result<(), Fault> {
+        if !self.lane.states.contains_key(&ctx) {
+            return Err(Fault::NoContext(ctx));
+        }
+        self.lane.queues.doorbell(ctx, queue, wptr)
     }
     /// Install a caller-supplied CP image; never synthesize firmware defaults.
     pub fn install_clear_state(&mut self, ctx: u32, image: &[(u32, u32)]) -> Result<(), Fault> {
@@ -281,16 +339,31 @@ impl Runtime {
         sink: &mut impl Sink,
     ) -> Result<Summary, Fault> {
         backing.submit_ingress()?;
+        let mut saved = self.pending.remove(&submit.ctx);
+        if saved.as_ref().is_some_and(|p| p.submit != *submit) {
+            self.pending.insert(submit.ctx, saved.take().unwrap());
+            return Err(Fault::BadMessage(
+                "context has a blocked graphics submit".into(),
+            ));
+        }
+        let resuming = saved.is_some();
         self.lane.checkpoints.clear();
-        let trace = self.fault_dump.begin();
-        if let Some(trace) = &trace {
+        let trace = if let Some(p) = saved.as_mut() {
+            p.trace.take()
+        } else {
+            self.fault_dump.begin()
+        };
+        if let Some(trace) = trace.as_ref().filter(|_| !resuming) {
             trace.borrow_mut().initial = self.lane.states.get(&submit.ctx).cloned();
         }
         self.display.failed_or_started(submit.ctx);
+        // Each resumed segment starts with fresh preparation caches: compute
+        // producers may have changed graphics resources while this lane yielded.
         if let Some(draws) = &mut self.lane.draws {
             draws.begin_submit();
         }
-        let mut sum = Summary::default();
+        let mut sum = saved.as_ref().map_or_else(Summary::default, |p| p.sum);
+        let mut continuation = None;
         let result = (|| {
             let state = self
                 .lane
@@ -299,7 +372,7 @@ impl Runtime {
                 .ok_or(Fault::NoContext(submit.ctx))?;
             if submit.queue != 0
                 || submit.flags != 0
-                || submit.ibs.is_empty()
+                || (submit.ibs.is_empty() && submit.flip_token != 0)
                 || submit.ibs.len() > 128
             {
                 return Err(Fault::BadMessage("SUBMIT queue/flags/count".into()));
@@ -312,8 +385,15 @@ impl Runtime {
             // Shader/resource memory is still read at its ordered use point.
             // S4b: the cross-lane producer join must precede this acquisition,
             // not merely Run::flush_command_dependency below (finding 4).
-            let mut commands =
-                CommandBacking::new(&self.device.mappings, backing, submit, self.limits);
+            let mut commands = if let Some(p) = saved.as_mut() {
+                CommandBacking {
+                    inner: backing,
+                    roots: std::mem::take(&mut p.roots),
+                    trace: None,
+                }
+            } else {
+                CommandBacking::new(&self.device.mappings, backing, submit, self.limits)
+            };
             commands.trace = trace.as_ref();
             let mut run = Run {
                 maps: &self.device.mappings,
@@ -324,7 +404,7 @@ impl Runtime {
                 submit,
                 sum: &mut sum,
                 limits: self.limits,
-                budget: 0,
+                budget: saved.as_ref().map_or(0, |p| p.budget),
                 last_ns: &mut self.last_ns,
                 draw_base: self.lane.draws.as_ref().map_or(0, |d| d.executed),
                 refusal_base: self
@@ -337,12 +417,26 @@ impl Runtime {
                 trace: trace.as_ref(),
                 other_skipped_draws: 0,
                 draws: &mut self.lane.draws,
+                ring: None,
+                queues: Some(&mut self.lane.queues),
+                yielded: false,
+                defer_wait: self.defer_waits,
+                memory_blocked: false,
             };
+            // Compute work announced before this submit may run first: a legal
+            // interleaving of independent queues. Queue faults stay per queue.
+            run.service_queues();
             // Each engine keeps FIFO order. Normally retain descriptor order;
             // at a counter wait, advance the other engine until it can unblock us.
             // Never execute past an unsatisfied wait, or silently complete a stall.
-            let mut stacks: Vec<Vec<Frame>> = (0..submit.ibs.len()).map(|_| Vec::new()).collect();
-            let mut done = vec![false; submit.ibs.len()];
+            let mut stacks = saved.as_mut().map_or_else(
+                || (0..submit.ibs.len()).map(|_| Vec::new()).collect(),
+                |p| std::mem::take(&mut p.stacks),
+            );
+            let mut done = saved.as_mut().map_or_else(
+                || vec![false; submit.ibs.len()],
+                |p| std::mem::take(&mut p.done),
+            );
             let mut blocked = 0u8;
             while done.iter().any(|&v| !v) {
                 let heads = [0, 1].map(|kind| {
@@ -358,6 +452,13 @@ impl Runtime {
                     .copied()
                     .filter(|&i| blocked & (1 << submit.ibs[i].kind) == 0)
                     .min();
+                if runnable.is_none() && run.memory_blocked {
+                    run.flush_draws("blocked_wait")?;
+                    let budget = run.budget;
+                    drop(run);
+                    continuation = Some((commands.roots, stacks, done, budget));
+                    return Ok(());
+                }
                 let index = runnable
                     .or_else(|| heads.iter().flatten().copied().min())
                     .unwrap();
@@ -390,9 +491,30 @@ impl Runtime {
                 }
             }
             run.flush_draws("submit_completion")?;
+            // Run compute work this submit unblocked or that arrived meanwhile.
+            run.service_queues();
             Ok(())
         })();
         self.lane.checkpoints = VecDeque::new();
+        if let Some((roots, stacks, done, budget)) = continuation {
+            if let Some(draws) = &mut self.lane.draws {
+                draws.end_submit();
+            }
+            self.pending.insert(
+                submit.ctx,
+                GraphicsResume {
+                    submit: submit.clone(),
+                    roots,
+                    stacks,
+                    done,
+                    budget,
+                    sum,
+                    trace,
+                },
+            );
+            self.last_summary = sum;
+            return Ok(sum); // No completion or ERROR: the original request still owns its head.
+        }
         match result {
             Ok(()) => {
                 if let Some(trace) = trace {
@@ -451,18 +573,237 @@ impl Runtime {
     }
 }
 
+/// Execute one queue's ring from its read pointer (S35 batch 11). Acquires an
+/// immutable snapshot up to the doorbell, runs it on a ring-mode Run with the
+/// queue's own registers, and publishes the read pointer after the retired
+/// packets. Blocked waits keep their frames for the next service point.
+#[allow(clippy::too_many_arguments)]
+fn service_queue<B: Backing, C: Clock, S: Sink>(
+    maps: &Mappings,
+    queue: &mut crate::compute_queue::Queue,
+    ctx: u32,
+    backing: &mut B,
+    clock: &mut C,
+    sink: &mut S,
+    draws: &mut Option<crate::draw::DrawEngine>,
+    last_ns: &mut Option<u128>,
+    limits: Limits,
+    response_sum: &mut Summary,
+) -> bool {
+    use crate::compute_queue::{acquire_to, publish_rptr, MAX_ACQUISITIONS};
+    if queue.fault.is_some() {
+        return false;
+    }
+    let submit = Submit {
+        ctx,
+        queue: queue.map.queue,
+        submit_id: 0,
+        flip_token: 0,
+        flags: 0,
+        ibs: Vec::new(),
+    };
+    let mask = queue.map.ring_dwords() - 1;
+    let mut progress = false;
+    for _ in 0..MAX_ACQUISITIONS {
+        if queue.pending.is_none() {
+            match acquire_to(maps, backing, ctx, &queue.map, queue.rptr, queue.wptr) {
+                Ok(None) => break,
+                Ok(Some(a)) => {
+                    queue.acquisitions += 1;
+                    let dwords = (a.bytes.len() / 4) as u32;
+                    queue.pending = Some(RingResume {
+                        start: a.start,
+                        end: a.end,
+                        frames: vec![Frame {
+                            trace_ib: None,
+                            bytes: a.bytes,
+                            // Unwrapped VA: packets past the seam keep increasing
+                            // addresses; faults are folded back into the ring.
+                            ib: Ib {
+                                va: queue.map.ring_address(u64::from(a.start)),
+                                dwords,
+                                kind: 0,
+                            },
+                            depth: 0,
+                            resume: 0,
+                        }],
+                    });
+                }
+                Err(fault) => {
+                    fail_queue(queue, ctx, fault);
+                    break;
+                }
+            }
+        }
+        let pending = queue.pending.as_mut().expect("acquired ring");
+        let labels_before = response_sum.labels;
+        let mut sum = Summary {
+            labels: labels_before,
+            ..Summary::default()
+        };
+        let mut checkpoints = VecDeque::new();
+        let (draw_base, refusal_base) = draws
+            .as_ref()
+            .map_or((0, 0), |d| (d.executed, d.refusals.values().sum::<u64>()));
+        let result = Run {
+            maps,
+            state: &mut queue.state,
+            backing: &mut *backing,
+            clock: &mut *clock,
+            sink: &mut *sink,
+            submit: &submit,
+            sum: &mut sum,
+            limits,
+            budget: 0,
+            last_ns: &mut *last_ns,
+            draws: &mut *draws,
+            draw_base,
+            refusal_base,
+            other_skipped_draws: 0,
+            checkpoints: &mut checkpoints,
+            reported_shader_fault: None,
+            trace: None,
+            ring: Some(queue.map.queue),
+            queues: None,
+            yielded: false,
+            defer_wait: false,
+            memory_blocked: false,
+        }
+        .ib(0, &mut pending.frames, false);
+        queue.packets += sum.packets;
+        queue.dispatches += sum.executed_dispatches;
+        queue.labels += sum.labels - labels_before;
+        response_sum.labels = sum.labels;
+        progress |= sum.packets != 0;
+        // frames[0] is the ring until it finishes; its resume is the retired
+        // position (precise: the yielded or faulting packet is not retired).
+        let retired = match pending.frames.first() {
+            Some(ring) => pending.start.wrapping_add(ring.resume as u32) & mask,
+            None => pending.end,
+        };
+        let done = matches!(result, Ok(true));
+        if done {
+            queue.pending = None;
+        }
+        progress |= retired != queue.rptr;
+        queue.rptr = retired;
+        if queue.published != Some(retired) {
+            if let Err(fault) = publish_rptr(maps, backing, ctx, &queue.map, retired) {
+                fail_queue(queue, ctx, fault);
+                break;
+            }
+            queue.published = Some(retired);
+        }
+        match result {
+            Ok(true) => continue,
+            Ok(false) => break,
+            Err(fault) => {
+                fail_queue(queue, ctx, fault);
+                break;
+            }
+        }
+    }
+    progress
+}
+
+/// A queue fault stops that queue (on hardware: a hung HQD). Its later fences
+/// stay unpublished; graphics waits on them become UnsatisfiedWait faults.
+fn fail_queue(queue: &mut crate::compute_queue::Queue, ctx: u32, fault: Fault) {
+    let bytes = u64::from(queue.map.ring_dwords()) * 4;
+    let fault = match fault {
+        Fault::BadPacket { va, reason }
+            if va >= queue.map.ring_va + bytes && va < queue.map.ring_va + 2 * bytes =>
+        {
+            Fault::BadPacket {
+                va: va - bytes,
+                reason,
+            }
+        }
+        other => other,
+    };
+    eprintln!(
+        "opgpu: compute queue fault ctx={ctx} queue={} pipe={} slot={} rptr={:#x}: {fault}; queue stopped, no later fence of it is published",
+        queue.map.queue, queue.map.pipe, queue.map.slot, queue.rptr
+    );
+    queue.pending = None;
+    queue.fault = Some(fault);
+}
+
+fn item_dwords(item: &Item<'_>) -> usize {
+    match item {
+        Item::Type3 { header, .. } | Item::Type0 { header, .. } => 1 + header.body_len(),
+        _ => 1,
+    }
+}
+
 fn validate_ib(ib: Ib) -> Result<(), Fault> {
     if ib.kind > 1 || ib.dwords == 0 || ib.dwords > 0xf_ffff || ib.va & 3 != 0 {
         return Err(Fault::BadMessage("IB kind/size/alignment".into()));
     }
     Ok(())
 }
-struct Frame {
+
+fn jump_fault(at: u64, j: Jump, reason: &str) -> Fault {
+    Fault::packet(
+        at,
+        format!(
+            "unsupported IB {reason}: base_lo={:#010x} base_hi={:#010x} control={:#010x}",
+            j.base_lo, j.base_hi, j.control
+        ),
+    )
+}
+
+fn validate_jump(at: u64, j: Jump) -> Result<(), Fault> {
+    // GFX7 DE/CE and MEC share VMID[27:24]: Linux v6.12
+    // gfx_v7_0_ring_emit_ib_gfx/compute (the latter also emits VALID):
+    // https://github.com/torvalds/linux/blob/v6.12/drivers/gpu/drm/amd/amdgpu/gfx_v7_0.c
+    // TCL2_VOLATILE[22], VALID[23], CACHE_POLICY[29:28] (0 LRU, 1 Stream,
+    // 2 Bypass) are documented in the same version's cikd.h:
+    // https://github.com/torvalds/linux/blob/v6.12/drivers/gpu/drm/amd/amdgpu/cikd.h
+    // VMID never selects a runtime context: all fetches use submit.ctx's MAP
+    // table. Cache/valid hints have no effect on our acquired byte snapshots.
+    // CHAIN[20] is implemented by the frame stack (refused at the ring root);
+    // PRE_ENA[21] and the base word's SWAP remain explicit refusals.
+    const SIZE: u32 = 0x000f_ffff;
+    const CHAIN: u32 = 1 << 20;
+    const TCL2_VOLATILE: u32 = 1 << 22;
+    const VALID: u32 = 1 << 23;
+    const VMID: u32 = 0xf << 24;
+    const CACHE_POLICY: u32 = 3 << 28;
+    const SUPPORTED: u32 = SIZE | CHAIN | TCL2_VOLATILE | VALID | VMID | CACHE_POLICY;
+    let reason = if j.swap() != 0 {
+        Some("SWAP")
+    } else if j.pre_ena() {
+        Some("PRE_ENA")
+    } else if j.control & !SUPPORTED != 0 {
+        Some("reserved control bits")
+    } else if j.control & CACHE_POLICY == CACHE_POLICY {
+        Some("reserved CACHE_POLICY=3")
+    } else if j.base_hi & !0xff != 0 {
+        Some("address bits above 39")
+    } else {
+        None
+    };
+    if let Some(reason) = reason {
+        return Err(jump_fault(at, j, reason));
+    }
+    Ok(())
+}
+
+pub(crate) struct Frame {
     trace_ib: Option<usize>,
     bytes: Vec<u8>,
     ib: Ib,
     depth: u8,
     resume: usize,
+}
+
+/// A compute ring's acquired snapshot and its resumable frames. frames\[0\] is
+/// the ring; nested indirect buffers sit above it while they run.
+pub(crate) struct RingResume {
+    start: u32,
+    end: u32,
+    frames: Vec<Frame>,
 }
 
 struct RootCommands {
@@ -659,6 +1000,9 @@ impl<B: Backing> Backing for CommandBacking<'_, B> {
         self.patch_roots(id, offset, data);
         Ok(())
     }
+    fn read_acquire(&self, spans: &[(u32, u64, usize)], out: &mut [u8]) -> Result<(), String> {
+        self.inner.read_acquire(spans, out)
+    }
     fn write_release(&mut self, spans: &[(u32, u64, usize)], data: &[u8]) -> Result<(), String> {
         // No guest store may follow publication. Updating our owned command
         // snapshots is private bookkeeping, never a second write to guest RAM.
@@ -708,6 +1052,14 @@ struct Run<'a, B, C, S> {
     checkpoints: &'a mut VecDeque<DrawCheckpoint>,
     reported_shader_fault: Option<u64>,
     trace: Option<&'a std::cell::RefCell<crate::fault_dump::Trace>>,
+    /// Some(queue) when this run executes a compute ring.
+    ring: Option<u32>,
+    /// A graphics run's view of the lane's compute queues (None on rings).
+    queues: Option<&'a mut crate::compute_queue::Queues>,
+    /// An unsatisfied ring or live graphics memory wait yields its saved frame.
+    yielded: bool,
+    defer_wait: bool,
+    memory_blocked: bool,
 }
 // Checkpoints arrive in serial order. Skipped/immediate draws are removed at
 // the tail on that draw; completed prefixes leave at the head. Each prune has
@@ -904,6 +1256,13 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
                     Err(fault) => self.flush_draws("packet_fault").and(Err(fault)),
                     ok => ok,
                 };
+                // Stop before an unsatisfied memory wait and reuse this frame
+                // at the next service point; the wait did not execute.
+                if result.is_ok() && std::mem::take(&mut self.yielded) {
+                    self.sum.packets -= 1;
+                    blocked_at = Some(((item.va() - top.ib.va) / 4) as usize);
+                    break;
+                }
                 if result.is_err() && self.draws.as_ref().and_then(|d| d.fault_serial).is_some() {
                     log.action = "deferred_shader_fault";
                 } else if result.is_err() {
@@ -936,6 +1295,11 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
                 }
                 self.sink.log(log);
                 result?;
+                if self.ring.is_some() {
+                    // Retired position, so a later fault publishes a precise
+                    // read pointer: every packet before it has executed.
+                    top.resume = ((item.va() - top.ib.va) / 4) as usize + item_dwords(&item);
+                }
                 if let Some(j) = item.jump() {
                     jump = Some(*j);
                     break;
@@ -951,16 +1315,7 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
                 continue;
             };
             let at = top.ib.va + (top.resume * 4) as u64 - 16;
-            if j.swap() != 0
-                || j.pre_ena()
-                || j.control & !0x009f_ffff != 0
-                || j.base_hi & !0xff != 0
-            {
-                return Err(Fault::packet(
-                    at,
-                    "unsupported IB swap/preemption/control/address",
-                ));
-            }
+            validate_jump(at, j)?;
             let depth = if j.chain() {
                 top.depth
             } else {
@@ -981,6 +1336,181 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
             stack.push(self.load(target, depth, None, parent_ib)?);
         }
         Ok(true)
+    }
+    /// MEC packet admission on a compute ring (S35 batch 11). Unlisted packets,
+    /// including all graphics state, draws and CE work, are explicit refusals.
+    /// Admitted packets are then validated by the shared arms, exactly as on the
+    /// graphics queue (EVENT_WRITE and EVENT_WRITE_EOS keep their refusals there).
+    fn ring_admit(&self, item: &Item<'_>, depth: u8) -> Result<(), Fault> {
+        let at = item.va();
+        let refuse = |what: String| {
+            Err(Fault::packet(
+                at,
+                format!("compute ring: unsupported {what}"),
+            ))
+        };
+        let (header, op) = match item {
+            Item::Type2 { .. } | Item::NopPad { .. } => return Ok(()),
+            Item::Type3 { header, op, .. } => (header, op),
+            // The ring holds whole packets up to the doorbell: a partial one
+            // means the producer published too early. Nested IBs keep their rule.
+            Item::Truncated { .. } if depth == 0 => {
+                return refuse("packet crossing the doorbell write pointer".into())
+            }
+            Item::Truncated { .. } => return Ok(()),
+            other => return refuse(format!("{other:?}")),
+        };
+        let admitted = match op {
+            Op::Nop { .. }
+            | Op::DispatchDirect { .. }
+            | Op::AcquireMem(_)
+            | Op::EventWrite { .. }
+            | Op::EndOfShader(_) => true,
+            // COMPUTE_* registers only: SH dwords 0x2e00..0x2e80 (Mesa gfx7.json).
+            Op::SetReg(r) => {
+                r.window == opgpu_pm4::Window::Sh
+                    && r.first_dword() >= 0x2e00
+                    && r.first_dword() + r.values.len() as u32 <= 0x2e80
+            }
+            Op::DispatchIndirect {
+                args: opgpu_pm4::packet::DispatchArgs::Addr(_),
+                ..
+            } => true,
+            Op::WriteData(w) => w.engine_sel() == 0,
+            Op::WaitRegMem(w) => !w.pfp(),
+            Op::DmaData(d) => !d.pfp(),
+            // The ring is a snapshot up to the doorbell: a CHAIN out of it
+            // would leave the read pointer undefined.
+            Op::Jump(j) if depth == 0 && j.chain() => {
+                return Err(jump_fault(at, *j, "CHAIN from the ring itself"))
+            }
+            Op::Jump(j) => j.engine == Engine::Draw,
+            Op::EndOfPipe(e) if e.release_mem && e.int_sel() != 0 => {
+                return refuse(
+                    "RELEASE_MEM interrupt: a v1 LABEL has no compute-pipe event identity".into(),
+                )
+            }
+            Op::EndOfPipe(e) => e.release_mem,
+            _ => false,
+        };
+        if admitted {
+            Ok(())
+        } else {
+            refuse(format!(
+                "{}: {op:?}",
+                opcode::name(header.opcode()).unwrap_or("opcode")
+            ))
+        }
+    }
+    /// One policy for memory waits: the stream owns its saved position; producer
+    /// service never consumes it. Graphics retains its CPU polling budget, while
+    /// compute yields after one observation. Live graphics may then suspend until
+    /// ingress or a timer wake; synchronous execution has bounded service rounds.
+    fn wait_memory(&mut self, at: u64, w: &opgpu_pm4::packet::WaitRegMem) -> Result<(), Fault> {
+        let ctx = self.submit.ctx;
+        let mut last = None;
+        let polls = if self.ring.is_some() {
+            1
+        } else {
+            self.limits.wait_polls
+        };
+        for _ in 0..polls {
+            if self.wait_ready(w, &mut last)? {
+                return Ok(());
+            }
+            std::hint::spin_loop();
+        }
+        if self.ring.is_some() {
+            self.yielded = true;
+            return Ok(());
+        }
+        let has_queues = self.queues.as_ref().is_some_and(|q| q.has(ctx));
+        if has_queues || self.defer_wait {
+            let rounds = if self.defer_wait {
+                self.limits.queue_wait_rounds
+            } else {
+                self.limits.queue_wait_rounds.saturating_mul(16)
+            };
+            let mut idle = 0u32;
+            for _ in 0..=rounds {
+                let progressed = self.service_queues();
+                if self.wait_ready(w, &mut last)? {
+                    return Ok(());
+                }
+                if progressed {
+                    idle = 0;
+                    continue;
+                }
+                idle += 1;
+                if self.defer_wait || idle > self.limits.queue_wait_rounds {
+                    break;
+                }
+                if self.limits.queue_wait_sleep_us != 0 {
+                    std::thread::sleep(std::time::Duration::from_micros(u64::from(
+                        self.limits.queue_wait_sleep_us,
+                    )));
+                }
+            }
+        }
+        if self.defer_wait {
+            self.yielded = true;
+            self.memory_blocked = true;
+            return Ok(());
+        }
+        Err(Fault::UnsatisfiedWait {
+            va: at,
+            address: w.addr(),
+            reference: w.reference,
+            mask: w.mask,
+            function: format!("{:?}", w.function()),
+            last,
+            producers: if has_queues {
+                self.queues.as_ref().unwrap().describe(ctx)
+            } else {
+                "no compute queue is mapped for this context".into()
+            },
+        })
+    }
+
+    fn wait_ready(
+        &mut self,
+        w: &opgpu_pm4::packet::WaitRegMem,
+        last: &mut Option<u32>,
+    ) -> Result<bool, Fault> {
+        let mut bytes = [0; 4];
+        self.maps
+            .read_acquire(self.backing, self.submit.ctx, w.addr(), &mut bytes)?;
+        fence(Ordering::Acquire);
+        let value = u32::from_le_bytes(bytes);
+        *last = Some(value);
+        Ok(w.function().holds(value, w.mask, w.reference) == Some(true))
+    }
+    /// Run this context's compute queues until each is idle, blocked or faulted.
+    /// Returns whether any queue executed a packet or moved its read pointer.
+    /// A queue fault stops that queue only; it never fails the graphics submit.
+    fn service_queues(&mut self) -> bool {
+        let ctx = self.submit.ctx;
+        // Titles without compute queues (Celeste) stop at this map lookup.
+        let Some(queues) = self.queues.as_deref_mut().filter(|q| q.has(ctx)) else {
+            return false;
+        };
+        let mut progress = false;
+        for id in queues.ids(ctx) {
+            let queue = queues.get_mut(ctx, id).expect("listed compute queue");
+            progress |= service_queue(
+                self.maps,
+                queue,
+                ctx,
+                &mut *self.backing,
+                &mut *self.clock,
+                &mut *self.sink,
+                &mut *self.draws,
+                &mut *self.last_ns,
+                self.limits,
+                self.sum,
+            );
+        }
+        progress
     }
     fn counter_blocked(&self, item: &Item<'_>, kind: u32) -> bool {
         let Item::Type3 { header, op, .. } = item else {
@@ -1180,6 +1710,9 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
         frame: &Frame,
     ) -> Result<(), Fault> {
         let at = item.va();
+        if self.ring.is_some() {
+            self.ring_admit(item, frame.depth)?;
+        }
         let (header, op) = match *item {
             Item::Type0 { .. } => {
                 let applied = self
@@ -1658,34 +2191,11 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
                 {
                     return Err(Fault::packet(at, "unsupported WAIT_REG_MEM control"));
                 }
-                let mut ready = false;
-                let mut last = None;
-                // S4b: an ingress barrier must complete every older request
-                // before this bounded poll, even if its producer is delayed by
-                // a fence or pipeline compilation (finding 5). Own output has
-                // already been joined above; never wait holding it or locks.
-                for _ in 0..self.limits.wait_polls {
-                    let mut bytes = [0; 4];
-                    self.maps
-                        .read(self.backing, self.submit.ctx, w.addr(), &mut bytes)?;
-                    fence(Ordering::Acquire);
-                    let value = u32::from_le_bytes(bytes);
-                    last = Some(value);
-                    if w.function().holds(value, w.mask, w.reference) == Some(true) {
-                        ready = true;
-                        break;
-                    }
-                    std::hint::spin_loop();
-                }
-                if !ready {
-                    return Err(Fault::packet(
-                        at,
-                        format!(
-                            "WAIT_REG_MEM poll budget exhausted: address={:#x} last={} reference={:#010x} mask={:#010x} function={:?}",
-                            w.addr(), last.map_or_else(|| "unread".into(), |v| format!("{v:#010x}")),
-                            w.reference, w.mask, w.function(),
-                        ),
-                    ));
+                // Own output was joined above. Keep CPU observations and
+                // compute producer service under the same wait policy.
+                self.wait_memory(at, &w)?;
+                if self.yielded {
+                    return Ok(());
                 }
                 // A constant condition observes no CPU-to-GPU dependency.
                 // The ordinary first successful poll still counts as an acquire.
@@ -1707,6 +2217,34 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
                 // A CPU wave must see completed graphics writes, including resident
                 // attachments and aliases. Resolve deferred draw faults first.
                 self.flush_draws("compute_dispatch")?;
+                let op = match op {
+                    // Compute-ring layout (three-dword body, pm4 DispatchArgs::Addr):
+                    // group counts at an absolute VA, read after the drain above.
+                    Op::DispatchIndirect {
+                        args: opgpu_pm4::packet::DispatchArgs::Addr(va),
+                        initiator,
+                    } if self.ring.is_some() => {
+                        if va & 3 != 0 {
+                            return Err(Fault::packet(
+                                at,
+                                "compute ring: unaligned DISPATCH_INDIRECT arguments",
+                            ));
+                        }
+                        let mut bytes = [0; 12];
+                        self.maps
+                            .read(self.backing, self.submit.ctx, va, &mut bytes)?;
+                        let word = |i: usize| {
+                            u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap())
+                        };
+                        Op::DispatchDirect {
+                            x: word(0),
+                            y: word(1),
+                            z: word(2),
+                            initiator,
+                        }
+                    }
+                    other => other,
+                };
                 let executed = crate::compute::execute(
                     self.maps,
                     self.backing,
@@ -1793,6 +2331,127 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
 }
 
 #[cfg(test)]
+mod memory_wait_tests {
+    use super::*;
+    use crate::{Map, PageImages, GPU_READ, GPU_WRITE};
+    use opgpu_pm4::{header::pkt3, opcode, words::to_bytes};
+    use std::cell::Cell;
+
+    #[derive(Default)]
+    struct Capture(Vec<Event>);
+    impl Sink for Capture {
+        fn event(&mut self, event: Event) {
+            self.0.push(event);
+        }
+        fn log(&mut self, _: Log) {}
+    }
+
+    struct CpuRelease {
+        pages: PageImages,
+        polls: Cell<u32>,
+        release_at: u32,
+    }
+    impl Backing for CpuRelease {
+        fn check(&self, id: u32, off: u64, n: usize, write: bool) -> Result<(), String> {
+            self.pages.check(id, off, n, write)
+        }
+        fn read(&self, id: u32, off: u64, out: &mut [u8]) -> Result<(), String> {
+            if off == 0x100 && out.len() == 4 {
+                self.polls.set(self.polls.get() + 1);
+                out.copy_from_slice(&u32::from(self.polls.get() >= self.release_at).to_le_bytes());
+                return Ok(());
+            }
+            self.pages.read(id, off, out)
+        }
+        fn write(&mut self, id: u32, off: u64, bytes: &[u8]) -> Result<(), String> {
+            self.pages.write(id, off, bytes)
+        }
+    }
+
+    #[test]
+    fn live_graphics_preserves_cpu_release_poll_budget_without_compute() {
+        for defer in [false, true] {
+            for release_at in [2, Limits::default().wait_polls] {
+                let mut runtime = Runtime::default();
+                runtime.defer_waits = defer;
+                runtime.create(1).unwrap();
+                runtime
+                    .device
+                    .mappings
+                    .map(
+                        1,
+                        Map {
+                            va: 0x10000,
+                            size: 0x1000,
+                            attr: GPU_READ | GPU_WRITE,
+                            backing: 1,
+                            backing_offset: 0,
+                        },
+                    )
+                    .unwrap();
+                let words = [
+                    pkt3(opcode::WAIT_REG_MEM, 5, false),
+                    0x13,
+                    0x10100,
+                    0,
+                    1,
+                    !0,
+                    10,
+                    pkt3(opcode::EVENT_WRITE_EOP, 4, false),
+                    0x514,
+                    0x10104,
+                    1 << 29,
+                    99,
+                    0,
+                ];
+                let mut pages = PageImages::default();
+                pages.insert(1, 0, vec![0; 0x1000]).unwrap();
+                pages.write(1, 0, &to_bytes(&words)).unwrap();
+                let mut backing = CpuRelease {
+                    pages,
+                    polls: Cell::new(0),
+                    release_at,
+                };
+                let submit = Submit {
+                    ctx: 1,
+                    queue: 0,
+                    submit_id: 7,
+                    flip_token: 0,
+                    flags: 0,
+                    ibs: vec![Ib {
+                        va: 0x10000,
+                        dwords: words.len() as u32,
+                        kind: 0,
+                    }],
+                };
+                let mut sink = Capture::default();
+                let summary = runtime
+                    .submit(
+                        &submit,
+                        &mut backing,
+                        &mut clock::HostClock::default(),
+                        &mut sink,
+                    )
+                    .unwrap();
+                assert!(matches!(
+                    sink.0.last(),
+                    Some(Event::SubmitComplete {
+                        ctx: 1,
+                        submit_id: 7
+                    })
+                ));
+                assert_eq!(backing.polls.get(), release_at);
+                assert!(!runtime.submit_pending(1));
+                assert_eq!(summary.labels, 1);
+                let mut fence = [0; 4];
+                backing.pages.read(1, 0x104, &mut fence).unwrap();
+                assert_eq!(u32::from_le_bytes(fence), 99);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod import_capability_tests {
     use super::*;
     use std::{os::fd::IntoRawFd, sync::Arc};
@@ -1873,6 +2532,11 @@ mod import_capability_tests {
             checkpoints: &mut VecDeque::new(),
             reported_shader_fault: None,
             trace: None,
+            ring: None,
+            queues: None,
+            yielded: false,
+            defer_wait: false,
+            memory_blocked: false,
         };
         CHECKPOINT_WORK.with(|n| n.set(0));
         for serial in 1..=512 {
@@ -1993,6 +2657,11 @@ mod import_capability_tests {
             checkpoints: &mut checkpoints,
             reported_shader_fault: None,
             trace: Some(&trace),
+            ring: None,
+            queues: None,
+            yielded: false,
+            defer_wait: false,
+            memory_blocked: false,
         };
         run.restore_fault_state();
         assert_eq!(trace.borrow().serial, 7);

@@ -296,7 +296,82 @@ static void publisher_scenario(uint16_t older,uint16_t younger,bool stalled,unsi
  for(unsigned i=0;i<2;i++)assert(!pthread_join(threads[i],NULL));
  assert(!pthread_mutex_destroy(&s.mtx));assert(!pthread_rwlock_destroy(&s.run));
 }
+/* Exercise the actual transport admission predicate, not a GC send double.
+ * A retained same-context SUBMIT must not trap its own MAP/bell producer. */
+static void late_producer_scenario(unsigned maps){
+ atomic_store(&clock_bias,0);pause_control=false;
+ struct ring q={0};struct opgpu_softc s={.vq=&q,.epoch=7,.timeout_ms=2000,.submit_timeout_ms=60000};
+ assert(!pthread_mutex_init(&s.mtx,NULL));assert(!pthread_rwlock_init(&s.run,NULL));
+ unsigned char buffers[OPGPU_MAP_BATCH][OPGPU_FRAME_MAX]={0},frames[3][OPGPU_MAP_BATCH*52]={{0}};
+ struct sglist sg[OPGPU_MAP_BATCH];struct caller c[3];pthread_t threads[3];
+ const uint16_t types[]={0x30,0x20,0x33};
+ const size_t sizes[]={64,52,28};
+ for(unsigned i=0;i<OPGPU_MAP_BATCH;i++)
+  s.command[i]=(struct opgpu_live_slot){.cookie_kind=2,.buffer=buffers[i],.sg=&sg[i]};
+ for(unsigned i=0;i<3;i++){
+  struct opgpu_header h={.type=types[i]};uint32_t ctx=8;
+  memcpy(frames[i],&h,16);memcpy(frames[i]+16,&ctx,4);
+  c[i]=(struct caller){.s=&s,.x={.frame=frames[i],.size=sizes[i],.ctx=ctx,.epoch=7,
+   .submit_id=i==0?91:0,.receive=callback}};
+  c[i].x.arg=&c[i];
+ }
+ /* Both small and maximum batches must progress beside the retained head. */
+ for(unsigned i=1;i<maps;i++)memcpy(frames[1]+i*52,frames[1],52);
+ c[1].x.count=maps;
+ unsigned first=maps<OPGPU_MAP_BATCH?maps:OPGPU_MAP_BATCH-1;
+ assert(!pthread_create(&threads[0],NULL,call,&c[0]));
+ mtx_lock(&s.mtx);wait_published(&s,1);mtx_unlock(&s.mtx);
+ assert(!pthread_create(&threads[1],NULL,call,&c[1]));
+ mtx_lock(&s.mtx);wait_published(&s,1+first);
+ assert(!c[0].done&&!c[1].done);
+ for(unsigned i=1;i<=first;i++){
+  assert(((struct opgpu_header *)q.published[i]->buffer)->type==0x20);
+  assert(((struct opgpu_header *)q.published[i]->buffer)->seq==1+i);
+ }
+ mtx_unlock(&s.mtx);assert(!pthread_create(&threads[2],NULL,call,&c[2]));mtx_lock(&s.mtx);
+ /* The bell cannot pass an outstanding MAP, even though it can pass SUBMIT. */
+ uint64_t until=get_cyclecount()+2000000000;bool admitted=false;
+ while(!admitted){
+  for(unsigned i=0;i<OPGPU_NLIVE;i++)if(s.outstanding[i].transfer==&c[2].x)admitted=true;
+  assert(get_cyclecount()<until);if(!admitted)msleep(&s,&s.mtx,0,"test",1);
+ }
+ assert(q.published_count==1+first);
+ for(unsigned i=1;i<=first;i++)used(&s,i);
+ if(first<maps){
+  wait_published(&s,1+maps);
+  assert(!c[0].done&&!c[1].done&&!c[2].done);
+  assert(((struct opgpu_header *)q.published[maps]->buffer)->type==0x20);
+  assert(((struct opgpu_header *)q.published[maps]->buffer)->seq==1+maps);
+  used(&s,maps);
+ }
+ wait_done(&c[1]);wait_published(&s,maps+2);
+ assert(!c[0].done&&!c[0].x.error&&!c[1].x.error);
+ assert(((struct opgpu_header *)q.published[maps+1]->buffer)->type==0x33);
+ /* Prefix/compute labels still belong exclusively to the original submit. */
+ event(&s,0x50,1,8,0);assert(c[0].labels==1&&!c[1].labels&&!c[2].labels);
+ used(&s,maps+1);wait_done(&c[2]);assert(!c[0].done&&!c[2].x.error);
+ mtx_unlock(&s.mtx);
+ assert(!pthread_join(threads[1],NULL));assert(!pthread_join(threads[2],NULL));
+ /* Destructive controls still wait for the real terminal submit completion. */
+ ((struct opgpu_header *)frames[1])->type=0x21;
+ c[1].done=false;c[1].x.count=0;c[1].x.size=36;
+ assert(!pthread_create(&threads[1],NULL,call,&c[1]));mtx_lock(&s.mtx);
+ admitted=false;until=get_cyclecount()+2000000000;
+ while(!admitted){
+  for(unsigned i=0;i<OPGPU_NLIVE;i++)if(s.outstanding[i].transfer==&c[1].x)admitted=true;
+  assert(get_cyclecount()<until);if(!admitted)msleep(&s,&s.mtx,0,"test",1);
+ }
+ assert(q.published_count==maps+2&&!c[0].done);
+ event(&s,0x50,2,8,0);event(&s,0x51,3,8,91);used(&s,0);wait_done(&c[0]);
+ wait_published(&s,maps+3);used(&s,maps+2);wait_done(&c[1]);
+ assert(c[0].labels==2&&!c[0].x.error&&!c[1].x.error&&!s.dead);
+ for(unsigned i=0;i<OPGPU_NLIVE;i++)assert(s.outstanding[i].transfer==NULL);
+ mtx_unlock(&s.mtx);assert(!pthread_join(threads[0],NULL));assert(!pthread_join(threads[1],NULL));
+ assert(!pthread_mutex_destroy(&s.mtx));assert(!pthread_rwlock_destroy(&s.run));
+ puts("late same-context MAP batch doorbell retained submit PASS");
+}
 int main(void){
+ late_producer_scenario(2);late_producer_scenario(OPGPU_MAP_BATCH);
  const uint16_t scanout[]={0x40,0x41,0x42};
  for(unsigned i=0;i<sizeof(scanout)/sizeof(scanout[0]);i++)
   for(unsigned stalled=0;stalled<2;stalled++){

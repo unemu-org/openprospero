@@ -173,6 +173,12 @@ impl<B: Backing> Backing for DrawBacking<'_, B> {
     fn write(&mut self, id: u32, off: u64, bytes: &[u8]) -> Result<(), String> {
         self.inner.write(id, off, bytes)
     }
+    fn read_acquire(&self, spans: &[(u32, u64, usize)], out: &mut [u8]) -> Result<(), String> {
+        for &(id, off, n) in spans {
+            self.guard(id, off, n)?;
+        }
+        self.inner.read_acquire(spans, out)
+    }
     fn write_release(&mut self, spans: &[(u32, u64, usize)], bytes: &[u8]) -> Result<(), String> {
         self.inner.write_release(spans, bytes)
     }

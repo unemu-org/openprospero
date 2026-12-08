@@ -19,6 +19,12 @@
 #define ORBIS_GC_SUBMIT_STATUS 0xc008811bUL
 #define ORBIS_GC_STATUS_VA 0xfe0100000ULL /* MEASURED t6_gc_title_init.expected */
 #define ORBIS_GC_CU_MASK 0xc010810bUL
+/* S35 compute queues; layouts READ in docs/research/s35-compute-queues.md. */
+#define ORBIS_GC_MAP_QUEUE 0xc030810dUL
+#define ORBIS_GC_MAP_QUEUE_PRIORITY 0xc030811aUL
+#define ORBIS_GC_UNMAP_QUEUE 0xc00c810eUL
+#define ORBIS_GC_DING_DONG 0xc010811cUL
+#define ORBIS_GC_QUEUES 56 /* virtual queue ids 1..56: 7 global pipes x 8 */
 #define ORBIS_GBASE_CLOCK 0xc0304510UL
 #define ORBIS_GBASE_GET_PSTATE 0x40084516UL
 #define ORBIS_GBASE_SET_PSTATE 0xc0044511UL
@@ -38,6 +44,16 @@ struct orbis_gc_submit_flip {
 struct orbis_gc_ring_sizes { uint32_t esgs, gsvs, reserved; };
 struct orbis_gc_mip_stats { uint32_t operation, address, limit, control, reserved[29]; };
 struct orbis_gc_cu_mask { uint32_t mask[4]; };
+/* READ libSceGnmDriver 11.00 +0x5a30/+0x5bc0. Nothing is copied back. */
+struct orbis_gc_map_queue {
+	uint32_t me, pipe, queue, vqid;
+	uint64_t ring, rptr, doorbell; /* doorbell: base VA of the /dev/gc page */
+	uint32_t ring_log2; /* log2 of the ring size in dwords */
+	uint32_t priority; /* 0xc030811a only; stack garbage for 0xc030810d */
+};
+/* READ +0x5d50 (unmap) and +0x61a0 (doorbell ioctl, offset in dwords). */
+struct orbis_gc_unmap_queue { uint32_t me, pipe, queue; };
+struct orbis_gc_ding_dong { uint32_t me, pipe, queue, offset; };
 struct orbis_dce_request { uint32_t op, pad; uint64_t handle, a, b, c, d; };
 struct orbis_dce_buffer {
 	uint64_t handle;
@@ -61,6 +77,9 @@ _Static_assert(sizeof(struct orbis_gc_submit_flip) == 32, "submit flip");
 _Static_assert(sizeof(struct orbis_gc_ring_sizes) == 12, "ring sizes");
 _Static_assert(sizeof(struct orbis_gc_mip_stats) == 132, "mip stats");
 _Static_assert(sizeof(struct orbis_gc_cu_mask) == 16, "CU mask");
+_Static_assert(sizeof(struct orbis_gc_map_queue) == 48, "map queue");
+_Static_assert(sizeof(struct orbis_gc_unmap_queue) == 12, "unmap queue");
+_Static_assert(sizeof(struct orbis_gc_ding_dong) == 16, "ding dong");
 _Static_assert(sizeof(struct orbis_dce_request) == 48, "request");
 _Static_assert(sizeof(struct orbis_dce_buffer) == 48, "buffer");
 _Static_assert(sizeof(struct orbis_dce_flip) == 72, "flip");
@@ -94,6 +113,15 @@ struct orbis_graphics_port {
 	uint64_t label_base;
 	struct orbis_dce_live *live;
 };
+/* One mapped compute queue of a /dev/gc file; graphics sx. */
+enum orbis_gc_queue_state { ORBIS_GC_QUEUE_FREE, ORBIS_GC_QUEUE_BUSY, ORBIS_GC_QUEUE_MAPPED };
+struct orbis_gc_queue {
+	struct sce_proc *image; /* retained owner, including inherited last close */
+	enum orbis_gc_queue_state state;
+	uint32_t dwords; /* ring size */
+	uint32_t ctx; /* runtime context it was announced to; 0: none */
+	uint64_t epoch, doorbell; /* doorbell: this queue's word */
+};
 struct orbis_graphics_file {
 	struct sce_aspace *owner;
 	vm_object_t ram;
@@ -105,6 +133,7 @@ struct orbis_graphics_file {
 	struct orbis_gc_ring_sizes ring_sizes;
 	unsigned last_count;
 	struct orbis_gc_ib last[ORBIS_GPU_IB_MAX];
+	struct orbis_gc_queue queue[ORBIS_GC_QUEUES];
 };
 void orbis_graphics_enter(void);
 void orbis_graphics_leave(void);
@@ -117,6 +146,11 @@ int orbis_graphics_range(struct thread *, uint64_t, uint64_t, int, bool);
 int orbis_graphics_aspace_xlock(struct sce_aspace *);
 void orbis_graphics_trace(enum orbis_graphics_kind, const char *, uint64_t, uint64_t *);
 int orbis_gc_ioctl(struct orbis_graphics_file *, u_long, void *, struct thread *);
+/* Graphics sx held; dropped across the runtime message (gc_queue.c). */
+int orbis_gc_queue_ioctl(struct orbis_graphics_file *, u_long, void *, struct thread *);
+void orbis_gc_queue_destroy(struct orbis_graphics_file *);
+void orbis_gc_queue_watch(struct sce_proc *, unsigned, uint64_t);
+int orbis_gc_kick(struct thread *, unsigned, uint32_t, uint64_t);
 int orbis_gc_forward(struct thread *, const struct orbis_gc_ib *, unsigned, unsigned);
 int orbis_gc_forward_flip(struct thread *, const struct orbis_gc_ib *, unsigned, unsigned, uint64_t);
 bool orbis_gpu_attached(void);

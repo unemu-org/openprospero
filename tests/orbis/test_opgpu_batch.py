@@ -59,6 +59,7 @@ class MapBatch(unittest.TestCase):
                             str(path), '-o', str(exe)], check=True)
             result = subprocess.run([str(exe)], capture_output=True, text=True, timeout=10)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn('late same-context MAP batch doorbell retained submit PASS', result.stdout)
             self.assertIn('concurrent independent completion timeout reset detach PASS', result.stdout)
             self.assertIn('cold submit control progress stalled host PASS', result.stdout)
             self.assertIn('older flip younger execution bounded publisher PASS', result.stdout)
@@ -92,7 +93,8 @@ class MapBatch(unittest.TestCase):
                     (includes / 'x86').symlink_to(freebsd / 'sys/x86/include')
                 for path in ('dev/virtio/opgpu/opgpu.c', 'compat/orbis/dev/gc/gc_exec.c',
                              'compat/orbis/dev/dce/dce_exec.c', 'compat/orbis/dev/dce/dce.c',
-                             'compat/orbis/dev/gc/gc.c', 'compat/orbis/dev/gc/graphics.c'):
+                             'compat/orbis/dev/gc/gc.c', 'compat/orbis/dev/gc/graphics.c',
+                             'compat/orbis/dev/gc/gc_queue.c'):
                     with self.subTest(arch=arch, source=path):
                         result = subprocess.run([*flags, '-target', f'{target}-unknown-freebsd15',
                                                  '-I', str(includes), str(REPO / 'kernel/sys' / path)],

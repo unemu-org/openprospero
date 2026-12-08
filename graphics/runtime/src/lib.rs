@@ -35,6 +35,7 @@ pub mod clock;
 mod compute;
 mod compute_images;
 mod compute_inputs;
+pub mod compute_queue;
 pub mod display;
 mod display_scheduler;
 pub mod draw;
@@ -64,6 +65,19 @@ pub enum Fault {
     BadAddress { va: u64, len: u64, reason: String },
     BadPacket { va: u64, reason: String },
     NoContext(u32),
+    /// A WAIT_REG_MEM no producer satisfied (S35 batch 11): no compute queue of
+    /// the context is mapped, or every one stayed idle, blocked or faulted for
+    /// the bounded service rounds. Its own class, never a skipped wait. The wire
+    /// code stays BAD_PACKET: completed prefix kept, context retained.
+    UnsatisfiedWait {
+        va: u64,
+        address: u64,
+        reference: u32,
+        mask: u32,
+        function: String,
+        last: Option<u32>,
+        producers: String,
+    },
 }
 
 impl Fault {
@@ -72,7 +86,7 @@ impl Fault {
         match self {
             Self::BadMessage(_) => proto::E_BAD_MESSAGE,
             Self::BadAddress { .. } => proto::E_BAD_ADDRESS,
-            Self::BadPacket { .. } => proto::E_BAD_PACKET,
+            Self::BadPacket { .. } | Self::UnsatisfiedWait { .. } => proto::E_BAD_PACKET,
             Self::NoContext(_) => proto::E_NO_CONTEXT,
         }
     }
@@ -95,7 +109,22 @@ impl Fault {
 
 impl std::fmt::Display for Fault {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{self:?}")
+        match self {
+            Self::UnsatisfiedWait {
+                va,
+                address,
+                reference,
+                mask,
+                function,
+                last,
+                producers,
+            } => write!(
+                f,
+                "UnsatisfiedWait {{ va: {va:#x}, WAIT_REG_MEM address={address:#x} last={} reference={reference:#010x} mask={mask:#010x} function={function}; producers: {producers} }}",
+                last.map_or_else(|| "unread".into(), |v| format!("{v:#010x}")),
+            ),
+            _ => write!(f, "{self:?}"),
+        }
     }
 }
 impl std::error::Error for Fault {}

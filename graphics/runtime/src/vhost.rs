@@ -157,6 +157,21 @@ impl Backing for RamBacking<'_> {
         self.0.write(off, data)?;
         Ok(())
     }
+    fn read_acquire(&self, spans: &[(u32, u64, usize)], out: &mut [u8]) -> Result<(), String> {
+        let &(id, base, _) = spans.first().ok_or("empty acquire mapping")?;
+        let mut at = 0;
+        for &(part_id, off, n) in spans {
+            if part_id != id || off != base + at as u64 {
+                return Err("acquire scalar crosses discontiguous physical mappings".into());
+            }
+            self.check(part_id, off, n, false)?;
+            at += n;
+        }
+        if at != out.len() {
+            return Err("acquire mapping size mismatch".into());
+        }
+        self.0.read_acquire(base, out)
+    }
     fn write_release(&mut self, spans: &[(u32, u64, usize)], data: &[u8]) -> Result<(), String> {
         let mut at = 0;
         let &(id, base, _) = spans.first().ok_or("empty completion mapping")?;
@@ -200,6 +215,19 @@ struct Command {
     request: Option<Request>,
     admission: Admission,
 }
+// One retained command head per blocked graphics context. Only synchronized
+// MAP/DOORBELL ingress may pass it; retries never renew the absolute deadline.
+struct PendingWait {
+    head: u16,
+    bytes: Vec<u8>,
+    frames: Vec<Vec<u8>>,
+    deadline: std::time::Instant,
+    poll_at: std::time::Instant,
+    ready: bool,
+}
+const MEMORY_WAIT_POLL: std::time::Duration = std::time::Duration::from_millis(1);
+const MEMORY_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
 struct PendingFlip {
     head: u16,
     bytes: Vec<u8>,
@@ -304,6 +332,7 @@ pub struct Session<C = HostClock> {
     receives: VecDeque<(u16, Vec<Buf>)>,
     commands: VecDeque<Command>,
     flips: BTreeMap<u32, PendingFlip>,
+    waits: BTreeMap<u32, PendingWait>,
     display_completions: VecDeque<crate::display_scheduler::Completion>,
     pending_head: Option<u16>,
     flip_grace: Option<(u32, std::time::Instant)>,
@@ -345,6 +374,7 @@ impl<C: Clock> Session<C> {
             commands: VecDeque::new(),
             display: crate::display_scheduler::Scheduler::new(),
             flips: BTreeMap::new(),
+            waits: BTreeMap::new(),
             display_completions: VecDeque::new(),
             lifecycle: Connection::new(std::env::var_os("OPGPU_PROFILE_LIFECYCLE").is_some()),
             pending_trace: None,
@@ -465,16 +495,18 @@ impl<C: Clock> Session<C> {
     fn valid_framing(ty: u16, body: &[u8]) -> bool {
         match ty {
             0x10 => body.len() == 12 && body[8..12] == 0u32.to_le_bytes(),
-            0x41 => body.len() == 12,
+            0x33 | 0x41 => body.len() == 12,
             0x11 => body.len() == 4,
             0x20 => body.len() == 36,
             0x21 | 0x42 => body.len() == 20,
             0x22 => body.len() == 24,
+            0x32 => body.len() == 48,
+            0x34 => body.len() == 8,
             0x40 => body.len() == 40,
             0x31 => matches!(body.len(), 32 | 48),
             0x30 => body.get(28..32).is_some_and(|count| {
                 let count = u32::from_le_bytes(count.try_into().unwrap()) as usize;
-                (1..=128).contains(&count) && body.len() == 32 + count * 16
+                count <= 128 && body.len() == 32 + count * 16
             }),
             _ => true, // Unsupported commands retain their ordinary error.
         }
@@ -776,11 +808,33 @@ impl<C: Clock> Session<C> {
                 presenter.invalidate();
             }
         }
+        // Yield only on the live queue, whose command head can be retained.
+        // Synchronous replay keeps its original bounded failure contract.
+        self.runtime.defer_waits = async_head.is_some()
+            && !self
+                .waits
+                .get(&ctx)
+                .is_some_and(|w| std::time::Instant::now() >= w.deadline);
+        let saved_rounds = self.runtime.limits.queue_wait_rounds;
+        if async_head.is_some() && !self.runtime.defer_waits {
+            self.runtime.limits.queue_wait_rounds = 0;
+        }
         let result = if let Err(fault) = capture_publication {
             Err(fault)
         } else if matches!(
             h.ty,
-            0x10 | 0x11 | 0x20 | 0x21 | 0x22 | 0x30 | 0x31 | 0x40 | 0x41 | 0x42
+            0x10 | 0x11
+                | 0x20
+                | 0x21
+                | 0x22
+                | 0x30
+                | 0x31
+                | 0x32
+                | 0x33
+                | 0x34
+                | 0x40
+                | 0x41
+                | 0x42
         ) {
             dump::execute_message(
                 &mut self.runtime,
@@ -792,6 +846,13 @@ impl<C: Clock> Session<C> {
         } else {
             Err(Fault::BadMessage("unsupported live command".into()))
         };
+        self.runtime.limits.queue_wait_rounds = saved_rounds;
+        if result.is_ok() && h.ty == proto::DOORBELL {
+            if let Some(wait) = self.waits.get_mut(&ctx) {
+                wait.ready = true;
+            }
+        }
+        let waiting = h.ty == proto::SUBMIT && self.runtime.submit_pending(ctx);
         if let (Some(mode), Some(engine)) = (captured_mode, &mut self.runtime.lane.draws) {
             engine.mode = mode;
         }
@@ -803,7 +864,7 @@ impl<C: Clock> Session<C> {
                 "result=error"
             },
         );
-        *completion = Some((execute_start.elapsed().as_micros(), result.is_ok()));
+        *completion = (!waiting).then(|| (execute_start.elapsed().as_micros(), result.is_ok()));
         if self.verbose && h.ty == 0x31 {
             let labels = self.runtime.flip_label_stats();
             profile_println!(
@@ -834,7 +895,20 @@ impl<C: Clock> Session<C> {
             gate.policy(|ctx, port| self.runtime.scanout_allowed(ctx, port));
         }
         drop(policy_gate);
-        if result.is_ok() {
+        // Compute queues are rare and long-lived: always name their lifecycle.
+        if matches!(h.ty, 0x32 | 0x34) {
+            profile_eprintln!(
+                "opgpu: {} ctx={ctx} bytes={:02x?} result={}",
+                if h.ty == 0x32 {
+                    "queue_map"
+                } else {
+                    "queue_unmap"
+                },
+                &bytes[16..],
+                if result.is_ok() { "ok" } else { "error" }
+            );
+        }
+        if result.is_ok() && !waiting {
             if h.ty == proto::SUBMIT {
                 self.submit_tails.insert(ctx, (submit_id, 0));
             } else if h.ty == proto::FLIP {
@@ -1234,7 +1308,18 @@ impl<C: Clock> Session<C> {
                 }
                 let code = if matches!(
                     h.ty,
-                    0x10 | 0x11 | 0x20 | 0x21 | 0x22 | 0x30 | 0x31 | 0x40 | 0x41 | 0x42
+                    0x10 | 0x11
+                        | 0x20
+                        | 0x21
+                        | 0x22
+                        | 0x30
+                        | 0x31
+                        | 0x32
+                        | 0x33
+                        | 0x34
+                        | 0x40
+                        | 0x41
+                        | 0x42
                 ) {
                     fault.code()
                 } else {
@@ -1247,7 +1332,18 @@ impl<C: Clock> Session<C> {
             if matches!(fault, Fault::BadMessage(_))
                 && matches!(
                     h.ty,
-                    0x10 | 0x11 | 0x20 | 0x21 | 0x22 | 0x30 | 0x31 | 0x40 | 0x41 | 0x42
+                    0x10 | 0x11
+                        | 0x20
+                        | 0x21
+                        | 0x22
+                        | 0x30
+                        | 0x31
+                        | 0x32
+                        | 0x33
+                        | 0x34
+                        | 0x40
+                        | 0x41
+                        | 0x42
                 )
             {
                 // Already-admitted duplicates retain this terminal result even
@@ -1282,7 +1378,25 @@ impl<C: Clock> Session<C> {
             frames.len() <= MAX_EVENTS,
             "executor exceeded its reserved event bound"
         );
-        self.remember_frames(h.seq, frames.clone());
+        if waiting {
+            let wait = self.waits.entry(ctx).or_insert_with(|| PendingWait {
+                head: async_head.expect("only live commands defer waits"),
+                bytes: bytes.to_vec(),
+                frames: Vec::new(),
+                deadline: std::time::Instant::now() + MEMORY_WAIT_TIMEOUT,
+                poll_at: std::time::Instant::now() + MEMORY_WAIT_POLL,
+                ready: false,
+            });
+            wait.poll_at = std::time::Instant::now() + MEMORY_WAIT_POLL;
+            wait.frames.extend(frames.iter().cloned());
+            // Prefix events may be delivered now; no terminal acknowledgement.
+        } else if h.ty == proto::SUBMIT {
+            let mut all = self.waits.remove(&ctx).map_or_else(Vec::new, |w| w.frames);
+            all.extend(frames.iter().cloned());
+            self.remember_frames(h.seq, all);
+        } else {
+            self.remember_frames(h.seq, frames.clone());
+        }
         frames
     }
     fn schedule_flip(&mut self, ram: &GuestRam, bytes: &[u8], head: u16) -> Result<(), Fault> {
@@ -1477,6 +1591,7 @@ impl<C: Clock + Send> Backend for Session<C> {
             if self.receives.len()
                 + self.commands.len()
                 + self.flips.len()
+                + self.waits.len()
                 + usize::from(self.pending_head.is_some())
                 >= q.num as usize
             {
@@ -1498,6 +1613,7 @@ impl<C: Clock + Send> Backend for Session<C> {
                 || self.receives.iter().any(|(h, _)| *h == head)
                 || self.commands.iter().any(|c| c.head == head)
                 || self.flips.values().any(|f| f.head == head)
+                || self.waits.values().any(|w| w.head == head)
             {
                 q.recycle_buffers(bufs);
                 continue;
@@ -1550,9 +1666,43 @@ impl<C: Clock + Send> Backend for Session<C> {
         }
         self.diagnostics.queue_high = self.diagnostics.queue_high.max(self.commands.len());
         completed += self.deliver(ram, q);
+        // Retry each timer-ready context once per backend pass, so a group of
+        // expensive CPU waits cannot starve the ingress that releases them.
+        let mut polled_waits = BTreeSet::new();
         while self.pending.is_empty() {
             self.display_completions.extend(self.display.completions());
             if self.collect_flip() {
+                completed += self.deliver(ram, q);
+                continue;
+            }
+            // Doorbells publish compute producers; timer wakes also observe CPU
+            // writes. Neither changes the original terminal deadline.
+            let resume = self
+                .waits
+                .iter()
+                .find(|(ctx, w)| {
+                    let now = std::time::Instant::now();
+                    w.ready
+                        || (!polled_waits.contains(*ctx) && (now >= w.poll_at || now >= w.deadline))
+                })
+                .map(|(&ctx, w)| (ctx, w.head, w.bytes.clone()));
+            if let Some((ctx, head, bytes)) = resume {
+                polled_waits.insert(ctx);
+                self.waits.get_mut(&ctx).unwrap().ready = false;
+                self.pending_head = Some(head);
+                self.pending = self
+                    .command_traced(
+                        ram,
+                        &bytes,
+                        None,
+                        Some(Admission::Execute),
+                        Some(head),
+                        None,
+                    )
+                    .into();
+                if self.waits.contains_key(&ctx) {
+                    self.pending_head = None;
+                }
                 completed += self.deliver(ram, q);
                 continue;
             }
@@ -1569,7 +1719,13 @@ impl<C: Clock + Send> Backend for Session<C> {
                     .get(16..20)
                     .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
                     .unwrap_or(0);
-                let blocked_here = self.flips.contains_key(&ctx)
+                let producer_update = Header::parse(&command.bytes)
+                    .is_ok_and(|h| matches!(h.ty, 0x20 | proto::DOORBELL));
+                if self.waits.contains_key(&ctx) && producer_update {
+                    return true;
+                }
+                let blocked_here = self.waits.contains_key(&ctx)
+                    || self.flips.contains_key(&ctx)
                     || blocked.contains(&ctx)
                     // Treat a deferred SUBMIT as a blocked context head: its
                     // later controls/FLIPs must never pass it. Admission and
@@ -1607,7 +1763,9 @@ impl<C: Clock + Send> Backend for Session<C> {
                     Some(received_us),
                 )
                 .into();
-            if self.flips.values().any(|f| f.head == head) {
+            if self.flips.values().any(|f| f.head == head)
+                || self.waits.values().any(|w| w.head == head)
+            {
                 self.pending_head = None;
                 self.pending_trace = None;
             }
@@ -1616,13 +1774,18 @@ impl<C: Clock + Send> Backend for Session<C> {
         completed
     }
     fn poll_deadline(&self) -> Option<std::time::Instant> {
-        // Without RX the pending events must wait for a kick, not busy retry.
-        self.pending
-            .is_empty()
-            .then_some(self.flip_grace)
-            .flatten()
+        // RX starvation waits for a kick. Suspended memory waits wake to
+        // observe CPU stores as well as their fixed terminal deadline.
+        if !self.pending.is_empty() {
+            return None;
+        }
+        self.flip_grace
             .map(|(_, t)| t)
+            .into_iter()
+            .chain(self.waits.values().map(|w| w.poll_at.min(w.deadline)))
+            .min()
     }
+
     fn completion_wakeup(
         &self,
     ) -> Option<(
@@ -1634,6 +1797,7 @@ impl<C: Clock + Send> Backend for Session<C> {
     fn reset(&mut self) {
         self.display.reset();
         self.flips.clear();
+        self.waits.clear();
         self.flip_grace = None;
         self.submit_tails.clear();
         self.display_completions.clear();
@@ -2734,6 +2898,505 @@ mod tests {
         (r, s, submit)
     }
 
+    fn late_compute_fixture() -> (GuestRam, Session<Time>, Vec<u8>) {
+        use crate::{compute_queue::QueueMap, Map, GPU_READ, GPU_WRITE};
+        use opgpu_pm4::{header::pkt3, opcode, words::to_bytes};
+        // Publish a prefix, call a nested wait, then publish the final fence.
+        let root = [
+            pkt3(opcode::WRITE_DATA, 3, false),
+            5 << 8,
+            0x500004,
+            0,
+            7,
+            pkt3(opcode::INDIRECT_BUFFER, 2, false),
+            0x400100,
+            0,
+            7,
+            pkt3(opcode::EVENT_WRITE_EOP, 4, false),
+            0x514,
+            0x500004,
+            1 << 29,
+            99,
+            0,
+        ];
+        let (ram, mut s, submit) = event_budget_fixture(&root);
+        let nested = [
+            pkt3(opcode::WAIT_REG_MEM, 5, false),
+            0x13,
+            0x500000,
+            0,
+            1,
+            !0,
+            10,
+        ];
+        ram.write(0x10100, &to_bytes(&nested)).unwrap();
+        for (va, size, offset, attr) in [
+            (0x400100, 28, 0x10100, GPU_READ),
+            (0x600000, 256, 0x40000, GPU_READ),
+            (0x700000, 8, 0x9000, GPU_WRITE),
+        ] {
+            s.runtime
+                .device
+                .mappings
+                .map(
+                    1,
+                    Map {
+                        va,
+                        size,
+                        attr,
+                        backing: 0,
+                        backing_offset: offset,
+                    },
+                )
+                .unwrap();
+        }
+        s.runtime
+            .queue_map(
+                1,
+                QueueMap {
+                    queue: 1,
+                    pipe: 0,
+                    slot: 0,
+                    priority: 0,
+                    ring_log2: 8,
+                    ring_va: 0x600000,
+                    rptr_va: 0x700000,
+                    doorbell_va: 0x700004,
+                },
+            )
+            .unwrap();
+        (ram, s, submit)
+    }
+
+    #[test]
+    fn late_compute_doorbell_resumes_graphics_wait_without_replaying_prefix() {
+        use opgpu_pm4::{header::pkt3, opcode, words::to_bytes};
+        let (ram, mut s, submit) = late_compute_fixture();
+        let mut q = queue(&ram);
+        ram.write(0x20000, &submit).unwrap();
+        post(&ram, 0, 0x20000, submit.len() as u32, false);
+        post(&ram, 1, 0x30000, 44, true);
+        assert_eq!(s.process(&ram, &mut q), 1); // Prefix RX only; SUBMIT retained.
+        assert!(s.runtime.submit_pending(1));
+        assert_eq!(u32at(&ram, 0x8004), 7);
+        assert_eq!(s.diagnostics.errors, 0);
+        let deadline = s.waits[&1].deadline;
+        s.waits.get_mut(&1).unwrap().poll_at = deadline;
+        let packets = s.diagnostics.packets;
+        assert_eq!(s.process(&ram, &mut q), 0);
+        assert_eq!(s.waits[&1].deadline, deadline);
+        assert_eq!(
+            s.diagnostics.packets, packets,
+            "no polling before the scheduled wake"
+        );
+        // Recycling already acquired commands must not replace the saved frames.
+        ram.write(0x10000, &[0; 60]).unwrap();
+        ram.write(0x10100, &[0; 28]).unwrap();
+        // A later control stays behind the retained submit, while MAP/DOORBELL
+        // from the timer must pass it. The producer uses newly mapped storage.
+        let unmap = dump::message(
+            proto::QUEUE_UNMAP,
+            2,
+            &[1u32.to_le_bytes(), 1u32.to_le_bytes()].concat(),
+        );
+        ram.write(0x21000, &unmap).unwrap();
+        post(&ram, 2, 0x21000, unmap.len() as u32, false);
+        assert_eq!(s.process(&ram, &mut q), 0);
+        assert!(s.runtime.queue_status(1, 1).is_some());
+        let work = [
+            pkt3(opcode::WRITE_DATA, 3, false) | 2,
+            5 << 8,
+            0x800000,
+            0,
+            42,
+            pkt3(opcode::WRITE_DATA, 3, false) | 2,
+            5 << 8,
+            0x500000,
+            0,
+            1,
+        ];
+        ram.write(0x40000, &to_bytes(&work)).unwrap();
+        ram.write_release(0x9004, &10u32.to_le_bytes()).unwrap();
+        let map = dump::map_message(
+            1,
+            &crate::Map {
+                va: 0x800000,
+                size: 4,
+                attr: crate::GPU_WRITE,
+                backing: 0,
+                backing_offset: 0xa000,
+            },
+            3,
+        );
+        ram.write(0x22000, &map).unwrap();
+        post(&ram, 3, 0x22000, map.len() as u32, false);
+        assert_eq!(s.process(&ram, &mut q), 1);
+        assert_eq!(u32at(&ram, 0xa000), 0, "MAP alone does not acquire work");
+        let bell = dump::doorbell_message(1, 1, 10, 4);
+        ram.write(0x23000, &bell).unwrap();
+        post(&ram, 4, 0x23000, bell.len() as u32, false);
+        for (head, addr) in [(5, 0x31000), (6, 0x32000), (7, 0x33000), (1, 0x34000)] {
+            post(&ram, head, addr, 44, true);
+        }
+        s.process(&ram, &mut q);
+        assert!(s.waits.is_empty());
+        assert!(!s.runtime.submit_pending(1));
+        assert_eq!(u32at(&ram, 0xa000), 42);
+        assert_eq!(u32at(&ram, 0x8000), 1);
+        assert_eq!(
+            u32at(&ram, 0x8004),
+            99,
+            "the original graphics fence resumed"
+        );
+        assert_eq!(u32at(&ram, 0x9000), 10);
+        assert!(
+            s.runtime.queue_status(1, 1).is_none(),
+            "later control executes after completion"
+        );
+        assert_eq!(s.diagnostics.errors, 0);
+        let frames = s.command(&ram, &submit);
+        assert_eq!(
+            frames.len(),
+            5,
+            "prefix, two compute writes, final fence, completion"
+        );
+        assert_eq!(Header::parse(&frames[4]).unwrap().ty, 0x51);
+        assert_eq!(&frames[4][20..28], &1u64.to_le_bytes());
+        let used_count = u16at(&ram, 0x3002);
+        let used: Vec<_> = (used_count.saturating_sub(8)..used_count)
+            .map(|i| u32at(&ram, 0x3004 + u64::from(i % 8) * 8))
+            .collect();
+        assert!(
+            used.iter().position(|&h| h == 0).unwrap() < used.iter().position(|&h| h == 2).unwrap()
+        );
+        ram.write(0x8004, &0u32.to_le_bytes()).unwrap();
+        assert_eq!(s.command(&ram, &submit), frames);
+        assert_eq!(u32at(&ram, 0x8004), 0, "duplicate cannot execute again");
+    }
+
+    #[test]
+    fn cpu_release_resumes_live_memory_wait_without_doorbell_or_compute_queue() {
+        for mapped_compute in [false, true] {
+            let (ram, mut s, submit) = late_compute_fixture();
+            if !mapped_compute {
+                s.runtime.queue_unmap(1, 1).unwrap();
+            }
+            let mut q = queue(&ram);
+            ram.write(0x20000, &submit).unwrap();
+            post(&ram, 0, 0x20000, submit.len() as u32, false);
+            post(&ram, 1, 0x30000, 44, true);
+            s.process(&ram, &mut q);
+            assert!(s.runtime.submit_pending(1));
+            assert_eq!(s.diagnostics.errors, 0);
+            let deadline = s.waits[&1].deadline;
+            assert!(s.poll_deadline().unwrap() < deadline);
+            // A timer wake with no release retains the same owner/deadline.
+            s.waits.get_mut(&1).unwrap().poll_at = std::time::Instant::now();
+            s.process(&ram, &mut q);
+            assert_eq!(s.waits[&1].deadline, deadline);
+            assert_eq!(u32at(&ram, 0x8004), 7);
+            // No ingress command follows the CPU's release store.
+            ram.write_release(0x8000, &1u32.to_le_bytes()).unwrap();
+            s.waits.get_mut(&1).unwrap().poll_at = std::time::Instant::now();
+            for (head, addr) in [(1, 0x31000), (2, 0x32000)] {
+                post(&ram, head, addr, 44, true);
+            }
+            s.process(&ram, &mut q);
+            assert!(s.waits.is_empty());
+            assert!(!s.runtime.submit_pending(1));
+            assert_eq!(s.diagnostics.errors, 0);
+            assert_eq!(u32at(&ram, 0x8004), 99);
+            let frames = s.command(&ram, &submit);
+            assert_eq!(frames.len(), 3); // Prefix, original final fence, completion.
+            assert_eq!(Header::parse(&frames[2]).unwrap().ty, 0x51);
+            assert_eq!(&frames[2][20..28], &1u64.to_le_bytes());
+        }
+    }
+
+    #[test]
+    fn cpu_memory_wait_without_compute_faults_only_at_absolute_timeout() {
+        let (ram, mut s, submit) = late_compute_fixture();
+        s.runtime.queue_unmap(1, 1).unwrap();
+        let mut q = queue(&ram);
+        ram.write(0x20000, &submit).unwrap();
+        post(&ram, 0, 0x20000, submit.len() as u32, false);
+        post(&ram, 1, 0x30000, 44, true);
+        s.process(&ram, &mut q);
+        assert_eq!(s.diagnostics.errors, 0);
+        let deadline = s.waits[&1].deadline;
+        s.waits.get_mut(&1).unwrap().poll_at = std::time::Instant::now();
+        s.process(&ram, &mut q);
+        assert_eq!(s.waits[&1].deadline, deadline);
+        s.waits.get_mut(&1).unwrap().deadline = std::time::Instant::now();
+        post(&ram, 1, 0x31000, 2048, true);
+        s.process(&ram, &mut q);
+        assert!(s.waits.is_empty());
+        assert!(!s.runtime.submit_pending(1));
+        assert_eq!(s.diagnostics.errors, 1);
+        assert_eq!(u32at(&ram, 0x8004), 7, "no invented final fence");
+        let frames = s.command(&ram, &submit);
+        assert_eq!(frames.len(), 2); // Prefix and terminal error, no completion.
+        assert_eq!(Header::parse(&frames[1]).unwrap().ty, 0x5f);
+    }
+
+    #[test]
+    fn timer_retries_do_not_starve_ingress_with_multiple_cpu_waiters() {
+        use crate::{Map, GPU_READ, GPU_WRITE};
+        let (ram, mut s, submit) = late_compute_fixture();
+        s.runtime.queue_unmap(1, 1).unwrap();
+        // Deliberately exceed a timer interval in each unsuccessful poll batch.
+        // The assertion is about progress and ownership, not elapsed time.
+        s.runtime.limits.wait_polls = 16_384;
+        let mut q = queue(&ram);
+        for ctx in 1u32..=3 {
+            if ctx != 1 {
+                s.runtime.create(ctx).unwrap();
+                for (va, size, backing_offset) in [
+                    (0x400000, 60, 0x10000),
+                    (0x400100, 28, 0x10100),
+                    (0x500000, 8, 0x8000),
+                ] {
+                    s.runtime
+                        .device
+                        .mappings
+                        .map(
+                            ctx,
+                            Map {
+                                va,
+                                size,
+                                attr: GPU_READ | GPU_WRITE,
+                                backing: 0,
+                                backing_offset,
+                            },
+                        )
+                        .unwrap();
+                }
+            }
+            let mut bytes = submit.clone();
+            bytes[12..16].copy_from_slice(&ctx.to_le_bytes());
+            bytes[16..20].copy_from_slice(&ctx.to_le_bytes());
+            let addr = 0x20000 + u64::from(ctx) * 0x1000;
+            ram.write(addr, &bytes).unwrap();
+            post(&ram, (ctx - 1) as u16, addr, bytes.len() as u32, false);
+            post(
+                &ram,
+                (ctx + 2) as u16,
+                0x30000 + u64::from(ctx) * 0x1000,
+                2048,
+                true,
+            );
+        }
+        s.process(&ram, &mut q);
+        assert_eq!(s.waits.len(), 3, "all three contexts reached their waits");
+        assert!(
+            s.commands.is_empty(),
+            "timer retries allowed ingress to run"
+        );
+        assert_eq!(s.diagnostics.errors, 0);
+        for ctx in 1..=3 {
+            assert!(s.runtime.submit_pending(ctx));
+        }
+        s.reset();
+    }
+
+    #[test]
+    fn blocked_graphics_wait_yields_to_another_context_and_keeps_its_replayed_head() {
+        let (ram, mut s, submit) = late_compute_fixture();
+        let mut q = queue(&ram);
+        ram.write(0x20000, &submit).unwrap();
+        post(&ram, 0, 0x20000, submit.len() as u32, false);
+        post(&ram, 1, 0x30000, 44, true);
+        assert_eq!(s.process(&ram, &mut q), 1);
+        let deadline = s.waits[&1].deadline;
+        s.stopped();
+        post(&ram, 0, 0x20000, submit.len() as u32, false);
+        s.runtime.create(2).unwrap();
+        let other = dump::submit_message(
+            &crate::Submit {
+                ctx: 2,
+                queue: 0,
+                submit_id: 7,
+                flip_token: 0,
+                flags: 0,
+                ibs: Vec::new(),
+            },
+            2,
+        );
+        ram.write(0x21000, &other).unwrap();
+        post(&ram, 2, 0x21000, other.len() as u32, false);
+        post(&ram, 3, 0x31000, 44, true);
+        assert_eq!(s.process(&ram, &mut q), 2);
+        assert_eq!(s.waits.len(), 1);
+        assert_eq!((s.waits[&1].head, s.waits[&1].deadline), (0, deadline));
+        assert_eq!(
+            s.commands.len(),
+            0,
+            "replayed owned head is not admitted twice"
+        );
+        assert_eq!(u32at(&ram, 0x31010), 2);
+        assert_eq!(u32at(&ram, 0x8004), 7);
+        s.reset();
+        assert!(s.waits.is_empty());
+        assert!(!s.runtime.submit_pending(1));
+    }
+
+    #[test]
+    fn blocked_graphics_wait_has_one_deadline_and_retains_head_until_error_delivery() {
+        let (ram, mut s, submit) = late_compute_fixture();
+        let mut q = queue(&ram);
+        ram.write(0x20000, &submit).unwrap();
+        post(&ram, 0, 0x20000, submit.len() as u32, false);
+        post(&ram, 1, 0x30000, 44, true);
+        s.process(&ram, &mut q);
+        let deadline = s.waits[&1].deadline;
+        // An unchanged acquired pointer may retry once, but never renews it.
+        let bell = dump::doorbell_message(1, 1, 0, 2);
+        ram.write(0x21000, &bell).unwrap();
+        post(&ram, 2, 0x21000, bell.len() as u32, false);
+        s.process(&ram, &mut q);
+        assert_eq!(s.waits[&1].deadline, deadline);
+        assert!(
+            s.command(&ram, &submit).is_empty(),
+            "in-flight duplicate has no terminal result"
+        );
+        s.stopped();
+        assert_eq!(s.waits[&1].deadline, deadline);
+        s.waits.get_mut(&1).unwrap().deadline = std::time::Instant::now();
+        s.process(&ram, &mut q);
+        assert!(s.waits.is_empty());
+        assert_eq!(s.pending_head, Some(0));
+        assert_eq!(
+            s.pending_events(),
+            1,
+            "terminal error needs RX before returning head"
+        );
+        post(&ram, 1, 0x31000, 44, true);
+        assert_eq!(
+            s.process(&ram, &mut q),
+            1,
+            "short receive retains ERROR and head"
+        );
+        assert_eq!(s.pending_head, Some(0));
+        post(&ram, 1, 0x31000, 2048, true);
+        let completed = s.process(&ram, &mut q);
+        assert_eq!(
+            completed,
+            2,
+            "pending={} head={:?} receives={} used={}",
+            s.pending_events(),
+            s.pending_head,
+            s.receives.len(),
+            u16at(&ram, 0x3002)
+        );
+        assert_eq!(
+            Header::parse(&s.command(&ram, &submit)[1]).unwrap().ty,
+            0x5f
+        );
+        assert_eq!(u32at(&ram, 0x8004), 7, "no fabricated later fence");
+        assert!(!s.runtime.submit_pending(1));
+        s.reset();
+        assert!(s.waits.is_empty());
+    }
+
+    #[test]
+    fn doorbell_mapping_sync_bounds_live_queue_work_and_replays_once() {
+        use crate::{compute_queue::QueueMap, Map, Submit, GPU_READ, GPU_WRITE};
+        use opgpu_pm4::{header::pkt3, opcode, words::to_bytes};
+        let (ram, mut s, _) = event_budget_fixture(&[pkt3(opcode::NOP, 0, false), 0]);
+        for map in [
+            Map {
+                va: 0x600000,
+                size: 256,
+                attr: GPU_READ,
+                backing: 0,
+                backing_offset: 0x30000,
+            },
+            Map {
+                va: 0x700000,
+                size: 8,
+                attr: GPU_WRITE,
+                backing: 0,
+                backing_offset: 0x9000,
+            },
+        ] {
+            s.runtime.device.mappings.map(1, map).unwrap();
+        }
+        s.runtime
+            .queue_map(
+                1,
+                QueueMap {
+                    queue: 1,
+                    pipe: 0,
+                    slot: 0,
+                    priority: 0,
+                    ring_log2: 8,
+                    ring_va: 0x600000,
+                    rptr_va: 0x700000,
+                    doorbell_va: 0x700004,
+                },
+            )
+            .unwrap();
+        let words = [
+            pkt3(opcode::WRITE_DATA, 3, false) | 2,
+            5 << 8,
+            0x500000,
+            0,
+            7,
+            pkt3(opcode::WRITE_DATA, 3, false) | 2,
+            5 << 8,
+            0x800000,
+            0,
+            42,
+        ];
+        ram.write(0x30000, &to_bytes(&words)).unwrap();
+        // The guest publishes newer work after the first plan freezes. The
+        // live doorbell is newer than the synchronized announcement from C0.
+        ram.write_release(0x9004, &10u32.to_le_bytes()).unwrap();
+        let bell = dump::doorbell_message(1, 1, 5, 1);
+        assert!(s.command(&ram, &bell).is_empty());
+        let mut submit = Submit {
+            ctx: 1,
+            queue: 0,
+            submit_id: 1,
+            flip_token: 0,
+            flags: 0,
+            ibs: Vec::new(),
+        };
+        let events = s.command(&ram, &dump::submit_message(&submit, 2));
+        assert_eq!(events.len(), 2);
+        assert_eq!(Header::parse(&events[1]).unwrap().ty, 0x51);
+        assert_eq!(u32at(&ram, 0x9000), 5);
+        assert_eq!(u32at(&ram, 0x8000), 7);
+        assert!(s.runtime.queue_status(1, 1).unwrap().fault.is_none());
+        // The next kick exports the new buffer before announcing its pointer.
+        let map = Map {
+            va: 0x800000,
+            size: 4,
+            attr: GPU_WRITE,
+            backing: 0,
+            backing_offset: 0xa000,
+        };
+        assert!(s.command(&ram, &dump::map_message(1, &map, 3)).is_empty());
+        assert!(s
+            .command(&ram, &dump::doorbell_message(1, 1, 10, 4))
+            .is_empty());
+        assert!(s.command(&ram, &bell).is_empty()); // replay cannot rewind to 5
+        submit.submit_id += 1;
+        let events = s.command(&ram, &dump::submit_message(&submit, 5));
+        assert_eq!(Header::parse(&events[1]).unwrap().ty, 0x51);
+        assert_eq!(u32at(&ram, 0xa000), 42);
+        assert_eq!(u32at(&ram, 0x9000), 10);
+        assert!(s.runtime.queue_status(1, 1).unwrap().fault.is_none());
+        let mut malformed = dump::doorbell_message(1, 1, 15, 6);
+        malformed.pop();
+        let error = s.command(&ram, &malformed);
+        assert_eq!(Header::parse(&error[0]).unwrap().ty, 0x5f);
+        assert_eq!(
+            u32::from_le_bytes(error[0][28..32].try_into().unwrap()),
+            proto::E_BAD_MESSAGE
+        );
+    }
+
     #[test]
     fn state_dwords_do_not_spend_label_event_slots() {
         use opgpu_pm4::{
@@ -2761,6 +3424,112 @@ mod tests {
             events,
             "dedup keeps the original complete event list"
         );
+    }
+
+    #[test]
+    fn compute_and_graphics_share_the_response_event_budget() {
+        use opgpu_pm4::{header::pkt3, opcode};
+        for compute_only in [false, true] {
+            let graphics = [
+                pkt3(opcode::EVENT_WRITE_EOP, 4, false),
+                0x514,
+                0x500000,
+                1 << 29,
+                0xfeed,
+                0,
+            ];
+            let (r, mut s, mut submit) = event_budget_fixture(&graphics);
+            if compute_only {
+                submit = dump::submit_message(
+                    &crate::Submit {
+                        ctx: 1,
+                        queue: 0,
+                        submit_id: 1,
+                        flip_token: 0,
+                        flags: 0,
+                        ibs: Vec::new(),
+                    },
+                    1,
+                );
+            }
+            let mut ring = Vec::new();
+            for value in 0..MAX_EVENTS as u32 - 1 {
+                ring.extend([
+                    pkt3(opcode::WRITE_DATA, 3, false) | 2,
+                    5 << 8,
+                    0x500000,
+                    0,
+                    value,
+                ]);
+            }
+            s.runtime
+                .device
+                .mappings
+                .map(
+                    1,
+                    crate::Map {
+                        va: 0x600000,
+                        size: 1 << 19,
+                        attr: crate::GPU_READ,
+                        backing: 0,
+                        backing_offset: 0x30000,
+                    },
+                )
+                .unwrap();
+            s.runtime
+                .device
+                .mappings
+                .map(
+                    1,
+                    crate::Map {
+                        va: 0x700000,
+                        size: 8,
+                        attr: crate::GPU_WRITE,
+                        backing: 0,
+                        backing_offset: 0x9000,
+                    },
+                )
+                .unwrap();
+            s.runtime
+                .queue_map(
+                    1,
+                    crate::compute_queue::QueueMap {
+                        queue: 1,
+                        pipe: 0,
+                        slot: 0,
+                        priority: 0,
+                        ring_log2: 19,
+                        ring_va: 0x600000,
+                        rptr_va: 0x700000,
+                        doorbell_va: 0x700004,
+                    },
+                )
+                .unwrap();
+            r.write(0x30000, &opgpu_pm4::words::to_bytes(&ring))
+                .unwrap();
+            r.write_release(0x9004, &(ring.len() as u32).to_le_bytes())
+                .unwrap();
+            s.runtime.queue_doorbell(1, 1, ring.len() as u32).unwrap();
+            let events = s.command(&r, &submit);
+            assert_eq!(events.len(), MAX_EVENTS);
+            assert!(events[..MAX_EVENTS - 1]
+                .iter()
+                .all(|e| Header::parse(e).unwrap().ty == 0x50));
+            assert_eq!(
+                Header::parse(events.last().unwrap()).unwrap().ty,
+                if compute_only { 0x51 } else { 0x5f }
+            );
+            assert_eq!(
+                u32at(&r, 0x8000),
+                MAX_EVENTS as u32 - 2,
+                "the graphics label must fail before its unreported store"
+            );
+            assert_eq!(
+                s.command(&r, &submit),
+                events,
+                "dedup retains the bounded prefix"
+            );
+        }
     }
 
     #[test]

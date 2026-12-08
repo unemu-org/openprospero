@@ -571,6 +571,14 @@ pub fn submit_message(s: &Submit, seq: u32) -> Vec<u8> {
     message(0x30, seq, &b)
 }
 
+pub fn doorbell_message(ctx: u32, queue: u32, wptr: u32, seq: u32) -> Vec<u8> {
+    let mut b = Vec::new();
+    put32(&mut b, ctx);
+    put32(&mut b, queue);
+    put32(&mut b, wptr);
+    message(0x33, seq, &b)
+}
+
 /// Execute one exact v1 command through the same core for replay and live vhost.
 pub fn execute_message(
     runtime: &mut Runtime,
@@ -707,6 +715,35 @@ pub fn execute_message(
             b.done()?;
             runtime.flip(ctx, flip, backing, clock, sink)?;
         }
+        0x32 => {
+            // SPEC QUEUE_MAP; field validation is the runtime's (compute_queue.rs).
+            let ctx = b.u32()?;
+            let map = crate::compute_queue::QueueMap {
+                queue: b.u32()?,
+                pipe: b.u32()?,
+                slot: b.u32()?,
+                priority: b.u32()?,
+                ring_log2: b.u32()?,
+                ring_va: b.u64()?,
+                rptr_va: b.u64()?,
+                doorbell_va: b.u64()?,
+            };
+            b.done()?;
+            runtime.queue_map(ctx, map)?;
+        }
+        0x33 => {
+            let ctx = b.u32()?;
+            let queue = b.u32()?;
+            let wptr = b.u32()?;
+            b.done()?;
+            runtime.queue_doorbell(ctx, queue, wptr)?;
+        }
+        0x34 => {
+            let ctx = b.u32()?;
+            let queue = b.u32()?;
+            b.done()?;
+            runtime.queue_unmap(ctx, queue)?;
+        }
         0x30 => {
             let mut s = Submit {
                 ctx: b.u32()?,
@@ -717,7 +754,7 @@ pub fn execute_message(
                 ibs: Vec::new(),
             };
             let count = b.u32()?;
-            if !(1..=128).contains(&count) {
+            if count > 128 {
                 return Err(Fault::BadMessage("SUBMIT count".into()));
             }
             for _ in 0..count {

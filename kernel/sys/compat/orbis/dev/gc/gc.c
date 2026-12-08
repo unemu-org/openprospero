@@ -118,6 +118,11 @@ orbis_gc_ioctl(struct orbis_graphics_file *file, u_long command, void *data,
 	case ORBIS_GC_EXCEPTION:
 		/* ASSUMED inert admission; input unchanged, no fence/event. */
 		return (0);
+	case ORBIS_GC_MAP_QUEUE:
+	case ORBIS_GC_MAP_QUEUE_PRIORITY:
+	case ORBIS_GC_UNMAP_QUEUE:
+	case ORBIS_GC_DING_DONG:
+		return (orbis_gc_queue_ioctl(file, command, data, td));
 	case ORBIS_GC_SUBMIT_FLIP:
 		if (!orbis_gpu_attached()) return (ENOTTY);
 		if (((const struct orbis_gc_submit_flip *)data)->zero != 0) return (EINVAL);

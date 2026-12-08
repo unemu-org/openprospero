@@ -113,6 +113,17 @@ pub trait Backing {
     fn check(&self, id: u32, offset: u64, len: usize, write: bool) -> Result<(), String>;
     fn read(&self, id: u32, offset: u64, out: &mut [u8]) -> Result<(), String>;
     fn write(&mut self, id: u32, offset: u64, data: &[u8]) -> Result<(), String>;
+    /// Observe one complete fence/queue-pointer scalar with acquire semantics.
+    /// Concurrent shared-memory backings must override this serialized default.
+    fn read_acquire(&self, spans: &[(u32, u64, usize)], out: &mut [u8]) -> Result<(), String> {
+        let mut at = 0;
+        for &(id, off, n) in spans {
+            self.read(id, off, &mut out[at..at + n])?;
+            at += n;
+        }
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+        Ok(())
+    }
     /// Publish a fence scalar after all preceding writes. Shared-memory transports
     /// must store the complete aligned scalar with release semantics: publishing
     /// its low bytes early lets a polling producer recycle the destination while
@@ -528,7 +539,69 @@ impl Mappings {
         va: u64,
         out: &mut [u8],
     ) -> Result<(), Fault> {
-        let spans = self.spans(ctx, va, out.len() as u64, GPU_READ)?;
+        self.read_as(backing, ctx, va, out, GPU_READ)
+    }
+    /// A compute queue's doorbell word, read by the command processor rather
+    /// than by a shader: the process maps the /dev/gc doorbell page GPU-W only
+    /// (Sony prot 0x22, S01), so the authority checked is GPU write.
+    pub(crate) fn read_doorbell(
+        &self,
+        backing: &impl Backing,
+        ctx: u32,
+        va: u64,
+        out: &mut [u8; 4],
+    ) -> Result<(), Fault> {
+        self.read_acquire_as(backing, ctx, va, out, GPU_WRITE)
+    }
+    /// Ordered scalar observation for polling labels and queue pointers.
+    pub fn read_acquire(
+        &self,
+        backing: &impl Backing,
+        ctx: u32,
+        va: u64,
+        out: &mut [u8],
+    ) -> Result<(), Fault> {
+        self.read_acquire_as(backing, ctx, va, out, GPU_READ)
+    }
+    fn read_acquire_as(
+        &self,
+        backing: &impl Backing,
+        ctx: u32,
+        va: u64,
+        out: &mut [u8],
+        permission: u32,
+    ) -> Result<(), Fault> {
+        if !matches!(out.len(), 4 | 8) || va & (out.len() as u64 - 1) != 0 {
+            return Err(Fault::address(
+                va,
+                out.len() as u64,
+                "unaligned or non-scalar acquire",
+            ));
+        }
+        let spans = self.spans(ctx, va, out.len() as u64, permission)?;
+        for &(id, off, n) in &spans {
+            backing
+                .check(id, off, n, false)
+                .map_err(|s| Fault::address(va, out.len() as u64, s))?;
+        }
+        for &(id, off, n) in &spans {
+            backing
+                .guard_read(id, off, n)
+                .map_err(|s| Fault::address(va, out.len() as u64, s))?;
+        }
+        backing
+            .read_acquire(&spans, out)
+            .map_err(|s| Fault::address(va, out.len() as u64, s))
+    }
+    fn read_as(
+        &self,
+        backing: &impl Backing,
+        ctx: u32,
+        va: u64,
+        out: &mut [u8],
+        permission: u32,
+    ) -> Result<(), Fault> {
+        let spans = self.spans(ctx, va, out.len() as u64, permission)?;
         for &(id, off, n) in &spans {
             backing
                 .check(id, off, n, false)

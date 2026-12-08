@@ -111,7 +111,12 @@ static void gc_scenario(unsigned mode){
  struct caller young={.s=&s,.x={.frame=small,.size=52,.ctx=10,.epoch=7}};
  pthread_t cold_thread,gc_thread,young_thread;
  assert(!pthread_create(&cold_thread,NULL,call,&cold));
- mtx_lock(&s.mtx);wait_published(&s,1);mtx_unlock(&s.mtx);
+ mtx_lock(&s.mtx);wait_published(&s,1);
+ /* Model other retained heads occupying every remaining command slot.
+  * This keeps the admission unpublished for the rollback/retry scenarios;
+  * maximum-batch streaming beside one real head is covered separately. */
+ for(unsigned i=1;i<OPGPU_MAP_BATCH;i++)s.command[i].busy=true;
+ mtx_unlock(&s.mtx);
  struct sce_aspace sa={.gpu_busy=true};assert(!pthread_mutex_init(&sa.lock,NULL));
  struct gc_export *r=calloc(1,sizeof(*r));assert(r);held_exports++;
  r->count=mode==2?19:16;held_pages=r->count;r->size=r->count*PAGE_SIZE;r->va=16*PAGE_SIZE;r->ctx=9;r->epoch=7;
@@ -125,17 +130,19 @@ static void gc_scenario(unsigned mode){
  if(mode!=0)assert(!pthread_create(&young_thread,NULL,call,&young));
  mtx_lock(&s.mtx);
  if(mode!=0)wait_admitted(&s,10);
- assert(q.published_count==1); /* 15 free slots cannot let young bypass MAP16. */
+ assert(q.published_count==1); /* Older unpublished MAP reserves admission. */
  if(mode==0){
   atomic_store(&clock_bias,2000000000ULL);wakeup(&s);
   uint64_t limit=get_cyclecount()+2000000000;
   while(!capacity_retries){assert(get_cyclecount()<limit);msleep(&s,&s.mtx,0,"test",1);}
   assert(!gc.done&&!cold.done&&!s.dead&&held_exports==1&&held_pages==16&&!unmaps);
+  for(unsigned i=1;i<OPGPU_MAP_BATCH;i++)s.command[i].busy=false;
   event(&s,0x51,1,8,91);used(&s,0);wait_done(&cold);
   wait_published(&s,17);retire_maps(&s,1,16);
  }else{
   if(mode==2)q.fail_after=17; /* next batch's first enqueue fails */
   if(mode==3)q.fail_after=6; /* five MAPs reached the ring */
+  for(unsigned i=1;i<OPGPU_MAP_BATCH;i++)s.command[i].busy=false;
   event(&s,0x51,1,8,91);used(&s,0);wait_done(&cold);
   if(mode==3){
    wait_published(&s,6);

@@ -1,5 +1,7 @@
 static void release_fd(unsigned fd) {
+ unsigned before=gc_queue_destroys;
  current_fd=fd;descriptors[fd].destroy(descriptors[fd].data);descriptors[fd].data=NULL;
+ assert(gc_queue_destroys==before+1 && "last close must tear down GC queues");
 }
 static int gfx_request(unsigned fd,u_long cmd,void *data) {
  current_fd=fd;return graphics_ioctl(NULL,cmd,data,0,&td);

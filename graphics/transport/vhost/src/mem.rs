@@ -157,6 +157,44 @@ impl GuestRam {
         }
         Ok(())
     }
+    /// Observe a queue pointer or label as one aligned acquire load. Validation
+    /// matches write_release: fragmented metadata is allowed only when it names
+    /// a single contiguous, aligned host scalar.
+    pub fn read_acquire(&self, gpa: u64, out: &mut [u8]) -> Result<(), String> {
+        if !matches!(out.len(), 4 | 8) || gpa & (out.len() as u64 - 1) != 0 {
+            return Err("unaligned or non-scalar acquire load".into());
+        }
+        let spans = self.spans(gpa, out.len())?;
+        let p = spans[0].0;
+        let mut at = 0;
+        for &(q, n) in &spans {
+            if q != p.wrapping_add(at) {
+                return Err("acquire scalar crosses discontiguous host mappings".into());
+            }
+            at += n;
+        }
+        if p as usize & (out.len() - 1) != 0 {
+            return Err("acquire scalar has an unaligned host mapping".into());
+        }
+        // SAFETY: all bytes and native scalar alignment were validated above;
+        // the retained memory table prevents replacement during this access.
+        unsafe {
+            match out.len() {
+                4 => out.copy_from_slice(
+                    &AtomicU32::from_ptr(p.cast())
+                        .load(Ordering::Acquire)
+                        .to_ne_bytes(),
+                ),
+                8 => out.copy_from_slice(
+                    &AtomicU64::from_ptr(p.cast())
+                        .load(Ordering::Acquire)
+                        .to_ne_bytes(),
+                ),
+                _ => unreachable!(),
+            }
+        }
+        Ok(())
+    }
     /// Publish an aligned completion scalar as a single release store. In
     /// particular, never expose its low byte and then overwrite recycled IB bytes
     /// with the high half. The memory table is retained for this entire access.
@@ -541,6 +579,44 @@ mod tests {
             "a later GPA hole must not partially update the mirror"
         );
     }
+    #[test]
+    fn acquire_scalars_never_tear_cpu_doorbells_or_64_bit_labels() {
+        let doorbell = AtomicU32::new(0x00ff);
+        let label = AtomicU64::new(0x0000_0000_ffff_ffff);
+        let mut ram = GuestRam::default();
+        ram.add_raw(0x1000, 0, doorbell.as_ptr().cast(), 4);
+        ram.add_raw(0x2000, 0, label.as_ptr().cast(), 8);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..100_000 {
+                    doorbell.store(0x0100, Ordering::Release);
+                    label.store(0xffff_ffff_0000_0000, Ordering::Release);
+                    doorbell.store(0x00ff, Ordering::Release);
+                    label.store(0x0000_0000_ffff_ffff, Ordering::Release);
+                }
+            });
+            for _ in 0..100_000 {
+                let mut word = [0; 4];
+                ram.read_acquire(0x1000, &mut word).unwrap();
+                assert!(matches!(u32::from_le_bytes(word), 0x00ff | 0x0100));
+                let mut wide = [0; 8];
+                ram.read_acquire(0x2000, &mut wide).unwrap();
+                assert!(matches!(
+                    u64::from_le_bytes(wide),
+                    0x0000_0000_ffff_ffff | 0xffff_ffff_0000_0000
+                ));
+            }
+        });
+        let mut out = [0xa5; 8];
+        assert!(ram.read_acquire(0x1000, &mut out).is_err());
+        assert_eq!(
+            out, [0xa5; 8],
+            "a missing fragment cannot partly update output"
+        );
+        assert!(ram.read_acquire(0x1001, &mut [0; 4]).is_err());
+        assert!(ram.read_acquire(0x1000, &mut [0; 3]).is_err());
+    }
+
     #[test]
     fn completion_release_never_writes_after_the_producer_recycles_the_scalar() {
         use std::sync::atomic::AtomicU64;

@@ -226,3 +226,6 @@ int main(void) {
             result = subprocess.run([str(exe)], capture_output=True, text=True, timeout=20)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn('GC owned admission FIFO plans capacity fork controls detach PASS', result.stdout)
+            self.assertIn('GC direct doorbell refreshes post-ioctl mappings before SUBMIT PASS', result.stdout)
+            self.assertIn('GC doorbell work cannot outrun its acquired mapping plan PASS', result.stdout)
+            self.assertIn('GC late compute producer passes occupied graphics FIFO without stale bell replay PASS', result.stdout)

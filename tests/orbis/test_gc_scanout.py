@@ -43,3 +43,5 @@ class ScanoutExports(unittest.TestCase):
             self.assertIn('failure ownership PASS', result.stdout)
             self.assertIn('title >1 GiB publication, cached accounting, profile and physical guard limits PASS',
                           result.stdout)
+            self.assertIn('async pin discovers post-ioctl GPU mappings in retained owner VM PASS',
+                          result.stdout)

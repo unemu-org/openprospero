@@ -119,7 +119,7 @@ fn handle_inner(ram: &GuestRam, shm: Option<&Shm>, dedup: &Mutex<Dedup>, bufs: &
     if !dedup.lock().unwrap_or_else(|e| e.into_inner()).admit(h.seq) {
         return send(&proto::error(h.seq, 0, 0, proto::E_BAD_MESSAGE));
     }
-    if matches!(ty, proto::SUBMIT | proto::FLIP | proto::QUEUE_MAP | proto::QUEUE_UNMAP) {
+    if matches!(ty, proto::SUBMIT | proto::FLIP | proto::QUEUE_MAP | proto::DOORBELL | proto::QUEUE_UNMAP) {
         return v1(ram, rq, &h, dedup, &send);
     }
     if !matches!(ty, PING | SUM_SHM | SUM_RAM) {
@@ -165,7 +165,7 @@ fn v1(ram: &GuestRam, rq: &Buf, h: &proto::Header, dedup: &Mutex<Dedup>, send: &
     };
     let (ctx, submit_id) = match msg {
         Message::Submit { ctx, submit_id, .. } => (ctx, submit_id),
-        Message::Flip { ctx, .. } | Message::QueueMap { ctx, .. } | Message::QueueUnmap { ctx, .. } => (ctx, 0),
+        Message::Flip { ctx, .. } | Message::QueueMap { ctx, .. } | Message::QueueUnmap { ctx, .. } | Message::Doorbell { ctx, .. } => (ctx, 0),
     };
     let mut d = dedup.lock().unwrap_or_else(|e| e.into_inner());
     match d.check(h.seq) {

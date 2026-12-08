@@ -133,7 +133,7 @@ struct opgpu_outstanding {
 	uint32_t first_seq;
 	unsigned pending;
 	uint64_t order, published_order;
-	bool published, completed;
+	bool published, publishing, completed;
 	enum opgpu_watchdog_class watchdog_class;
 };
 struct opgpu_live_slot {
@@ -550,9 +550,10 @@ opgpu_receive(struct opgpu_softc *sc, const void *buffer, uint32_t size)
 		memcpy(&index, (const char *)buffer + 24, 4);
 		memcpy(&id, (const char *)buffer + 28, 8);
 	}
-	/* Admission is ordered per context, so LABEL has exactly one possible
-	 * executing submit, and each port's FLIP waiter is its FIFO head. Epoch
-	 * is ring-local in v1: reset drains the old ring before changing it. */
+	/* SUBMITs remain serialized per context. Producer MAP/DOORBELL updates
+	 * have no submit identity, so LABEL still has exactly one possible owner;
+	 * each port's FLIP waiter is its FIFO head. Epoch is ring-local in v1:
+	 * reset drains the old ring before changing it. */
 	for (i = 0; i < OPGPU_NLIVE; i++) {
 		candidate = &sc->outstanding[i];
 		x = candidate->transfer;
@@ -680,7 +681,7 @@ opgpu_transport_call(void *arg, struct opgpu_transfer *x)
 	unsigned slots[OPGPU_MAP_BATCH];
 	uint64_t deadline, budget, progress;
 	unsigned i, count = MAX(1U, x->count), free_slots, queued = 0;
-	bool admission_busy;
+	bool admission_busy, producer_update;
 	int error;
 
 	x->present = true;
@@ -724,74 +725,90 @@ opgpu_transport_call(void *arg, struct opgpu_transfer *x)
 	memset(r, 0, sizeof(*r));
 	r->transfer = x;
 	r->order = ++sc->next_order;
+	r->publishing = true;
 	/* Resident-mode destroy/mapping changes and FLIP can synchronously drain
 	 * GPU work on the same host worker as SUBMIT (dump.rs, display.rs).
 	 * VideoOut changes can wait for the scanout RAM reader (vhost.rs). */
 	h = x->frame;
+	producer_update = h->type == 0x20 || h->type == 0x33;
 	r->watchdog_class = h->type == 0x31 ? OPGPU_WATCHDOG_FLIP :
 	    h->type == 0x11 || h->type == 0x20 || h->type == 0x21 ||
 	    h->type == 0x22 || h->type == 0x30 || h->type == 0x40 ||
 	    h->type == 0x41 || h->type == 0x42 ? OPGPU_WATCHDOG_EXECUTION :
 	    OPGPU_WATCHDOG_CONTROL;
-	for (;;) {
-		if (sc->dead || sc->detaching || sc->resetting || sc->epoch != x->epoch) {
-			error = ENXIO;
-			goto out;
-		}
-		(void)opgpu_reap(sc, NULL);
-		error = opgpu_live_post(sc);
-		if (error != 0) goto out;
-		if (count > virtqueue_size(sc->vq) - sc->nrx) { error = E2BIG; goto out; }
-		/* Older waiting batches reserve capacity: younger small requests
-		 * cannot keep a full MAP batch from ever acquiring all its slots. */
-		admission_busy = false;
-		for (i = 0; i < OPGPU_NLIVE; i++)
-			if (sc->outstanding[i].transfer != NULL &&
-			    sc->outstanding[i].order < r->order &&
-			    (!sc->outstanding[i].published ||
-			    sc->outstanding[i].transfer->ctx == x->ctx)) admission_busy = true;
-		for (i = free_slots = 0; i < OPGPU_MAP_BATCH && free_slots < count; i++)
-			if (!sc->command[i].busy) slots[free_slots++] = i;
-		if (!admission_busy && free_slots == count) break;
-		/* Capacity waits publish nothing and do not poison the connection. */
-		if (get_cyclecount() > deadline) { error = EBUSY; goto out; }
-		virtqueue_notify(sc->vq);
-		if (virtqueue_enable_intr(sc->vq) != 0) continue;
-		(void)msleep(sc, &sc->mtx, 0, "opgslot", MAX(1, hz / 100));
-	}
-	for (i = 0; i < count; i++) {
-		slot = &sc->command[slots[i]];
-		if (slot->busy) { error = EBUSY; goto out; }
-		memcpy(slot->buffer, (char *)x->frame + i * x->size, x->size);
-		h = slot->buffer;
-		h->magic = OPGPU_MAGIC; h->version = 1; h->length = x->size - sizeof(*h);
-		h->seq = ++sc->seq;
-		if (i == 0) r->first_seq = h->seq;
-		sglist_reset(slot->sg);
-		error = sglist_append(slot->sg, slot->buffer, x->size);
-		if (error != 0) goto out;
-	}
 	x->error = 0;
-	r->published = true;
-	r->published_order = ++sc->next_published;
-	for (i = 0; i < count; i++) {
-		slot = &sc->command[slots[i]];
-		error = virtqueue_enqueue(sc->vq, slot, slot->sg, 1, 0);
-		if (error != 0) {
-			/* Published MAPs may still execute: fail closed until reset. */
-			if (queued != 0) opgpu_set_dead(sc, "partial MAP batch");
-			goto out;
+	while (queued < count) {
+		for (;;) {
+			if (sc->dead || sc->detaching || sc->resetting || sc->epoch != x->epoch) {
+				error = ENXIO;
+				goto out;
+			}
+			(void)opgpu_reap(sc, NULL);
+			error = opgpu_live_post(sc);
+			if (error != 0) goto out;
+			if (count > virtqueue_size(sc->vq) - sc->nrx) { error = E2BIG; goto out; }
+			/* A published SUBMIT owns completion, not producer ingress.
+			 * MAP/DOORBELL may pass it. Unfinished publication reserves
+			 * admission order, including across chunks of a MAP batch. */
+			admission_busy = false;
+			for (i = 0; i < OPGPU_NLIVE; i++)
+				if (sc->outstanding[i].transfer != NULL &&
+				    sc->outstanding[i].order < r->order &&
+				    (sc->outstanding[i].publishing ||
+				    (sc->outstanding[i].transfer->ctx == x->ctx &&
+				    !(producer_update && ((struct opgpu_header *)
+				    sc->outstanding[i].transfer->frame)->type == 0x30))))
+					admission_busy = true;
+			for (i = free_slots = 0; i < OPGPU_MAP_BATCH && free_slots < count - queued; i++)
+				if (!sc->command[i].busy) slots[free_slots++] = i;
+			if (!admission_busy && free_slots != 0) break;
+			/* Before publication a capacity timeout is retryable. After a
+			 * partial batch it must fail closed, like an enqueue failure. */
+			if (get_cyclecount() > deadline) { error = EBUSY; goto out; }
+			virtqueue_notify(sc->vq);
+			if (virtqueue_enable_intr(sc->vq) != 0) continue;
+			(void)msleep(sc, &sc->mtx, 0, "opgslot", MAX(1, hz / 100));
 		}
-		x->published = true;
-		slot->busy = true;
-		slot->owner = r;
-		r->pending++;
-		queued++;
+		/* Use available slots rather than requiring an entire batch beside
+		 * retained SUBMIT heads. All frames were validated before admission;
+		 * publishing keeps their sequences/order contiguous across drains. */
+		for (i = 0; i < free_slots; i++) {
+			slot = &sc->command[slots[i]];
+			memcpy(slot->buffer, (char *)x->frame + (queued + i) * x->size, x->size);
+			h = slot->buffer;
+			h->magic = OPGPU_MAGIC; h->version = 1; h->length = x->size - sizeof(*h);
+			h->seq = ++sc->seq;
+			if (queued + i == 0) r->first_seq = h->seq;
+			sglist_reset(slot->sg);
+			error = sglist_append(slot->sg, slot->buffer, x->size);
+			if (error != 0) goto out;
+		}
+		if (!r->published) {
+			r->published = true;
+			r->published_order = ++sc->next_published;
+			/* Draining a published MAP chunk can join real GPU work.
+			 * Keep its owner for the execution budget, as below. */
+			budget = OPGPU_CYCLE_FREQ / 1000 * (uint64_t)
+			    (r->watchdog_class != OPGPU_WATCHDOG_CONTROL ?
+			    sc->submit_timeout_ms : sc->timeout_ms);
+			deadline = get_cyclecount() + budget;
+		}
+		for (i = 0; i < free_slots; i++) {
+			slot = &sc->command[slots[i]];
+			error = virtqueue_enqueue(sc->vq, slot, slot->sg, 1, 0);
+			if (error != 0) goto out;
+			x->published = true;
+			slot->busy = true;
+			slot->owner = r;
+			r->pending++;
+			queued++;
+			sc->live_commands++;
+		}
+		virtqueue_notify(sc->vq);
 	}
-	sc->live_commands += count;
+	r->publishing = false;
 	sc->live_batches++;
 	sc->live_max_batch = MAX(sc->live_max_batch, count);
-	virtqueue_notify(sc->vq);
 	/* SUBMIT retires only after GPU work, retile/writeback and all EOP events.
 	 * GPU drains and scanout reader waits can also exceed the short control
 	 * deadline. Keep the synchronous owner/callback alive for the execution budget;
@@ -842,6 +859,8 @@ opgpu_transport_call(void *arg, struct opgpu_transfer *x)
 		(void)msleep(sc, &sc->mtx, 0, "opgexec", MAX(1, hz / 100));
 	}
 out:
+	if (queued != 0 && queued < count)
+		opgpu_set_dead(sc, "partial MAP batch");
 	/* Published storage survives timeout; no descriptor retains a caller pointer. */
 	for (i = 0; i < OPGPU_MAP_BATCH; i++)
 		if (sc->command[i].owner == r) sc->command[i].owner = NULL;

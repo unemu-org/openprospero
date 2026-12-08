@@ -199,8 +199,9 @@ orbis_gpu_send_owned(struct sce_proc *sp, uint64_t epoch, uint32_t ctx,
  * Mirror vm_map_lookup's NEEDS_COPY/object materialization under the map lock,
  * without broadening the user's CPU protection (not even transiently). */
 static int
-gc_object(vm_map_t map, uint64_t va, uint64_t *end, bool write,
-    vm_object_t *object, vm_ooffset_t *offset, uint32_t *cpu)
+gc_object(vm_map_t map, struct ucred *fault_cred, uint64_t va,
+    uint64_t *end, bool write, vm_object_t *object, vm_ooffset_t *offset,
+    uint32_t *cpu)
 {
 	vm_map_entry_t entry;
 	vm_object_t old;
@@ -216,7 +217,7 @@ gc_object(vm_map_t map, uint64_t va, uint64_t *end, bool write,
 	if ((write || (entry->protection & VM_PROT_WRITE) != 0) &&
 	    (entry->eflags & MAP_ENTRY_NEEDS_COPY) != 0) {
 		if (entry->cred == NULL) {
-			cred = curthread->td_ucred; crhold(cred);
+			cred = fault_cred; crhold(cred);
 			if (!swap_reserve_by_cred(size, cred)) {
 				crfree(cred); vm_map_unlock(map); return (ENOMEM);
 			}
@@ -278,13 +279,13 @@ gc_page_limit(const struct sce_aspace *sa)
 /* last == UINT64_MAX retains the ordinary GPU-protection-driven snapshot.
  * A finite extent admits CPU-readable direct/flexible scanout as well. */
 static int
-gc_pin(struct thread *td, struct gc_export **list, uint64_t first, uint64_t last)
+gc_pin_vm(struct sce_proc *sp, struct vmspace *vm, struct ucred *cred,
+    struct gc_export **list, uint64_t first, uint64_t last)
 {
-	struct sce_aspace *sa = sce_proc_get(td->td_proc)->aspace;
+	struct sce_aspace *sa = sp->aspace;
 	struct sce_mmap_attr *attr;
 	struct gc_export *r, *cached;
-	struct sce_proc *sp = sce_proc_get(td->td_proc);
-	vm_map_t map = &td->td_proc->p_vmspace->vm_map;
+	vm_map_t map = &vm->vm_map;
 	vm_offset_t alias;
 	vm_ooffset_t offset;
 	uint64_t va, end, covered = first;
@@ -321,7 +322,7 @@ gc_pin(struct thread *td, struct gc_export **list, uint64_t first, uint64_t last
 					end = MIN(end, cached->va);
 			if (atomic_load_acq_int(&held_exports) >= 16384) return (E2BIG);
 			r = malloc(sizeof(*r), M_GC_EXEC, M_WAITOK | M_ZERO);
-			error = gc_object(map, va, &end, (attr->gpu_prot & 0x20) != 0,
+			error = gc_object(map, cred, va, &end, (attr->gpu_prot & 0x20) != 0,
 			    &r->object, &offset, &cpu);
 			if (error != 0) { free(r, M_GC_EXEC); return (error); }
 			if (last != UINT64_MAX && (cpu & VM_PROT_READ) == 0 &&
@@ -331,7 +332,7 @@ gc_pin(struct thread *td, struct gc_export **list, uint64_t first, uint64_t last
 			r->offset = offset;
 			r->ctx = sp->gpu_context; r->epoch = sp->gpu_epoch;
 			r->va = va; r->size = end - va; r->attr = (cpu & 7) | ((attr->gpu_prot & 0x30) | (last != UINT64_MAX ? 0x10 : 0)) |
-			    orbis_dce_label_map(sce_proc_get(td->td_proc), va, end - va);
+			    orbis_dce_label_map(sp, va, end - va);
 			n = atop(r->size);
 			if (n == 0 || pages + n > gc_page_limit(sa)) {
 				vm_object_deallocate(r->object); free(r, M_GC_EXEC); return (E2BIG);
@@ -371,6 +372,14 @@ gc_pin(struct thread *td, struct gc_export **list, uint64_t first, uint64_t last
 		}
 	}
 	return (last != UINT64_MAX && covered != last ? EFAULT : 0);
+}
+
+/* Syscall adapters and the timer use exactly the same VM/permission checks. */
+static int
+gc_pin(struct thread *td, struct gc_export **list, uint64_t first, uint64_t last)
+{
+	return (gc_pin_vm(sce_proc_get(td->td_proc), td->td_proc->p_vmspace,
+	    td->td_ucred, list, first, last));
 }
 
 bool
@@ -782,6 +791,11 @@ struct gc_submit {
 	uint32_t flags, count;
 	struct { uint64_t va; uint32_t words, kind; } ib[128];
 };
+struct gc_doorbell {
+	unsigned queue;
+	uint32_t wptr;
+	uint64_t va;
+};
 struct gc_request {
 	struct gc_request *next;
 	struct sce_proc *image;
@@ -789,16 +803,83 @@ struct gc_request {
 	struct gc_submit submit;
 	struct gc_export **plan;
 	unsigned nplan;
+	uint32_t wptr[ORBIS_GC_QUEUES];
+	uint64_t bells, bell_generation;
 	bool done, wait;
 	int error;
 	sbintime_t admitted;
 };
 struct gc_queue {
 	struct task task;
+	struct timeout_task poll;
+	struct vmspace *vm;
+	struct ucred *cred;
+	unsigned compute_queues;
+	/* Only the wire SUBMIT wait permits a concurrent timer publication. */
+	bool awaiting, polling;
+	uint64_t bell_generation;
+	int poll_error;
+	uint64_t doorbell[ORBIS_GC_QUEUES];
 	struct gc_request *head, *tail;
 	unsigned count;
 };
 static struct taskqueue *gc_tasks;
+/* SUBMIT waiters may occupy every worker. Reserve a timer worker for their
+ * producers so they cannot strand the work needed to release those waiters. */
+static struct taskqueue *gc_poll_tasks;
+
+static int
+gc_store_bell(const struct gc_doorbell *kick)
+{
+	atomic_thread_fence_rel();
+	return (suword32((void *)(uintptr_t)kick->va, kick->wptr) != 0 ? EFAULT : 0);
+}
+
+/* Acquire work BEFORE freezing its mapping plan, like graphics descriptors.
+ * Queue-map exported these words already. Use held pages, not curproc's VM;
+ * revocation is excluded by aspace sx and the preparation owner. No user
+ * pointer access or taskqueue-process fault is permitted here. */
+static int
+gc_snapshot_bells(struct sce_proc *sp, uint32_t *wptr, uint64_t *bells,
+    unsigned kick, uint32_t offset)
+{
+	struct gc_queue *q = sp->gpu_queue;
+	struct gc_export *r;
+	vm_offset_t alias;
+	uint64_t va;
+	unsigned i;
+	int error;
+
+	*bells = 0;
+	if (q == NULL) return (0);
+	for (i = 0; i < ORBIS_GC_QUEUES; i++) {
+		va = q->doorbell[i];
+		if (va == 0) continue;
+		if (i + 1 == kick) wptr[i] = offset;
+		else {
+			for (r = sp->aspace->gpu_exports; r != NULL; r = r->next)
+				if (r->ctx == sp->gpu_context && (r->attr & 0x20) != 0 &&
+				    r->va <= va && va + 4 <= r->va + r->size) break;
+			if (r == NULL) {
+				/* A revoked/restored doorbell may have lost its cached
+				 * pages. Pin it again; the caller scans once more AFTER
+				 * acquiring the pointer, before freezing the plan. */
+				error = gc_pin_vm(sp, q->vm, q->cred,
+				    &sp->aspace->gpu_exports, 0, UINT64_MAX);
+				if (error != 0) return (error);
+				for (r = sp->aspace->gpu_exports; r != NULL; r = r->next)
+					if (r->ctx == sp->gpu_context && (r->attr & 0x20) != 0 &&
+					    r->va <= va && va + 4 <= r->va + r->size) break;
+				if (r == NULL) return (EFAULT);
+			}
+			alias = pmap_quick_enter_page(r->pages[atop(va - r->va)]);
+			wptr[i] = atomic_load_acq_32((volatile uint32_t *)(alias + (va & PAGE_MASK)));
+			pmap_quick_remove_page(alias);
+		}
+		*bells |= 1ULL << i;
+	}
+	return (0);
+}
 
 int
 orbis_gc_service_load(void)
@@ -807,15 +888,25 @@ orbis_gc_service_load(void)
 	gc_tasks = taskqueue_create("orbis_gpu", M_WAITOK,
 	    taskqueue_thread_enqueue, &gc_tasks);
 	error = taskqueue_start_threads(&gc_tasks, 8, PWAIT, "orbis gpu");
-	if (error != 0) { taskqueue_free(gc_tasks); gc_tasks = NULL; }
+	if (error == 0) {
+		gc_poll_tasks = taskqueue_create("orbis_gpu_poll", M_WAITOK,
+		    taskqueue_thread_enqueue, &gc_poll_tasks);
+		error = taskqueue_start_threads(&gc_poll_tasks, 1, PWAIT, "orbis gpu poll");
+	}
+	if (error != 0) {
+		if (gc_poll_tasks != NULL) taskqueue_free(gc_poll_tasks);
+		taskqueue_free(gc_tasks);
+		gc_poll_tasks = gc_tasks = NULL;
+	}
 	return (error);
 }
 
 void
 orbis_gc_service_unload(void)
 {
+	if (gc_poll_tasks != NULL) taskqueue_free(gc_poll_tasks);
 	if (gc_tasks != NULL) taskqueue_free(gc_tasks);
-	gc_tasks = NULL;
+	gc_poll_tasks = gc_tasks = NULL;
 }
 
 void
@@ -842,20 +933,45 @@ gc_execute(struct gc_request *r)
 {
 	struct sce_proc *sp = r->image;
 	sbintime_t start = sbinuptime();
+	unsigned i;
 	int error, cleanup;
 
 	gc_phase("queue", r->submit.id, r->admitted);
+	/* A timer acquisition supersedes older queued snapshots. Its MAPs have
+	 * already been published; replaying an older bell would rewind the ring. */
+	if (r->bell_generation != sp->gpu_queue->bell_generation) r->bells = 0;
 	orbis_graphics_leave();
 	error = atomic_load_acq_int(&sp->gpu_retired) ? ECANCELED : sp->gpu_faulted ? EIO :
 	    gc_publish_plan(sp, r->plan, r->nplan);
 	gc_phase("transport", r->submit.id, start);
-	if (error == 0 && r->submit.count != 0) {
+	if (error == 0 && r->submit.id != 0) {
+		/* MAPs and bounded write pointers precede execution on the same
+		 * FIFO. Never let a later shared-memory store widen this work. */
+		for (i = 0; i < ORBIS_GC_QUEUES && error == 0; i++) {
+			struct { uint32_t ctx, queue, wptr; } bell = {
+			    sp->gpu_context, i + 1, r->wptr[i]};
+			if ((r->bells & (1ULL << i)) != 0)
+				error = gc_send(sp->gpu_epoch, sp->gpu_context, 0x33,
+				    &bell, sizeof(bell), 0, &r->target);
+		}
+	}
+	if (error == 0 && r->submit.id != 0) {
+		orbis_graphics_enter();
+		sp->gpu_queue->awaiting = true;
+		orbis_graphics_leave();
 		start = sbinuptime();
 		error = gc_send(sp->gpu_epoch, sp->gpu_context, 0x30,
 		    &r->submit, 32 + r->submit.count * 16, r->submit.id, &r->target);
 		gc_phase("execute", r->submit.id, start);
 	}
 	orbis_graphics_enter();
+	sp->gpu_queue->awaiting = false;
+	while (sp->gpu_queue->polling) orbis_graphics_wait(sp->gpu_queue);
+	if (sp->gpu_queue->poll_error != 0) {
+		error = sp->gpu_queue->poll_error;
+		r->target.execution_fault = 0;
+		sp->gpu_queue->poll_error = 0;
+	}
 	start = sbinuptime();
 	if (r->submit.flip != 0) {
 		cleanup = orbis_dce_finish_image(sp, r->submit.flip, r->submit.id, error == 0);
@@ -943,9 +1059,127 @@ gc_admission_error(struct sce_proc *sp)
 	return (0);
 }
 
+/* Direct doorbell stores cannot trap on the shared RAM page. While compute
+ * queues are mapped, periodically service them through the same bounded FIFO,
+ * acquire/pin/plan/SUBMIT path as graphics. A later direct store can reference memory
+ * mapped since the last ioctl: refresh GPU-visible extents from the retained
+ * owning VM, never the taskqueue thread's process or credentials. Pinning holds
+ * graphics/aspace sx and a preparation owner just like syscall admission.
+ * Work is acquired BEFORE that scan and carried with the plan; later stores
+ * cannot widen the runtime's acquired range until another synchronized kick.
+ * While the head waits on SUBMIT, the timer may publish MAP/bell updates
+ * beside that waiter so late compute producers can resume graphics. Earlier
+ * queued snapshots are superseded; no second SUBMIT or completion is invented.
+ * Initial publication and VM/fork gates retry next tick without waiting on
+ * a gate. Controls draining the accepted head still allow producer updates.
+ * No timer or extra requests exist for graphics-only titles. */
+static void
+gc_poll(void *arg, int pending __unused)
+{
+	struct sce_proc *sp = arg;
+	struct sce_aspace *sa = sp->aspace;
+	struct gc_queue *q;
+	struct gc_request *r;
+	struct gc_export **plan = NULL;
+	unsigned nplan = 0;
+	uint32_t wptr[ORBIS_GC_QUEUES] = {0};
+	uint64_t bells;
+	bool servicing;
+	int error;
+
+	orbis_graphics_enter();
+	q = sp->gpu_queue;
+	if (q->compute_queues == 0 || sp->gpu_retired) goto out;
+	servicing = q->count != 0;
+	if ((servicing ? sp->gpu_faulted : gc_admission_error(sp) != 0) ||
+	    (servicing && !q->awaiting) ||
+	    q->polling || q->poll_error != 0 || q->bell_generation == UINT64_MAX ||
+	    sp->gpu_submit == UINT64_MAX || !sx_try_xlock(&sa->lock)) goto again;
+	if (sa->fork_copies != 0 || sa->gpu_changing != NULL || sa->gpu_failed) {
+		sx_xunlock(&sa->lock);
+		goto again;
+	}
+	sa->gpu_busy++;
+	error = gc_snapshot_bells(sp, wptr, &bells, 0, 0);
+	if (error == 0) error = gc_pin_vm(sp, q->vm, q->cred, &sa->gpu_exports, 0, UINT64_MAX);
+	if (error == 0) error = gc_plan(sp, &plan, &nplan, 0, UINT64_MAX, 0, 0);
+	if (error != 0) {
+		/* No request/MAP was sent. Keep cached pins for a retry; VM
+		 * mutations revoke them normally, including a partial pin. */
+		sa->gpu_busy--; wakeup(sa);
+	}
+	sx_xunlock(&sa->lock);
+	if (error != 0) goto again;
+	if (servicing) {
+		/* The original worker owns its SUBMIT waiter. Publish a fresh plan
+		 * and bounded bells on this timer task, never another SUBMIT behind
+		 * that waiter. awaiting excludes its MAP/bell publication phase;
+		 * polling prevents its retirement/next head from overtaking us. */
+		struct gc_target target = {.state = sp, .eop_ident = 0x40};
+		unsigned i;
+		q->polling = true; q->bell_generation++;
+		orbis_graphics_leave();
+		error = gc_publish_plan(sp, plan, nplan);
+		for (i = 0; i < ORBIS_GC_QUEUES && error == 0; i++) {
+			struct { uint32_t ctx, queue, wptr; } bell = {
+			    sp->gpu_context, i + 1, wptr[i]};
+			if ((bells & (1ULL << i)) != 0)
+				error = gc_send(sp->gpu_epoch, sp->gpu_context, 0x33,
+				    &bell, sizeof(bell), 0, &target);
+		}
+		orbis_graphics_enter();
+		q->poll_error = error;
+		sx_xlock(&sa->lock);
+		sa->gpu_busy--; wakeup(sa);
+		sx_xunlock(&sa->lock);
+		free(plan, M_GC_EXEC);
+		q->polling = false; wakeup(q);
+		goto again;
+	}
+	r = malloc(sizeof(*r), M_GC_EXEC, M_WAITOK | M_ZERO);
+	r->image = sp; refcount_acquire(&sp->refs);
+	r->plan = plan; r->nplan = nplan;
+	memcpy(r->wptr, wptr, sizeof(wptr)); r->bells = bells;
+	r->bell_generation = q->bell_generation;
+	r->target.state = sp; r->target.eop_ident = 0x40;
+	r->submit.ctx = sp->gpu_context; r->submit.id = ++sp->gpu_submit;
+	r->admitted = sbinuptime();
+	q->head = q->tail = r; q->count = 1;
+	atomic_add_int(&gc_requests, 1);
+	taskqueue_enqueue(gc_tasks, &q->task);
+again:
+	taskqueue_enqueue_timeout(gc_poll_tasks, &q->poll, MAX(1, (hz + 99) / 100));
+out:
+	orbis_graphics_leave();
+}
+
+/* Graphics sx held. One watch per runtime-mapped queue. The image owns its
+ * task storage through detach, which drains the timer before freeing it. */
+void
+orbis_gc_queue_watch(struct sce_proc *sp, unsigned id, uint64_t doorbell)
+{
+	struct gc_queue *q = sp->gpu_queue;
+
+	if (q == NULL || sp->gpu_retired) return;
+	KASSERT(id >= 1 && id <= ORBIS_GC_QUEUES, ("compute watch identity"));
+	if (doorbell != 0) {
+		KASSERT(q->doorbell[id - 1] == 0, ("duplicate compute watch"));
+		q->doorbell[id - 1] = doorbell;
+		if (q->compute_queues++ == 0)
+			taskqueue_enqueue_timeout(gc_poll_tasks, &q->poll, MAX(1, (hz + 99) / 100));
+	} else {
+		KASSERT(q->doorbell[id - 1] != 0, ("missing compute watch"));
+		q->doorbell[id - 1] = 0;
+		KASSERT(q->compute_queues != 0, ("compute watch underflow"));
+		if (--q->compute_queues == 0)
+			(void)taskqueue_cancel_timeout(gc_poll_tasks, &q->poll, NULL);
+	}
+}
+
 static int
 gc_admit(struct thread *td, const struct orbis_gc_ib *ibs, unsigned count,
-    unsigned queue, uint64_t token, bool ordinary, bool wait)
+    unsigned queue, uint64_t token, bool ordinary, bool wait,
+    const struct gc_doorbell *kick)
 {
 	struct opgpu_transfer probe = {0};
 	struct sce_proc *sp = sce_proc_get(td->td_proc);
@@ -954,15 +1188,17 @@ gc_admit(struct thread *td, const struct orbis_gc_ib *ibs, unsigned count,
 	struct gc_queue *q;
 	struct gc_export **plan = NULL;
 	unsigned nplan = 0;
+	uint32_t wptr[ORBIS_GC_QUEUES] = {0};
+	uint64_t bells = 0;
 	uint64_t va = 0, size = 0, label = 0, label_size = 0;
 	sbintime_t start = sbinuptime(), pin_start;
 	unsigned i;
 	int error;
 
 	error = opgpu_transfer(&probe);
-	if (!probe.present) return (token != 0 ? ENXIO : 0);
+	if (!probe.present) return (token != 0 ? ENXIO : kick != NULL ? gc_store_bell(kick) : 0);
 	if (error != 0) return (error);
-	if (count == 0 && !ordinary) return (token != 0 ? EINVAL : 0);
+	if (count == 0 && !ordinary && token != 0) return (EINVAL);
 	if (count > 128) return (E2BIG);
 	if (gc_tasks == NULL) return (ENXIO);
 	error = gc_admission_error(sp);
@@ -991,7 +1227,9 @@ gc_admit(struct thread *td, const struct orbis_gc_ib *ibs, unsigned count,
 	/* No further graphics lock drop until commitment: capacity is now
 	 * reserved against all other admissions, including cold context creates. */
 	pin_start = sbinuptime();
-	error = size == 0 ? 0 : gc_pin(td, &sa->gpu_exports,
+	error = ordinary ? 0 : gc_snapshot_bells(sp, wptr, &bells,
+	    kick != NULL ? kick->queue : 0, kick != NULL ? kick->wptr : 0);
+	if (error == 0 && size != 0) error = gc_pin(td, &sa->gpu_exports,
 	    trunc_page(va), round_page(va + size));
 	if (error == 0 && ordinary && label_size != 0)
 		error = gc_pin(td, &sa->gpu_exports, trunc_page(label), round_page(label + label_size));
@@ -1005,10 +1243,14 @@ gc_admit(struct thread *td, const struct orbis_gc_ib *ibs, unsigned count,
 	gc_phase("export", sp->gpu_submit + !ordinary, pin_start);
 	if (error != 0) goto cancel;
 	if (!ordinary && sp->gpu_submit == UINT64_MAX) { error = EOVERFLOW; goto cancel; }
+	/* No later failure or lock drop before FIFO commitment. If the ioctl's
+	 * shared-word store fails, its supplied write pointer must not execute. */
+	if (kick != NULL && (error = gc_store_bell(kick)) != 0) goto cancel;
 	r = malloc(sizeof(*r), M_GC_EXEC, M_WAITOK | M_ZERO);
 	r->wait = wait;
 	r->image = sp; refcount_acquire(&sp->refs);
 	r->plan = plan; r->nplan = nplan;
+	memcpy(r->wptr, wptr, sizeof(wptr)); r->bells = bells;
 	r->target.state = sp; r->target.eop_ident = queue == 0 ? 0x40 : 0x41;
 	r->submit.ctx = sp->gpu_context;
 	r->submit.id = ordinary ? 0 : ++sp->gpu_submit;
@@ -1020,9 +1262,16 @@ gc_admit(struct thread *td, const struct orbis_gc_ib *ibs, unsigned count,
 	}
 	if (sp->gpu_queue == NULL) {
 		sp->gpu_queue = malloc(sizeof(*q), M_GC_EXEC, M_WAITOK | M_ZERO);
+		/* The image's timer outlives the admitting syscall. Detach drains
+		 * both tasks before releasing this VM and credential authority. */
+		sp->gpu_queue->vm = vmspace_acquire_ref(td->td_proc);
+		KASSERT(sp->gpu_queue->vm != NULL, ("live GPU admission VM"));
+		sp->gpu_queue->cred = td->td_ucred; crhold(sp->gpu_queue->cred);
 		TASK_INIT(&sp->gpu_queue->task, 0, gc_worker, sp);
+		TIMEOUT_TASK_INIT(gc_poll_tasks, &sp->gpu_queue->poll, 0, gc_poll, sp);
 	}
 	q = sp->gpu_queue; r->admitted = sbinuptime();
+	r->bell_generation = q->bell_generation;
 	if (q->tail != NULL) q->tail->next = r; else q->head = r;
 	q->tail = r; q->count++; atomic_add_int(&gc_requests, 1);
 	gc_phase("admission", r->submit.id, start);
@@ -1055,13 +1304,20 @@ int
 orbis_gc_forward_flip(struct thread *td, const struct orbis_gc_ib *ibs, unsigned count,
     unsigned queue, uint64_t token)
 {
-	return (gc_admit(td, ibs, count, queue, token, false, false));
+	return (gc_admit(td, ibs, count, queue, token, false, false, NULL));
+}
+
+int
+orbis_gc_kick(struct thread *td, unsigned queue, uint32_t wptr, uint64_t va)
+{
+	const struct gc_doorbell kick = {queue, wptr, va};
+	return (gc_admit(td, NULL, 0, 0, 0, false, false, &kick));
 }
 
 int
 orbis_gpu_flip(struct thread *td, uint64_t token)
 {
-	return (gc_admit(td, NULL, 0, 0, token, true, false));
+	return (gc_admit(td, NULL, 0, 0, token, true, false, NULL));
 }
 
 void
@@ -1069,6 +1325,8 @@ orbis_gc_detach(struct sce_proc *sp)
 {
 	struct opgpu_transfer probe = {0};
 	struct sce_aspace *sa = sp->aspace;
+	struct vmspace *vm = NULL;
+	struct ucred *cred = NULL;
 	uint32_t ctx;
 
 	orbis_graphics_enter();
@@ -1077,6 +1335,10 @@ orbis_gc_detach(struct sce_proc *sp)
 	orbis_gpu_control_begin(sp);
 	ctx = sp->gpu_context;
 	if (sp->gpu_queue != NULL) {
+		orbis_graphics_leave();
+		taskqueue_drain_timeout(gc_poll_tasks, &sp->gpu_queue->poll);
+		orbis_graphics_enter();
+		vm = sp->gpu_queue->vm; cred = sp->gpu_queue->cred;
 		free(sp->gpu_queue, M_GC_EXEC); sp->gpu_queue = NULL;
 	}
 	orbis_graphics_leave();
@@ -1093,4 +1355,6 @@ out:
 	sp->gpu_context = 0;
 	orbis_gpu_control_end(sp);
 	orbis_graphics_leave();
+	if (vm != NULL) vmspace_free(vm);
+	if (cred != NULL) crfree(cred);
 }

@@ -1,5 +1,5 @@
 //! graphics/protocol/SPEC.md v1 at the parsing level: the header rules, the messages v1 adds or
-//! changes (SUBMIT, FLIP, QUEUE_MAP, QUEUE_UNMAP; LABEL, SUBMIT_COMPLETE and ERROR to send), and the
+//! changes (SUBMIT, FLIP, QUEUE_MAP, DOORBELL, QUEUE_UNMAP; LABEL, SUBMIT_COMPLETE and ERROR to send), and the
 //! deduplication window. Every message parsed here comes from the guest kernel, so a parse never
 //! panics and never trusts a count or a length: it returns `Malformed` instead. The handlers of the
 //! new messages are stubs (ERROR NOT_IMPLEMENTED) until gc/dce exist (M5).
@@ -11,6 +11,7 @@ pub const HEADER: usize = 16;
 pub const SUBMIT: u16 = 0x30;
 pub const FLIP: u16 = 0x31;
 pub const QUEUE_MAP: u16 = 0x32;
+pub const DOORBELL: u16 = 0x33;
 pub const QUEUE_UNMAP: u16 = 0x34;
 // Sent by the gc/dce handlers of M5; today only the tests encode them.
 #[allow(dead_code)]
@@ -98,8 +99,9 @@ pub enum Message {
     Flip { ctx: u32, videoout: u32, buffer_index: u32, flip_mode: u32, flip_arg: u64, submit_id: u64,
            labels: Option<(u64, u32)> },
     QueueMap { ctx: u32, queue: u32, pipe: u32, slot: u32, priority: u32, ring_log2: u32, ring_va: u64,
-               rptr_va: u64, doorbell_offset: u64 },
+               rptr_va: u64, doorbell_va: u64 },
     QueueUnmap { ctx: u32, queue: u32 },
+    Doorbell { ctx: u32, queue: u32, wptr: u32 },
 }
 
 fn exact(h: &Header, body: &[u8], want: usize) -> Result<(), Malformed> {
@@ -117,7 +119,7 @@ impl Message {
             Ok(h) => h,
             Err(e) => return Some(Err(e)),
         };
-        if !matches!(h.ty, SUBMIT | FLIP | QUEUE_MAP | QUEUE_UNMAP) {
+        if !matches!(h.ty, SUBMIT | FLIP | QUEUE_MAP | DOORBELL | QUEUE_UNMAP) {
             return None;
         }
         Some(Self::body(&h, &b[HEADER.min(b.len())..]).map(|m| (h, m)))
@@ -132,7 +134,7 @@ impl Message {
         match h.ty {
             SUBMIT => {
                 let count = u32_at(p, 28).ok_or(s)? as usize;
-                if count == 0 || count > MAX_PACKETS {
+                if count > MAX_PACKETS || (count == 0 && u64_at(p, 16) != Some(0)) {
                     return Err(Malformed::Count(count));
                 }
                 exact(h, p, 32 + 16 * count)?;
@@ -201,7 +203,13 @@ impl Message {
                                        priority: u32_at(p, 16).ok_or(Malformed::Short)?, ring_log2,
                                        ring_va: u64_at(p, 24).ok_or(Malformed::Short)?,
                                        rptr_va: u64_at(p, 32).ok_or(Malformed::Short)?,
-                                       doorbell_offset: u64_at(p, 40).ok_or(Malformed::Short)? })
+                                       doorbell_va: u64_at(p, 40).ok_or(Malformed::Short)? })
+            }
+            DOORBELL => {
+                exact(h, p, 12)?;
+                Ok(Message::Doorbell { ctx: u32_at(p, 0).ok_or(s)?,
+                    queue: u32_at(p, 4).ok_or(Malformed::Short)?,
+                    wptr: u32_at(p, 8).ok_or(Malformed::Short)? })
             }
             QUEUE_UNMAP => {
                 exact(h, p, 8)?;
@@ -371,7 +379,12 @@ mod tests {
     fn submit_counts_and_lengths_from_the_guest_are_checked() {
         // count says 1000 but only 1 packet follows: refused before any allocation of 1000.
         assert_eq!(Message::parse(&submit(1000, &[(0, 1, 0)], 0)).unwrap(), Err(Malformed::Count(1000)));
+        // A compute kick uses the same SUBMIT with no IBs and no dependent flip.
         assert_eq!(Message::parse(&submit(0, &[], 0)).unwrap(), Err(Malformed::Count(0)));
+        let mut kick = submit(0, &[], 0);
+        kick[32..40].fill(0);
+        assert!(matches!(Message::parse(&kick).unwrap(),
+            Ok((_, Message::Submit { packets, .. })) if packets.is_empty()));
         // count 2, one packet: the length the header claims does not match.
         assert!(matches!(Message::parse(&submit(2, &[(0, 1, 0)], 0)).unwrap(), Err(Malformed::Length { .. })));
         assert_eq!(Message::parse(&submit(1, &[(0, 0, 0)], 0)).unwrap(), Err(Malformed::Field("dwords")));
@@ -386,6 +399,17 @@ mod tests {
         for n in 0..b.len() {
             let _ = Message::parse(&b[..n]);
         }
+    }
+
+    #[test]
+    fn doorbell_framing_keeps_the_acquired_pointer() {
+        let mut b = hdr(DOORBELL, 12, 9);
+        for value in [7u32, 3, 0x1234] { b.extend(value.to_le_bytes()); }
+        assert_eq!(Message::parse(&b).unwrap().unwrap().1,
+            Message::Doorbell { ctx: 7, queue: 3, wptr: 0x1234 });
+        for n in 0..b.len() { assert!(Message::parse(&b[..n]).unwrap().is_err()); }
+        b[8..12].copy_from_slice(&16u32.to_le_bytes());
+        assert!(matches!(Message::parse(&b).unwrap(), Err(Malformed::Length { .. })));
     }
 
     #[test]

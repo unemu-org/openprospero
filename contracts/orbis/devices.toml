@@ -1448,6 +1448,34 @@ direction = "inout"
 size = 16
 payload = "four u32 out = 0x200,0x200,0,0 (MEASURED retail t6_gc_title_init and S01); library duplicates each low halfword into its high halfword"
 fact = "read:libSceGnmDriver.sprx@11.00#0x59c0,0x3b79; tests/experiments/t6_gc_title_init.expected#out command c010810b; tests/experiments/s01_gc_probe.app.expected#G2"
+[[device.ioctl]]
+name = "map_compute_queue"
+command = 0xc030810d
+direction = "inout"
+size = 48
+payload = "me:u32@0 (1..2), pipe:u32@4 (0..3, global pipe (me-1)*4+pipe <= 6), queue:u32@8 (0..7), vqid:u32@12 (must be 1+queue+8*global), ring:u64@16 (256-byte aligned, GPU-R), rptr:u64@24 (4-byte aligned, GPU-W, outside the ring), doorbell:u64@32 (base VA of this file's mmapped /dev/gc page; queue word base+4*(vqid-1) must lie in it), ring_log2:u32@40 (log2 of dwords; ASSUMED 2..22), priority:u32@44 ignored (uninitialised stack); nothing copied out; kernel zeroes the queue's doorbell word, sends QUEUE_MAP when opgpu is attached; EBUSY for a mapped identity; EINVAL otherwise"
+fact = "read:libSceGnmDriver.sprx@11.00#0x3cf0,0x5a30,0x5b1d; docs/research/s35-compute-queues.md"
+[[device.ioctl]]
+name = "map_compute_queue_with_priority"
+command = 0xc030811a
+direction = "inout"
+size = 48
+payload = "as map_compute_queue; priority:u32@44 (0..1) recorded in QUEUE_MAP"
+fact = "read:libSceGnmDriver.sprx@11.00#0x3e10,0x5bc0; docs/research/s35-compute-queues.md"
+[[device.ioctl]]
+name = "unmap_compute_queue"
+command = 0xc00c810e
+direction = "inout"
+size = 12
+payload = "me:u32@0, pipe:u32@4, queue:u32@8 of a mapped queue (EINVAL otherwise); sends QUEUE_UNMAP to the context and epoch it was mapped in; identity freed even if that message fails"
+fact = "read:libSceGnmDriver.sprx@11.00#0x3f30,0x5d50; docs/research/s35-compute-queues.md"
+[[device.ioctl]]
+name = "ding_dong"
+command = 0xc010811c
+direction = "inout"
+size = 16
+payload = "me:u32@0, pipe:u32@4, queue:u32@8, offset:u32@12 (write pointer in dwords, below the ring size); first sceGnmDingDong after each sceGnmSubmitDone; the kernel stores offset to the queue's doorbell word (Gnm stores nothing when the ioctl fails); no runtime message"
+fact = "read:libSceGnmDriver.sprx@11.00#0x3f60,0x3fb7,0x61a0,0x17a7; docs/research/s35-compute-queues.md"
 
 [[device]]
 name = "gbase"

@@ -71,6 +71,7 @@ graphics_destroy(void *data)
 	struct orbis_graphics_file *file = data;
 
 	sx_xlock(&graphics_lock);
+	orbis_gc_queue_destroy(file);
 	orbis_dce_destroy(file);
 	sx_xunlock(&graphics_lock);
 	vm_object_deallocate(file->ram);

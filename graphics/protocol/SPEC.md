@@ -25,7 +25,8 @@ measured on a console. Changes from draft 0 are listed at the end.
   buffers in list order.
 - **Compute queues** are user rings: the kernel tells the runtime where a ring and its read pointer
   live (`QUEUE_MAP`); new work is announced by the process writing the queue's doorbell word in the
-  doorbell page, which the runtime watches (no message per dispatch).
+  doorbell page, which the runtime reads at defined service points (no message per dispatch; see
+  "Compute queues" below).
 - **Completion** flows back as **fence** messages: a label write the PM4 asked for (`LABEL`, with
   the end-of-pipe interrupt selector) and the end of a submit (`SUBMIT_COMPLETE`). The runtime writes
   labels into process memory itself and *also* reports them, so the kernel can raise the equeue
@@ -151,10 +152,11 @@ struct Header {          // 16 bytes
 | 0x21 | `UNMAP` | `u32 ctx, u64 va, u64 size` | the runtime stops using the range; cached resources over it are invalid |
 | 0x22 | `ATTR` | `u32 ctx, u64 va, u64 size, u32 attr` | protection or memory-type change (mprotect/mtypeprotect) |
 | 0x23 | `DIRTY` | `u32 ctx, u32 count, {u64 va, u64 size}[count]` | CPU writes since the last submit (S10 decides whether the kernel or the runtime detects them) |
-| 0x30 | `SUBMIT` | `u32 ctx, u32 queue, u64 submit_id, u64 flip_token, u32 flags, u32 count, {u64 va, u32 dwords, u32 kind}[count]` | the IB packets in the order libSceGnmDriver gave them (CCB before its DCB); `kind` 0 DCB (`IT_INDIRECT_BUFFER`), 1 CCB (`IT_INDIRECT_BUFFER_CONST`); `dwords` 1…2^20−1; `count` 1…128; `queue` must be 0 (the graphics queue; compute work goes through `QUEUE_MAP` rings, any other value is `BAD_MESSAGE`); `flip_token` 0 = no flip, otherwise the token `/dev/dce` issued for the EOP flip this submit ends with; `flags` reserved, 0. `length` = 32 + 16 × `count` |
+| 0x30 | `SUBMIT` | `u32 ctx, u32 queue, u64 submit_id, u64 flip_token, u32 flags, u32 count, {u64 va, u32 dwords, u32 kind}[count]` | the IB packets in the order libSceGnmDriver gave them (CCB before its DCB); `kind` 0 DCB (`IT_INDIRECT_BUFFER`), 1 CCB (`IT_INDIRECT_BUFFER_CONST`); `dwords` 1…2^20−1; `count` 0…128 (0 with `flip_token` 0 is a compute-queue kick with no graphics IB); `queue` must be 0 (the graphics queue; compute work goes through `QUEUE_MAP` rings, any other value is `BAD_MESSAGE`); `flip_token` 0 = no flip, otherwise the token `/dev/dce` issued for the EOP flip this submit ends with; `flags` reserved, 0. `length` = 32 + 16 × `count` |
 | 0x31 | `FLIP` | `u32 ctx, u32 videoout, u32 buffer_index, u32 flip_mode, u64 flip_arg, u64 submit_id, [u64 label_base, u32 label_slots, u32 reserved]` | present `buffer_index` once `submit_id` completes (0 = now, a plain `sceVideoOutSubmitFlip`); `buffer_index` 0xffffffff blanks the output; `flip_mode` 1…6 as `sceVideoOutSubmitFlip` passes it (vsync, hsync, immediate, …) |
-| 0x32 | `QUEUE_MAP` | `u32 ctx, u32 queue, u32 pipe, u32 slot, u32 priority, u32 ring_log2, u64 ring_va, u64 rptr_va, u64 doorbell_offset` | a compute ring (`sceGnmMapComputeQueue[WithPriority]`, S01): `ring_va` is `2^ring_log2` bytes in a GPU-RW mapping, `rptr_va` the read pointer the runtime updates, `doorbell_offset` the word in the doorbell page the process writes the new write pointer to; `queue` 1…63; `ring_log2` 4…40 (at least one 16-byte packet, at most the 40-bit GPU address space); values outside are `BAD_MESSAGE` |
-| 0x34 | `QUEUE_UNMAP` | `u32 ctx, u32 queue` | the runtime stops watching the ring; work in it is abandoned |
+| 0x32 | `QUEUE_MAP` | `u32 ctx, u32 queue, u32 pipe, u32 slot, u32 priority, u32 ring_log2, u64 ring_va, u64 rptr_va, u64 doorbell_va` | a compute ring (`sceGnmMapComputeQueue[WithPriority]`, S01): `ring_va` is `2^ring_log2` bytes, 256-byte aligned, in a GPU-R mapping; `rptr_va` the 4-byte read pointer (dwords into the ring) the runtime stores, GPU-W, outside the ring; `doorbell_va` the process VA of the queue's 4-byte doorbell word in the `/dev/gc` doorbell page, into which the process stores its write pointer (dwords into the ring); `queue` 1…63 (the kernel sends Gnm's virtual queue id), `pipe` 0…7 (Gnm global compute pipe), `slot` 0…7 (queue in the pipe); a `(queue)` or `(pipe, slot)` already mapped in `ctx` is `BAD_MESSAGE`; `priority` is recorded only; `ring_log2` 4…40 on the wire, and a runtime may refuse rings larger than it can snapshot (`BAD_MESSAGE`; this runtime: 24). Other values are `BAD_MESSAGE`; an unknown `ctx` is `NO_CONTEXT`. Amended 2026-12-08 (S35, before any implementation): the last field was `u64 doorbell_offset` |
+| 0x33 | `DOORBELL` | `u32 ctx, u32 queue, u32 wptr` | write pointer (ring dwords) acquired by the kernel **before** its mapping scan; MAP publication then DOORBELL then SUBMIT share the context FIFO. Announces work for the next SUBMIT or resumes a graphics SUBMIT blocked on a memory wait after its MAP synchronization. A new queue starts at write pointer 0. Unknown context/queue is NO_CONTEXT/BAD_MESSAGE. Later shared doorbell stores are deferred until another synchronized kick |
+| 0x34 | `QUEUE_UNMAP` | `u32 ctx, u32 queue` | the runtime stops watching the ring; work in it, including a packet stream blocked at a wait, is abandoned; an unmapped `queue` is `BAD_MESSAGE`. `CONTEXT_DESTROY` unmaps every queue of the context |
 | 0x40 | `VIDEOOUT_REGISTER` | `u32 ctx, u32 videoout, u32 index, u64 va, u32 width, u32 height, u32 pitch, u32 format, u32 tiling` | `sceVideoOutRegisterBuffers` |
 | 0x41 | `VIDEOOUT_UNREGISTER` | `u32 ctx, u32 videoout, u32 index` | retire one registration, cancel observations before acknowledging; idempotent |
 | 0x42 | `VIDEOOUT_POLICY` | `u32 ctx, u32 videoout, u32 title, u32 selected_ctx, u32 selected_port` | kernel-provided presentation policy; title 0/1, selected_ctx 0 selects the existing system path (selected_port must be 0); otherwise only the selected pair is observed; never suppress FLIP_DONE |
@@ -181,8 +183,83 @@ unavailable labels are skipped and counted, without an ERROR or synthetic LABEL
 event. Runtime `flip_label_stats` exposes released/skipped counts; verbose vhost
 logs include them. No saved userspace VA is used for a kernel copyout.
 
-0x33 is reserved for `DOORBELL {u32 ctx, u32 queue, u32 wptr}`, should the kernel ever have to
-trap doorbell writes instead of sharing the page (S01 §6, ASSUMED unnecessary).
+0x33 carries `DOORBELL {u32 ctx, u32 queue, u32 wptr}`. The kernel acquires the shared word;
+the runtime uses only this announcement, never a newer live word (Review 3, 2026-12-08).
+
+### Compute queues (amendment 2026-12-08, S35)
+
+The doorbell page is ordinary process memory to the transport: the kernel exports it with the other
+GPU-visible memory (Sony prot 0x22, so `attr` GPU-W; region kind 0 in this revision). The runtime
+acquires work from DOORBELL announcements. The kernel reads the shared word from retained
+GPU-W pages with an atomic acquire, because the command processor, not a shader, consumes it.
+It never polls from a side thread. It services a context's queues, in `queue` order, at three points
+on that context's serial lane: before a `SUBMIT` executes, after it completed, and while a graphics
+`WAIT_REG_MEM` is unsatisfied. An empty `SUBMIT` (`count` 0, `flip_token` 0) uses the
+same service points and completion/event bound. The kernel exports queue memory on map and on the
+doorbell ioctl, and enqueues these kicks through its existing per-context FIFO. While queues are
+mapped, a timeout task also acquires write pointers, refreshes GPU-visible exports in the retained
+owner VM, and enqueues a kick at most once per 10 ms (rounded up to a kernel tick).
+A dedicated taskqueue worker services these timers so a full pool of synchronous SUBMIT waiters
+cannot prevent their producers from being published.
+When a FIFO head is awaiting SUBMIT completion, the timer instead publishes fresh MAPs and
+DOORBELLs beside that waiter, without another SUBMIT. Transport admission allows these ordered
+producer updates past an already published same-context SUBMIT; its outstanding completion and
+callbacks remain owned by that SUBMIT. Unpublished requests still reserve capacity, and other
+same-context commands wait for retirement. A MAP batch may publish in ordered chunks through
+available command slots; unfinished publication reserves admission order, and any partial-batch
+failure fails the transport closed. Thus a maximum batch can drain beside a retained command head
+without requiring that head's slot. The timer serializes publication against the
+worker's MAP/DOORBELL phase and retirement; queued older pointer snapshots are superseded so they
+cannot rewind a ring. Full FIFO capacity does not prevent servicing the accepted head. Initial
+publication and VM/fork gates defer the timer; controls draining an accepted head still allow its
+producer updates. This services plain doorbell stores and blocked compute rings even without
+graphics submissions. No new runtime thread or execution path is involved; the previously reserved DOORBELL message bounds acquired
+work. Last unmap/close disables the watch; image exit drains it before context destruction. This polling interval is an adapter policy, not a
+measured hardware scheduling contract.
+
+- **Acquisition.** The kernel captures each write pointer before the same pin/plan path used by
+  graphics submissions, retaining it with the immutable plan. The doorbell ioctl supplies its
+  pointer to this capture before publishing the shared word. The FIFO worker publishes MAPs,
+  then each DOORBELL, then SUBMIT. The runtime copies only the dwords from its read pointer to
+  the announced write pointer, joined across the ring end, before executing any of them. Every
+  reacquisition, resumed queue and graphics-wait service round retains that bound. Later direct
+  stores wait for the next synchronized kick, which can resume an already blocked graphics submit. A write
+  pointer at or past the ring size faults the queue; it is never masked. A packet crossing the write
+  pointer faults the queue.
+- **Execution.** Each queue has its own register state. Accepted: `NOP`, `SET_SH_REG` of the
+  `COMPUTE_*` window (0x2e00…0x2e7f), `DISPATCH_DIRECT`, `DISPATCH_INDIRECT` with its 64-bit argument
+  address, `WRITE_DATA` (ME), `WAIT_REG_MEM` (ME, memory), `RELEASE_MEM` without an interrupt,
+  `ACQUIRE_MEM`, `DMA_DATA` (ME), `EVENT_WRITE`, and `INDIRECT_BUFFER` (not `CHAIN` out of the ring).
+  Each keeps the validation the graphics queue applies. Every other packet faults the queue by name.
+- **Read pointer.** It moves past a packet only after the packet executed and its stores were
+  released; an `INDIRECT_BUFFER` counts as consumed once it is entered. It is stored to `rptr_va`
+  (4 bytes, release) whenever it changes.
+- **Waits.** A compute-ring `WAIT_REG_MEM` that does not hold stops the queue there; the queue
+  re-executes it at the next service point. Graphics retains its configured CPU acquire-poll
+  budget, then services announced compute producers and rechecks the same condition. If a live
+  wait still does not hold, it retains its acquired root/nested frames, precise
+  packet position, work/event budgets and original command head, releasing the lane. Later MAP and
+  DOORBELL commands may pass that head; other same-context commands remain ordered behind it.
+  An acquired DOORBELL resumes producer service and the saved graphics wait. A suspended wait also
+  schedules a wake every 1 ms to observe CPU release stores without ingress, even without any
+  mapped compute queue. No live doorbell read or sleeping executor loop is involved. Prefix labels are delivered once;
+  SUBMIT_COMPLETE and the original head are retained until all graphics commands retire. Duplicate
+  requests share the original terminal result, including its prefix events. One absolute one-second
+  deadline starts at the first blocked memory wait; repeated updates and stop/resume never renew it.
+  On expiry, the saved wait is tested once more and an unsatisfied wait fails with `BAD_PACKET`;
+  ERROR delivery precedes returning its head. The text names the address, last value, reference,
+  mask, function and every queue's state (idle, blocked, faulted). Synchronous replay keeps its
+  bounded service-round policy after the CPU poll budget. Queue presence or a queue fault never
+  causes an earlier live graphics timeout: a memory wait has no exclusive producer identity.
+  A wait is never skipped.
+- **Faults.** A fault stops only that queue: no `ERROR` message (there is no request to answer), the
+  read pointer stays on the faulting packet and no later fence of the queue is written. The runtime
+  logs the fault; a graphics wait on that queue's fence then fails as above.
+- **Fences.** Labels from a ring are written and reported as `LABEL` with `int_sel` 0. A
+  `RELEASE_MEM` that asks for an interrupt is refused: `LABEL` carries no queue identity, and the
+  kernel would raise the graphics queue's event. Compute and graphics labels share one response's
+  label-event budget across all queues, acquisitions and service rounds. Exhaustion precedes the
+  store, including on an empty-submit kick.
 
 ## Messages: runtime → kernel
 
@@ -683,7 +760,9 @@ cache policy or completion ordering.
 - `FLIP`: `u32 flip_mode`; `buffer_index` 0xffffffff blanks; `submit_id` 0 for an immediate flip.
 - `MAP`: `attr` bits 12–15 name the region kind (process memory, `/dev/dce` label area, doorbell
   page).
-- New `QUEUE_MAP` (0x32) and `QUEUE_UNMAP` (0x34); 0x33 reserved for a trapped `DOORBELL`.
+- New `QUEUE_MAP` (0x32), `DOORBELL` (0x33) and `QUEUE_UNMAP` (0x34).
+  (Review 3 amendment 2026-12-08: DOORBELL carries the acquired pointer paired with MAP sync.)
+  (Amended 2026-12-08: `QUEUE_MAP` carries the doorbell word's VA, not a page offset.)
 - `LABEL`: `u32 int_sel`.
 - 0x51 renamed `SUBMIT_COMPLETE`.
 - `ERROR`: code table.

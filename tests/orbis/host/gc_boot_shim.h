@@ -58,6 +58,8 @@ int orbis_gc_forward_flip(struct thread *td, const struct orbis_gc_ib *ib, unsig
 int orbis_dce_live_open(struct orbis_graphics_file *f,struct thread *t,unsigned n) {(void)f;(void)t;(void)n;return 0;}
 int orbis_dce_unregister(struct orbis_graphics_port *p,unsigned i) {(void)p;(void)i;return 0;}
 void orbis_dce_live_close(struct orbis_graphics_port *p) {(void)p;}
+static unsigned gc_queue_destroys;
+void orbis_gc_queue_destroy(struct orbis_graphics_file *f) {(void)f;gc_queue_destroys++;}
 void orbis_dce_destroy(struct orbis_graphics_file *f) {(void)f;}
 void orbis_dce_status(struct orbis_graphics_port *p,uint8_t *s) {(void)p;(void)s;}
 void orbis_dce_vblank_status(struct orbis_graphics_port *p,uint8_t *s) {(void)p;(void)s;}
@@ -65,6 +67,11 @@ int orbis_dce_register(struct orbis_graphics_port *p,struct thread *t,const stru
 int orbis_dce_flip(struct orbis_graphics_port *p,struct thread *t,const struct orbis_dce_flip *f) {(void)p;(void)t;(void)f;return ENXIO;}
 
 bool orbis_gpu_attached(void) {return gc_attached;}
+/* gc_queue.c is covered by test_gc_queue.py; boot only routes the commands. */
+static unsigned gc_queue_calls;
+int orbis_gc_queue_ioctl(struct orbis_graphics_file *f,u_long c,void *d,struct thread *t) {
+ (void)f;(void)c;(void)d;(void)t;gc_queue_calls++;return EINVAL;
+}
 
 int orbis_dce_access(struct orbis_graphics_port *p,struct thread *t) {(void)p;(void)t;return 0;}
 

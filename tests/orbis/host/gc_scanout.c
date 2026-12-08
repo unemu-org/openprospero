@@ -35,7 +35,8 @@ struct sce_aspace {
 struct sce_proc { struct sce_aspace *aspace; uint32_t gpu_context; uint64_t gpu_epoch;unsigned gpu_retired; };
 struct vmspace { struct vm_map vm_map; };
 struct proc { struct vmspace *p_vmspace; struct sce_proc *state; };
-struct thread { struct proc *td_proc; };
+struct ucred {unsigned identity;};
+struct thread { struct proc *td_proc; struct ucred *td_ucred; };
 static struct sce_proc *sce_proc_get(struct proc *p) { return p->state; }
 #define M_GC_EXEC 0
 #define M_WAITOK 0
@@ -56,6 +57,8 @@ static struct sce_proc *sce_proc_get(struct proc *p) { return p->state; }
 static unsigned held_exports, held_pages, faults, removals, wire_maps;
 static unsigned cpu_protection = 3, fault_protection;
 static bool fault_error;
+static vm_map_t expected_map;
+static struct ucred *expected_cred;
 /* The VM double holds only page metadata, never GiB of host data. Repeated
  * physical aliases deliberately retain the production virtual-page charge. */
 static struct { unsigned v_page_count; } vm_cnt = { (8ULL << 30) / PAGE_SIZE };
@@ -70,9 +73,10 @@ static void vm_object_deallocate(vm_object_t o) { assert(o->refs);o->refs--; }
 static void vm_page_unhold_pages(vm_page_t *p, unsigned n) {
     for (unsigned i=0;i<n;i++) { assert(p[i]->holds);p[i]->holds--; }
 }
-static int gc_object(vm_map_t map, uint64_t va, uint64_t *end, bool write,
+static int gc_object(vm_map_t map, struct ucred *cred, uint64_t va, uint64_t *end, bool write,
     vm_object_t *out, vm_ooffset_t *offset, uint32_t *cpu) {
-    (void)map;(void)end;(void)write;
+    (void)end;(void)write;
+    if(expected_map)assert(map==expected_map&&cred==expected_cred);
     *out=&object;vm_object_reference(*out);*offset=va;*cpu=cpu_protection;return 0;
 }
 static int vm_map_find(vm_map_t map, vm_object_t o, uint64_t offset,
@@ -139,7 +143,7 @@ static void release(struct sce_aspace *sa) {
 }
 static void budget_checks(void) {
     struct sce_aspace sa={.mem=&sce_mem_title};TAILQ_INIT(&sa.mmap_attrs);
-    struct sce_proc sp={&sa,7,1,0};struct vmspace vm={0};struct proc p={&vm,&sp};struct thread td={&p};
+    struct sce_proc sp={&sa,7,1,0};struct vmspace vm={0};struct proc p={&vm,&sp};struct thread td={.td_proc=&p};
     struct sce_mmap_attr direct={.start=0x200000000ULL,.kind=SCE_MMAP_DIRECT,.gpu_prot=0x10};
     TAILQ_INSERT_TAIL(&sa.mmap_attrs,&direct,link);
     cpu_protection=VM_PROT_READ;large_export=true;export_start=direct.start;
@@ -191,9 +195,39 @@ static void budget_checks(void) {
     }
     puts("title >1 GiB publication, cached accounting, profile and physical guard limits PASS");
 }
+/* Production async pin path discovers new attributes, preserves GPU rights,
+ * and faults the retained owner VM with its credentials, without a thread. */
+static void post_ioctl_mapping_checks(void) {
+    struct sce_aspace sa={.mem=&sce_mem_service};TAILQ_INIT(&sa.mmap_attrs);
+    struct sce_proc sp={&sa,7,1,0};struct vmspace vm={0};
+    struct ucred cred={.identity=7};
+    struct proc p={&vm,&sp};struct thread td={&p,&cred};
+    struct sce_mmap_attr ring={.start=0x12000,.end=0x13000,
+        .kind=SCE_MMAP_FLEXIBLE,.gpu_prot=0x10};
+    TAILQ_INSERT_TAIL(&sa.mmap_attrs,&ring,link);
+    cpu_protection=3;expected_map=&vm.vm_map;expected_cred=&cred;
+    assert(!gc_pin(&td,&sa.gpu_exports,0,UINT64_MAX));
+    assert(held_exports==1);unsigned before=faults;
+    /* The original ioctl has returned; a new GPU buffer and a CPU-only
+     * allocation are mapped before the direct doorbell store. */
+    struct sce_mmap_attr output={.start=0x13000,.end=0x14000,
+        .kind=SCE_MMAP_FLEXIBLE,.gpu_prot=0x20};
+    struct sce_mmap_attr cpu_only={.start=0x14000,.end=0x15000,
+        .kind=SCE_MMAP_FLEXIBLE};
+    TAILQ_INSERT_TAIL(&sa.mmap_attrs,&output,link);
+    TAILQ_INSERT_TAIL(&sa.mmap_attrs,&cpu_only,link);
+    assert(!gc_pin_vm(&sp,&vm,&cred,&sa.gpu_exports,0,UINT64_MAX));
+    assert(held_exports==2&&faults==before+1);
+    assert(sa.gpu_exports->va==output.start&&sa.gpu_exports->attr==0x23);
+    assert(fault_protection==(VM_PROT_READ|VM_PROT_WRITE));
+    assert(!gc_pin_vm(&sp,&vm,&cred,&sa.gpu_exports,0,UINT64_MAX));
+    assert(held_exports==2&&faults==before+1); /* cached, no duplicate charge */
+    release(&sa);expected_map=NULL;expected_cred=NULL;
+    puts("async pin discovers post-ioctl GPU mappings in retained owner VM PASS");
+}
 int main(void) {
     struct sce_aspace sa={.mem=&sce_mem_service};TAILQ_INIT(&sa.mmap_attrs);
-    struct sce_proc sp={&sa,7,1,0};struct vmspace vm={0};struct proc p={&vm,&sp};struct thread td={&p};
+    struct sce_proc sp={&sa,7,1,0};struct vmspace vm={0};struct proc p={&vm,&sp};struct thread td={.td_proc=&p};
     struct sce_mmap_attr direct={.start=0x10000,.end=0x100000,.kind=SCE_MMAP_DIRECT};
     TAILQ_INSERT_TAIL(&sa.mmap_attrs,&direct,link);
     assert(!gc_pin(&td,&sa.gpu_exports,0x12000,0x14000));
@@ -231,4 +265,5 @@ int main(void) {
     assert(gc_pin(&td,&sa.gpu_exports,direct.start,direct.end)==E2BIG);release(&sa);
     puts("bounded CPU direct/flexible pins, COW fault rights, MAP cache and failure ownership PASS");
     budget_checks();
+    post_ioctl_mapping_checks();
 }

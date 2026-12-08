@@ -36,6 +36,12 @@ typedef unsigned long u_long;
 typedef int64_t sbintime_t;
 typedef void *vm_object_t;
 typedef uint64_t vm_page_t;
+typedef uintptr_t vm_offset_t;
+static vm_offset_t pmap_quick_enter_page(vm_page_t page) {return (uintptr_t)page;}
+static void pmap_quick_remove_page(vm_offset_t alias) {(void)alias;}
+#define atomic_load_acq_32(p) __atomic_load_n(p,__ATOMIC_ACQUIRE)
+#define atomic_thread_fence_rel() __atomic_thread_fence(__ATOMIC_RELEASE)
+static int suword32(volatile void *address, int32_t word) {(void)address;(void)word;abort();}
 #define _KERNEL
 #include <compat/orbis/dev/gc/graphics.h>
 #ifndef __unused
@@ -78,8 +84,13 @@ struct vm_map_entry {uint64_t start,end;unsigned eflags;};
 typedef struct vm_map_entry *vm_map_entry_t;
 struct vm_map {struct vm_map_entry header,entry;};
 typedef struct vm_map *vm_map_t;
-struct vmspace {struct vm_map vm_map;};
 #endif
+struct vmspace {
+ unsigned unused;
+#ifdef GC_CONCURRENT_FORK_GATE
+ struct vm_map vm_map;
+#endif
+};
 struct sce_aspace {
  struct sx lock;unsigned gpu_busy,fork_copies,gpu_revoke_drops;bool gpu_failed;
  void *gpu_changing;struct gc_export *gpu_exports,*gpu_revoking;
@@ -94,11 +105,7 @@ struct sce_proc {
  struct sx lock;unsigned gpu_flips;bool title;
 #endif
 };
-struct proc {struct sce_proc *sp;int p_pid;
-#ifdef GC_CONCURRENT_FORK_GATE
- struct vmspace *p_vmspace;
-#endif
-};
+struct proc {struct sce_proc *sp;int p_pid;struct vmspace *p_vmspace;};
 #ifdef GC_CONCURRENT_DCE
 struct prison {int pr_id;unsigned refs;};
 struct ucred {struct prison *cr_prison;};
@@ -162,6 +169,10 @@ static void sx_xlock(struct sx *s){
  if(s==&graphics_lock){orbis_graphics_enter();return;}
 #endif
  assert(!held_sx);lock(&s->mutex);held_sx=s;
+}
+static int sx_try_xlock(struct sx *s) {
+ assert(graphics&&!held_sx);int e=pthread_mutex_trylock(&s->mutex);
+ if(e==EBUSY)return 0;assert(!e);held_sx=s;return 1;
 }
 static void sx_xunlock(struct sx *s){
 #ifdef GC_CONCURRENT_FORK_GATE
@@ -288,8 +299,16 @@ static void pause(const char *why,int ticks){assert(!graphics&&!held_sx&&!strcmp
 /* CREDIT */
 /* Modeled VM faulting creates one held page per context; cached plans and
  * actual production publication/revocation account and release those pages. */
-static int gc_pin(struct thread *td,struct gc_export **list,uint64_t lo,uint64_t hi){
- struct sce_proc *sp=sce_proc_get(td->td_proc);assert(graphics&&held_sx&&space.gpu_busy&&lo<hi);
+/* Queue lifetime holds for the captured VM/credentials; modeled VM access
+ * below never dereferences these pointers. */
+static struct vmspace fallback_vm;
+static struct vmspace *vmspace_acquire_ref(struct proc *p){return p->p_vmspace?p->p_vmspace:&fallback_vm;}
+static void vmspace_free(struct vmspace *vm){assert(vm);}
+static void crhold(struct ucred *cred){(void)cred;}
+static void crfree(struct ucred *cred){(void)cred;}
+static int gc_pin_vm(struct sce_proc *sp,struct vmspace *vm,struct ucred *cred,
+ struct gc_export **list,uint64_t lo,uint64_t hi){
+ (void)vm;(void)cred;assert(graphics&&held_sx&&space.gpu_busy&&lo<hi);
  uint64_t va=hi==UINT64_MAX?0x10000:lo;
 #ifdef GC_CONCURRENT_REAL_DCE
  if(va==0x30000){failed_label_pin=true;return EFAULT;}
@@ -308,6 +327,9 @@ static int gc_pin(struct thread *td,struct gc_export **list,uint64_t lo,uint64_t
   atomic_add_int(&held_exports,1);atomic_add_int(&held_pages,1);
  }
  return 0;
+}
+static int gc_pin(struct thread *td,struct gc_export **list,uint64_t lo,uint64_t hi){
+ return gc_pin_vm(sce_proc_get(td->td_proc),td->td_proc->p_vmspace,td->td_ucred,list,lo,hi);
 }
 int orbis_gpu_context(struct thread *t){assert(graphics);return t->td_proc->sp->gpu_context?0:ENXIO;}
 #ifndef GC_CONCURRENT_DCE
@@ -332,7 +354,13 @@ static void sce_proc_release(struct sce_proc *sp){assert(graphics&&sp->refs>1);s
 static sbintime_t sbinuptime(void){struct timespec t;assert(!clock_gettime(CLOCK_MONOTONIC,&t));return t.tv_sec*1000000000LL+t.tv_nsec;}
 static void gc_phase(const char *n,uint64_t id,sbintime_t t){(void)n;(void)id;(void)t;}
 struct task {void (*fn)(void *,int);void *arg;bool queued;unsigned running;};
-struct taskqueue {int unused;};static struct taskqueue service;
+struct timeout_task {struct task t; bool armed;};
+#define TIMEOUT_TASK_INIT(q,t,p,f,a) do {(void)(q); TASK_INIT(&(t)->t,p,f,a);} while(0)
+struct taskqueue;
+static int taskqueue_enqueue_timeout(struct taskqueue *q,struct timeout_task *t,int ticks);
+static int taskqueue_cancel_timeout(struct taskqueue *q,struct timeout_task *t,unsigned *n);
+static void taskqueue_drain_timeout(struct taskqueue *q,struct timeout_task *t);
+struct taskqueue {int unused;};static struct taskqueue service,poll_service;
 static pthread_mutex_t tasks_mutex=PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t tasks_changed=PTHREAD_COND_INITIALIZER;
 static struct task *tasks[4096];static unsigned first_task,last_task;static bool stopping;
@@ -340,7 +368,7 @@ static pthread_t workers[2];
 #define TASK_INIT(t,p,f,a) do{(void)(p);(t)->fn=f;(t)->arg=a;}while(0)
 static void taskqueue_thread_enqueue(void *p){(void)p;}
 static struct taskqueue *taskqueue_create(const char *n,int f,void (*e)(void *),void *p){
- (void)n;(void)f;(void)e;(void)p;return &service;
+ (void)f;(void)e;(void)p;return !strcmp(n,"orbis_gpu_poll")?&poll_service:&service;
 }
 static void *dispatch(void *p){
  (void)p;lock(&tasks_mutex);
@@ -354,7 +382,7 @@ static void *dispatch(void *p){
  unlock(&tasks_mutex);return NULL;
 }
 static int taskqueue_start_threads(struct taskqueue **q,int n,int prio,const char *name){
- (void)prio;(void)name;assert(*q==&service&&n>=2);
+ (void)prio;(void)name;if(*q==&poll_service){assert(n==1);return 0;}assert(*q==&service&&n>=2);
  for(unsigned i=0;i<2;i++)assert(!pthread_create(&workers[i],NULL,dispatch,NULL));return 0;
 }
 static void taskqueue_enqueue(struct taskqueue *q,struct task *t){
@@ -366,9 +394,20 @@ static void taskqueue_drain(struct taskqueue *q,struct task *t){
  while(t->queued||t->running)assert(!pthread_cond_wait(&tasks_changed,&tasks_mutex));unlock(&tasks_mutex);
 }
 static void taskqueue_free(struct taskqueue *q){
- assert(q==&service);lock(&tasks_mutex);stopping=true;assert(!pthread_cond_broadcast(&tasks_changed));unlock(&tasks_mutex);
+ if(q==&poll_service)return;assert(q==&service);lock(&tasks_mutex);stopping=true;assert(!pthread_cond_broadcast(&tasks_changed));unlock(&tasks_mutex);
  for(unsigned i=0;i<2;i++)assert(!pthread_join(workers[i],NULL));
 }
+/* Timers are deterministic here; concurrency tests drive ordinary requests. */
+static int taskqueue_enqueue_timeout(struct taskqueue *q,struct timeout_task *t,int ticks) {
+ assert(q==&poll_service&&ticks>0); t->armed=true; return 0;
+}
+static int taskqueue_cancel_timeout(struct taskqueue *q,struct timeout_task *t,unsigned *n) {
+ assert(q==&poll_service);if(n)*n=t->armed;t->armed=false;return 0;
+}
+static void taskqueue_drain_timeout(struct taskqueue *q,struct timeout_task *t) {
+ assert(q==&poll_service);t->armed=false;assert(!t->t.queued&&!t->t.running);
+}
+void orbis_gc_queue_destroy(struct orbis_graphics_file *f) {(void)f;}
 #ifdef GC_CONCURRENT_DCE
 #include <compat/orbis/dev/uvd/codec.h>
 #include <compat/sce/sce_hid.h>

@@ -811,6 +811,88 @@ fn ib_call_returns_chain_discards_tail_and_loops_are_bounded() {
 }
 
 #[test]
+fn ib_gfx7_metadata_preserves_call_chain_and_constant_engine_execution() {
+    // Each metadata bit independently, every VMID, and the documented cache
+    // values together with VALID/TCL2_VOLATILE (Linux v6.12 cikd.h/gfx_v7_0.c).
+    let mut controls = vec![0, 1 << 22, 1 << 23, 1 << 28, 1 << 29];
+    controls.extend((24..28).map(|bit| 1 << bit));
+    controls.extend((0..16).map(|vmid| vmid << 24));
+    controls.extend((0..3).map(|policy| policy << 28 | 0x0fc0_0000));
+    let target = IB + 0x1000;
+    for constant in [false, true] {
+        for chain in [false, true] {
+            for &control in &controls {
+                let callee = write(LABEL, 0x500, &[2]);
+                let mut root = jump(target, callee.len() as u32, chain, constant);
+                root[3] |= control;
+                root.extend(write(LABEL, 0x500, &[3]));
+                let (mut r, mut p, s) = setup(&root);
+                p.insert(9, 0x2000, to_bytes(&callee)).unwrap();
+                r.device
+                    .mappings
+                    .map(1, map(target, callee.len() as u64 * 4, GPU_READ, 0x2000))
+                    .unwrap();
+                let mut c = Capture::default();
+                r.submit(&s, &mut p, &mut Time(0), &mut c).unwrap();
+                let values: Vec<_> = labels(&c).iter().map(|l| l.1).collect();
+                assert_eq!(
+                    values,
+                    if chain { vec![2] } else { vec![2, 3] },
+                    "control={control:#010x}"
+                );
+                assert_eq!(c.logs[1].kind, u32::from(constant));
+            }
+        }
+    }
+}
+
+#[test]
+fn ib_unsupported_fields_report_names_and_all_raw_words() {
+    let mut cases = vec![
+        (1, 0, 0, "SWAP"),
+        (2, 0, 0, "SWAP"),
+        (3, 0, 0, "SWAP"),
+        (0, 0, 1 << 21, "PRE_ENA"),
+        (0, 0, 3 << 28, "CACHE_POLICY"),
+        (0, 0, 1 << 30, "control"),
+        (0, 0, 1 << 31, "control"),
+    ];
+    cases.extend((8..32).map(|bit| (0, 1 << bit, 0, "address")));
+    for constant in [false, true] {
+        for &(swap, base_hi, control, name) in &cases {
+            let mut bad = jump(IB + 0x1000, 4, false, constant);
+            bad[1] |= swap;
+            bad[2] = base_hi;
+            bad[3] |= control;
+            let mut root = write(LABEL, 0x500, &[1]);
+            let at = IB + root.len() as u64 * 4;
+            root.extend(&bad);
+            root.extend(write(LABEL, 0x500, &[3]));
+            let (mut r, mut p, s) = setup(&root);
+            let mut c = Capture::default();
+            let err = r.submit(&s, &mut p, &mut Time(0), &mut c).unwrap_err();
+            let Fault::BadPacket { va, reason } = err else {
+                panic!("{err:?}")
+            };
+            assert_eq!(va, at);
+            assert!(reason.contains(name), "{reason}");
+            for (field, word) in [
+                ("base_lo", bad[1]),
+                ("base_hi", bad[2]),
+                ("control", bad[3]),
+            ] {
+                assert!(
+                    reason.contains(&format!("{field}={word:#010x}")),
+                    "{reason}"
+                );
+            }
+            assert_eq!(labels(&c), [(LABEL, 1, 4, 0)]);
+            assert_failed(&c, 5);
+        }
+    }
+}
+
+#[test]
 fn faults_stop_side_effects_and_ib_fetches_and_allow_next_submit() {
     let mut words = write(LABEL, 0x500, &[1]);
     words.extend(eop(0x9990000, 2, 2, 2, false));
@@ -1116,9 +1198,22 @@ fn wait_reads_mapped_memory_and_times_out_instead_of_inventing_shader_output() {
         let result = r.submit(&s, &mut p, &mut Time(0), &mut c);
         assert_eq!(result.is_ok(), expected == 1);
         if expected == 2 {
-            let Fault::BadPacket { reason, .. } = result.unwrap_err() else {
-                panic!()
-            };
+            // No compute queue can produce the value: its own fault class.
+            let fault = result.unwrap_err();
+            assert!(
+                matches!(
+                    fault,
+                    Fault::UnsatisfiedWait {
+                        address: LABEL,
+                        reference: 2,
+                        last: Some(1),
+                        ..
+                    }
+                ),
+                "{fault:?}"
+            );
+            let reason = fault.to_string();
+            assert!(reason.contains("no compute queue is mapped"), "{reason}");
             assert!(reason.contains(&format!("address={LABEL:#x}")));
             assert!(reason.contains("last=0x00000001"));
             assert!(reason.contains("reference=0x00000002 mask=0xffffffff function=Equal"));
@@ -1244,7 +1339,10 @@ fn submit_shape_and_missing_context_fail_without_writes() {
             0 => s.ctx = 9,
             1 => s.queue = 3,
             2 => s.flags = 1,
-            3 => s.ibs.clear(),
+            3 => {
+                s.ibs.clear();
+                s.flip_token = 1;
+            }
             4 => s.ibs[0].kind = 2,
             5 => s.ibs[0].dwords = 0,
             6 => s.ibs[0].va += 1,
@@ -1462,7 +1560,7 @@ fn injected_read_write_and_publication_failures_never_complete() {
 #[test]
 fn bad_ib_controls_permissions_and_unaligned_labels_fault() {
     let mut cases = Vec::new();
-    for bit in [1, 1 << 21, 1 << 22, 1 << 24] {
+    for bit in [1, 1 << 21, 3 << 28, 1 << 30, 1 << 31] {
         let mut words = jump(IB, 4, false, false);
         if bit == 1 {
             words[1] |= 1;
