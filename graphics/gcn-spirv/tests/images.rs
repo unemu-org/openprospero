@@ -1577,3 +1577,195 @@ fn setup_one_dimensional_operations_match_cpu_on_gpu() {
         .unwrap_or_else(|e| panic!("{}: {e}", c.name));
     }
 }
+
+// Query fixtures never map image memory. All operands and code are authored.
+fn host_query_binding(df: u32, nf: u32) -> Bindings {
+    let mut raw = descriptor(13, df, nf, 2);
+    // BC blocks require an aligned pitch in texels, as do the unpacked tests.
+    raw[4] = 127 << 13;
+    Bindings {
+        resources: vec![Resource::new(&raw).unwrap()],
+        samplers: vec![filtered_sampler([1, 1], 2, [2, 2], 0, 0)],
+    }
+}
+
+#[test]
+fn host_lod_queries_validate_without_a_sampled_view_or_texel_memory() {
+    for (df, nf) in [
+        (35, 0),
+        (35, 9),
+        (36, 0),
+        (37, 0),
+        (38, 0),
+        (39, 1),
+        (40, 0),
+        (41, 0),
+        (9, 0),
+    ] {
+        let b = host_query_binding(df, nf);
+        let p = program("image_get_lod", false, false);
+        let w = wave("image_get_lod", &b);
+        let words = compile(&p, &mut abi(&w, &b)).unwrap();
+        support::spirv_val("host_lod_query", &words).unwrap();
+        let module = opgpu_gcn_spirv::rspirv::dr::load_words(&words).unwrap();
+        assert!(!module
+            .all_inst_iter()
+            .any(|i| i.class.opname.starts_with("Image")));
+        // Independent sampler oracle succeeds with no readable texel at all.
+        let (got, _, _) = interpret(&p, &w, &b, &Regions::default());
+        assert_eq!(got.vgpr[32][0], 0f32.to_bits());
+        assert_eq!(got.vgpr[33][0], 0f32.to_bits());
+    }
+}
+
+fn info_program(mask: u32, r128: bool, alias: bool, flags: u32) -> Program {
+    let mut code = mimg("image_get_resinfo", mask, r128, alias).to_vec();
+    code[0] |= flags;
+    // S# names unallocated registers: this instruction must not read them.
+    code[1] = (code[1] & !(31 << 21)) | (31 << 21);
+    code.push(END);
+    Program::build(&code, Kind::Shader).unwrap()
+}
+
+#[test]
+fn resinfo_is_samplerless_packed_integer_query_and_validates() {
+    for r128 in [false, true] {
+        let mut b = bindings(14, r128, true, 0, 0);
+        let mut w = wave("image_get_resinfo", &b);
+        b.samplers.clear();
+        w.sgprs = 16;
+        // Just one address register is allocated, even with DA. DMASK=1
+        // aliases it; larger packed result spans are checked independently.
+        for mask in 1..16 {
+            for flags in [0, (1 << 12) | (1 << 13) | (1 << 14) | (1 << 25)] {
+                let p = info_program(mask, r128, true, flags);
+                let words = compile(&p, &mut abi(&w, &b)).unwrap();
+                support::spirv_val("resinfo", &words).unwrap();
+                let module = opgpu_gcn_spirv::rspirv::dr::load_words(&words).unwrap();
+                assert!(!module
+                    .all_inst_iter()
+                    .any(|i| i.class.opname.starts_with("Image")));
+            }
+        }
+        w.vgprs = 1;
+        compile(&info_program(1, r128, true, 1 << 14), &mut abi(&w, &b)).unwrap();
+        assert!(compile(&info_program(3, r128, true, 0), &mut abi(&w, &b)).is_err());
+        for flags in [1 << 16, 1 << 17] {
+            assert!(
+                compile(&info_program(1, r128, true, flags), &mut abi(&w, &b))
+                    .unwrap_err()
+                    .reason()
+                    .contains("TFE/LWE")
+            );
+        }
+        assert!(compile(&info_program(0, r128, true, 0), &mut abi(&w, &b)).is_err());
+    }
+    // A one-dimensional T# consumes the same single mip register, including DA.
+    let mut raw = descriptor(14, 4, 7, 2);
+    raw[2] = 127;
+    raw[3] = (raw[3] & !(15 << 28)) | (8 << 28);
+    let b = Bindings {
+        resources: vec![Resource::new(&raw).unwrap()],
+        samplers: vec![],
+    };
+    let mut w = Wave::default();
+    w.exec = u64::MAX;
+    w.sgpr[4..12].copy_from_slice(&raw);
+    let words = compile(&info_program(15, false, false, 1 << 14), &mut abi(&w, &b)).unwrap();
+    support::spirv_val("resinfo_1d", &words).unwrap();
+    // BASE_LEVEL changes view-relative rules and remains an explicit boundary.
+    raw[3] |= 1 << 12;
+    let b = Bindings {
+        resources: vec![Resource::new(&raw).unwrap()],
+        samplers: vec![],
+    };
+    assert!(compile(&info_program(1, false, false, 0), &mut abi(&w, &b))
+        .unwrap_err()
+        .reason()
+        .contains("base-zero"));
+    // Host-only formats query the same descriptor dimensions without a decoder.
+    for (df, nf) in [(35, 0), (41, 0), (9, 0)] {
+        let mut b = host_query_binding(df, nf);
+        let w = wave("image_get_resinfo", &b);
+        b.samplers.clear();
+        let words = compile(&info_program(15, false, false, 0), &mut abi(&w, &b)).unwrap();
+        support::spirv_val("host_resinfo", &words).unwrap();
+    }
+}
+
+#[test]
+#[ignore = "requires Vulkan/Metal; descriptor-only image query results"]
+fn descriptor_only_image_queries_execute_without_texels_on_gpu() {
+    use opgpu_gcn_spirv::abi::StateReg;
+    use support::state_abi::{slot, OUT_REC};
+    let vk = support::gpu();
+    for (df, nf) in [
+        (35, 0),
+        (35, 9),
+        (36, 0),
+        (37, 0),
+        (38, 0),
+        (39, 1),
+        (40, 0),
+        (41, 0),
+        (9, 0),
+    ] {
+        let b = host_query_binding(df, nf);
+        let p = program("image_get_lod", false, false);
+        let mut w = wave("image_get_lod", &b);
+        // Fine derivatives, negative/positive raw LOD, bias and both clamps.
+        for bias in [-1.25f32, 0.5, 4.] {
+            let mut b = b.clone();
+            let mut s = b.samplers[0].words();
+            s[2] |= (bias * 256.) as i32 as u32 & 0x3fff;
+            s[1] = 128 | (384 << 12); // min=.5, max=1.5
+            b.samplers[0] = Sampler::new(s).unwrap();
+            w.sgpr[12..16].copy_from_slice(&s);
+            let (expected, outcome, _) = interpret(&p, &w, &b, &Regions::default());
+            let mut a = abi(&w, &b);
+            let words = compile(&p, &mut a).unwrap();
+            let run = support::run_mem(&vk, &words, &w, &Regions::default()).unwrap();
+            support::compare(
+                &run.out,
+                &a.spread,
+                &expected,
+                &outcome,
+                opgpu_gcn_spirv::NanMode::Gcn,
+            )
+            .unwrap();
+        }
+        let mut b = b;
+        b.samplers.clear();
+        for mask in [1, 2, 3, 5, 8, 15] {
+            for alias in [false, true] {
+                let p = info_program(mask, false, alias, 1 << 14);
+                let mut w = wave("image_get_resinfo", &host_query_binding(df, nf));
+                w.exec = 0x5555_5555_5555_5555;
+                for lane in 0..LANES {
+                    w.vgpr[0][lane] = (lane % 3) as u32;
+                }
+                let words = compile(&p, &mut abi(&w, &b)).unwrap();
+                let run = support::run_mem(&vk, &words, &w, &Regions::default()).unwrap();
+                for lane in 0..LANES {
+                    let mip = lane % 3;
+                    let expected = [128 >> mip, 64 >> mip, 0, 3];
+                    for (dst, k) in (0..4).filter(|k| mask >> k & 1 != 0).enumerate() {
+                        let reg = if alias { dst } else { 32 + dst };
+                        let want = if w.exec >> lane & 1 != 0 {
+                            expected[k]
+                        } else {
+                            w.vgpr[reg][lane]
+                        };
+                        assert_eq!(
+                            run.out[lane * OUT_REC as usize
+                                + slot(StateReg::Vgpr(reg as u8)) as usize],
+                            want,
+                            "df={df} mask={mask} lane={lane}"
+                        );
+                    }
+                    assert_eq!(run.out[lane * OUT_REC as usize + FAULTS as usize], 0);
+                }
+            }
+        }
+    }
+}

@@ -470,7 +470,6 @@ fn host_routes_refuse_unadmitted_features_and_never_fall_back_to_software() {
         ("image_sample_c_l", bc1_t, sampler(false, 0, 2, 0), NativeReason::Comparison),
         ("image_sample_l", bc1_t, sampler(false, 0, 3, 0), NativeReason::AddressMode),
         ("image_sample_l", bc4_t, sampler(false, 0, 6, 1), NativeReason::HostFormatFeature),
-        ("image_get_lod", bc1_t, sampler(false, 0, 2, 0), NativeReason::Query),
     ] {
         let addr = [0.5f32.to_bits(), 0.5f32.to_bits(), 0, 0];
         let c = host_case(name, t, s, &addr, &checker_bc1);
@@ -816,4 +815,61 @@ fn host_format_gpu_tiling_mips_and_odd_extents() {
         check(&gpu, &c, want, 2. * one, &format!("offset ({dx},{dy}) at level 1"));
     }
     eprintln!("synthetic_host_tiling device={} ok", gpu.name);
+}
+
+#[test]
+fn host_lod_queries_need_no_texels_or_device_format_support() {
+    for (df, nf) in [
+        (35, 0),
+        (35, 9),
+        (36, 0),
+        (37, 0),
+        (38, 0),
+        (39, 1),
+        (40, 0),
+        (41, 0),
+        (9, 0),
+    ] {
+        let t = tsharp(df, nf, 64, 64, 4, THIN_1D);
+        let c = host_case(
+            "image_get_lod",
+            t,
+            sampler(true, 2, 2, 0),
+            &[0, 0],
+            &|_, _, _| {
+                vec![
+                    0;
+                    if df == 9 {
+                        4
+                    } else if matches!(df, 35 | 38) {
+                        8
+                    } else {
+                        16
+                    }
+                ]
+            },
+        );
+        // The native capability callback rejects every format. Query arithmetic
+        // must still compile, with neither snapshots nor software texel taps.
+        let (compiled, _, textures) = compile_case_supported(&c, true, false, |_, _, _, _| false);
+        assert!(textures.is_empty());
+        assert_eq!(compiled.shape.lowering.software_taps, 0);
+        assert_eq!(compiled.shape.lowering.software_levels, 0);
+        assert_eq!(compiled.shape.spirv.image, 0);
+        let (maps, pages) = (Mappings::default(), PageImages::default());
+        let p = Program::build(&c.code, Kind::Shader).unwrap();
+        let images = BTreeMap::from([(c.sites[0], c.bindings.clone())]);
+        let mut cache = crate::native_textures::Cache::default();
+        let (routes, textures, _) = cache.plan_imported_with_reasons(
+            &images,
+            &p,
+            &maps,
+            &pages,
+            1,
+            |_, _, _, _| true,
+            None,
+        );
+        assert!(routes.is_empty() && textures.is_empty());
+        assert_eq!(cache.stats.checked_bytes, 0);
+    }
 }

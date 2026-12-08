@@ -239,6 +239,42 @@ fn ring_work_runs_before_the_submit_and_publishes_the_read_pointer() {
 }
 
 #[test]
+fn vmid_ring_ib_writes_the_label_needed_by_a_graphics_wait_in_discovery() {
+    for size in [0x39, 0x8a] {
+        let g = graphics(|w| {
+            wait(w, LABEL, 7);
+            eop(w, LABEL + 16, 9);
+        });
+        let (mut r, mut p, s) = setup(&g, 8);
+        let mut inventory = opgpu_runtime::inventory::Inventory::default();
+        inventory.enable_discovery();
+        r.inventory = Some(inventory);
+        let mut child = Vec::new();
+        release(&mut child, LABEL, 7, 0);
+        let remaining = size - child.len();
+        nop(&mut child, remaining);
+        p.write(1, 0x3000, &to_bytes(&child)).unwrap();
+        let mut rw = Vec::new();
+        jump(&mut rw, NESTED, child.len(), false);
+        rw[3] |= 0x0180_0000;
+        let wptr = rw.len() as u32;
+        ring(&mut p, 0, &rw, wptr);
+        let mut c = Capture::default();
+        submit_synced(&mut r, &s, &mut p, &mut Time, &mut c).unwrap();
+        assert_eq!(labels(&c), [(LABEL, 7), (LABEL + 16, 9)]);
+        let st = r.queue_status(1, 3).unwrap();
+        assert!(st.fault.is_none() && !st.blocked);
+        assert_eq!(st.rptr, wptr);
+        assert!(
+            r.inventory.as_ref().unwrap().summary()["skipped"]["records"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+    }
+}
+
+#[test]
 fn ring_ib_gfx7_metadata_executes_children_and_preserves_nested_chain() {
     let mut controls = vec![0, 1 << 22, 1 << 23, 1 << 28, 1 << 29];
     controls.extend((24..28).map(|bit| 1 << bit));

@@ -3068,7 +3068,7 @@ pub(crate) fn packet_form_refusal(kind: u32, op: Op<'_>, body_len: usize) -> Opt
         Op::Jump(j)
             if j.swap() != 0
                 || j.pre_ena()
-                || j.control & !0x009f_ffff != 0
+                || j.control & !0x0f9f_ffff != 0
                 || j.base_hi & !0xff != 0 =>
         {
             Some("unsupported IB swap/preemption/control/address")

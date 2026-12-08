@@ -238,6 +238,10 @@ pub(super) fn evaluate(
     unorm: bool,
     go: Word,
 ) -> CResult<[Word; 4]> {
+    if op.query {
+        // A supplied view must not turn a size-only LOD query into a sample.
+        return sampling::evaluate(c, o, op, r, Some(sampler), addr, xy, quad, unorm, go);
+    }
     if r.host.is_some() {
         if !hardware {
             return Err(crate::CompileError::Abi {

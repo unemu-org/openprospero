@@ -264,7 +264,7 @@ fn discover_with_read<const AUDIT: bool>(
                     // Snapshot this instruction's pair before either admission
                     // can fail. Do not reuse a previous MIMG's sampler, and do
                     // not turn unknown SGPRs into zero-filled descriptor words.
-                    let sampler_raw = if matches!(i.op, 0..=5) {
+                    let sampler_raw = if matches!(i.op, 0..=5 | 14) {
                         None
                     } else {
                         span(&r, ssamp, 4).map(|w| w.try_into().unwrap())
@@ -283,7 +283,7 @@ fn discover_with_read<const AUDIT: bool>(
                     {
                         return Err(Error::Resident);
                     }
-                    let samplers = if matches!(i.op, 0..=5) {
+                    let samplers = if matches!(i.op, 0..=5 | 14) {
                         vec![]
                     } else {
                         let raw = sampler_raw
@@ -806,6 +806,42 @@ mod tests {
         )
         .unwrap();
         assert_eq!(reads, [u64::MAX - 7]);
+    }
+
+    #[test]
+    fn resinfo_discovery_never_requires_or_snapshots_a_sampler() {
+        let t = [
+            0x100,
+            35 << 20,
+            127 | 63 << 14,
+            0xfac | 13 << 20 | 2 << 16 | 1 << 25 | 9 << 28,
+            127 << 13,
+            0,
+            0,
+            0,
+        ];
+        let shader = Shader {
+            stage: opgpu_drawstate::state::Stage::Ps,
+            addr: 0x400,
+            rsrc1: 0x42,
+            rsrc2: 8 << 1,
+            user_data: t.to_vec(),
+        };
+        let program = Program::build(&[0xf0380b00, 31 << 21, 0xbf810000], Kind::Shader).unwrap();
+        let mut snapshots = Vec::new();
+        let bindings = discover_inner(
+            &Mappings::default(),
+            &crate::PageImages::default(),
+            2,
+            &shader,
+            &program,
+            &[],
+            &mut |site, t, s| snapshots.push((site, t.to_vec(), s)),
+        )
+        .unwrap();
+        assert_eq!(snapshots, [(0, t.to_vec(), None)]);
+        assert!(bindings[&0].samplers.is_empty());
+        assert_eq!(bindings[&0].resources[0].words(), t);
     }
 
     #[test]

@@ -3942,11 +3942,25 @@ fn discovery_never_swallows_memory_faults_or_capacity_overflows() {
 #[test]
 fn discovery_refused_indirect_buffer_skips_call_and_preserves_caller_suffix() {
     let mut refused = jump(0xdead0000, 4, false, false);
-    refused[3] |= 1 << 24; // Unsupported control, never authorize target read.
+    refused[3] |= 1 << 21; // PRE_ENA remains unsupported; never authorize target read.
     let (mut runtime, mut pages, submit) = setup(&[refused, write(LABEL, 0x500, &[9])].concat());
     discovery(&mut runtime);
     runtime
         .submit(&submit, &mut pages, &mut Time(0), &mut Capture::default())
         .unwrap();
     assert_eq!(read(&runtime, &pages, 1, LABEL, 4), 9u32.to_le_bytes());
+}
+
+#[test]
+fn discovery_vmid_ib_still_requires_the_submit_context_mapping() {
+    let mut ib = jump(0xdead0000, 4, false, false);
+    ib[3] |= 0x0180_0000;
+    let (mut runtime, mut pages, submit) = setup(&[ib, write(LABEL, 0x500, &[9])].concat());
+    discovery(&mut runtime);
+    // VMID is ignored metadata; it cannot bypass MAP permission/address faults.
+    let error = runtime
+        .submit(&submit, &mut pages, &mut Time(0), &mut Capture::default())
+        .unwrap_err();
+    assert!(matches!(error, Fault::BadAddress { .. }));
+    assert_eq!(read(&runtime, &pages, 1, LABEL, 4), vec![0xa5; 4]);
 }

@@ -11,6 +11,7 @@
 
 mod address;
 mod host;
+mod info;
 mod native;
 mod reason;
 mod resource;
@@ -189,6 +190,9 @@ fn emit_site(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
     else {
         unreachable!()
     };
+    if i.name() == "image_get_resinfo" {
+        return info::emit(c, o, i);
+    }
     let op = Operation::parse(i.name()).ok_or_else(|| {
         unsupported(
             o,
@@ -380,7 +384,10 @@ fn emit_site(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
                     if r.shaped() {
                         return Err(unsupported(o, i, SHAPED_ONLY));
                     }
-                    if r.host.is_some() {
+                    // LOD is descriptor/sampler arithmetic, independent of
+                    // texel encoding and host format support. Keep the existing
+                    // query calculation, including bias, clamps and quad faults.
+                    if r.host.is_some() && !op.query {
                         return Err(unsupported(o, i, HOST_ONLY));
                     }
                     if opgpu_gcn::interp::texture::Sampler::anisotropy(s.words())

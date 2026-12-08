@@ -833,7 +833,7 @@ impl Inventory {
                 };
                 if j.swap() != 0
                     || j.pre_ena()
-                    || j.control & !0x009f_ffff != 0
+                    || j.control & !0x0f9f_ffff != 0
                     || j.base_hi & !0xff != 0
                 {
                     let engine = ib.kind;
@@ -1971,12 +1971,12 @@ impl Inventory {
 /// INDIRECT_BUFFER words for refused calls/chains: the raw packet and the
 /// GFX7 CP control fields (IB_SIZE [19:0], CHAIN 20, PRE_ENA 21, VALID 23,
 /// VMID [27:24], CACHE_POLICY [29:28] as later CP generations name it; the
-/// executor admits only `control & !0x009f_ffff == 0`).
+/// executor admits only `control & !0x0f9f_ffff == 0`).
 fn ib_control_fields(header: u32, j: opgpu_pm4::packet::Jump) -> Value {
     let refused_by = [
         (j.swap() != 0, "swap"),
         (j.pre_ena(), "pre_ena"),
-        (j.control & !0x009f_ffff != 0, "control_bits"),
+        (j.control & !0x0f9f_ffff != 0, "control_bits"),
         (j.base_hi & !0xff != 0, "base_hi_bits"),
     ]
     .into_iter()
@@ -1988,7 +1988,7 @@ fn ib_control_fields(header: u32, j: opgpu_pm4::packet::Jump) -> Value {
         "swap":j.swap(), "chain":j.chain(), "pre_ena":j.pre_ena(), "valid":j.valid(),
         "bit22":(j.control >> 22) & 1, "vmid":(j.control >> 24) & 0xf,
         "cache_policy":(j.control >> 28) & 3, "bits_31_30":j.control >> 30,
-        "control_outside_admitted":j.control & !0x009f_ffff,
+        "control_outside_admitted":j.control & !0x0f9f_ffff,
         "base_hi_outside_admitted":j.base_hi & !0xff, "refused_by":refused_by})
 }
 
@@ -3650,6 +3650,103 @@ mod tests {
         }
     }
     #[test]
+    fn ib_vmid_is_ignored_by_execution_inventory_and_discovery() {
+        for size in [0x39, 0x8a] {
+            for vmid in 0..16 {
+                for discovery in [false, true] {
+                    let control = (1 << 23) | (vmid << 24) | size;
+                    let root = [pkt3(opcode::INDIRECT_BUFFER, 2, false), 0x9000, 0, control];
+                    let (mut runtime, mut pages, submit) = mapped(&root);
+                    // The exact ln16 lengths, filled with authored NOP payload.
+                    let mut child = vec![0; size as usize];
+                    child[..5].copy_from_slice(&[
+                        pkt3(opcode::WRITE_DATA, 3, false),
+                        0x500,
+                        0x8000,
+                        0,
+                        99,
+                    ]);
+                    child[5] = pkt3(opcode::NOP, (size - 7) as u16, false);
+                    pages.insert(3, 0, to_bytes(&child)).unwrap();
+                    runtime
+                        .device
+                        .mappings
+                        .map(
+                            1,
+                            Map {
+                                va: 0x9000,
+                                size: u64::from(size) * 4,
+                                attr: GPU_READ,
+                                backing: 3,
+                                backing_offset: 0,
+                            },
+                        )
+                        .unwrap();
+                    let mut inventory = Inventory::default();
+                    if discovery {
+                        inventory.enable_discovery();
+                    }
+                    inventory.scan(&runtime, &pages, &submit);
+                    assert_eq!(
+                        count(
+                            &inventory,
+                            "pm4",
+                            "opcode",
+                            json!(opcode::WRITE_DATA),
+                            "decoded"
+                        ),
+                        1
+                    );
+                    runtime.inventory = Some(inventory);
+                    runtime
+                        .submit(
+                            &submit,
+                            &mut pages,
+                            &mut crate::clock::HostClock::default(),
+                            &mut Events::default(),
+                        )
+                        .unwrap();
+                    let mut label = [0; 4];
+                    pages.read(2, 0, &mut label).unwrap();
+                    assert_eq!(u32::from_le_bytes(label), 99, "control={control:#x}");
+                    assert!(
+                        runtime.inventory.as_ref().unwrap().summary()["skipped"]["records"]
+                            .as_array()
+                            .unwrap()
+                            .is_empty()
+                    );
+                }
+            }
+        }
+        // VMID is the only expansion of the early filter's control mask.
+        for bit in [21, 22, 28, 29, 30, 31] {
+            let control = 0x0180_0039 | (1 << bit);
+            let words = [pkt3(opcode::INDIRECT_BUFFER, 2, false), 0x9000, 0, control];
+            let bytes = to_bytes(&words);
+            let Item::Type3 { op, .. } = Walker::new(&bytes, 0x1000).next().unwrap() else {
+                panic!()
+            };
+            assert!(
+                crate::executor::packet_form_refusal(0, op, 3).is_some(),
+                "bit={bit}"
+            );
+            let Op::Jump(j) = op else { panic!() };
+            assert!(!ib_control_fields(words[0], j)["refused_by"]
+                .as_array()
+                .unwrap()
+                .is_empty());
+            let (runtime, pages, submit) = mapped(&words);
+            let mut inventory = Inventory::default();
+            inventory.scan(&runtime, &pages, &submit);
+            assert!(inventory.summary()["requirements"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["requirement"]["gate"] == "ib_control"));
+        }
+    }
+
+    #[test]
     fn refused_indirect_buffer_skip_records_its_control_words() {
         // VALID, VMID 5, CACHE_POLICY 2, 4 dwords: refused by its control bits.
         let control = (1 << 23) | (5 << 24) | (2 << 28) | 4;
@@ -3696,7 +3793,7 @@ mod tests {
         assert_eq!(fields["valid"], true);
         assert_eq!(fields["size_dw"], 4);
         assert_eq!(fields["target"], 0x9000);
-        assert_eq!(fields["control_outside_admitted"], control & !0x009f_ffff);
+        assert_eq!(fields["control_outside_admitted"], control & !0x0f9f_ffff);
         assert_eq!(fields["refused_by"], json!(["control_bits"]));
         // The static census keeps a control-word profile of the refusal too.
         assert!(summary["requirements"]
