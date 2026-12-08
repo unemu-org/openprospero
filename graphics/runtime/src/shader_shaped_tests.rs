@@ -498,11 +498,7 @@ fn shaped_snapshots_detile_view_levels_and_slices_tiled_and_linear() {
     for (t, view, layers, depth) in cases {
         for tile in [LINEAR, THIN_1D, thin_2d()] {
             let t = T { tile, ..t };
-            let Ok(words) = try_tsharp(t) else {
-                // The resolver refuses BASE_LEVEL > 0 of a 1D-thin slot by name.
-                assert!(t.base_level > 0 && tile == THIN_1D);
-                continue;
-            };
+            let words = tsharp(t);
             let c = shaped_case(
                 "image_sample_l",
                 words,
@@ -534,8 +530,8 @@ fn shaped_snapshots_detile_view_levels_and_slices_tiled_and_linear() {
             checked += 1;
         }
     }
-    // Nine views in three tilings, less the three 1D-thin BASE_LEVEL refusals.
-    assert_eq!(checked, 24);
+    // Nine views in three tilings, including unambiguous 1D BASE_LEVEL views.
+    assert_eq!(checked, 27);
 }
 
 #[test]

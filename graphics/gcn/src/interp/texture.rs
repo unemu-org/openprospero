@@ -123,8 +123,22 @@ impl Sampler {
         }
         // Z filtering is unused by a 2D view. Coordinate truncation, degamma,
         // secondary bias/reduction and perf snapping have no guessed semantics.
-        if w[0] & 0xefff_0e00 != 0 {
-            return Err("sampler threshold/bias/truncation/degamma/FILTER_MODE");
+        if w[0] & (1 << 19) != 0 {
+            return Err("sampler MC_COORD_TRUNC truncation");
+        }
+        if w[0] & (1 << 20) != 0 {
+            return Err("sampler FORCE_DEGAMMA degamma");
+        }
+        if w[0] & (1 << 27) != 0 {
+            return Err("sampler TRUNC_COORD truncation");
+        }
+        match w[0] >> 29 & 3 {
+            1 | 2 => return Err("sampler FILTER_MODE min/max reduction"),
+            3 => return Err("sampler reserved FILTER_MODE"),
+            _ => {}
+        }
+        if w[0] & (1 << 31) != 0 {
+            return Err("sampler reserved word0 bit31");
         }
         if w[2] & 0x800f_c000 != 0 || w[3] & 0x3fff_f000 != 0 {
             return Err("sampler secondary bias/UPGRADED_DEPTH/reserved mode");
@@ -748,5 +762,26 @@ mod tests {
         assert_eq!(wrap(8, 4, 1), Some(0));
         assert_eq!(wrap(-1, 4, 2), Some(0));
         assert_eq!(wrap(-1, 4, 6), None);
+    }
+}
+
+#[cfg(test)]
+mod descriptor_refusal_tests {
+    use super::Sampler;
+
+    #[test]
+    fn sampler_control_refusals_identify_each_public_field() {
+        for (bits, reason) in [
+            (1 << 19, "sampler MC_COORD_TRUNC truncation"),
+            (1 << 20, "sampler FORCE_DEGAMMA degamma"),
+            (1 << 27, "sampler TRUNC_COORD truncation"),
+            (1 << 29, "sampler FILTER_MODE min/max reduction"),
+            (2 << 29, "sampler FILTER_MODE min/max reduction"),
+            (3 << 29, "sampler reserved FILTER_MODE"),
+            (1 << 31, "sampler reserved word0 bit31"),
+        ] {
+            assert_eq!(Sampler::decode_native([bits, 0, 0, 0]).unwrap_err(), reason);
+            assert_eq!(Sampler::decode([bits, 0, 0, 0]).unwrap_err(), reason);
+        }
     }
 }

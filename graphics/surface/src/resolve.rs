@@ -94,8 +94,8 @@ pub enum Refusal {
         /// Pitch the rules give.
         layout: u32,
     },
-    /// A T# with `BASE_LEVEL > 0` whose `TILING_INDEX` is 1D: level 0 may be 2D and its
-    /// slot is not stated.
+    /// A T# with `BASE_LEVEL > 0` whose 1D slot does not uniquely determine the
+    /// visible mip addresses: level 0 may have been macro tiled.
     BaseLevelTiling,
     /// T# `TYPE` is not an image type this crate addresses (MSAA, reserved).
     ImageType(u32),
@@ -391,24 +391,16 @@ pub fn image(tables: &Tables, t: &ImageRsrc) -> Result<Resolved, Refusal> {
     let tile_index = t.tiling_index() as u8;
     let base_level = t.base_level();
     let last_level = t.last_level().max(base_level);
-    if base_level > 0 {
-        let mode = tables.tile_mode(tile_index).map(|m| m.array_mode);
-        if mode == Some(ArrayMode::Tiled1dThin1) {
-            return Err(Refusal::BaseLevelTiling);
-        }
-    }
-    let levels = chain(
-        tables,
-        &ChainInput {
-            tile_index,
-            element,
-            base_pitch: t.pitch(),
-            height: t.height(),
-            shape,
-            levels: last_level + 1,
-            pow2_pad: f::sq_img_rsrc_word3::POW2_PAD.is_set(w3),
-        },
-    )?;
+    let input = ChainInput {
+        tile_index,
+        element,
+        base_pitch: t.pitch(),
+        height: t.height(),
+        shape,
+        levels: last_level + 1,
+        pow2_pad: f::sq_img_rsrc_word3::POW2_PAD.is_set(w3),
+    };
+    let levels = chain(tables, &input)?;
     let stated = t.pitch().div_ceil(element.block_w);
     if levels[0].pitch != stated {
         return Err(Refusal::Pitch {
@@ -418,6 +410,9 @@ pub fn image(tables: &Tables, t: &ImageRsrc) -> Result<Resolved, Refusal> {
     }
     let base = t.base();
     check_base(base, &levels)?;
+    if base_level > 0 {
+        check_1d_base_level(tables, t.base(), base_level, &input, &levels)?;
+    }
     let (first, last) = match rsrc_type {
         ty::SQ_RSRC_IMG_3D => (0, depth - 1),
         _ => (t.base_array(), t.last_array()),
@@ -437,4 +432,56 @@ pub fn image(tables: &Tables, t: &ImageRsrc) -> Result<Resolved, Refusal> {
         view_slices: (first, last),
         metadata: Metadata::default(),
     })
+}
+
+/// TILING_INDEX names BASE_LEVEL, whereas ChainInput needs level zero. For a
+/// 1D slot that could have degraded from 2D, never choose an original slot by
+/// guesswork. Admit only if *every* compatible origin in the table gives the
+/// same visible levels (offsets, layouts and sizes) as the all-1D chain.
+/// READ: Mesa ac_tile_mode_index(first_level), and mip::chain's AddrLib CIK
+/// thin-mip degradation rules, among the supported non-PRT thin 1D/2D modes.
+fn check_1d_base_level(
+    tables: &Tables,
+    base: u64,
+    first: u32,
+    input: &ChainInput,
+    levels: &[Level],
+) -> Result<(), Refusal> {
+    let Some(mode) = tables.tile_mode(input.tile_index) else {
+        return Err(Refusal::BaseLevelTiling);
+    };
+    if mode.array_mode != ArrayMode::Tiled1dThin1 {
+        return Ok(());
+    }
+    for slot in 0..32 {
+        let Some(origin) = tables.tile_mode(slot) else {
+            continue;
+        };
+        if origin.array_mode != ArrayMode::Tiled2dThin1
+            || origin.micro_tile_mode != mode.micro_tile_mode
+        {
+            continue;
+        }
+        let alternative = chain(
+            tables,
+            &ChainInput {
+                tile_index: slot,
+                ..*input
+            },
+        )
+        .map_err(|_| Refusal::BaseLevelTiling)?;
+        // A different stated level-zero pitch or a nondegraded BASE_LEVEL
+        // cannot describe this T#. The original 2D slot need not be known.
+        if alternative[0].pitch != levels[0].pitch
+            || alternative[first as usize].tile_index != input.tile_index
+        {
+            continue;
+        }
+        if alternative[first as usize..] != levels[first as usize..]
+            || check_base(base, &alternative).is_err()
+        {
+            return Err(Refusal::BaseLevelTiling);
+        }
+    }
+    Ok(())
 }

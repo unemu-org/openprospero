@@ -3815,7 +3815,7 @@ fn texture_admission_is_value_based_rebuilt_and_named_before_gpu_work() {
     page_mut(&mut packed, 0)[3076..3080].copy_from_slice(&(6u32 << 20).to_le_bytes());
     assert_refusal_preserves_pixels_and_eop(
         packed,
-        "image packed, compressed or invalid DATA_FORMAT",
+        "packed 10_11_11 image NUM_FORMAT other than FLOAT",
     );
     assert!(matches!(
         discover(

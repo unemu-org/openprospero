@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause
 //! Host-decoded image formats (S35 port batches 4a/4b/4c): block-compressed
-//! BC1..BC7 and packed 2:10:10:10 UNORM. The host's native Vulkan format
+//! BC1..BC7, packed 2:10:10:10 UNORM, 10:11:11 FLOAT and RGBA8 sRGB.
+//! The host's native Vulkan format
 //! decodes the texels; there is no software decoder and no software fallback.
 //! The shader keeps GCN's LOD selection (implicit LOD, bias, clamps, point or
 //! quantized linear mip weight) and hands one explicit level per tap to the
@@ -14,7 +15,9 @@
 //! the sRGB variants, SNORM for RGTC SNORM and for BPTC_RGB_FLOAT ("implies
 //! float, so use SNORM/UNORM to determine whether data is signed or not") and
 //! UNORM otherwise. No other pair is produced by that translation, so no other
-//! pair is admitted here.
+//! pair is admitted here for those formats. The LN17 additions use the CI ISA
+//! DATA_FORMAT/NUM_FORMAT table: (6,7) is unsigned packed 11/11/10 float
+//! in X/Y/Z order; (10,9) is RGBA8 sRGB (alpha stays linear UNORM).
 use super::*;
 
 /// A host-decoded T# format. The Vulkan counterpart is chosen by the backend.
@@ -57,6 +60,10 @@ pub enum HostFormat {
     },
     /// 2_10_10_10 UNORM: X in bits 9:0, Y 19:10, Z 29:20, W 31:30.
     Rgb10A2,
+    /// X/Y are unsigned 11-bit floats, Z an unsigned 10-bit float.
+    Rgb11Float,
+    /// RGBA8 with sRGB RGB conversion and linear UNORM alpha.
+    Rgba8Srgb,
 }
 
 impl HostFormat {
@@ -89,6 +96,13 @@ impl HostFormat {
                 }
                 Self::Rgb10A2
             }
+            d::IMG_DATA_FORMAT_10_11_11 => {
+                if num_format != n::IMG_NUM_FORMAT_FLOAT {
+                    return Err("packed 10_11_11 image NUM_FORMAT other than FLOAT");
+                }
+                Self::Rgb11Float
+            }
+            d::IMG_DATA_FORMAT_8_8_8_8 if num_format == n::IMG_NUM_FORMAT_SRGB => Self::Rgba8Srgb,
             _ => return Ok(None),
         }))
     }
@@ -97,13 +111,22 @@ impl HostFormat {
         match self {
             Self::Bc4 { .. } => 1,
             Self::Bc5 { .. } => 2,
-            Self::Bc6 { .. } => 3,
+            Self::Bc6 { .. } | Self::Rgb11Float => 3,
             _ => 4,
         }
     }
     /// Whether the format is a 4x4 block format.
     pub fn is_block(self) -> bool {
-        self != Self::Rgb10A2
+        matches!(
+            self,
+            Self::Bc1 { .. }
+                | Self::Bc2 { .. }
+                | Self::Bc3 { .. }
+                | Self::Bc4 { .. }
+                | Self::Bc5 { .. }
+                | Self::Bc6 { .. }
+                | Self::Bc7 { .. }
+        )
     }
 }
 
@@ -401,11 +424,13 @@ mod tests {
             (41, 0, HostFormat::Bc7 { srgb: false }),
             (41, 9, HostFormat::Bc7 { srgb: true }),
             (9, 0, HostFormat::Rgb10A2),
+            (6, 7, HostFormat::Rgb11Float),
+            (10, 9, HostFormat::Rgba8Srgb),
         ];
         for (d, n, f) in admitted {
             assert_eq!(HostFormat::classify(d, n), Ok(Some(f)));
         }
-        for d in [9, 35, 36, 37, 38, 39, 40, 41] {
+        for d in [6, 9, 35, 36, 37, 38, 39, 40, 41] {
             for n in 0..16 {
                 if admitted.iter().any(|&(ad, an, _)| (ad, an) == (d, n)) {
                     continue;

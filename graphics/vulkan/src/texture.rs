@@ -274,7 +274,8 @@ pub fn texture_format(bits: u32, components: u32, number: u32) -> Option<i32> {
 /// Native Vulkan format of a host-decoded T# format: `(IMG_DATA_FORMAT,
 /// IMG_NUM_FORMAT)` pairs of Mesa's ac_formats.c translation read backwards
 /// (see gcn-spirv image/host.rs). GCN BC1 always decodes punch-through alpha,
-/// hence the RGBA block format. 2_10_10_10 keeps X in bits 9:0, which is
+/// hence the RGBA block format. RGBA8 sRGB uses the native sRGB view;
+/// 10_11_11 FLOAT uses B10G11R11. 2_10_10_10 keeps X in bits 9:0, which is
 /// A2B10G10R10's R (Vulkan "Packed Formats": first-named component is the MSB).
 pub fn host_texture_format(data_format: u32, num_format: u32) -> Option<i32> {
     use vk::Format as F;
@@ -295,6 +296,9 @@ pub fn host_texture_format(data_format: u32, num_format: u32) -> Option<i32> {
             (41, 0) => F::BC7_UNORM_BLOCK,
             (41, 9) => F::BC7_SRGB_BLOCK,
             (9, 0) => F::A2B10G10R10_UNORM_PACK32,
+            // GFX7 names packed components from most to least significant.
+            (6, 7) => F::B10G11R11_UFLOAT_PACK32,
+            (10, 9) => F::R8G8B8A8_SRGB,
             _ => return None,
         }
         .as_raw(),
@@ -305,6 +309,7 @@ pub(super) fn host_formats() -> impl Iterator<Item = i32> {
     [(35, 0), (35, 9), (36, 0), (36, 9), (37, 0), (37, 9), (38, 0), (38, 1)]
         .into_iter()
         .chain([(39, 0), (39, 1), (40, 0), (40, 1), (41, 0), (41, 9), (9, 0)])
+        .chain([(6, 7), (10, 9)])
         .filter_map(|(d, n)| host_texture_format(d, n))
 }
 /// Texel block edge and bytes per block of a host-decoded format.
@@ -325,7 +330,7 @@ pub fn host_layout(format: i32) -> Option<(u32, u32)> {
         | F::BC6H_SFLOAT_BLOCK
         | F::BC7_UNORM_BLOCK
         | F::BC7_SRGB_BLOCK => (4, 16),
-        F::A2B10G10R10_UNORM_PACK32 => (1, 4),
+        F::A2B10G10R10_UNORM_PACK32 | F::B10G11R11_UFLOAT_PACK32 | F::R8G8B8A8_SRGB => (1, 4),
         _ => return None,
     })
 }

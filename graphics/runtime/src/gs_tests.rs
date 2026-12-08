@@ -484,6 +484,10 @@ fn primitive_budget_precedes_index_allocations_and_reads() {
 
 #[test]
 fn primitive_budget_counts_complete_primitives_and_instances() {
+    let mut fx = Fx::new(&es_basic(), &gs_tri(), 3, 4);
+    fx.auto(4, 3);
+    fx.packets.num_instances = Some(0);
+    assert_eq!(fx.prepare().must().remaining(), 1);
     for (prim, count) in [
         (1, MAX_PRIMS),
         (2, MAX_PRIMS * 2 + 1),
@@ -504,13 +508,14 @@ fn primitive_budget_counts_complete_primitives_and_instances() {
     }
     // Incomplete trailing vertices do not make a draw empty: its complete
     // primitives still count once per instance, before any shader/index reads.
-    // Only zero complete primitives or zero instances make the draw empty.
+    // Packet NUM_INSTANCES=0 is one effective instance (CIK VGT_NUM_INSTANCES).
+    // Only zero complete primitives make these packet-derived draws empty.
     for (prim, count, instances, reason) in [
         (2, 3, u32::MAX, "skipped_gs_primitive_budget"),
         (4, 4, u32::MAX, "skipped_gs_primitive_budget"),
         (4, 5, u32::MAX, "skipped_gs_primitive_budget"),
         (6, 3, u32::MAX, "skipped_gs_primitive_budget"),
-        (1, u32::MAX, 0, "skipped_empty_draw"),
+        (1, u32::MAX, 0, "skipped_gs_primitive_budget"),
         (1, 0, u32::MAX, "skipped_empty_draw"),
         (2, 1, u32::MAX, "skipped_empty_draw"),
         (4, 2, u32::MAX, "skipped_empty_draw"),
@@ -522,6 +527,17 @@ fn primitive_budget_counts_complete_primitives_and_instances() {
         fx.maps.unmap(1, ES, END - ES).unwrap();
         refused(fx.prepare(), reason);
     }
+
+    // A genuinely zero effective count still short-circuits before any reads.
+    let mut fx = Fx::new(&es_basic(), &gs_tri(), 3, 4);
+    fx.auto(1, u32::MAX);
+    let mut d = state::derive(&fx.regs, &fx.packets, fx.packet);
+    d.draw.instances = 0;
+    fx.maps.unmap(1, ES, END - ES).unwrap();
+    refused(
+        Frontend::prepare(&fx.maps, &fx.pages, 1, &fx.regs, &d, 0, &mut None),
+        "skipped_empty_draw",
+    );
 }
 
 #[test]

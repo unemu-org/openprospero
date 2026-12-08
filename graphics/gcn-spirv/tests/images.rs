@@ -808,7 +808,7 @@ fn sid_h_descriptor_fields_and_named_admission_errors() {
         assert!(Sampler::new(words).unwrap_err().to_string().contains(why));
     }
     for (word, mask, value, why) in [
-        (1, 63 << 20, 6 << 20, "DATA_FORMAT"),
+        (1, 63 << 20, 7 << 20, "DATA_FORMAT"),
         (1, 15 << 26, 8 << 26, "NUM_FORMAT"),
         (3, 15 << 28, 14 << 28, "TYPE"),
         (3, 31 << 20, 16 << 20, "tiling"),

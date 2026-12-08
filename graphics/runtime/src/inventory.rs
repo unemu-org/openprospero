@@ -1366,10 +1366,17 @@ impl Inventory {
                                 false,
                             )
                         });
-                        let sampler = if matches!(i.op, 0..=5) {
-                            None
-                        } else {
+                        // CI ISA 8.2.2/8.2.6: only sample, gather and get_lod
+                        // consume S#. SSAMP is unused for stores, atomics and
+                        // get_resinfo as well as loads. Decoding those bits as
+                        // a sampler invents requirements from unrelated SGPRs.
+                        let uses_sampler = i.name().starts_with("image_sample")
+                            || i.name().starts_with("image_gather4")
+                            || i.name() == "image_get_lod";
+                        let sampler = if uses_sampler {
                             words(ssamp, 4).map(|w| <[u32; 4]>::try_from(w).unwrap())
+                        } else {
+                            None
                         };
                         let admitted_sampler = sampler.map(|raw| {
                             let admitted = Sampler::new(raw);
@@ -1377,7 +1384,7 @@ impl Inventory {
                             self.add_cached(fingerprint(D_SSHARP, &(stage, raw, refusal)), || {
                                 let s = SSharp(raw);
                                 (
-                                    json!({"kind":"S#","stage":stage,"gate":"sampler","clamp":s.clamp(),"filters":s.filters(),"aniso":s.max_aniso_ratio(),"compare":s.depth_compare(),"unnormalized":s.unnormalized(),"disable_cube_wrap":s.disable_cube_wrap(),"lod_range":s.lod_range(),"lod_bias":s.lod_bias(),"border":s.border()}),
+                                    json!({"kind":"S#","stage":stage,"gate":"sampler","clamp":s.clamp(),"filters":s.filters(),"aniso":s.max_aniso_ratio(),"compare":s.depth_compare(),"unnormalized":s.unnormalized(),"disable_cube_wrap":s.disable_cube_wrap(),"lod_range":s.lod_range(),"lod_bias":s.lod_bias(),"border":s.border(),"raw":raw,"aniso_threshold":raw[0] >> 16 & 7,"mc_coord_trunc":raw[0] >> 19 & 1,"force_degamma":raw[0] >> 20 & 1,"aniso_bias":raw[0] >> 21 & 63,"trunc_coord":raw[0] >> 27 & 1,"filter_mode":raw[0] >> 29 & 3,"perf_mip":raw[1] >> 24 & 15,"perf_z":raw[1] >> 28,"lod_bias_sec":raw[2] >> 14 & 63}),
                                     refusal.map(str::to_owned),
                                     false,
                                 )
@@ -1385,7 +1392,7 @@ impl Inventory {
                             admitted
                         });
                         if let Ok(resource) = resource {
-                            if matches!(i.op, 0..=5) {
+                            if !uses_sampler {
                                 image_bindings.insert(
                                     offset,
                                     opgpu_gcn_spirv::image::Bindings {
@@ -3461,6 +3468,62 @@ mod tests {
     }
 
     #[test]
+    fn only_sample_gather_and_get_lod_consume_sampler_descriptors() {
+        for &(op, name) in opgpu_gcn::opcodes::MIMG {
+            let code = [0xf0000100 | u32::from(op) << 18, 2 << 21, 0xbf810000];
+            let (mut runtime, mut pages, _) = mapped(&[pkt3(opcode::NOP, 0, false), 0]);
+            let bytes = to_bytes(&code);
+            runtime
+                .device
+                .mappings
+                .map(
+                    1,
+                    Map {
+                        va: 0x9000,
+                        size: bytes.len() as u64,
+                        attr: GPU_READ,
+                        backing: 3,
+                        backing_offset: 0,
+                    },
+                )
+                .unwrap();
+            pages.insert(3, 0, bytes).unwrap();
+            // Deliberately invalid T#/S# words: resource refusal must not
+            // turn an unused SSAMP into either an S# profile or an S# gap.
+            let mut user = vec![0; 12];
+            user[1] = 7 << 20;
+            user[3] = 10 << 28;
+            user[8..12].fill(u32::MAX);
+            let shader = Shader {
+                stage: Stage::Vs,
+                addr: 0x9000,
+                rsrc1: 0,
+                rsrc2: 12 << 1,
+                user_data: user,
+            };
+            let mut i = Inventory::default();
+            i.program(&runtime.device.mappings, &pages, 1, &shader, "Cs", None);
+            let uses_sampler = name.starts_with("image_sample")
+                || name.starts_with("image_gather4")
+                || name == "image_get_lod";
+            assert_eq!(
+                count(&i, "S#", "stage", json!("Cs"), "decoded"),
+                u64::from(uses_sampler),
+                "{name}"
+            );
+            assert!(
+                !i.summary()["requirements"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|r| r["requirement"]["kind"] == "unresolved"
+                        && r["requirement"]["area"] == "S#"),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
     fn buffer_and_sampler_profiles_survive_a_refused_texture() {
         let sample = opgpu_gcn::opcodes::MIMG
             .iter()
@@ -3494,6 +3557,13 @@ mod tests {
         let mut user = vec![0; 12];
         user[1] = 7 << 20;
         user[3] = 10 << 28;
+        let raw_sampler = [
+            7 << 16 | 1 << 19 | 1 << 20 | 41 << 21 | 1 << 27 | 2 << 29,
+            9 << 24 | 10 << 28,
+            13 << 14,
+            0,
+        ];
+        user[8..12].copy_from_slice(&raw_sampler);
         let shader = Shader {
             stage: Stage::Ps,
             addr: 0x9000,
@@ -3506,6 +3576,27 @@ mod tests {
         assert_eq!(count(&i, "T#", "type", json!(10), "refused"), 1);
         assert_eq!(count(&i, "S#", "stage", json!("Ps"), "decoded"), 1);
         assert_eq!(count(&i, "V#", "stage", json!("Ps"), "decoded"), 1);
+        let summary = i.summary();
+        let sampler = &summary["requirements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["requirement"]["kind"] == "S#")
+            .unwrap()["requirement"];
+        for (field, value) in [
+            ("aniso_threshold", 7),
+            ("mc_coord_trunc", 1),
+            ("force_degamma", 1),
+            ("aniso_bias", 41),
+            ("trunc_coord", 1),
+            ("filter_mode", 2),
+            ("perf_mip", 9),
+            ("perf_z", 10),
+            ("lod_bias_sec", 13),
+        ] {
+            assert_eq!(sampler[field], value, "{field}");
+        }
+        assert_eq!(sampler["raw"], json!(raw_sampler));
     }
 
     #[test]

@@ -873,3 +873,82 @@ fn host_lod_queries_need_no_texels_or_device_format_support() {
         assert_eq!(cache.stats.checked_bytes, 0);
     }
 }
+
+#[test]
+fn packed_float_and_srgb_views_preserve_guest_bytes_and_require_host_formats() {
+    for (dfmt, nfmt, expected) in [
+        (6, 7, HostFormat::Rgb11Float),
+        (10, 9, HostFormat::Rgba8Srgb),
+    ] {
+        for tile in [LINEAR, THIN_1D, thin_2d()] {
+            // Every component and level has distinct bits. No CPU gamma or
+            // float conversion may run before the native texture unit.
+            let texel = |l: u32, x: u32, y: u32| {
+                (0xa5c3_007fu32 ^ (l << 16) ^ (x << 8) ^ y)
+                    .to_le_bytes()
+                    .to_vec()
+            };
+            let t = tsharp(dfmt, nfmt, 32, 16, 3, tile);
+            let c = host_case(
+                "image_sample_l",
+                t,
+                sampler(true, 2, 2, 0),
+                &[0, 0, 0],
+                &texel,
+            );
+            assert_eq!(c.bindings.resources[0].host_format(), Some(expected));
+            assert!(!expected.is_block());
+            let (compiled, _, textures) = compile_case(&c, true);
+            assert_eq!(compiled.shape.lowering.native_samples, 1);
+            assert_eq!(compiled.shape.lowering.software_samples, 0);
+            assert_eq!(
+                textures[0].data.format,
+                opgpu_vulkan::host_texture_format(dfmt, nfmt).unwrap()
+            );
+            assert_eq!(&*textures[0].data.pixels, &packed(&t, &texel));
+            let (routes, _, reasons) = plan_supported(&c, false, |_, _, _, _| false);
+            assert!(routes.is_empty());
+            assert_eq!(reasons[&(c.sites[0], 0, 0)], NativeReason::HostFormat);
+            let p = Program::build(&c.code, Kind::Shader).unwrap();
+            let mut a = abi()
+                .with_images(BTreeMap::from([(c.sites[0], c.bindings.clone())]))
+                .with_native_reasons(reasons);
+            assert!(opgpu_gcn_spirv::compile(&p, &mut a)
+                .unwrap_err()
+                .to_string()
+                .contains("no software decode"));
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires headless Vulkan; authored texels only"]
+fn packed_float_and_srgb_gpu_samples_decode_channels_and_alpha() {
+    let gpu = opgpu_vulkan::Vk::new().expect("headless Vulkan");
+    // Distinct exact positive values: R=1, G=2, B=0.5. GCN's reversed
+    // packed name must not swap R and B in Vulkan.
+    let bits = 15u32 << 6 | (16 << 6) << 11 | (14 << 5) << 22;
+    for tile in [LINEAR, THIN_1D, thin_2d()] {
+        let t = tsharp(6, 7, 16, 16, 1, tile);
+        let c = sample_l(t, 0, 5, 3, sampler(false, 0, 2, 0), &|_, _, _| {
+            bits.to_le_bytes().to_vec()
+        });
+        check(&gpu, &c, [1., 2., 0.5, 1.], 1e-5, "10_11_11 FLOAT");
+        let t = tsharp(10, 9, 16, 16, 1, tile);
+        let c = sample_l(t, 0, 5, 3, sampler(false, 0, 2, 0), &|_, _, _| {
+            vec![128, 64, 32, 192]
+        });
+        check(
+            &gpu,
+            &c,
+            [
+                srgb(128. / 255.),
+                srgb(64. / 255.),
+                srgb(32. / 255.),
+                192. / 255.,
+            ],
+            1. / 255.,
+            "RGBA8 sRGB with linear alpha",
+        );
+    }
+}
