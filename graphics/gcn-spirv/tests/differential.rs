@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
 //! The recompiler against `gcn::interp` on every known-answer case
-//! (`graphics/gcn/tests/data/interp_cases.txt`, 275 programs).
+//! (`graphics/gcn/tests/data/interp_cases.txt`, 296 programs).
 //!
 //! For each case the interpreter runs the wave; the recompiled module runs as one
 //! 64-invocation compute workgroup on the local Vulkan driver (MoltenVK on macOS) through
@@ -26,12 +26,13 @@ use support::state_abi::StateAbi;
 /// Cases pieces 8a to 8d translate and run: scalar and vector ALU, `exp`, `v_interp_*`,
 /// control flow, scalar memory and buffers (8d: memory is compared byte by byte).
 const COVERED: usize = 247;
-/// Cases both the interpreter and the recompiler refuse.
-const BOTH_REFUSE: usize = 6;
+/// Cases both the interpreter and the recompiler refuse (S35 batch 8a: four named DS
+/// alignment/equal-offset errors and an unimplemented 64-bit DS atomic).
+const BOTH_REFUSE: usize = 10;
 /// Cases only the recompiler refuses, by reason: later pieces, and the named errors of
 /// chapter 09 and of the design note (section 5).
 const REFUSED: &[(&str, usize)] = &[
-    ("LDS (port 8f)", 12),
+    ("LDS (port 8f)", 29),
     ("LDS direct reads (port 8f)", 1),
     ("MODE.IEEE = 1 (chapter 09: a named error)", 2),
     (

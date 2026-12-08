@@ -2423,13 +2423,281 @@ init v0 lane
 init v1 0x9
 expect v1[0] 0x0
 end
-case ds_mskor_b32.refused
-ref 12-142 open Q-ds-mskor
+case ds_mskor_b32
+ref 13-36 open Q-ds-mskor
 asm ds_mskor_b32 v0, v1, v2
 code d8300000 00020100 bf810000
 init m0 0xffffffff
 init lds_size 16
+init v1 0xff00ff00
+init v2 0x120034
 init exec 0x1
+init lds 0x0 0xf0f0f0f0
+expect lds 0x0 0xf200f4
+end
+case ds_mskor_rtn_b32
+ref 13-36 open Q-ds-mskor
+asm ds_mskor_rtn_b32 v3, v0, v1, v2
+code d8b00000 03020100 bf810000
+init m0 0xffffffff
+init lds_size 16
+init v1 0xffff0000
+init v2 0x50000
+init exec 0x1
+init lds 0x0 0x12345678
+expect v3 0x12345678
+expect lds 0x0 0x55678
+end
+case ds_write_b8_b16.read_u8_u16_i16
+ref 12-142
+asm ds_write_b8 v0, v1 offset:1
+asm ds_write_b16 v0, v2 offset:2
+asm ds_read_u8 v3, v0 offset:1
+asm ds_read_u16 v4, v0 offset:2
+asm ds_read_i16 v5, v0 offset:2
+code d8780001 00000100 d87c0002 00000200 d8e80001 03000000 d8f00002 04000000 d8ec0002 05000000 bf810000
+init m0 0xffffffff
+init lds_size 16
+init v1 0x1234ab
+init v2 0x5678f00d
+init exec 0x1
+init lds 0x0 0x11111111
+expect v3 0xab
+expect v4 0xf00d
+expect v5 0xfffff00d
+expect lds 0x0 0xf00dab11
+end
+case ds_write_read_b64
+ref 12-146
+asm ds_write_b64 v0, v[1:2] offset:8
+asm ds_read_b64 v[3:4], v0 offset:8
+code d9340008 00000100 d9d80008 03000000 bf810000
+init m0 0xffffffff
+init lds_size 32
+init v1 0x11112222
+init v2 0x33334444
+init exec 0x1
+expect v3 0x11112222
+expect v4 0x33334444
+expect lds 0x8 0x11112222 0x33334444
+end
+case ds_write_read_b128
+ref 12-148
+asm ds_write_b128 v0, v[1:4] offset:16
+asm ds_read_b96 v[5:7], v0 offset:16
+code db7c0010 00000100 dbf80010 05000000 bf810000
+init m0 0xffffffff
+init lds_size 64
+init v1 0x1
+init v2 0x2
+init v3 0x3
+init v4 0x4
+init exec 0x1
+expect v5 0x1
+expect v6 0x2
+expect v7 0x3
+expect lds 0x10 0x1 0x2 0x3 0x4
+end
+case ds_write2_read2st64_b64
+ref 12-146
+asm ds_write2_b64 v0, v[1:2], v[3:4] offset0:1 offset1:2
+asm ds_read2st64_b64 v[5:8], v0 offset1:1
+code d9380201 00030100 d9e00100 05000000 bf810000
+init m0 0xffffffff
+init lds_size 1024
+init v0 0x0
+init v1 0xa
+init v2 0xb
+init v3 0xc
+init v4 0xd
+init exec 0x1
+init lds 0x200 0x77 0x88
+expect v5 0x0
+expect v6 0x0
+expect v7 0x77
+expect v8 0x88
+expect lds 0x8 0xa 0xb 0xc 0xd
+end
+case ds_write2_b32.equal_offsets_use_data0
+ref 10-7
+asm ds_write2_b32 v0, v1, v2 offset0:2 offset1:2
+code d8380202 00020100 bf810000
+init m0 0xffffffff
+init lds_size 16
+init v1 0x11
+init v2 0x22
+init exec 0x1
+expect lds 0x8 0x11
+end
+case ds_read2_b32.equal_offsets_refused
+ref 10-7
+asm ds_read2_b32 v[3:4], v0 offset0:1 offset1:1
+code d8dc0101 03000000 bf810000
+init m0 0xffffffff
+init lds_size 16
+init exec 0x1
+expect error unsupported
+end
+case ds_read_b32.misaligned_refused
+ref 3-9 open Q-lds-unaligned
+asm ds_read_b32 v2, v0 offset:2
+code d8d80002 02000000 bf810000
+init m0 0xffffffff
+init lds_size 16
+init exec 0x1
+expect error unsupported
+end
+case ds_write_b64.dword_aligned_refused
+ref 3-9 open Q-lds-unaligned
+asm ds_write_b64 v0, v[1:2] offset:4
+code d9340004 00000100 bf810000
+init m0 0xffffffff
+init lds_size 16
+init exec 0x1
+expect error unsupported
+end
+case ds_read_b128.qword_aligned_refused
+ref 3-9 open Q-lds-unaligned
+asm ds_read_b128 v[2:5], v0 offset:8
+code dbfc0008 02000000 bf810000
+init m0 0xffffffff
+init lds_size 32
+init exec 0x1
+expect error unsupported
+end
+case ds_read.m0_size_field_17_bits
+ref 3-6 open Q-lds-m0-bits
+asm ds_read_b32 v2, v0
+code d8d80000 02000000 bf810000
+init m0 0x20000
+init lds_size 16
+init v2 0x9
+init exec 0x1
+init lds 0x0 0x7
+expect v2 0x0
+end
+case ds_read.m0_65536_reaches_last_dword
+ref 3-6
+asm ds_read_b32 v2, v0
+code d8d80000 02000000 bf810000
+init m0 0x10000
+init lds_size 65536
+init v0 0xfffc
+init exec 0x1
+init lds 0xfffc 0x7
+expect v2 0x7
+end
+case ds_read_b64.partly_past_limit_reads_zero
+ref 3-5 open Q-lds-unaligned
+asm ds_read_b64 v[2:3], v0
+code d9d80000 02000000 bf810000
+init m0 0xffffffff
+init lds_size 12
+init v0 0x8
+init v2 0x9
+init v3 0x9
+init exec 0x1
+init lds 0x8 0x7
+expect v2 0x0
+expect v3 0x0
+end
+case ds_wrxchg_rtn_b32
+ref 12-143
+asm ds_wrxchg_rtn_b32 v2, v0, v1
+code d8b40000 02000100 bf810000
+init m0 0xffffffff
+init lds_size 16
+init v1 0x5
+init exec 0x1
+init lds 0x0 0x9
+expect v2 0x9
+expect lds 0x0 0x5
+end
+case ds_wrxchg2st64_rtn_b32
+ref 12-143
+asm ds_wrxchg2st64_rtn_b32 v[3:4], v0, v1, v2 offset1:1
+code d8bc0100 03020100 bf810000
+init m0 0xffffffff
+init lds_size 512
+init v1 0x5
+init v2 0x6
+init exec 0x1
+init lds 0x0 0x9
+expect v3 0x9
+expect v4 0x0
+expect lds 0x0 0x5
+end
+case ds_max_rtn_i32.negative
+ref 12-143
+asm ds_max_rtn_i32 v2, v0, v1
+code d8980000 02000100 bf810000
+init m0 0xffffffff
+init lds_size 16
+init v1 0xfffffffe
+init exec 0x1
+init lds 0x0 0xfffffff0
+expect v2 0xfffffff0
+expect lds 0x0 0xfffffffe
+end
+case ds_min_u32
+ref 12-142
+asm ds_min_u32 v0, v1
+code d81c0000 00000100 bf810000
+init m0 0xffffffff
+init lds_size 16
+init v1 0x3
+init exec 0x1
+init lds 0x0 0xfffffff0
+expect lds 0x0 0x3
+end
+case ds_cmpst_rtn_b32.miss
+ref 12-143
+asm ds_cmpst_rtn_b32 v3, v0, v1, v2
+code d8c00000 03020100 bf810000
+init m0 0xffffffff
+init lds_size 16
+init v1 0x1
+init v2 0x2
+init exec 0x1
+init lds 0x0 0x7
+expect v3 0x7
+expect lds 0x0 0x7
+end
+case ds_wrap_rtn_b32
+ref 12-143
+asm ds_wrap_rtn_b32 v3, v0, v1, v2
+code d8d00000 03020100 bf810000
+init m0 0xffffffff
+init lds_size 16
+init v1 0xa
+init v2 0x3
+init exec 0x1
+init lds 0x0 0x4
+expect v3 0x4
+expect lds 0x0 0x7
+end
+case ds_add_rtn_u32.same_address_unique_returns
+ref 12-143 open Q-ds-lane-order
+asm ds_add_rtn_u32 v2, v0, v1
+code d8800000 02000100 bf810000
+init m0 0xffffffff
+init lds_size 16
+init v1 0x1
+init exec 0xf
+init lds 0x0 0x64
+expect v2[0] 0x64
+expect v2[1] 0x65
+expect v2[2] 0x66
+expect v2[3] 0x67
+expect lds 0x0 0x68
+end
+case ds_add_u64.unimplemented_without_lanes
+ref 12-145
+asm ds_add_u64 v0, v[1:2]
+code d9000000 00000100 bf810000
+init m0 0xffffffff
+init lds_size 16
+init exec 0x0
 expect error unimplemented
 end
 case v_interp_p1_p2

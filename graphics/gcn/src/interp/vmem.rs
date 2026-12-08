@@ -651,27 +651,63 @@ impl Exec<'_, '_, '_> {
         Ok(())
     }
 
-    /// The LDS limit for DS addresses: `min(lds_size, M0)` (guide 3.6.1).
-    fn lds_limit(&self) -> usize {
-        self.w.lds.len().min(self.w.m0 as usize)
-    }
-
-    fn lds_get(&self, a: u32, n: usize) -> u64 {
-        let a = a as usize;
-        if a.checked_add(n).is_none_or(|e| e > self.lds_limit()) {
-            return 0; // "Reads return the value zero."
+    /// Plan every value of an admitted memory form before touching LDS or destinations.
+    /// CI ISA 10.3/table 10.3: B8..B128 move one value, READ2/WRITE2/WRXCHG2 move two
+    /// independently addressed values (table 12.7 scales each offset by the value width,
+    /// and by another 64 for ST64). Equal WRITE2 offsets use only DATA0.
+    ///
+    /// Bounds are [0, min(LDS_SIZE, M0[16:0])) (3.6.1, 3.7, 9.4, 10.3). A whole value
+    /// must fit: partial/out-of-range reads return all zero, writes are discarded, and
+    /// atomics return zero without modifying memory. In particular a B96/B128 value
+    /// is not clamped dword by dword; a pair is not clamped as one contiguous span.
+    /// 3.6.1 leaves writes undefined if SIZE is not a multiple of write-data-size;
+    /// discarding the whole value is our deterministic policy for those limits too.
+    ///
+    /// M0 bits 31:17 are ignored (3.7 and the operand tables 9.1/10.3; LLVM/ACO set
+    /// M0=-1 on GFX7). Alignment violations remain named errors (3.11); B96/B128
+    /// need 16-byte alignment on GFX8 and older (LLVM allowsMisalignedMemoryAccessesImpl).
+    fn lds_access(
+        &self,
+        o: usize,
+        i: &Instruction,
+        op: &str,
+        base: u32,
+        offsets: [u8; 2],
+    ) -> Result<(LdsAccess, Option<LdsAccess>), InterpError> {
+        let bytes = match op {
+            "write_b8" | "read_u8" | "read_i8" => 1,
+            "write_b16" | "read_u16" | "read_i16" => 2,
+            _ if op.ends_with("b64") => 8,
+            _ if op.ends_with("b96") => 12,
+            _ if op.ends_with("b128") => 16,
+            _ => 4, // Remaining admitted forms: B32 reads/writes and 32-bit atomics.
+        };
+        let align = if bytes == 12 { 16 } else { bytes as u32 };
+        let limit = self.w.lds.len().min((self.w.m0 & 0x1_ffff) as usize);
+        let access = |a| {
+            lds_aligned(o, i, a, align)?;
+            let start = a as usize;
+            Ok(if start >= limit {
+                LdsAccess::OutOfRange
+            } else if bytes > limit - start {
+                LdsAccess::Partial
+            } else {
+                LdsAccess::InRange { start, bytes }
+            })
+        };
+        if op.starts_with("read2") || op.starts_with("write2") || op.starts_with("wrxchg2") {
+            let unit = bytes as u32 * if op.contains("st64") { 64 } else { 1 };
+            let first = access(base.wrapping_add(u32::from(offsets[0]) * unit))?;
+            let second = if offsets[0] == offsets[1] {
+                None
+            } else {
+                Some(access(base.wrapping_add(u32::from(offsets[1]) * unit))?)
+            };
+            Ok((first, second))
+        } else {
+            let offset = u32::from(offsets[0]) | u32::from(offsets[1]) << 8;
+            Ok((access(base.wrapping_add(offset))?, None))
         }
-        let mut w = [0u8; 8];
-        w[..n].copy_from_slice(&self.w.lds[a..a + n]);
-        u64::from_le_bytes(w)
-    }
-
-    fn lds_put(&mut self, a: u32, n: usize, v: u64) {
-        let a = a as usize;
-        if a.checked_add(n).is_none_or(|e| e > self.lds_limit()) {
-            return; // "Writes out-of-range are discarded."
-        }
-        self.w.lds[a..a + n].copy_from_slice(&v.to_le_bytes()[..n]);
     }
 
     pub(super) fn ds(&mut self, o: usize, i: &Instruction) -> Result<(), InterpError> {
@@ -710,6 +746,29 @@ impl Exec<'_, '_, '_> {
         }
         let rtn = name.contains("_rtn_");
         let base_op = name.replace("_rtn", "");
+        // The opcode is decided before any lane, so an unimplemented one is named whatever
+        // EXEC and the addresses are.
+        if !DS_DIRECT.contains(&base_op.as_str()) && atomic32(&base_op, 0, 0, 0).is_none() {
+            return Err(unimplemented(
+                o,
+                i,
+                "DS opcode (64-bit atomics, float ops, src2, GWS and append/consume are not \
+                 implemented)",
+            ));
+        }
+        // Double-address forms (10.3): "Specify only one address by setting both offsets to
+        // the same value. This causes only one read or write to occur and uses only the first
+        // DATA0." Which destination VGPRs such a read or exchange writes is not given.
+        let double = base_op.starts_with("read2")
+            || base_op.starts_with("write2")
+            || base_op.starts_with("wrxchg2");
+        if double && offset0 == offset1 && !base_op.starts_with("write2") {
+            return Err(unsupported(
+                o,
+                i,
+                "DS read2/wrxchg2 with equal offsets (destinations not defined)",
+            ));
+        }
         for l in 0..LANES {
             if self.w.exec >> l & 1 == 0 {
                 continue;
@@ -724,153 +783,60 @@ impl Exec<'_, '_, '_> {
             let dd0 = [g(data0, 0), g(data0, 1), g(data0, 2), g(data0, 3)];
             let dd1 = [g(data1, 0), g(data1, 1)];
             let (d0, d1) = (dd0[0], dd1[0]);
-            let at = a.wrapping_add(off16);
+            let (first, second) = self.lds_access(o, i, &base_op, a, [offset0, offset1])?;
             let put = |s: &mut Self, k: usize, x: u32| {
                 if let Some(r) = s.w.vgpr.get_mut(usize::from(vdst) + k) {
                     r[l] = x;
                 }
             };
             match base_op.as_str() {
-                "write_b32" => self.lds_put(at, 4, u64::from(d0)),
-                "write_b8" => self.lds_put(at, 1, u64::from(d0)),
-                "write_b16" => self.lds_put(at, 2, u64::from(d0)),
-                "write_b64" => self.lds_put(at, 8, u64::from(d0) | u64::from(dd0[1]) << 32),
-                "write_b96" | "write_b128" => {
-                    let n = if base_op == "write_b96" { 3 } else { 4 };
-                    for (k, d) in dd0.iter().enumerate().take(n) {
-                        self.lds_put(at.wrapping_add(4 * k as u32), 4, u64::from(*d));
+                "write_b8" | "write_b16" | "write_b32" | "write_b64" | "write_b96"
+                | "write_b128" => first.write(&mut self.w.lds, &dd0),
+                "write2_b32" | "write2st64_b32" | "write2_b64" | "write2st64_b64" => {
+                    first.write(&mut self.w.lds, &dd0);
+                    if let Some(second) = second {
+                        second.write(&mut self.w.lds, &dd1);
                     }
                 }
-                "write2_b32" | "write2st64_b32" | "write2_b64" | "write2st64_b64" => {
-                    let wide = base_op.ends_with("b64");
-                    let unit =
-                        if wide { 8 } else { 4 } * if base_op.contains("st64") { 64 } else { 1 };
-                    let n = if wide { 8 } else { 4 };
-                    let (v0, v1) = if wide {
-                        (
-                            u64::from(d0) | u64::from(dd0[1]) << 32,
-                            u64::from(d1) | u64::from(dd1[1]) << 32,
-                        )
+                "read_i8" | "read_i16" => {
+                    let x = first.read(&self.w.lds)[0];
+                    let x = if base_op == "read_i8" {
+                        x as u8 as i8 as i32 as u32
                     } else {
-                        (u64::from(d0), u64::from(d1))
+                        x as u16 as i16 as i32 as u32
                     };
-                    self.lds_put(a.wrapping_add(u32::from(offset0) * unit), n, v0);
-                    self.lds_put(a.wrapping_add(u32::from(offset1) * unit), n, v1);
+                    put(self, 0, x);
                 }
-                "read_b32" => {
-                    let x = self.lds_get(at, 4) as u32;
-                    put(self, 0, x)
-                }
-                "read_u8" => {
-                    let x = self.lds_get(at, 1) as u32;
-                    put(self, 0, x)
-                }
-                "read_i8" => {
-                    let x = self.lds_get(at, 1) as u8 as i8 as i32 as u32;
-                    put(self, 0, x)
-                }
-                "read_u16" => {
-                    let x = self.lds_get(at, 2) as u32;
-                    put(self, 0, x)
-                }
-                "read_i16" => {
-                    let x = self.lds_get(at, 2) as u16 as i16 as i32 as u32;
-                    put(self, 0, x)
-                }
-                "read_b64" => {
-                    let x = self.lds_get(at, 8);
-                    put(self, 0, x as u32);
-                    put(self, 1, (x >> 32) as u32);
-                }
-                "read_b96" | "read_b128" => {
-                    let n = if base_op == "read_b96" { 3 } else { 4 };
-                    for k in 0..n {
-                        let x = self.lds_get(at.wrapping_add(4 * k as u32), 4) as u32;
-                        put(self, k, x);
+                "read_u8" | "read_u16" | "read_b32" | "read_b64" | "read_b96" | "read_b128" => {
+                    let x = first.read(&self.w.lds);
+                    for (k, value) in x.into_iter().enumerate().take(nv) {
+                        put(self, k, value);
                     }
                 }
                 "read2_b32" | "read2st64_b32" | "read2_b64" | "read2st64_b64" => {
-                    let wide = base_op.ends_with("b64");
-                    let unit =
-                        if wide { 8 } else { 4 } * if base_op.contains("st64") { 64 } else { 1 };
-                    let n = if wide { 8 } else { 4 };
-                    let x = self.lds_get(a.wrapping_add(u32::from(offset0) * unit), n);
-                    let y = self.lds_get(a.wrapping_add(u32::from(offset1) * unit), n);
-                    if wide {
-                        put(self, 0, x as u32);
-                        put(self, 1, (x >> 32) as u32);
-                        put(self, 2, y as u32);
-                        put(self, 3, (y >> 32) as u32);
-                    } else {
-                        put(self, 0, x as u32);
-                        put(self, 1, y as u32);
+                    let x = first.read(&self.w.lds);
+                    let y = second
+                        .expect("distinct offsets checked above")
+                        .read(&self.w.lds);
+                    for (k, value) in x[..nv / 2].iter().chain(&y[..nv / 2]).enumerate() {
+                        put(self, k, *value);
                     }
                 }
                 "wrxchg2_b32" | "wrxchg2st64_b32" => {
-                    let unit = 4 * if base_op.contains("st64") { 64 } else { 1 };
-                    let (a0, a1) = (
-                        a.wrapping_add(u32::from(offset0) * unit),
-                        a.wrapping_add(u32::from(offset1) * unit),
-                    );
-                    let (x, y) = (self.lds_get(a0, 4) as u32, self.lds_get(a1, 4) as u32);
-                    self.lds_put(a0, 4, u64::from(d0));
-                    self.lds_put(a1, 4, u64::from(d1));
+                    let second = second.expect("distinct offsets checked above");
+                    let x = first.read(&self.w.lds)[0];
+                    let y = second.read(&self.w.lds)[0];
+                    first.write(&mut self.w.lds, &dd0);
+                    second.write(&mut self.w.lds, &dd1);
                     put(self, 0, x);
                     put(self, 1, y);
                 }
                 op => {
-                    // 32-bit read-modify-write (12-142/12-143).
-                    let old = self.lds_get(at, 4) as u32;
-                    let new = match op {
-                        "add_u32" => old.wrapping_add(d0),
-                        "sub_u32" => old.wrapping_sub(d0),
-                        "rsub_u32" => d0.wrapping_sub(old),
-                        "inc_u32" => {
-                            if old >= d0 {
-                                0
-                            } else {
-                                old + 1
-                            }
-                        }
-                        "dec_u32" => {
-                            if old == 0 || old > d0 {
-                                d0
-                            } else {
-                                old - 1
-                            }
-                        }
-                        "min_i32" => (old as i32).min(d0 as i32) as u32,
-                        "max_i32" => (old as i32).max(d0 as i32) as u32,
-                        "min_u32" => old.min(d0),
-                        "max_u32" => old.max(d0),
-                        "and_b32" => old & d0,
-                        "or_b32" => old | d0,
-                        "xor_b32" => old ^ d0,
-                        "wrxchg_b32" => d0,
-                        "cmpst_b32" => {
-                            if old == d0 {
-                                d1
-                            } else {
-                                old
-                            }
-                        }
-                        "wrap_b32" => {
-                            if old >= d0 {
-                                old - d0
-                            } else {
-                                old.wrapping_add(d1)
-                            }
-                        }
-                        _ => {
-                            return Err(unimplemented(
-                                o,
-                                i,
-                                "DS opcode (64-bit atomics, float ops, mskor, src2, GWS and \
-                                 append/consume are not implemented)",
-                            ))
-                        }
-                    };
-                    self.lds_put(at, 4, u64::from(new));
+                    // A lane completes its read-modify-write before the next lane starts,
+                    // so lanes that hit one address observe one another in lane order.
+                    let old = first.read(&self.w.lds)[0];
+                    let new = atomic32(op, old, d0, d1).expect("checked before the lanes");
+                    first.write(&mut self.w.lds, &[new]);
                     if rtn {
                         put(self, 0, old);
                     }
@@ -1046,4 +1012,126 @@ impl Exec<'_, '_, '_> {
         }
         Ok(())
     }
+}
+
+/// A complete addressed value, not one component dword of a wide value. Only InRange
+/// carries a physical slice, so neither partial nor absent values can read/write a prefix.
+#[derive(Clone, Copy)]
+enum LdsAccess {
+    InRange { start: usize, bytes: usize },
+    Partial,
+    OutOfRange,
+}
+
+impl LdsAccess {
+    fn read(self, lds: &[u8]) -> [u32; 4] {
+        let mut words = [0; 4];
+        if let Self::InRange { start, bytes } = self {
+            for (dst, src) in words.iter_mut().zip(lds[start..start + bytes].chunks(4)) {
+                let mut b = [0; 4];
+                b[..src.len()].copy_from_slice(src);
+                *dst = u32::from_le_bytes(b);
+            }
+        }
+        words
+    }
+
+    fn write(self, lds: &mut [u8], words: &[u32]) {
+        if let Self::InRange { start, bytes } = self {
+            for (dst, src) in lds[start..start + bytes].chunks_mut(4).zip(words) {
+                dst.copy_from_slice(&src.to_le_bytes()[..dst.len()]);
+            }
+        }
+    }
+}
+
+/// DS opcodes (name without `ds_` and `_rtn`) that move data without an ALU operation.
+const DS_DIRECT: &[&str] = &[
+    "write_b32",
+    "write_b8",
+    "write_b16",
+    "write_b64",
+    "write_b96",
+    "write_b128",
+    "write2_b32",
+    "write2st64_b32",
+    "write2_b64",
+    "write2st64_b64",
+    "read_b32",
+    "read_u8",
+    "read_i8",
+    "read_u16",
+    "read_i16",
+    "read_b64",
+    "read_b96",
+    "read_b128",
+    "read2_b32",
+    "read2st64_b32",
+    "read2_b64",
+    "read2st64_b64",
+    "wrxchg2_b32",
+    "wrxchg2st64_b32",
+];
+
+/// A 32-bit LDS read-modify-write (table 12.7, 12-142/12-143): the new dword from the old one
+/// and DATA0/DATA1, or `None` for an opcode outside this set (name without `ds_`/`_rtn`).
+fn atomic32(op: &str, old: u32, d0: u32, d1: u32) -> Option<u32> {
+    Some(match op {
+        "add_u32" => old.wrapping_add(d0),
+        "sub_u32" => old.wrapping_sub(d0),
+        "rsub_u32" => d0.wrapping_sub(old),
+        "inc_u32" => {
+            if old >= d0 {
+                0
+            } else {
+                old + 1
+            }
+        }
+        "dec_u32" => {
+            if old == 0 || old > d0 {
+                d0
+            } else {
+                old - 1
+            }
+        }
+        "min_i32" => (old as i32).min(d0 as i32) as u32,
+        "max_i32" => (old as i32).max(d0 as i32) as u32,
+        "min_u32" => old.min(d0),
+        "max_u32" => old.max(d0),
+        "and_b32" => old & d0,
+        "or_b32" => old | d0,
+        "xor_b32" => old ^ d0,
+        // Table 12.7 prints "(DS[A] ^ ~D0) | D1"; the opcode table of chapter 13 (13.5,
+        // 13-36), the SI guide's chapter 13 and the RDNA2 guide's pseudo-code
+        // ("MEM[ADDR] = (MEM[ADDR] & ~DATA) | DATA2") give AND-NOT (Q-ds-mskor).
+        "mskor_b32" => (old & !d0) | d1,
+        "wrxchg_b32" => d0,
+        "cmpst_b32" => {
+            if old == d0 {
+                d1
+            } else {
+                old
+            }
+        }
+        "wrap_b32" => {
+            if old >= d0 {
+                old - d0
+            } else {
+                old.wrapping_add(d1)
+            }
+        }
+        _ => return None,
+    })
+}
+
+/// A DS address that is not a multiple of the access's natural alignment.
+fn lds_aligned(o: usize, i: &Instruction, a: u32, align: u32) -> Result<(), InterpError> {
+    if !a.is_multiple_of(align) {
+        return Err(unsupported(
+            o,
+            i,
+            "misaligned LDS address (memory violation, guide 3.11)",
+        ));
+    }
+    Ok(())
 }

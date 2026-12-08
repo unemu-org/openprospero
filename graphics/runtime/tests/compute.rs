@@ -425,11 +425,16 @@ fn named_launch_and_instruction_refusals() {
         ([1 | 1 << 16, 1, 1], 0, vec![END], ".PARTIAL"),
         ([1025, 1, 1], 0, vec![END], "1024"),
         ([1, 1, 1], 1, vec![END], "scratch"),
-        ([1, 1, 1], 1 << 15, vec![END], "LDS"),
+        ([1, 1, 1], 129 << 15, vec![END], "LDS_SIZE"),
         ([1, 1, 1], 3 << 11, vec![END], "TIDIG"),
         ([1, 1, 1], 1 << 10, vec![mov(1, 4), END], "TG_SIZE read"),
-        ([1, 1, 1], 0, vec![0xbf8a0000, END], "s_barrier"),
-        ([1, 1, 1], 0, vec![0xd8000000, 0, END], "LDS"),
+        ([1, 1, 1], 0, vec![0xd8360000, 0x201, END], "GDS"),
+        (
+            [1, 1, 1],
+            0,
+            vec![0xd8000000, 0, END],
+            "undefined initial register M0",
+        ),
         // Batch 7 admits sampler-less load/store; sampling stays refused.
         ([1, 1, 1], 0, vec![0xf0800f00, 0, END], "image sampling"),
     ] {
@@ -1086,7 +1091,7 @@ fn discovery_skips_a_refused_dispatch_and_publishes_a_later_label() {
     const SECOND: u64 = CODE + 0x100;
     let desc = descriptor(DATA, 4, 2048);
     for (refused, reason) in [
-        (vec![0xbf8a0000, END], "s_barrier"), // workgroup barrier: admission
+        (vec![0xbf900000, END], "s_sendmsg"), // message: admission
         (vec![0xbf82ffff], "StepLimit"),      // s_branch -1: interpreter
     ] {
         // The refused program at CODE, an admitted store at CODE + 0x100.
@@ -1154,7 +1159,7 @@ fn discovery_skips_a_refused_dispatch_and_publishes_a_later_label() {
                     .sum()
             };
             assert_eq!(count("decoded"), 2, "{launches:?}");
-            let refused = u64::from(reason == "s_barrier");
+            let refused = u64::from(reason == "s_sendmsg");
             assert_eq!(count("refused"), refused, "{launches:?}");
             assert_eq!(count("admitted"), 2 - refused, "{launches:?}");
         }

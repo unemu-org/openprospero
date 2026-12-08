@@ -186,6 +186,7 @@ fn run<'a, B: Backing>(
             "compute dispatch thread budget exhausted",
         ));
     }
+    crate::compute_lds::budget(groups.unwrap_or(u64::MAX), group.lds_bytes, at)?;
     let code_va = program_address(regs, at)?;
     let program = crate::draw::read_program(maps, backing, ctx, code_va)?;
     let missing_image_coords = admit(&program, &launch, at)?;
@@ -208,11 +209,13 @@ fn run<'a, B: Backing>(
     let mut images = crate::compute_images::Unit::new(&memory, &program, missing_image_coords);
     let subs = BTreeMap::new();
     let mut remaining = MAX_STEPS;
-    // X is the fastest-moving thread coordinate; groups and waves are serialized.
-    // No inter-wave synchronization or LDS instruction is admitted.
+    let mut lds = Vec::new();
+    // X is the fastest-moving thread coordinate; groups are serialized. The waves of
+    // a group share one LDS and run cooperatively up to each s_barrier (compute_lds.rs).
     for z in start[2]..end[2] {
         for y in start[1]..end[1] {
             for x in start[0]..end[0] {
+                let mut waves = Vec::new();
                 for first in (0..group_size).step_by(64) {
                     let lanes = (group_size - first).min(64);
                     let mut wave = Wave {
@@ -244,25 +247,36 @@ fn run<'a, B: Backing>(
                             }
                         }
                     }
-                    let result = interp::run(
-                        &mut wave,
-                        &program,
-                        &mut Env {
-                            code_va,
-                            subroutines: &subs,
-                            memory: &mut port,
-                            images: Some(&mut images),
-                            max_instructions: remaining,
-                            memtime: 0,
-                        },
-                    );
-                    if let Some(fault) = memory.borrow_mut().fault.take() {
-                        return Err(fault);
-                    }
-                    let result = result
-                        .map_err(|e| Fault::packet(at, format!("compute execution: {e:?}")))?;
-                    remaining -= result.instructions;
+                    waves.push(wave);
                 }
+                crate::compute_lds::run_group(
+                    &mut waves,
+                    group.lds_bytes,
+                    &mut lds,
+                    at,
+                    |wave, from| {
+                        let result = interp::run_until_barrier(
+                            wave,
+                            &program,
+                            &mut Env {
+                                code_va,
+                                subroutines: &subs,
+                                memory: &mut port,
+                                images: Some(&mut images),
+                                max_instructions: remaining,
+                                memtime: 0,
+                            },
+                            from,
+                        );
+                        if let Some(fault) = memory.borrow_mut().fault.take() {
+                            return Err(fault);
+                        }
+                        let (result, stop) = result
+                            .map_err(|e| Fault::packet(at, format!("compute execution: {e:?}")))?;
+                        remaining -= result.instructions;
+                        Ok(stop)
+                    },
+                )?;
             }
         }
     }
@@ -295,9 +309,6 @@ fn launch_admission(regs: &ShadowRegs, at: u64) -> Result<(launch::Launch, u64),
     let launch = launch::compute(rsrc1, rsrc2, threads)
         .map_err(|e| Fault::packet(at, format!("compute launch: {e}")))?;
     let group = launch.group.unwrap();
-    if group.lds_bytes != 0 {
-        return Err(Fault::packet(at, "compute LDS is unsupported (batch 8a)"));
-    }
     let group_size = group.threads.iter().map(|&v| u64::from(v)).product::<u64>();
     if group_size > 1024 {
         return Err(Fault::packet(at, "compute workgroup exceeds 1024 threads"));
@@ -340,11 +351,10 @@ fn admit(
         let refuse =
             |why: &str| Fault::packet(at, format!("compute {name} at dword {offset}: {why}"));
         let unsupported = match i.format {
-            Format::Ds => Some("LDS/GDS is unsupported (batch 8a)"),
+            Format::Ds => crate::compute_lds::refusal(&i),
             Format::Exp => Some("compute exports are unsupported"),
             Format::Vintrp => Some("pixel interpolation in compute is unsupported"),
             Format::Flat => Some("FLAT/scratch addressing is unsupported"),
-            _ if name == "s_barrier" => Some("workgroup barriers are unsupported (batch 8a)"),
             _ if name.starts_with("s_sendmsg") => Some("compute messages are unsupported"),
             _ if name == "s_memtime" => Some("compute clock is unsupported"),
             _ if name.contains("movrel") => Some("relative register addressing is unsupported"),
@@ -479,7 +489,7 @@ fn admit(
                 ..
             } => {
                 if lds {
-                    return Err(refuse("buffer LDS is unsupported (batch 8a)"));
+                    return Err(refuse("buffer-to-LDS loads are unsupported"));
                 }
                 // MUBUF and MTBUF share the operand checks below. Normalize
                 // their prefixes before classifying VDATA: every store reads
@@ -557,6 +567,11 @@ fn admit(
                     (dmask & 0xf).count_ones() as u8,
                     stores,
                 )?;
+            }
+            Body::Ds { .. } => {
+                for (o, width, read) in crate::compute_lds::operands(&i) {
+                    check(o, width, read)?;
+                }
             }
             Body::Sopp { .. } => (),
             _ => unreachable!("other formats were refused above"),

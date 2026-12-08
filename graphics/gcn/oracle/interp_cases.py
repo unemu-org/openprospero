@@ -393,7 +393,35 @@ C("ds_cmpst_b32", "12-143", "ds_cmpst_b32 v0, v1, v2", {"m0": 0xFFFFFFFF, "lds_s
 C("ds_read_i8", "12-145", "ds_read_i8 v2, v0 offset:1", {"m0": 0xFFFFFFFF, "lds_size": 16, "exec": 1, "lds": (0, [0x8000])}, {"v2": 0xFFFFFF80})
 C("ds_swizzle_b32.quad_perm", "12-145", "ds_swizzle_b32 v1, v0 offset:swizzle(QUAD_PERM,3,2,1,0)", {"exec": 0xF, "v0": "lane"}, {"v1[0]": 3, "v1[1]": 2, "v1[2]": 1, "v1[3]": 0})
 C("ds_swizzle_b32.inactive_source", "12-145", "ds_swizzle_b32 v1, v0 offset:swizzle(BITMASK_PERM,\"00001\")", {"exec": 0b0001, "v0": "lane", "v1": 9}, {"v1[0]": 0})
-C("ds_mskor_b32.refused", "12-142", "ds_mskor_b32 v0, v1, v2", {"m0": 0xFFFFFFFF, "lds_size": 16, "exec": 1}, {"error": "unimplemented"}, "Q-ds-mskor")
+# S35 batch 8a/8b (docs/research/s35-lds-workgroups.md). MSKOR: chapter 13 (13-36), the SI
+# guide's chapter 13 and RDNA2's pseudo-code give "(DS[A] & ~D0) | D1"; table 12.7's "^ ~D0" is
+# the misprint (Q-ds-mskor).
+C("ds_mskor_b32", "13-36", "ds_mskor_b32 v0, v1, v2", {"m0": 0xFFFFFFFF, "lds_size": 16, "v1": 0xFF00FF00, "v2": 0x00120034, "exec": 1, "lds": (0, [0xF0F0F0F0])}, {"lds": (0, [0x00F200F4])}, "Q-ds-mskor")
+C("ds_mskor_rtn_b32", "13-36", "ds_mskor_rtn_b32 v3, v0, v1, v2", {"m0": 0xFFFFFFFF, "lds_size": 16, "v1": 0xFFFF0000, "v2": 0x00050000, "exec": 1, "lds": (0, [0x12345678])}, {"v3": 0x12345678, "lds": (0, [0x00055678])}, "Q-ds-mskor")
+C("ds_write_b8_b16.read_u8_u16_i16", "12-142", ["ds_write_b8 v0, v1 offset:1", "ds_write_b16 v0, v2 offset:2", "ds_read_u8 v3, v0 offset:1", "ds_read_u16 v4, v0 offset:2", "ds_read_i16 v5, v0 offset:2"],
+  {"m0": 0xFFFFFFFF, "lds_size": 16, "v1": 0x1234AB, "v2": 0x5678F00D, "exec": 1, "lds": (0, [0x11111111])}, {"v3": 0xAB, "v4": 0xF00D, "v5": 0xFFFFF00D, "lds": (0, [0xF00DAB11])})
+C("ds_write_read_b64", "12-146", ["ds_write_b64 v0, v[1:2] offset:8", "ds_read_b64 v[3:4], v0 offset:8"], {"m0": 0xFFFFFFFF, "lds_size": 32, "v1": 0x11112222, "v2": 0x33334444, "exec": 1}, {"v3": 0x11112222, "v4": 0x33334444, "lds": (8, [0x11112222, 0x33334444])})
+C("ds_write_read_b128", "12-148", ["ds_write_b128 v0, v[1:4] offset:16", "ds_read_b96 v[5:7], v0 offset:16"], {"m0": 0xFFFFFFFF, "lds_size": 64, "v1": 1, "v2": 2, "v3": 3, "v4": 4, "exec": 1}, {"v5": 1, "v6": 2, "v7": 3, "lds": (16, [1, 2, 3, 4])})
+C("ds_write2_read2st64_b64", "12-146", ["ds_write2_b64 v0, v[1:2], v[3:4] offset0:1 offset1:2", "ds_read2st64_b64 v[5:8], v0 offset1:1"], {"m0": 0xFFFFFFFF, "lds_size": 1024, "v0": 0, "v1": 0xA, "v2": 0xB, "v3": 0xC, "v4": 0xD, "exec": 1, "lds": (512, [0x77, 0x88])}, {"v5": 0, "v6": 0, "v7": 0x77, "v8": 0x88, "lds": (8, [0xA, 0xB, 0xC, 0xD])})
+C("ds_write2_b32.equal_offsets_use_data0", "10-7", "ds_write2_b32 v0, v1, v2 offset0:2 offset1:2", {"m0": 0xFFFFFFFF, "lds_size": 16, "v1": 0x11, "v2": 0x22, "exec": 1}, {"lds": (8, [0x11])})
+C("ds_read2_b32.equal_offsets_refused", "10-7", "ds_read2_b32 v[3:4], v0 offset0:1 offset1:1", {"m0": 0xFFFFFFFF, "lds_size": 16, "exec": 1}, {"error": "unsupported"})
+C("ds_read_b32.misaligned_refused", "3-9", "ds_read_b32 v2, v0 offset:2", {"m0": 0xFFFFFFFF, "lds_size": 16, "exec": 1}, {"error": "unsupported"}, "Q-lds-unaligned")
+C("ds_write_b64.dword_aligned_refused", "3-9", "ds_write_b64 v0, v[1:2] offset:4", {"m0": 0xFFFFFFFF, "lds_size": 16, "exec": 1}, {"error": "unsupported"}, "Q-lds-unaligned")
+C("ds_read_b128.qword_aligned_refused", "3-9", "ds_read_b128 v[2:5], v0 offset:8", {"m0": 0xFFFFFFFF, "lds_size": 32, "exec": 1}, {"error": "unsupported"}, "Q-lds-unaligned")
+C("ds_read.m0_size_field_17_bits", "3-6", "ds_read_b32 v2, v0", {"m0": 0x00020000, "lds_size": 16, "v2": 9, "exec": 1, "lds": (0, [7])}, {"v2": 0}, "Q-lds-m0-bits")
+C("ds_read.m0_65536_reaches_last_dword", "3-6", "ds_read_b32 v2, v0", {"m0": 0x10000, "lds_size": 65536, "v0": 65532, "exec": 1, "lds": (65532, [7])}, {"v2": 7})
+C("ds_read_b64.partly_past_limit_reads_zero", "3-5", "ds_read_b64 v[2:3], v0", {"m0": 0xFFFFFFFF, "lds_size": 12, "v0": 8, "v2": 9, "v3": 9, "exec": 1, "lds": (8, [7])}, {"v2": 0, "v3": 0}, "Q-lds-unaligned")
+C("ds_wrxchg_rtn_b32", "12-143", "ds_wrxchg_rtn_b32 v2, v0, v1", {"m0": 0xFFFFFFFF, "lds_size": 16, "v1": 5, "exec": 1, "lds": (0, [9])}, {"v2": 9, "lds": (0, [5])})
+C("ds_wrxchg2st64_rtn_b32", "12-143", "ds_wrxchg2st64_rtn_b32 v[3:4], v0, v1, v2 offset1:1", {"m0": 0xFFFFFFFF, "lds_size": 512, "v1": 5, "v2": 6, "exec": 1, "lds": (0, [9])}, {"v3": 9, "v4": 0, "lds": (0, [5])})
+C("ds_max_rtn_i32.negative", "12-143", "ds_max_rtn_i32 v2, v0, v1", {"m0": 0xFFFFFFFF, "lds_size": 16, "v1": 0xFFFFFFFE, "exec": 1, "lds": (0, [0xFFFFFFF0])}, {"v2": 0xFFFFFFF0, "lds": (0, [0xFFFFFFFE])})
+C("ds_min_u32", "12-142", "ds_min_u32 v0, v1", {"m0": 0xFFFFFFFF, "lds_size": 16, "v1": 3, "exec": 1, "lds": (0, [0xFFFFFFF0])}, {"lds": (0, [3])})
+C("ds_cmpst_rtn_b32.miss", "12-143", "ds_cmpst_rtn_b32 v3, v0, v1, v2", {"m0": 0xFFFFFFFF, "lds_size": 16, "v1": 1, "v2": 2, "exec": 1, "lds": (0, [7])}, {"v3": 7, "lds": (0, [7])})
+C("ds_wrap_rtn_b32", "12-143", "ds_wrap_rtn_b32 v3, v0, v1, v2", {"m0": 0xFFFFFFFF, "lds_size": 16, "v1": 10, "v2": 3, "exec": 1, "lds": (0, [4])}, {"v3": 4, "lds": (0, [7])})
+# Four lanes add 1 at one address: each lane's read-modify-write completes before the next,
+# so the returned old values are unique; their assignment to lanes (lane order) is the
+# interpreter's choice (Q-ds-lane-order).
+C("ds_add_rtn_u32.same_address_unique_returns", "12-143", "ds_add_rtn_u32 v2, v0, v1", {"m0": 0xFFFFFFFF, "lds_size": 16, "v1": 1, "exec": 0xF, "lds": (0, [100])}, {"v2[0]": 100, "v2[1]": 101, "v2[2]": 102, "v2[3]": 103, "lds": (0, [104])}, "Q-ds-lane-order")
+C("ds_add_u64.unimplemented_without_lanes", "12-145", "ds_add_u64 v0, v[1:2]", {"m0": 0xFFFFFFFF, "lds_size": 16, "exec": 0}, {"error": "unimplemented"})
 # ---------------------------------------------------------------- VINTRP (10.3.2)
 # Attribute 0, one primitive at lds_param_offset 0: P0 = 1, P10 = 2, P20 = 4 for channel x.
 C("v_interp_p1_p2", "10-4", ["v_interp_p1_f32 v2, v0, attr0.x", "v_interp_p2_f32 v2, v1, attr0.x"],

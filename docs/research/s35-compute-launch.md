@@ -143,7 +143,8 @@ MAP translation. Reads require GPU_READ even if all their bytes were staged by
 an earlier store. They forward staged bytes through physical aliases. Stores
 validate GPU_WRITE and the full backing extent before staging. Workgroups and
 waves execute serially; no inter-wave barrier, atomic or racing-shader portability
-guarantee is introduced.
+guarantee is introduced. (Batches 8a/8b later interleave the waves of one workgroup at
+`s_barrier` and give them one LDS; global memory keeps this serial model.)
 
 Only after all waves finish does commit group physical bytes into contiguous
 writes, preflight every destination, and save all original bytes. A shader,
@@ -186,8 +187,9 @@ named admission limits, not invented register values.
 | Reachable shader extent | Existing 16 KiB reader limit |
 | Initialization-analysis instruction visits | 1,000,000 |
 
-Explicit refusals include LDS allocations, DS/GDS and buffer-to-LDS instructions,
-workgroup barriers, all compute images including IMAGE_STORE, scratch, FLAT,
+Explicit refusals include GDS, DS forms outside batches 8a/8b and buffer-to-LDS
+instructions (LDS allocations, DS and workgroup barriers are admitted since batches 8a/8b,
+`docs/research/s35-lds-workgroups.md`), all compute images including IMAGE_STORE, scratch, FLAT,
 trap/exception delivery, ordered append, partial groups, thread-dimension mode,
 ATC/restore, relative register addressing, arbitrary readlane/writelane accesses,
 calls, atomics, exports/interpolation, messages and the synthetic interpreter

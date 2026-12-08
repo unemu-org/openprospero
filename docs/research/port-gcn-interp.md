@@ -157,11 +157,11 @@ Cases with `open` settle the questions listed below.
 | 11 | `exec_buffer_store` | A write out of range is not dropped (8.1.5.3). MEASURED: `buffer_store_dword.out_of_range_dropped` | **fixed** |
 | 12 | `exec_mubuf` | `buffer_load_format_*` ignores the resource's `dst_sel` (8.1.4, table 8.4). MEASURED | **fixed** |
 | 13 | `convert_packed_int` / `exec_mtbuf` | Integer formats (`sint`) returned as float; 8.1.3: "integer formats are returned as integers". MEASURED: `tbuffer_load_format_xy.sint16` | **fixed** |
-| 14 | `lds_dword` | An LDS address not aligned to a dword is treated as out of range (returns 0); the guide does not say that | **changed**: byte access (Q-lds-unaligned) |
+| 14 | `lds_dword` | An LDS address not aligned to a dword is treated as out of range (returns 0); the guide does not say that | **changed**: byte access (Q-lds-unaligned); since S35 batch 8a a named error |
 | 15 | whole | Many opcodes missing. MEASURED: 121 of 275 cases end in unemups4 with "unsupported instruction" (among others `v_bfi`, `v_alignbit`, `v_mul_hi_u32`, `v_med3`, `v_sad`, cube, `s_movrel*`, VOPC f32/i64/class) | **fixed**: 591 names, the rest is a named error |
 | 16 | `LaunchAbi`, `init_launch` | Seeding of VS/PS/CS registers (SPI ABI) inside the interpreter | **moved**: belongs to the GNM/SPI layer; the interpreter receives a `Wave` |
 | 17 | `exec_mimg`, `sample_texture`, `texel`, `UnsupportedTiling` | Sampling, filtering and detiling in the interpreter | **moved** behind the `Images` trait (texture unit, not ISA) |
-| 18 | `run_workgroup_logged`, `WorkgroupSched` | Multi-wave groups with a barrier | **removed** from this fragment (one wave; `s_barrier` for one wave has no effect); proposed bead |
+| 18 | `run_workgroup_logged`, `WorkgroupSched` | Multi-wave groups with a barrier | **removed** from this fragment (one wave; `s_barrier` for one wave has no effect); S35 batch 8a adds `run_until_barrier` and a runtime scheduler (`docs/research/s35-lds-workgroups.md`) |
 | 19 | `ExportRecord` | Export as `[f32; 4]` per lane, without EXEC, `en`, `compr`, `done` | **changed**: raw dwords and the instruction fields |
 | 20 | `MemWrite`, `RunLog::writes` | A log of writes next to memory | **removed**: writes go through the `Memory` trait |
 | 21 | `cfg_error_to_interp` | CFG errors turned into "unsupported s_branch" | **removed**: CFG errors stay CFG errors |
@@ -248,9 +248,11 @@ Order by the number of shaders they affect. The identifier in brackets links the
 30. **Q-inline-float-64:** inline float constant in a 64-bit SALU operand as double bits?
 31. **Q-shift64-bits:** `v_lshl_b64`/`v_lshr_b64`/`v_ashr_i64`: `S1[5:0]` (text: `[4:0]`).
 32. **Q-alignbyte:** `v_alignbyte_b32`: `S2[1:0]` or `S2[4:0]` (the text gives both).
-33. **Q-ds-mskor:** `DS_MSKOR_B32` "(DS ^ ~D0) | D1": XOR or AND (here the opcode is not implemented)?
+33. **Q-ds-mskor:** `DS_MSKOR_B32` "(DS ^ ~D0) | D1": XOR or AND? S35 batch 8b implements AND-NOT, `(DS & ~D0) | D1`, from the guide's own chapter 13 table (13-36), the SI guide and the RDNA2 pseudo-code (`docs/research/s35-lds-workgroups.md`); a console case still confirms it.
 34. **Q-ds-minmax-f32:** `DS_MIN_F32`: "(DS[A] < D1) ? D0" (D1 in the comparison: a typo?); not implemented here.
-35. **Q-lds-unaligned:** unaligned DS addresses, and an access partly beyond the limit `min(lds_size, M0)`.
+35. **Q-lds-unaligned:** unaligned DS addresses, and an access partly beyond the limit `min(lds_size, M0)`. Since S35 batch 8a an address that is not a multiple of the natural alignment (1/2/4/8 bytes; 16 for B96/B128, after LLVM) is a named `Unsupported` error ("LDS alignment error" is a memory violation, 3.11), no longer a byte access; an access partly past the limit reads zero / is dropped whole.
+36. **Q-lds-m0-bits:** M0 for indexed LDS is `{15'h0, size[16:0]}` (3.7); the interpreter uses `M0[16:0]` and ignores bits 31:17 (LLVM and ACO write M0 = -1).
+37. **Q-ds-lane-order:** lanes of one DS read-modify-write at one address are applied in lane order (unique returns; which lane gets which old value is the interpreter's choice).
 
 ## Tests (MEASURED)
 

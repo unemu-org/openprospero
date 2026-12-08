@@ -308,3 +308,171 @@ fn v_interp_attribute_and_register_limits() {
     // v_interp_mov_f32: VSRC is a selector, so VSRC = VDST is allowed.
     assert!(run1(&[vintrp(2, 2, 0, 2), 0xbf81_0000], &mut w).is_ok());
 }
+
+/// Guide 3.6.1/9.4: an out-of-range LDS read returns zero for the whole access.
+#[test]
+fn wide_lds_reads_zero_the_whole_access_past_either_limit() {
+    // llvm-mc gfx701: ds_read_b96 v[2:4], v0; ds_read_b128 v[2:5], v0.
+    for (opcode, n) in [(0xdbf8_0000, 3), (0xdbfc_0000, 4)] {
+        let bytes = n * 4;
+        for (case, m0, allocation, addr, offset, in_range) in [
+            ("M0 cuts after two dwords", 8, 512, 0, 0, false),
+            ("M0 cuts inside final dword", bytes - 1, 512, 0, 0, false),
+            ("M0 ends at access end", bytes, 512, 0, 0, true),
+            ("allocation cuts after two dwords", 512, 8, 0, 0, false),
+            (
+                "allocation cuts inside final dword",
+                512,
+                bytes - 1,
+                0,
+                0,
+                false,
+            ),
+            ("allocation ends at access end", 512, bytes, 0, 0, true),
+            ("nonzero address crosses M0", 24, 512, 16, 0, false),
+            ("offset crosses M0", 24, 512, 0, 16, false),
+            ("offset ends at M0", 16 + bytes, 512, 0, 16, true),
+            ("12-byte M0 boundary", 12, 512, 0, 0, n == 3),
+            ("16-byte M0 boundary", 16, 512, 0, 0, true),
+        ] {
+            let mut w = Wave {
+                exec: 1,
+                m0: m0 as u32,
+                lds: vec![0; allocation],
+                ..Wave::default()
+            };
+            w.vgpr[0][0] = addr;
+            for r in &mut w.vgpr[1..7] {
+                r.fill(99);
+            }
+            let at = addr as usize + offset;
+            for (dst, value) in w.lds[at..].chunks_mut(4).zip([11u32, 22, 33, 44]) {
+                dst.copy_from_slice(&value.to_le_bytes()[..dst.len()]);
+            }
+            let before = w.lds.clone();
+            run1(&[opcode | offset as u32, 0x0200_0000, 0xbf81_0000], &mut w).unwrap();
+            let expected = if in_range { [11, 22, 33, 44] } else { [0; 4] };
+            for (k, value) in expected.iter().enumerate().take(n) {
+                assert_eq!(w.vgpr[2 + k][0], *value, "{case}, B{}", bytes * 8);
+                assert_eq!(&w.vgpr[2 + k][1..], &[99; 63]);
+            }
+            assert_eq!(w.vgpr[1], [99; 64]);
+            assert_eq!(w.vgpr[2 + n], [99; 64]);
+            assert_eq!(w.lds, before);
+        }
+    }
+}
+
+// S35 batch 8a: `run_until_barrier` for workgroup schedulers (the barrier semantics
+// themselves are the scheduler's, docs/research/s35-lds-workgroups.md).
+
+/// `v_mov_b32_e32 v1, 1; s_barrier; v_mov_b32_e32 v1, 2; s_mov_b32 s0, 3;
+/// loop: s_barrier; s_sub_u32 s0, s0, 1; s_cmp_lg_u32 s0, 0; s_cbranch_scc1 loop; s_endpgm`
+const BARRIERS: &[u32] = &[
+    0x7e020281, 0xbf8a0000, 0x7e020282, 0xbe800383, 0xbf8a0000, 0x80808100, 0xbf078000, 0xbf85fffc,
+    0xbf810000,
+];
+
+#[test]
+fn a_barrier_stops_the_wave_and_resume_continues_after_it() {
+    let p = Program::build(BARRIERS, Kind::Shader).unwrap();
+    let subs = BTreeMap::new();
+    let mut mem = Zeros;
+    let mut w = Wave {
+        exec: 1,
+        ..Wave::default()
+    };
+    let mut from = interp::Resume::ENTRY;
+    let mut stops = Vec::new();
+    let mut executed = 0;
+    loop {
+        let (out, stop) =
+            interp::run_until_barrier(&mut w, &p, &mut env(&subs, &mut mem, None), from).unwrap();
+        executed += out.instructions;
+        // The first stop happens before the second v_mov.
+        if stops.is_empty() {
+            assert_eq!(w.vgpr[1][0], 1);
+        }
+        match stop {
+            interp::Stop::End => break,
+            interp::Stop::Barrier { offset, resume } => {
+                stops.push((offset, w.sgpr[0]));
+                from = resume;
+            }
+        }
+    }
+    // Barrier at dword 1, then the loop barrier at dword 4 three times (s0 = 3, 2, 1).
+    assert_eq!(stops, [(1, 0), (4, 3), (4, 2), (4, 1)]);
+    assert_eq!(w.vgpr[1][0], 2);
+    // The same instruction count as an uninterrupted run, barriers included.
+    let mut whole = Wave {
+        exec: 1,
+        ..Wave::default()
+    };
+    let out = interp::run(&mut whole, &p, &mut env(&subs, &mut mem, None)).unwrap();
+    assert_eq!(executed, out.instructions);
+    assert!(whole == w);
+}
+
+#[test]
+fn a_barrier_in_a_subroutine_cannot_stop() {
+    // CALLER with a callee `v_mov_b32_e32 v4, 7; s_barrier; s_setpc_b64 s[2:3]`.
+    let main = Program::build(CALLER, Kind::Shader).unwrap();
+    let mut subs = BTreeMap::new();
+    subs.insert(
+        0x2000,
+        Program::build(&[0x7e080287, 0xbf8a0000, 0xbe802002], Kind::Subroutine).unwrap(),
+    );
+    let mut mem = Zeros;
+    let mut w = Wave {
+        exec: 1,
+        ..Wave::default()
+    };
+    let r = interp::run_until_barrier(
+        &mut w,
+        &main,
+        &mut env(&subs, &mut mem, None),
+        interp::Resume::ENTRY,
+    );
+    assert!(
+        matches!(
+            r,
+            Err(InterpError::Unsupported {
+                why: "s_barrier in a subroutine",
+                ..
+            })
+        ),
+        "{r:?}"
+    );
+    // The ordinary entry point keeps s_barrier as a single-wave no-op.
+    let mut w = Wave {
+        exec: 1,
+        ..Wave::default()
+    };
+    interp::run(&mut w, &main, &mut env(&subs, &mut mem, None)).unwrap();
+    assert_eq!(w.vgpr[1][0], 7);
+}
+
+#[test]
+fn a_resume_from_another_program_is_refused() {
+    let long = Program::build(BARRIERS, Kind::Shader).unwrap();
+    let subs = BTreeMap::new();
+    let mut mem = Zeros;
+    let mut w = Wave::default();
+    let mut from = interp::Resume::ENTRY;
+    // Advance to the loop barrier, whose block does not exist in a one-block program.
+    for _ in 0..2 {
+        let (_, stop) =
+            interp::run_until_barrier(&mut w, &long, &mut env(&subs, &mut mem, None), from)
+                .unwrap();
+        let interp::Stop::Barrier { resume, .. } = stop else {
+            panic!()
+        };
+        from = resume;
+    }
+    let short = Program::build(&[0xbf810000], Kind::Shader).unwrap();
+    assert_eq!(
+        interp::run_until_barrier(&mut w, &short, &mut env(&subs, &mut mem, None), from),
+        Err(InterpError::BadResume)
+    );
+}

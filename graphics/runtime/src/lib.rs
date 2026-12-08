@@ -35,6 +35,7 @@ pub mod clock;
 mod compute;
 mod compute_images;
 mod compute_inputs;
+mod compute_lds;
 pub mod compute_queue;
 pub mod display;
 mod display_scheduler;

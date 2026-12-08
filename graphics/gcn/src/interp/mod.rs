@@ -93,7 +93,8 @@ pub struct Wave {
     pub tma: u64,
     /// TTMP0-11.
     pub ttmp: [u32; 12],
-    /// The wave's LDS allocation (bytes); its length is the LDS size.
+    /// The wave's LDS allocation (bytes); its length is the LDS size. A workgroup scheduler
+    /// lends its one allocation to whichever wave runs ([`run_until_barrier`]).
     pub lds: Vec<u8>,
     /// The wave's SGPR allocation (`PGM_RSRC1.SGPRS`: `(SGPRS + 1) * 8`), launch state.
     /// Guide 3.6.1: an indexed SGPR (`s_movrel*`) is out of range at `sgpr >= sgpr_size`;
@@ -326,6 +327,8 @@ pub enum InterpError {
     },
     /// [`Env::max_instructions`] reached.
     StepLimit,
+    /// [`run_until_barrier`] was given a [`Resume`] outside the program.
+    BadResume,
 }
 
 /// Run `program` (a [`Kind::Shader`]) on `wave` until `s_endpgm`.
@@ -336,10 +339,65 @@ pub fn run(wave: &mut Wave, program: &Program, env: &mut Env<'_>) -> Result<Outc
         env,
         out: &mut out,
         code_va: 0,
+        barriers: false,
     };
     let va = x.env.code_va;
-    x.run_program(program, va, None)?;
+    x.run_program(program, va, None, Resume::ENTRY)?;
     Ok(out)
+}
+
+/// Where a wave of a workgroup continues after an `s_barrier` (see [`run_until_barrier`]).
+/// Only valid for the program and wave that produced it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Resume {
+    block: usize,
+    index: usize,
+}
+
+impl Resume {
+    /// The program's entry.
+    pub const ENTRY: Resume = Resume { block: 0, index: 0 };
+}
+
+/// Why [`run_until_barrier`] returned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stop {
+    /// The wave executed `s_endpgm`.
+    End,
+    /// The wave executed the `s_barrier` at dword `offset` and waits for its workgroup;
+    /// continue it from `resume` once the barrier is satisfied.
+    Barrier {
+        /// Offset of the `s_barrier`.
+        offset: usize,
+        /// Position after it.
+        resume: Resume,
+    },
+}
+
+/// Run `program` on `wave` from `from` until `s_endpgm` or the next `s_barrier`, for a
+/// scheduler that runs the waves of one workgroup cooperatively (guide 4.3: "the
+/// S_BARRIER instruction can be used to force each wavefront to wait until all other
+/// wavefronts reach the same instruction"). The `s_barrier` counts as an executed
+/// instruction. Synchronization is the caller's: this function only stops the wave.
+/// A barrier inside a subroutine is a named error (a stop cannot resume a call frame).
+/// [`Outcome::instructions`] counts this segment only; `env.max_instructions` bounds it.
+pub fn run_until_barrier(
+    wave: &mut Wave,
+    program: &Program,
+    env: &mut Env<'_>,
+    from: Resume,
+) -> Result<(Outcome, Stop), InterpError> {
+    let mut out = Outcome::default();
+    let mut x = Exec {
+        w: wave,
+        env,
+        out: &mut out,
+        code_va: 0,
+        barriers: true,
+    };
+    let va = x.env.code_va;
+    let stop = x.run_program(program, va, None, from)?;
+    Ok((out, stop))
 }
 
 /// The running interpreter.
@@ -349,6 +407,8 @@ pub(crate) struct Exec<'w, 'e, 'o> {
     pub out: &'o mut Outcome,
     /// VA of the running program.
     pub code_va: u64,
+    /// `s_barrier` stops the wave ([`run_until_barrier`]) instead of being [`NO_EFFECT`].
+    barriers: bool,
 }
 
 /// An opcode that is not implemented.
@@ -370,12 +430,22 @@ pub(crate) fn unsupported(offset: usize, i: &Instruction, why: &'static str) -> 
 }
 
 impl Exec<'_, '_, '_> {
-    /// Run a program from its entry. For a subroutine, `ret` is the address its return
-    /// must jump to.
-    fn run_program(&mut self, p: &Program, va: u64, ret: Option<u64>) -> Result<(), InterpError> {
+    /// Run a program from `from` (its entry, or after a barrier of the main program). For
+    /// a subroutine, `ret` is the address its return must jump to.
+    fn run_program(
+        &mut self,
+        p: &Program,
+        va: u64,
+        ret: Option<u64>,
+        from: Resume,
+    ) -> Result<Stop, InterpError> {
         let saved = self.code_va;
         self.code_va = va;
-        let mut b = 0;
+        let mut b = from.block;
+        let mut skip = from.index;
+        if b >= p.blocks.len() || skip > p.instructions(b).len() {
+            return Err(InterpError::BadResume);
+        }
         loop {
             let blk = &p.blocks[b];
             let insts = p.instructions(b);
@@ -384,7 +454,21 @@ impl Exec<'_, '_, '_> {
             } else {
                 &insts[..insts.len() - 1]
             };
-            for (o, i) in body {
+            for (k, (o, i)) in body.iter().enumerate().skip(std::mem::take(&mut skip)) {
+                if self.barriers && i.name() == "s_barrier" {
+                    self.count()?;
+                    if ret.is_some() {
+                        return Err(unsupported(*o, i, "s_barrier in a subroutine"));
+                    }
+                    self.code_va = saved;
+                    return Ok(Stop::Barrier {
+                        offset: *o,
+                        resume: Resume {
+                            block: b,
+                            index: k + 1,
+                        },
+                    });
+                }
                 self.step(*o, i)?;
             }
             let (lo, _) = insts[insts.len() - 1];
@@ -419,12 +503,13 @@ impl Exec<'_, '_, '_> {
                         return Err(InterpError::NoSubroutine { offset: lo, va: to });
                     };
                     debug_assert_eq!(sub.kind, Kind::Subroutine);
-                    self.run_program(sub, to, Some(back))?;
+                    // A subroutine never stops at a barrier (named error above).
+                    self.run_program(sub, to, Some(back), Resume::ENTRY)?;
                     next
                 }
                 Terminator::End => {
                     self.code_va = saved;
-                    return Ok(());
+                    return Ok(Stop::End);
                 }
                 Terminator::Return { pair } => {
                     let to = self.pair(pair);
@@ -436,7 +521,7 @@ impl Exec<'_, '_, '_> {
                         });
                     }
                     self.code_va = saved;
-                    return Ok(());
+                    return Ok(Stop::End);
                 }
             };
         }
