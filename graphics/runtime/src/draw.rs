@@ -25,6 +25,8 @@ mod geometry;
 #[path = "draw_programs.rs"]
 mod program_cache;
 use draw_backing::DrawBacking;
+#[path = "draw_colour_block.rs"]
+mod colour_block;
 #[cfg(test)]
 #[path = "draw_host_tests.rs"]
 mod host_tests;
@@ -2651,7 +2653,17 @@ impl DrawEngine {
         if self.draws_by_packet.len() < 256 || self.draws_by_packet.contains_key(&key) {
             *self.draws_by_packet.entry(key).or_default() += 1;
         }
-        let mut outcome = self.run(maps, backing, ctx, regs, &d);
+        // CB_COLOR_CONTROL.MODE decides the draw class before any shader read:
+        // a colour-block operation ignores the pixel shader (often null, VA 0).
+        let mut outcome = match colour_block::operation(&d) {
+            Some(mode) => match self.colour_block(maps, backing, ctx, regs, &d, mode) {
+                Ok(action) => return Ok(action),
+                Err(error) => Err(error),
+            },
+            None => self
+                .expand_before_draw(maps, backing, ctx, regs, &d)
+                .and_then(|()| self.run(maps, backing, ctx, regs, &d)),
+        };
         if matches!(outcome, Err(DrawError::Skip("retry_resident_feedback"))) {
             self.feedback_retries += 1;
             self.flush_for("shader_feedback", maps, backing)?;
@@ -3079,6 +3091,12 @@ impl DrawEngine {
             return skip("skipped_empty_draw");
         }
         validate_state(regs, d)?;
+        if d.null_ps && d.targets.is_empty() && !db_active(d) {
+            // GNM's null pixel shader (VA 0) is a binding, not a program: never
+            // read it. Without any colour or DB output this is the same
+            // refusal as below, reached without a submit fault.
+            return skip("skipped_no_output_contract");
+        }
         if self.mode == GpuMode::Resident {
             // Boolean baseline checks and publication/CPU-byte merges are the
             // barrier's resolution path. They never supply prepared draw input.
@@ -3201,9 +3219,13 @@ impl DrawEngine {
             // colour attachment is private scratch with every colour write masked.
             depth_surface.as_ref().unwrap().clone()
         };
-        if t.is_some()
-            && (surface.metadata != Default::default() || surface.bytes > 128 * 1024 * 1024)
-        {
+        if t.is_some() && surface.metadata.fmask {
+            return skip("skipped_target_fmask");
+        }
+        // INFO.FAST_CLEAR alone is ordinary here: execute_inner expanded every
+        // cleared CMASK tile of this single target before run()
+        // (colour_block::expand_before_draw), so memory holds every pixel.
+        if t.is_some() && (surface.metadata.htile || surface.bytes > 128 * 1024 * 1024) {
             return skip("skipped_target_metadata_or_extent");
         }
         // A depth-only pass uses a private BGRA scratch image; it is not a

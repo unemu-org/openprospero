@@ -12,6 +12,7 @@
 //! * [`format`](mod@format): element size and pixel block per data format (AddrLib's element library).
 //! * [`mip`]: mip chains with AddrLib's level sizes, 2D→1D degrade and offsets.
 //! * [`resolve`]: CB, DB and T# to [`Resolved`].
+//! * [`cmask`]: the CMASK element address of an 8x8 tile of a colour target.
 //!
 //! A separate crate rather than a module of `opgpu-drawstate`: it needs `opgpu-tiling`,
 //! which register decoding does not, and it carries its own AddrLib oracle.
@@ -26,6 +27,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod cmask;
 pub mod format;
 pub mod mip;
 pub mod resolve;
