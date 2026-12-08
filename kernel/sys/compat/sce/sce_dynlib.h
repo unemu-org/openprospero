@@ -378,6 +378,10 @@ struct sce_proc {
 	struct knlist	events;		/* Sony kernel-raised events (sce_event.c) */
 	/* PROC_LOCK; fresh at exec/fork, independent of the shared aspace. */
 	uint64_t	prospero_nosys[(SCE_PROSPERO_NOSYS_SLOTS + 63) / 64];
+	/* PROC_LOCK; image-local, never inherited by fork. */
+	uint32_t mdbg_logged; /* ops 0..20 and one shared other-ops bit */
+	struct thread *mdbg_waiter; /* active op 8; released on cancel */
+	bool mdbg_busy_logged, mdbg_cancel_pending, mdbg_dead;
 	u_int		clock_logged[2]; /* refused clock ids logged: gettime, getres (sce_clock.c) */
 	/* Immutable per-image projection from a local correlation, sp->lock;
 	 * never inherited. Exec replaces sce_proc and reprojects p_start.
@@ -419,6 +423,7 @@ struct sce_proc {
  * The fork handler alone may pass NULL, then set the pointer before publication. */
 struct sce_aspace *sce_aspace_alloc(void);
 struct sce_proc *sce_proc_alloc(struct sce_aspace *sa);
+void sce_mdbg_detach(struct proc *, struct sce_proc *); /* PROC_LOCK */
 void sce_clock_proc_init(struct proc *, struct sce_proc *);
 int sce_clock_snapshot(struct thread *, uint64_t *, uint64_t *);
 int	sce_aspace_xlock(struct sce_aspace *sa);

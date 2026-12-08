@@ -2700,7 +2700,7 @@ class = "sony"
 overrides_freebsd = true
 override_reason = "Sony's mdbg_service; stable/15 gives 601 to pdwait (Sony range from 532, chapter 03)"
 proto = "int orbis_mdbg_service(int op, _In_opt_ const void *arg1, _In_opt_ const void *arg2);"
-status = "partial"  # op 7 (retail text); OpenProspero-private op 0x4f504c54 (OPLT) below; all others ENOSYS
+status = "partial"  # op 7 (retail text), READ/ASSUMED 8/9/12 single crash waiter/thread-bound cancel/registration boundary (s35-coredump-wait.md); private OPLT below; others ENOSYS
 # OpenProspero-private ABI, NOT a measured Sony opcode: op=0x4f504c54,
 # arg1=integer object handle, arg2=private PLT ordinal (JMPREL entries, then
 # RELA JMP_SLOTs in table order), caller RIP must be our

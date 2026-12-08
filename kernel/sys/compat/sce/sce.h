@@ -56,6 +56,10 @@
 
 /* mdbg_service (601) operation that prints text (ps4-abi-console-run ps4abi.c). */
 #define	SCE_MDBG_OUT_TEXT	7
+/* READ: libkernel.sprx 11.00, docs/research/s35-coredump-wait.md. */
+#define	SCE_MDBG_COREDUMP_WAIT	8
+#define	SCE_MDBG_COREDUMP_CANCEL	9
+#define	SCE_MDBG_COREDUMP_REGISTER	12
 /* OpenProspero-private resolver diagnostic; never claimed as a Sony opcode. */
 #define	SCE_MDBG_LAZY_MISS	0x4f504c54
 /* Longest line copied in from user space, terminating NUL included. */
@@ -92,6 +96,11 @@ void	sce_thread_start(struct thread *td);
 void	sce_thread_fork(struct thread *td, struct thread *child);
 bool	sce_thread_has_record_locked(struct thread *td); /* PROC_LOCK */
 bool	sce_thread_has_record(struct thread *td);
+/* Coredump thread state, all under PROC_LOCK. */
+bool sce_thread_mdbg_cancelled_locked(struct thread *);
+void sce_thread_mdbg_enter_locked(struct thread *);
+void sce_thread_mdbg_register_locked(struct proc *);
+bool sce_thread_mdbg_cancel_locked(struct proc *);
 uint64_t sce_thread_xi_ctx(struct thread *td);
 int	sce_thread_xi_set_ctx(struct thread *td, uint64_t ctx);
 uint64_t sce_thread_xi_epoch_locked(struct thread *); /* live adopted owner */

@@ -59,6 +59,7 @@ struct sce_thread {
 	bool xi_call_active, xi_context_ready, xi_altstack_set;
 	uint64_t xi_tlsbase;
 	bool xi_has_tlsbase;
+	bool mdbg_handler, mdbg_cancelled; /* PROC_LOCK; never inherited */
 	bool named;
 	char name[MAXCOMLEN + 1];
 };
@@ -701,6 +702,65 @@ sce_thr_new(struct thread *td, struct orbis_thr_new_args *uap)
 	if (init.reserve != NULL)
 		osd_free_reserved(init.reserve);
 	return (error);
+}
+
+/* Coredump ownership survives EINTR, but belongs to this thread lifetime.
+ * Only one registration is current; retired handlers keep their exit mark. */
+bool
+sce_thread_mdbg_cancelled_locked(struct thread *td)
+{
+	struct sce_thread *st;
+
+	PROC_LOCK_ASSERT(td->td_proc, MA_OWNED);
+	st = osd_thread_get(td, sce_thread_slot);
+	return (st != NULL && st->mdbg_cancelled);
+}
+
+void
+sce_thread_mdbg_enter_locked(struct thread *td)
+{
+	struct thread *other;
+	struct sce_thread *st;
+
+	PROC_LOCK_ASSERT(td->td_proc, MA_OWNED);
+	FOREACH_THREAD_IN_PROC(td->td_proc, other) {
+		st = osd_thread_get(other, sce_thread_slot);
+		if (st != NULL)
+			st->mdbg_handler = other == td;
+	}
+	KASSERT(sce_thread_has_record_locked(td),
+	    ("mdbg handler without thread state"));
+}
+
+void
+sce_thread_mdbg_register_locked(struct proc *p)
+{
+	struct thread *td;
+	struct sce_thread *st;
+
+	PROC_LOCK_ASSERT(p, MA_OWNED);
+	FOREACH_THREAD_IN_PROC(p, td) {
+		st = osd_thread_get(td, sce_thread_slot);
+		if (st != NULL && st->mdbg_cancelled)
+			st->mdbg_handler = false;
+	}
+}
+
+bool
+sce_thread_mdbg_cancel_locked(struct proc *p)
+{
+	struct thread *td;
+	struct sce_thread *st;
+
+	PROC_LOCK_ASSERT(p, MA_OWNED);
+	FOREACH_THREAD_IN_PROC(p, td) {
+		st = osd_thread_get(td, sce_thread_slot);
+		if (st != NULL && st->mdbg_handler) {
+			st->mdbg_cancelled = true;
+			return (true);
+		}
+	}
+	return (false);
 }
 
 int

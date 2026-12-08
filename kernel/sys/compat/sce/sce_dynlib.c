@@ -378,6 +378,8 @@ sce_proc_free(struct proc *p)
 
 	PROC_LOCK(p);
 	sp = p->p_emuldata;
+	if (sp != NULL)
+		sce_mdbg_detach(p, sp);
 	p->p_emuldata = NULL;
 	PROC_UNLOCK(p);
 	if (sp == NULL)

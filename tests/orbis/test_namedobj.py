@@ -130,6 +130,7 @@ struct sce_proc;
 struct sce_proc *sce_proc_hold(struct proc *);
 void sce_proc_release(struct sce_proc *);
 void sce_proc_free(struct proc *);
+static void sce_mdbg_detach(struct proc *p,struct sce_proc *sp) { (void)p;(void)sp; }
 struct sce_obj { TAILQ_ENTRY(sce_obj) link; char *dynlib; void *plt_rela, *plt_cont, *plt_compact, *lazy_miss_logged; };
 static int copyinstr(const void *src, void *dst, size_t n, size_t *done) {
  assert(!sce_locked);

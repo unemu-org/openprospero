@@ -79,6 +79,7 @@ static void sce_ipmi_detach(struct sce_ipmi_owner *o) { assert(!o); }
 static void sce_scanin_detach(struct sce_proc *p) { (void)p; }
 static void sce_hid_detach(struct sce_proc *p) { (void)p; }
 static void orbis_gc_detach(struct sce_proc *p) { (void)p; } /* transport absent */
+static void sce_mdbg_detach(struct proc *p,struct sce_proc *sp) { (void)p;(void)sp; }
 static void sce_dynlib_obj_free(struct sce_obj *o) { assert(!o); }
 void sce_proc_free(struct proc *);
 '''
