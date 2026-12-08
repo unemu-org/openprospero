@@ -98,7 +98,7 @@ pub(super) fn to_reg(raw: u32, bits: u32, nfmt: u8) -> Option<u32> {
 
 /// A register value to a raw component of `bits` (writable formats: unorm, snorm, uint,
 /// sint, float). Rounding: nearest even, saturating (ASSUMED).
-fn from_reg(v: u32, bits: u32, nfmt: u8) -> Option<u32> {
+pub(super) fn from_reg(v: u32, bits: u32, nfmt: u8) -> Option<u32> {
     if bits == 32 {
         return Some(v);
     }

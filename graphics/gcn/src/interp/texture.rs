@@ -582,6 +582,22 @@ pub fn component(raw: u32, bits: u32, nfmt: u8) -> Result<u32, &'static str> {
     super::vmem::to_reg(raw, bits, nfmt).ok_or("image component format")
 }
 
+/// The inverse of [`component`] for an image store backend: the interpreter's
+/// typed-buffer store conversion (unorm, snorm, uint, sint, 16/32-bit float;
+/// nearest-even, saturating), so image and buffer stores share one rule.
+pub fn store_component(value: u32, bits: u32, nfmt: u8) -> Result<u32, &'static str> {
+    if !matches!(bits, 8 | 16 | 32) {
+        return Err("image store component width");
+    }
+    if !matches!(nfmt, 0 | 1 | 4 | 5 | 7)
+        || (bits == 8 && nfmt == 7)
+        || (bits == 32 && !matches!(nfmt, 4 | 5 | 7))
+    {
+        return Err("image store NUM_FORMAT at this component width");
+    }
+    super::vmem::from_reg(value, bits, nfmt).ok_or("image store NUM_FORMAT")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -10949,3 +10949,184 @@ fn refused_depth_handoff_publishes_before_aliasing_colour_load() {
     };
     assert_eq!(run(false), run(true));
 }
+
+/// S35 batch 7 coherence: draw (samples and caches the texture), then a compute
+/// IMAGE_STORE into the left half of that texture, then the same draw again. The
+/// second draw must sample the committed compute bytes, not the first upload.
+fn compute_store_between_textured_draws(mode: opgpu_runtime::draw::GpuMode) -> Vec<u8> {
+    use opgpu_pm4::{header::pkt3, opcode, words::to_bytes};
+    use opgpu_runtime::{
+        dump::{self, Record},
+        Ib, Map, Submit, GPU_READ, GPU_WRITE,
+    };
+    let mut dump = textured_fixture(false, 13);
+    let shader_va = 0x1_0000_4000u64;
+    let tex_va = 0x1_0003_0000u64;
+    let texture_len = page_mut(&mut dump, 3).len() as u64;
+    let read_only = dump::map_message(
+        2,
+        &Map {
+            va: tex_va,
+            size: texture_len,
+            attr: GPU_READ,
+            backing: 3,
+            backing_offset: 0,
+        },
+        2,
+    );
+    let writable = dump::map_message(
+        2,
+        &Map {
+            va: tex_va,
+            size: texture_len,
+            attr: GPU_READ | GPU_WRITE,
+            backing: 3,
+            backing_offset: 0,
+        },
+        2,
+    );
+    let map = dump
+        .records
+        .iter_mut()
+        .find(|r| matches!(r, Record::Message(m) if *m == read_only))
+        .unwrap();
+    *map = Record::Message(writable);
+    // tests/compute_images.rs clear kernel: TGID X/Y in s9/s10, slice count in s8,
+    // stores (1.0, 0.5, 0.25, 2.0) = RGBA8 (255, 128, 64, 255). LLVM gfx701.
+    let kernel = [
+        0x8f0c8309, 0x4a00000c, 0x8f0d830a, 0x4a02020d, 0x7e1002f2, 0x7e1202f0, 0x7e1402ff,
+        0x3e800000, 0x7e1602f4, 0xbe8e0380, 0x7e04020e, 0xf0205f00, 0x00000800, 0x800e810e,
+        0xbf0a080e, 0xbf85fffa, 0xbf810000,
+    ];
+    let code_va = shader_va + 8192;
+    let page = page_mut(&mut dump, 0);
+    page[8192..8192 + kernel.len() * 4].copy_from_slice(&to_bytes(&kernel));
+    let t: Vec<u32> = page[3072..3104]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|w| u32::from_le_bytes(*w))
+        .collect();
+    let mut compute = Vec::new();
+    let mut sh = |reg: u32, values: &[u32]| {
+        compute.push(pkt3(opcode::SET_SH_REG, values.len() as u16, false));
+        compute.push(reg - 0x2c00);
+        compute.extend(values);
+    };
+    sh(0x2e07, &[8, 8, 1]);
+    sh(0x2e0c, &[(code_va >> 8) as u32, (code_va >> 40) as u32]);
+    sh(0x2e12, &[3 | 2 << 6, 9 << 1 | 3 << 7 | 1 << 11]);
+    let mut users = t.clone();
+    users.push(1);
+    sh(0x2e40, &users);
+    compute.extend([pkt3(opcode::DISPATCH_DIRECT, 3, false), 4, 8, 1, 1]);
+    let Some(Record::Message(message)) = dump.records.pop() else {
+        panic!()
+    };
+    let (
+        _,
+        opgpu_vhost::proto::Message::Submit {
+            ctx,
+            queue,
+            submit_id,
+            flip_token,
+            packets,
+        },
+    ) = opgpu_vhost::proto::Message::parse(&message)
+        .unwrap()
+        .unwrap()
+    else {
+        panic!()
+    };
+    let ib = &packets[0];
+    let mut words: Vec<_> = page_mut(&mut dump, 1)[..ib.dwords as usize * 4]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| u32::from_le_bytes(*b))
+        .collect();
+    let at = words
+        .iter()
+        .position(|&w| w == pkt3(opcode::DRAW_INDEX_AUTO, 1, false))
+        .unwrap();
+    let draw = words[at..at + 3].to_vec();
+    compute.extend(draw);
+    words.splice(at + 3..at + 3, compute);
+    let bytes = to_bytes(&words);
+    page_mut(&mut dump, 1)[..bytes.len()].copy_from_slice(&bytes);
+    dump.records.push(Record::Message(dump::submit_message(
+        &Submit {
+            ctx,
+            queue,
+            submit_id,
+            flip_token,
+            flags: 0,
+            ibs: vec![Ib {
+                va: ib.va,
+                dwords: words.len() as u32,
+                kind: ib.kind,
+            }],
+        },
+        3,
+    )));
+    let mut runtime = Runtime::default();
+    let mut engine = opgpu_runtime::draw::DrawEngine::default();
+    engine.mode = mode;
+    runtime.lane.draws = Some(engine);
+    let mut pages = PageImages::default();
+    let mut out = Output::default();
+    let summaries = dump
+        .replay(&mut runtime, &mut pages, &mut Time, &mut out)
+        .unwrap();
+    assert_eq!(
+        (
+            summaries[0].executed_draws,
+            summaries[0].executed_dispatches
+        ),
+        (2, 1)
+    );
+    // Resident colour stays GPU-owned until a host read: publish it like one.
+    let Runtime { device, lane, .. } = &mut runtime;
+    lane.draws
+        .as_mut()
+        .unwrap()
+        .flush_for("host_read_alias", &device.mappings, &mut pages)
+        .unwrap();
+    let d = captured_state(&runtime);
+    let surface = opgpu_surface::resolve::color_target(
+        &opgpu_tiling::Tables::liverpool(opgpu_tiling::RowSize::Kib2),
+        &d.targets[0],
+    )
+    .unwrap();
+    let mut tiled = vec![0; surface.bytes as usize];
+    runtime
+        .device
+        .mappings
+        .read(&pages, 2, fixture::TARGET, &mut tiled)
+        .unwrap();
+    let mut pixels = vec![0; 64 * 64 * 4];
+    surface.levels[0]
+        .layout
+        .detile(&tiled, 64, 64, 1, &mut pixels)
+        .unwrap();
+    pixels
+}
+
+#[test]
+#[ignore = "requires headless Vulkan; compute image stores reach a later draw's sampled texture"]
+fn compute_image_store_is_sampled_by_the_following_draw() {
+    use opgpu_runtime::draw::GpuMode;
+    for mode in [GpuMode::Faithful, GpuMode::Resident] {
+        let pixels = compute_store_between_textured_draws(mode);
+        for (x, y, rgba) in [
+            // RGBA8 texel (255, 128, 64, 255) in the BGRA target.
+            (8, 8, [64, 128, 255, 255]),
+            (8, 55, [64, 128, 255, 255]),
+            (55, 8, [255, 255, 255, 255]),
+            (55, 55, [0, 255, 0, 255]),
+        ] {
+            let actual = &pixels[(y * 64 + x) * 4..(y * 64 + x + 1) * 4];
+            assert_eq!(actual, rgba, "mode={mode:?} pixel=({x},{y})");
+        }
+    }
+}

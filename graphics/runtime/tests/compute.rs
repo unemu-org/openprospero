@@ -430,7 +430,8 @@ fn named_launch_and_instruction_refusals() {
         ([1, 1, 1], 1 << 10, vec![mov(1, 4), END], "TG_SIZE read"),
         ([1, 1, 1], 0, vec![0xbf8a0000, END], "s_barrier"),
         ([1, 1, 1], 0, vec![0xd8000000, 0, END], "LDS"),
-        ([1, 1, 1], 0, vec![0xf0200100, 0, END], "images"),
+        // Batch 7 admits sampler-less load/store; sampling stays refused.
+        ([1, 1, 1], 0, vec![0xf0800f00, 0, END], "image sampling"),
     ] {
         let mut words = launch(threads, &desc, flags);
         direct(&mut words, [1, 1, 1]);

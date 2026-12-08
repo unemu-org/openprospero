@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Mikołaj Mikołajczyk
 // SPDX-License-Identifier: BSD-2-Clause
 
-//! Graphics-queue, buffer-only CS execution. SPI layout is the existing Mesa/LLVM
+//! Graphics-queue CS execution with buffers and sampler-less storage images. SPI layout is the existing Mesa/LLVM
 //! launch decoder; instruction semantics are the Sea Islands wave interpreter.
 //! This deliberately synchronous bounded path needs no host GPU or shader compiler.
 //! It never participates in the draw hot path. See docs/research/s35-compute-launch.md.
@@ -21,6 +21,7 @@ use opgpu_pm4::{
     packet::{DispatchArgs, Op},
     ShadowRegs,
 };
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 const MAX_THREADS: u64 = 65_536;
@@ -164,12 +165,12 @@ pub(crate) fn execute(
     }
     let code_va = (u64::from(lo) | (u64::from(hi) << 32)) << 8;
     let program = crate::draw::read_program(maps, backing, ctx, code_va)?;
-    admit(&program, &launch, at)?;
+    let missing_image_coords = admit(&program, &launch, at)?;
     let mut user = Vec::new();
     for i in 0..launch.user_sgprs {
         user.push(register(regs, USER_DATA + u32::from(i), at)?);
     }
-    let mut memory = Transaction {
+    let memory = RefCell::new(Transaction {
         maps,
         backing,
         ctx,
@@ -177,7 +178,11 @@ pub(crate) fn execute(
         dirty: BTreeMap::new(),
         io: 0,
         fault: None,
-    };
+    });
+    // Buffer and image accesses share the transaction: one MAP/permission
+    // contract, one forwarding map, one budget and one commit/undo.
+    let mut port = Port(&memory);
+    let mut images = crate::compute_images::Unit::new(&memory, &program, missing_image_coords);
     let subs = BTreeMap::new();
     let mut remaining = MAX_STEPS;
     // X is the fastest-moving thread coordinate; groups and waves are serialized.
@@ -222,13 +227,13 @@ pub(crate) fn execute(
                         &mut Env {
                             code_va,
                             subroutines: &subs,
-                            memory: &mut memory,
-                            images: None,
+                            memory: &mut port,
+                            images: Some(&mut images),
                             max_instructions: remaining,
                             memtime: 0,
                         },
                     );
-                    if let Some(fault) = memory.fault.take() {
+                    if let Some(fault) = memory.borrow_mut().fault.take() {
                         return Err(fault);
                     }
                     let result = result
@@ -238,7 +243,8 @@ pub(crate) fn execute(
             }
         }
     }
-    memory.commit()?;
+    drop(images);
+    memory.into_inner().commit()?;
     Ok(true)
 }
 
@@ -253,7 +259,11 @@ fn axis_index(axis: Axis) -> usize {
 /// Static refusal at every reachable instruction, including untaken branches.
 /// The interpreter checks ALU allocations dynamically; memory operands need the
 /// additional checks here. Never invent TG_SIZE, scratch or privileged state.
-fn admit(program: &Program, launch: &launch::Launch, at: u64) -> Result<(), Fault> {
+fn admit(
+    program: &Program,
+    launch: &launch::Launch,
+    at: u64,
+) -> Result<crate::compute_inputs::MissingImageCoords, Fault> {
     let tg_size = launch.sgpr(SgprInput::TgSize);
     let mut accesses = BTreeMap::new();
     for &(offset, i) in &program.insts {
@@ -262,7 +272,6 @@ fn admit(program: &Program, launch: &launch::Launch, at: u64) -> Result<(), Faul
             |why: &str| Fault::packet(at, format!("compute {name} at dword {offset}: {why}"));
         let unsupported = match i.format {
             Format::Ds => Some("LDS/GDS is unsupported (batch 8a)"),
-            Format::Mimg => Some("compute images are unsupported (batch 7)"),
             Format::Exp => Some("compute exports are unsupported"),
             Format::Vintrp => Some("pixel interpolation in compute is unsupported"),
             Format::Flat => Some("FLAT/scratch addressing is unsupported"),
@@ -430,6 +439,56 @@ fn admit(program: &Program, launch: &launch::Launch, at: u64) -> Result<(), Faul
                     stores,
                 )?;
             }
+            Body::Mimg {
+                dmask,
+                da,
+                r128,
+                tfe,
+                lwe,
+                vaddr,
+                vdata,
+                srsrc,
+                ..
+            } => {
+                // Sampler-less load/store only (compute_images.rs). Sampling needs
+                // derivatives/LOD rules and atomics need read-modify-write commit.
+                let stores = match name {
+                    "image_store" | "image_store_mip" => true,
+                    "image_load" | "image_load_mip" => false,
+                    _ if name.starts_with("image_sample")
+                        || name.starts_with("image_gather")
+                        || name == "image_get_lod" =>
+                    {
+                        return Err(refuse("compute image sampling is unsupported"));
+                    }
+                    _ if name.starts_with("image_atomic") => {
+                        return Err(refuse("compute image atomics are unsupported"));
+                    }
+                    _ => return Err(refuse("compute image operation is unsupported")),
+                };
+                if tfe || lwe {
+                    return Err(refuse("image TFE/LWE is unsupported"));
+                }
+                // ISA table 8.7: DMASK 0 forces an invalid format; its VGPR
+                // traffic is not documented, so it is not guessed.
+                if dmask & 0xf == 0 {
+                    return Err(refuse("image DMASK 0 is unsupported"));
+                }
+                check(Operand::Sgpr(srsrc), if r128 { 4 } else { 8 }, true)?;
+                // Table 8.8: every admitted T# reads at least the 1D span. The
+                // extra 2D word is checked by the image unit against the same
+                // initialization proof once the executed descriptor is known.
+                check(
+                    Operand::Vgpr(vaddr),
+                    opgpu_gcn::disasm::mimg_addr_dwords(name, da) - 1,
+                    true,
+                )?;
+                check(
+                    Operand::Vgpr(vdata),
+                    (dmask & 0xf).count_ones() as u8,
+                    stores,
+                )?;
+            }
             Body::Sopp { .. } => (),
             _ => unreachable!("other formats were refused above"),
         }
@@ -492,7 +551,7 @@ fn vop3_sources(i: &opgpu_gcn::decode::Instruction) -> usize {
 
 /// Store forwarding is keyed by translated backing bytes, so two guest VAs for
 /// the same memory observe one value. A failed lane/wave discards the whole map.
-struct Transaction<'a, B> {
+pub(crate) struct Transaction<'a, B> {
     maps: &'a Mappings,
     backing: &'a mut B,
     ctx: u32,
@@ -502,6 +561,11 @@ struct Transaction<'a, B> {
     fault: Option<Fault>,
 }
 impl<B: Backing> Transaction<'_, B> {
+    /// Preserve a detailed image-unit refusal across the interpreter's static
+    /// string error interface, just as `access` preserves memory faults.
+    pub(crate) fn image_fault(&mut self, reason: impl Into<String>) {
+        self.fault = Some(Fault::packet(self.at, reason));
+    }
     fn charge(&mut self, len: usize) -> Result<(), Fault> {
         self.io = self.io.saturating_add(len);
         if self.io > MAX_IO {
@@ -559,6 +623,16 @@ impl<B: Backing> Transaction<'_, B> {
         }
         // Publication/labels remain in the executor's existing ordered path.
         Ok(())
+    }
+}
+/// The wave's buffer memory: the shared transaction, borrowed per access.
+struct Port<'t, 'a, B>(&'t RefCell<Transaction<'a, B>>);
+impl<B: Backing> Memory for Port<'_, '_, B> {
+    fn read(&mut self, va: u64, out: &mut [u8]) -> Result<(), MemFault> {
+        self.0.borrow_mut().read(va, out)
+    }
+    fn write(&mut self, va: u64, data: &[u8]) -> Result<(), MemFault> {
+        self.0.borrow_mut().write(va, data)
     }
 }
 impl<B: Backing> Memory for Transaction<'_, B> {

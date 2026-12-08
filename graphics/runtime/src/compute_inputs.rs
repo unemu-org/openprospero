@@ -18,6 +18,11 @@ const SCC: usize = 362;
 const M0: usize = 363;
 const EXEC: usize = 364;
 
+/// MIMG offsets whose last 2D address VGPR is not definitely initialized (or
+/// allocated), mapped to that VGPR. A TYPE 8 T# does not consume this register.
+/// The image unit must reject these reads whenever the executed T# is 2D.
+pub(crate) type MissingImageCoords = BTreeMap<usize, u16>;
+
 #[derive(Default)]
 pub(crate) struct Access {
     reads: Vec<usize>,
@@ -180,7 +185,7 @@ pub(crate) fn validate(
     launch: &Launch,
     accesses: &BTreeMap<usize, Access>,
     at: u64,
-) -> Result<(), Fault> {
+) -> Result<MissingImageCoords, Fault> {
     let mut initial = Known {
         bits: [0; 6],
         full_exec: true,
@@ -248,6 +253,7 @@ pub(crate) fn validate(
             }
         }
     }
+    let mut missing_image_coords = BTreeMap::new();
     for b in 0..p.blocks.len() {
         let mut known = input(b, &outputs);
         for (o, i) in p.instructions(b) {
@@ -271,8 +277,20 @@ pub(crate) fn validate(
                     ));
                 }
             }
+            if let Body::Mimg { vaddr, da, .. } = i.body {
+                // Admission checks the minimum (1D) span unconditionally. The
+                // extra word of a 2D span depends on the run-time descriptor,
+                // which can be loaded or changed by the shader. Capture the
+                // same CFG must-proof here, before this load's result writes.
+                let extra = u16::from(vaddr)
+                    + u16::from(opgpu_gcn::disasm::mimg_addr_dwords(i.name(), da))
+                    - 1;
+                if u32::from(extra) >= launch.rsrc1.vgprs || !known.has(104 + usize::from(extra)) {
+                    missing_image_coords.insert(*o, extra);
+                }
+            }
             known.apply(access);
         }
     }
-    Ok(())
+    Ok(missing_image_coords)
 }
