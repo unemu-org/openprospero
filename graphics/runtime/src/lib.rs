@@ -32,6 +32,8 @@ mod private_capture;
 pub mod buffer_ranges;
 pub mod capture;
 pub mod clock;
+mod compute;
+mod compute_inputs;
 pub mod display;
 mod display_scheduler;
 pub mod draw;

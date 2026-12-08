@@ -1,0 +1,278 @@
+// Copyright (c) 2026 Mikołaj Mikołajczyk
+// SPDX-License-Identifier: BSD-2-Clause
+//! Conservative definite-initialization gate for compute. Unlike the interpreter's
+//! test Wave, guest launches do not promise zero-filled temporary registers.
+//! Scalar instructions execute for the whole wave; vector writes initialize the
+//! active lanes only (AMD CI ISA chapters 3, 5 and 6). No gcn-spirv changes needed.
+use crate::Fault;
+use opgpu_drawstate::launch::{Launch, SgprInput};
+use opgpu_gcn::{
+    cfg::Program,
+    decode::{Body, Format, Instruction},
+    operand::Operand,
+};
+use std::collections::{BTreeMap, VecDeque};
+
+const VCC: usize = 360;
+const SCC: usize = 362;
+const M0: usize = 363;
+const EXEC: usize = 364;
+
+#[derive(Default)]
+pub(crate) struct Access {
+    reads: Vec<usize>,
+    writes: Vec<usize>,
+    changes_exec: bool,
+}
+impl Access {
+    pub fn operand(&mut self, o: Operand, width: u8, read: bool) {
+        let (first, count) = match o {
+            Operand::Sgpr(r) => (usize::from(r), usize::from(width)),
+            Operand::Vgpr(r) => (104 + usize::from(r), usize::from(width)),
+            Operand::VccLo | Operand::Vccz => (
+                VCC,
+                if width == 2 || o == Operand::Vccz {
+                    2
+                } else {
+                    1
+                },
+            ),
+            Operand::VccHi => (VCC + 1, 1),
+            Operand::Scc => (SCC, 1),
+            Operand::M0 => (M0, 1),
+            Operand::ExecLo | Operand::Execz => (
+                EXEC,
+                if width == 2 || o == Operand::Execz {
+                    2
+                } else {
+                    1
+                },
+            ),
+            Operand::ExecHi => (EXEC + 1, 1),
+            _ => return,
+        };
+        let target = if read {
+            &mut self.reads
+        } else {
+            &mut self.writes
+        };
+        target.extend(first..first + count);
+        if !read && first >= EXEC {
+            self.changes_exec = true;
+        }
+    }
+    pub fn implicit(&mut self, i: &Instruction) {
+        let n = i.name();
+        // SCC writes follow AMD table 5.2. Unimplemented opcodes still fail in
+        // the interpreter, so they cannot make any initialized result visible.
+        let sets_scc = match i.format {
+            Format::Sopc => true,
+            Format::Sop2 => {
+                !n.starts_with("s_cselect") && !n.starts_with("s_bfm") && n != "s_mul_i32"
+            }
+            Format::Sop1 => {
+                n.starts_with("s_not_")
+                    || n.starts_with("s_wqm_")
+                    || n.starts_with("s_bcnt")
+                    || n.starts_with("s_quadmask")
+                    || n == "s_abs_i32"
+                    || n.contains("saveexec")
+            }
+            Format::Sopk => n.starts_with("s_cmpk") || n == "s_addk_i32",
+            _ => false,
+        };
+        if sets_scc {
+            self.writes.push(SCC);
+        }
+        if n.starts_with("s_cselect")
+            || n.starts_with("s_cmov")
+            || matches!(
+                n,
+                "s_addc_u32" | "s_subb_u32" | "s_cbranch_scc0" | "s_cbranch_scc1"
+            )
+        {
+            self.reads.push(SCC);
+        }
+        if n.starts_with("s_cmov") || n.starts_with("s_bitset") {
+            let (Body::Sop1 { sdst, .. } | Body::Sopk { sdst, .. }) = i.body else {
+                unreachable!()
+            };
+            self.operand(sdst, opgpu_gcn::disasm::widths::alu(n)[0], true);
+        }
+        if n.contains("saveexec") {
+            self.changes_exec = true;
+        }
+        if matches!(
+            n,
+            "s_cbranch_vccz" | "s_cbranch_vccnz" | "v_div_fmas_f32" | "v_div_fmas_f64"
+        ) {
+            self.operand(Operand::VccLo, 2, true);
+        }
+        if i.format == Format::Vopc {
+            self.operand(Operand::VccLo, 2, false);
+        }
+        if i.format == Format::Vop2 {
+            if matches!(
+                n,
+                "v_cndmask_b32" | "v_addc_u32" | "v_subb_u32" | "v_subbrev_u32"
+            ) {
+                self.operand(Operand::VccLo, 2, true);
+            }
+            if matches!(
+                n,
+                "v_add_i32"
+                    | "v_sub_i32"
+                    | "v_subrev_i32"
+                    | "v_addc_u32"
+                    | "v_subb_u32"
+                    | "v_subbrev_u32"
+            ) {
+                self.operand(Operand::VccLo, 2, false);
+            }
+        }
+        if matches!(n, "v_mac_f32" | "v_mac_legacy_f32") {
+            let (Body::Vop2 { vdst, .. } | Body::Vop3 { vdst, .. }) = i.body else {
+                unreachable!()
+            };
+            self.operand(vdst, 1, true);
+        }
+        if n.starts_with("v_cmpx") || n.starts_with("v_cmpsx") {
+            self.changes_exec = true;
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Known {
+    bits: [u64; 6],
+    full_exec: bool,
+}
+impl Known {
+    fn set(&mut self, r: usize) {
+        self.bits[r / 64] |= 1 << (r % 64);
+    }
+    fn has(self, r: usize) -> bool {
+        self.bits[r / 64] >> (r % 64) & 1 != 0
+    }
+    fn join(&mut self, other: Self) {
+        for (a, b) in self.bits.iter_mut().zip(other.bits) {
+            *a &= b;
+        }
+        self.full_exec &= other.full_exec;
+    }
+    fn apply(&mut self, access: &Access) {
+        for &r in &access.writes {
+            // After any EXEC change, only scalar destinations are definitely
+            // initialized. Already initialized VGPRs remain initialized under
+            // masked writes. Restoring EXEC needs a richer proof, not a guess.
+            if !(104..360).contains(&r) || self.full_exec {
+                self.set(r);
+            }
+        }
+        if access.changes_exec {
+            self.full_exec = false;
+        }
+    }
+}
+
+pub(crate) fn validate(
+    p: &Program,
+    launch: &Launch,
+    accesses: &BTreeMap<usize, Access>,
+    at: u64,
+) -> Result<(), Fault> {
+    let mut initial = Known {
+        bits: [0; 6],
+        full_exec: true,
+    };
+    for r in 0..usize::from(launch.user_sgprs) {
+        initial.set(r);
+    }
+    for &(r, input) in &launch.sgprs {
+        if matches!(input, SgprInput::WorkgroupId(_)) {
+            initial.set(usize::from(r));
+        }
+    }
+    for &(r, _) in &launch.vgprs {
+        initial.set(104 + usize::from(r));
+    }
+    initial.set(EXEC);
+    initial.set(EXEC + 1);
+    if !launch.group.unwrap().size().is_multiple_of(64) && accesses.values().any(|a| a.changes_exec)
+    {
+        return Err(Fault::packet(
+            at,
+            "compute EXEC writes in a partial wave need a lane-validity proof",
+        ));
+    }
+    let mut predecessors = vec![Vec::new(); p.blocks.len()];
+    for (b, block) in p.blocks.iter().enumerate() {
+        for s in block.term.successors() {
+            predecessors[s].push(b);
+        }
+    }
+    // Must-analysis starts at top and descends. Entry always joins the actual
+    // launch, even when a backedge targets block zero: loops cannot manufacture
+    // initialization from their own writes on the first iteration.
+    let top = Known {
+        bits: [u64::MAX; 6],
+        full_exec: true,
+    };
+    let mut outputs = vec![top; p.blocks.len()];
+    let input = |b: usize, outputs: &[Known]| {
+        let mut known = if b == 0 { initial } else { top };
+        for &pred in &predecessors[b] {
+            known.join(outputs[pred]);
+        }
+        known
+    };
+    let mut queue: VecDeque<_> = (0..p.blocks.len()).collect();
+    let mut queued = vec![true; p.blocks.len()];
+    let mut budget = 1_000_000usize;
+    while let Some(b) = queue.pop_front() {
+        queued[b] = false;
+        let mut known = input(b, &outputs);
+        for (o, _) in p.instructions(b) {
+            budget = budget
+                .checked_sub(1)
+                .ok_or_else(|| Fault::packet(at, "compute input-analysis budget exhausted"))?;
+            known.apply(&accesses[o]);
+        }
+        if known != outputs[b] {
+            outputs[b] = known;
+            for s in p.blocks[b].term.successors() {
+                if !queued[s] {
+                    queue.push_back(s);
+                    queued[s] = true;
+                }
+            }
+        }
+    }
+    for b in 0..p.blocks.len() {
+        let mut known = input(b, &outputs);
+        for (o, i) in p.instructions(b) {
+            let access = &accesses[o];
+            for &r in &access.reads {
+                if !known.has(r) {
+                    let name = match r {
+                        0..104 => format!("s{r}"),
+                        104..360 => format!("v{}", r - 104),
+                        360..362 => "VCC".into(),
+                        SCC => "SCC".into(),
+                        M0 => "M0".into(),
+                        _ => "EXEC".into(),
+                    };
+                    return Err(Fault::packet(
+                        at,
+                        format!(
+                            "compute {} at dword {o}: undefined initial register {name}",
+                            i.name()
+                        ),
+                    ));
+                }
+            }
+            known.apply(access);
+        }
+    }
+    Ok(())
+}

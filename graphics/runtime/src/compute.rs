@@ -1,0 +1,611 @@
+// Copyright (c) 2026 Mikołaj Mikołajczyk
+// SPDX-License-Identifier: BSD-2-Clause
+
+//! Graphics-queue, buffer-only CS execution. SPI layout is the existing Mesa/LLVM
+//! launch decoder; instruction semantics are the Sea Islands wave interpreter.
+//! This deliberately synchronous bounded path needs no host GPU or shader compiler.
+//! It never participates in the draw hot path. See docs/research/s35-compute-launch.md.
+use crate::{Backing, Fault, Mappings};
+use opgpu_drawstate::{
+    launch::{self, Axis, SgprInput, VgprInput},
+    regs::reg,
+};
+use opgpu_gcn::{
+    cfg::Program,
+    decode::{Body, Format, SmrdOffset},
+    disasm::widths,
+    interp::{self, Env, MemFault, Memory, Wave},
+    operand::Operand,
+};
+use opgpu_pm4::{
+    packet::{DispatchArgs, Op},
+    ShadowRegs,
+};
+use std::collections::BTreeMap;
+
+const MAX_THREADS: u64 = 65_536;
+const MAX_STEPS: u64 = 1_000_000;
+const MAX_IO: usize = 16 * 1024 * 1024;
+const MAX_DIRTY: usize = 1024 * 1024;
+
+// Dword register indices from Mesa gfx7.json (not byte MMIO addresses).
+const PGM_LO: u32 = 0x2e0c;
+const PGM_HI: u32 = 0x2e0d;
+const START_X: u32 = 0x2e04;
+const USER_DATA: u32 = 0x2e40;
+
+/// Initial SH state for the words this executor consumes. Unlisted words have
+/// no fallback: in particular PGM_LO/HI, RSRC1/2 and NUM_THREAD_X/Y/Z are required.
+/// Mesa fbae286fd756, radv_queue.c:radv_emit_compute initializes START_X/Y/Z
+/// to zero; gfx7.json names the sixteen user-data words. Their initial zero
+/// values follow the hardware reset contract (not zero-filled Wave temporaries).
+/// See docs/research/s35-compute-launch.md, "Unset compute registers", for the
+/// full policy and the scheduling/scratch registers this executor doesn't read.
+fn initial_value(index: u32) -> Option<u32> {
+    match index {
+        0x2e04..=0x2e06 | 0x2e40..=0x2e4f => Some(0),
+        _ => None,
+    }
+}
+
+fn register(regs: &ShadowRegs, index: u32, at: u64) -> Result<u32, Fault> {
+    regs.get(index)
+        .or_else(|| initial_value(index))
+        .ok_or_else(|| Fault::packet(at, format!("compute missing register {index:#x}")))
+}
+
+pub(crate) fn execute(
+    maps: &Mappings,
+    backing: &mut impl Backing,
+    ctx: u32,
+    regs: &ShadowRegs,
+    indirect_base: Option<u64>,
+    op: &Op<'_>,
+    at: u64,
+) -> Result<bool, Fault> {
+    let initiator = match op {
+        Op::DispatchDirect { initiator, .. } | Op::DispatchIndirect { initiator, .. } => *initiator,
+        _ => unreachable!("compute receives dispatch packets only"),
+    };
+    // COMPUTE_SHADER_EN, FORCE_START_AT_000, ORDER_MODE and coherent cache
+    // controls. Partial groups, ordered append, thread dimensions, ATC, restore
+    // and reserved bits are outside this launch contract.
+    if initiator & !(1 | 4 | 64 | (0x1f << 7)) != 0 {
+        return Err(Fault::packet(at, "compute unsupported DISPATCH_INITIATOR"));
+    }
+    if initiator & 1 == 0 {
+        return Ok(false);
+    }
+    let end = match op {
+        Op::DispatchDirect { x, y, z, .. } => [*x, *y, *z],
+        Op::DispatchIndirect {
+            args: DispatchArgs::Offset(offset),
+            ..
+        } => {
+            let va = indirect_base
+                .and_then(|b| b.checked_add(u64::from(*offset)))
+                .ok_or_else(|| Fault::packet(at, "compute missing/overflowing indirect base"))?;
+            if va & 3 != 0 {
+                return Err(Fault::packet(at, "compute unaligned indirect arguments"));
+            }
+            let mut bytes = [0; 12];
+            maps.read(backing, ctx, va, &mut bytes)?;
+            std::array::from_fn(|i| u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap()))
+        }
+        Op::DispatchIndirect {
+            args: DispatchArgs::Addr(_),
+            ..
+        } => {
+            return Err(Fault::packet(
+                at,
+                "compute ring DISPATCH_INDIRECT is unsupported",
+            ));
+        }
+        _ => unreachable!(),
+    };
+    let mut start = [0; 3];
+    if initiator & 4 == 0 {
+        for (i, value) in start.iter_mut().enumerate() {
+            *value = register(regs, START_X + i as u32, at)?;
+        }
+    }
+    // AMD/Mesa: DIMs are end coordinates, not counts, when START is nonzero.
+    // Empty launches do not fetch a shader or require shader launch state.
+    if (0..3).any(|i| start[i] >= end[i]) {
+        return Ok(false);
+    }
+    let rsrc1 = register(regs, reg::COMPUTE_PGM_RSRC1, at)?;
+    let rsrc2 = register(regs, reg::COMPUTE_PGM_RSRC2, at)?;
+    // Scratch and trap/exception delivery have no runtime backing/contract.
+    if rsrc2 & (1 | (1 << 6) | (3 << 13) | (0x7f << 24)) != 0 {
+        return Err(Fault::packet(
+            at,
+            "compute scratch/trap/exception launch is unsupported",
+        ));
+    }
+    if rsrc1 & ((1 << 20) | (1 << 22) | (1 << 25) | (0x3f << 26)) != 0 || rsrc2 & (1 << 31) != 0 {
+        return Err(Fault::packet(
+            at,
+            "compute privileged/debug/reserved launch is unsupported",
+        ));
+    }
+    let threads = [
+        register(regs, reg::COMPUTE_NUM_THREAD_X, at)?,
+        register(regs, reg::COMPUTE_NUM_THREAD_Y, at)?,
+        register(regs, reg::COMPUTE_NUM_THREAD_Z, at)?,
+    ];
+    let launch = launch::compute(rsrc1, rsrc2, threads)
+        .map_err(|e| Fault::packet(at, format!("compute launch: {e}")))?;
+    let group = launch.group.unwrap();
+    if group.lds_bytes != 0 {
+        return Err(Fault::packet(at, "compute LDS is unsupported (batch 8a)"));
+    }
+    let group_size = group.threads.iter().map(|&v| u64::from(v)).product::<u64>();
+    if group_size > 1024 {
+        return Err(Fault::packet(at, "compute workgroup exceeds 1024 threads"));
+    }
+    let groups = (0..3).try_fold(1u64, |n, i| n.checked_mul(u64::from(end[i] - start[i])));
+    if groups
+        .and_then(|n| n.checked_mul(group_size))
+        .is_none_or(|n| n > MAX_THREADS)
+    {
+        return Err(Fault::packet(
+            at,
+            "compute dispatch thread budget exhausted",
+        ));
+    }
+    let lo = register(regs, PGM_LO, at)?;
+    let hi = register(regs, PGM_HI, at)?;
+    if hi & !0xff != 0 {
+        return Err(Fault::packet(
+            at,
+            "compute program exceeds 48-bit PGM field",
+        ));
+    }
+    let code_va = (u64::from(lo) | (u64::from(hi) << 32)) << 8;
+    let program = crate::draw::read_program(maps, backing, ctx, code_va)?;
+    admit(&program, &launch, at)?;
+    let mut user = Vec::new();
+    for i in 0..launch.user_sgprs {
+        user.push(register(regs, USER_DATA + u32::from(i), at)?);
+    }
+    let mut memory = Transaction {
+        maps,
+        backing,
+        ctx,
+        at,
+        dirty: BTreeMap::new(),
+        io: 0,
+        fault: None,
+    };
+    let subs = BTreeMap::new();
+    let mut remaining = MAX_STEPS;
+    // X is the fastest-moving thread coordinate; groups and waves are serialized.
+    // No inter-wave synchronization or LDS instruction is admitted.
+    for z in start[2]..end[2] {
+        for y in start[1]..end[1] {
+            for x in start[0]..end[0] {
+                for first in (0..group_size).step_by(64) {
+                    let lanes = (group_size - first).min(64);
+                    let mut wave = Wave {
+                        exec: u64::MAX >> (64 - lanes),
+                        sgprs: (launch.rsrc1.sgprs as usize).min(104),
+                        vgprs: launch.rsrc1.vgprs as usize,
+                        mode: u32::from(launch.rsrc1.float_mode)
+                            | (u32::from(launch.rsrc1.dx10_clamp) << 8)
+                            | (u32::from(launch.rsrc1.ieee_mode) << 9),
+                        ..Wave::default()
+                    };
+                    wave.sgpr[..user.len()].copy_from_slice(&user);
+                    for &(r, input) in &launch.sgprs {
+                        if let SgprInput::WorkgroupId(axis) = input {
+                            wave.sgpr[r as usize] = [x, y, z][axis_index(axis)];
+                        }
+                        // TG_SIZE remains unavailable: admit rejects its use.
+                    }
+                    for lane in 0..lanes as usize {
+                        let linear = first as u32 + lane as u32;
+                        let id = [
+                            linear % group.threads[0],
+                            (linear / group.threads[0]) % group.threads[1],
+                            linear / group.threads[0] / group.threads[1],
+                        ];
+                        for &(r, input) in &launch.vgprs {
+                            if let VgprInput::ThreadId(axis) = input {
+                                wave.vgpr[r as usize][lane] = id[axis_index(axis)];
+                            }
+                        }
+                    }
+                    let result = interp::run(
+                        &mut wave,
+                        &program,
+                        &mut Env {
+                            code_va,
+                            subroutines: &subs,
+                            memory: &mut memory,
+                            images: None,
+                            max_instructions: remaining,
+                            memtime: 0,
+                        },
+                    );
+                    if let Some(fault) = memory.fault.take() {
+                        return Err(fault);
+                    }
+                    let result = result
+                        .map_err(|e| Fault::packet(at, format!("compute execution: {e:?}")))?;
+                    remaining -= result.instructions;
+                }
+            }
+        }
+    }
+    memory.commit()?;
+    Ok(true)
+}
+
+fn axis_index(axis: Axis) -> usize {
+    match axis {
+        Axis::X => 0,
+        Axis::Y => 1,
+        Axis::Z => 2,
+    }
+}
+
+/// Static refusal at every reachable instruction, including untaken branches.
+/// The interpreter checks ALU allocations dynamically; memory operands need the
+/// additional checks here. Never invent TG_SIZE, scratch or privileged state.
+fn admit(program: &Program, launch: &launch::Launch, at: u64) -> Result<(), Fault> {
+    let tg_size = launch.sgpr(SgprInput::TgSize);
+    let mut accesses = BTreeMap::new();
+    for &(offset, i) in &program.insts {
+        let name = i.name();
+        let refuse =
+            |why: &str| Fault::packet(at, format!("compute {name} at dword {offset}: {why}"));
+        let unsupported = match i.format {
+            Format::Ds => Some("LDS/GDS is unsupported (batch 8a)"),
+            Format::Mimg => Some("compute images are unsupported (batch 7)"),
+            Format::Exp => Some("compute exports are unsupported"),
+            Format::Vintrp => Some("pixel interpolation in compute is unsupported"),
+            Format::Flat => Some("FLAT/scratch addressing is unsupported"),
+            _ if name == "s_barrier" => Some("workgroup barriers are unsupported (batch 8a)"),
+            _ if name.starts_with("s_sendmsg") => Some("compute messages are unsupported"),
+            _ if name == "s_memtime" => Some("compute clock is unsupported"),
+            _ if name.contains("movrel") => Some("relative register addressing is unsupported"),
+            _ if name.starts_with("buffer_atomic") => Some("buffer atomics are unsupported"),
+            _ if name.starts_with("s_swappc") || name.starts_with("s_setpc") => {
+                Some("compute calls are unsupported")
+            }
+            _ if matches!(name, "v_readlane_b32" | "v_writelane_b32") => {
+                Some("arbitrary cross-lane register access is unsupported")
+            }
+            _ if name.starts_with("s_setreg") || name == "s_setvskip" => {
+                Some("dynamic MODE writes need a vector-initialization proof")
+            }
+            _ => None,
+        };
+        if let Some(why) = unsupported {
+            return Err(refuse(why));
+        }
+        if interp::NO_EFFECT.contains(&name) {
+            accesses.insert(offset, crate::compute_inputs::Access::default());
+            continue;
+        }
+        let mut access = crate::compute_inputs::Access::default();
+        let mut check = |o: Operand, width: u8, read: bool| -> Result<(), Fault> {
+            match o {
+                Operand::Sgpr(r) => {
+                    let end = usize::from(r) + usize::from(width);
+                    if end > (launch.rsrc1.sgprs as usize).min(104) {
+                        return Err(refuse("SGPR outside allocation"));
+                    }
+                    if read && tg_size.is_some_and(|t| t >= r && usize::from(t) < end) {
+                        return Err(refuse("TG_SIZE read is unsupported"));
+                    }
+                }
+                Operand::Vgpr(r) if u32::from(r) + u32::from(width) > launch.rsrc1.vgprs => {
+                    return Err(refuse("VGPR outside allocation"));
+                }
+                Operand::LdsDirect
+                | Operand::FlatScratchLo
+                | Operand::FlatScratchHi
+                | Operand::TbaLo
+                | Operand::TbaHi
+                | Operand::TmaLo
+                | Operand::TmaHi
+                | Operand::Ttmp(_) => {
+                    return Err(refuse("LDS/scratch/trap register is unsupported"));
+                }
+                _ => (),
+            }
+            access.operand(o, width, read);
+            Ok(())
+        };
+        let [d, a, b, c] = widths::alu(name);
+        match i.body {
+            Body::Sop1 { sdst, ssrc0 } => {
+                if name != "s_getpc_b64" {
+                    check(ssrc0, a, true)?;
+                }
+                check(sdst, d, false)?;
+            }
+            Body::Sop2 { sdst, ssrc0, ssrc1 } => {
+                check(ssrc0, a, true)?;
+                check(ssrc1, b, true)?;
+                check(sdst, d, false)?;
+            }
+            Body::Sopc { ssrc0, ssrc1 } => {
+                check(ssrc0, a, true)?;
+                check(ssrc1, b, true)?;
+            }
+            Body::Sopk { sdst, .. } => {
+                check(sdst, d, !matches!(name, "s_movk_i32" | "s_getreg_b32"))?;
+            }
+            Body::Vop1 { vdst, src0 } => {
+                check(src0, a, true)?;
+                check(vdst, d, false)?;
+            }
+            Body::Vop2 {
+                vdst, src0, vsrc1, ..
+            } => {
+                check(src0, a, true)?;
+                check(vsrc1, b, true)?;
+                check(vdst, d, false)?;
+            }
+            Body::Vopc { src0, vsrc1 } => {
+                check(src0, a, true)?;
+                check(vsrc1, b, true)?;
+            }
+            Body::Vop3 {
+                vdst, sdst, src, ..
+            } => {
+                let mask = matches!(
+                    name,
+                    "v_cndmask_b32" | "v_addc_u32" | "v_subb_u32" | "v_subbrev_u32"
+                );
+                for (o, w) in src
+                    .into_iter()
+                    .zip([a, b, if mask { 2 } else { c }])
+                    .take(vop3_sources(&i))
+                {
+                    check(o, w, true)?;
+                }
+                check(vdst, d, false)?;
+                if let Some(o) = sdst {
+                    check(o, 2, false)?;
+                }
+            }
+            Body::Smrd {
+                sdst,
+                sbase,
+                offset,
+            } => {
+                check(
+                    Operand::Sgpr(sbase),
+                    if name.starts_with("s_buffer_") { 4 } else { 2 },
+                    true,
+                )?;
+                if let SmrdOffset::Sgpr(r) = offset {
+                    check(r, 1, true)?;
+                }
+                check(sdst, widths::mem_data(name), false)?;
+                // Out-of-range scalar buffer loads preserve old destination
+                // words. Without a range proof they cannot initialize them.
+                if name.starts_with("s_buffer_load") {
+                    check(sdst, widths::mem_data(name), true)?;
+                }
+            }
+            Body::Buffer {
+                srsrc,
+                soffset,
+                vaddr,
+                vdata,
+                addr64,
+                offen,
+                idxen,
+                lds,
+                tfe,
+                ..
+            } => {
+                if lds {
+                    return Err(refuse("buffer LDS is unsupported (batch 8a)"));
+                }
+                // MUBUF and MTBUF share the operand checks below. Normalize
+                // their prefixes before classifying VDATA: every store reads
+                // it, and only loads can define it for subsequent instructions.
+                let operation = name
+                    .strip_prefix("buffer_")
+                    .or_else(|| name.strip_prefix("tbuffer_"));
+                let stores = match operation {
+                    Some(op) if op.starts_with("store_") => true,
+                    Some(op) if op.starts_with("load_") => false,
+                    _ => return Err(refuse("unsupported buffer operation")),
+                };
+                check(Operand::Sgpr(srsrc), 4, true)?;
+                check(soffset, 1, true)?;
+                let addr_width = if addr64 {
+                    2
+                } else {
+                    u8::from(offen) + u8::from(idxen)
+                };
+                if addr_width != 0 {
+                    check(Operand::Vgpr(vaddr), addr_width, true)?;
+                }
+                check(
+                    Operand::Vgpr(vdata),
+                    widths::mem_data(name) + u8::from(tfe),
+                    stores,
+                )?;
+            }
+            Body::Sopp { .. } => (),
+            _ => unreachable!("other formats were refused above"),
+        }
+        access.implicit(&i);
+        accesses.insert(offset, access);
+    }
+    crate::compute_inputs::validate(program, launch, &accesses, at)
+}
+
+// CI ISA VOP3 encodes three fields even for VOP1/VOP2/compare operations.
+// Unused fields do not read launch registers. Keep this local to admission.
+fn vop3_sources(i: &opgpu_gcn::decode::Instruction) -> usize {
+    let n = i.name();
+    if i.op < 256 {
+        return 2;
+    }
+    if i.op >= 384 {
+        return 1;
+    }
+    if i.op < 320 {
+        return if matches!(
+            n,
+            "v_cndmask_b32" | "v_addc_u32" | "v_subb_u32" | "v_subbrev_u32"
+        ) {
+            3
+        } else {
+            2
+        };
+    }
+    if [
+        "v_mad",
+        "v_fma",
+        "v_bfe",
+        "v_bfi",
+        "v_lerp",
+        "v_alignbit",
+        "v_alignbyte",
+        "v_min3",
+        "v_max3",
+        "v_med3",
+        "v_sad",
+        "v_cube",
+        "v_div_fixup",
+        "v_div_fmas",
+        "v_div_scale",
+        "v_msad",
+        "v_qsad",
+        "v_mqsad",
+        "v_cvt_pk_u8_f32",
+        "v_mullit_f32",
+    ]
+    .iter()
+    .any(|prefix| n.starts_with(prefix))
+    {
+        3
+    } else {
+        2
+    }
+}
+
+/// Store forwarding is keyed by translated backing bytes, so two guest VAs for
+/// the same memory observe one value. A failed lane/wave discards the whole map.
+struct Transaction<'a, B> {
+    maps: &'a Mappings,
+    backing: &'a mut B,
+    ctx: u32,
+    at: u64,
+    dirty: BTreeMap<(u32, u64), u8>,
+    io: usize,
+    fault: Option<Fault>,
+}
+impl<B: Backing> Transaction<'_, B> {
+    fn charge(&mut self, len: usize) -> Result<(), Fault> {
+        self.io = self.io.saturating_add(len);
+        if self.io > MAX_IO {
+            return Err(Fault::packet(self.at, "compute memory budget exhausted"));
+        }
+        Ok(())
+    }
+    fn access(&mut self, result: Result<(), Fault>) -> Result<(), MemFault> {
+        result.map_err(|e| {
+            self.fault = Some(e);
+            MemFault
+        })
+    }
+    fn commit(self) -> Result<(), Fault> {
+        let mut writes: Vec<(u32, u64, Vec<u8>, Vec<u8>)> = Vec::new();
+        for ((id, off), byte) in self.dirty {
+            if let Some(last) = writes
+                .last_mut()
+                .filter(|v| v.0 == id && v.1 + v.2.len() as u64 == off)
+            {
+                last.2.push(byte);
+            } else {
+                writes.push((id, off, vec![byte], Vec::new()));
+            }
+        }
+        // Preflight every destination and save the complete undo image before
+        // the first write. Read authority here is host backup authority; guest
+        // loads still require GPU_READ through MAPs, even for forwarded bytes.
+        for (id, off, bytes, original) in &mut writes {
+            self.backing
+                .check(*id, *off, bytes.len(), true)
+                .map_err(|e| Fault::packet(self.at, format!("compute commit preflight: {e}")))?;
+            self.backing
+                .check(*id, *off, bytes.len(), false)
+                .map_err(|e| Fault::packet(self.at, format!("compute undo preflight: {e}")))?;
+            original.resize(bytes.len(), 0);
+            self.backing
+                .read(*id, *off, original)
+                .map_err(|e| Fault::packet(self.at, format!("compute undo read: {e}")))?;
+        }
+        for (i, (id, off, bytes, _)) in writes.iter().enumerate() {
+            if let Err(e) = self.backing.write(*id, *off, bytes) {
+                // Include the faulting write: a backing may have changed a prefix.
+                let mut rollback_error = None;
+                for (id, off, _, original) in writes[..=i].iter().rev() {
+                    if let Err(error) = self.backing.write(*id, *off, original) {
+                        rollback_error = Some(error);
+                    }
+                }
+                return Err(Fault::packet(
+                    self.at,
+                    format!("compute commit failed: {e}; rollback: {rollback_error:?}"),
+                ));
+            }
+        }
+        // Publication/labels remain in the executor's existing ordered path.
+        Ok(())
+    }
+}
+impl<B: Backing> Memory for Transaction<'_, B> {
+    fn read(&mut self, va: u64, out: &mut [u8]) -> Result<(), MemFault> {
+        let result = (|| {
+            self.charge(out.len())?;
+            let spans = self.maps.read_segments(self.ctx, va, out.len())?;
+            self.maps.read(self.backing, self.ctx, va, out)?;
+            let mut pos = 0;
+            for (id, off, n) in spans {
+                for i in 0..n {
+                    if let Some(&v) = self.dirty.get(&(id, off + i as u64)) {
+                        out[pos + i] = v;
+                    }
+                }
+                pos += n;
+            }
+            Ok(())
+        })();
+        self.access(result)
+    }
+    fn write(&mut self, va: u64, data: &[u8]) -> Result<(), MemFault> {
+        let result = (|| {
+            self.charge(data.len())?;
+            self.maps
+                .check_write(self.backing, self.ctx, va, data.len())?;
+            let spans = self.maps.write_segments(self.ctx, va, data.len())?;
+            let mut pos = 0;
+            for (id, off, n) in spans {
+                for i in 0..n {
+                    self.dirty.insert((id, off + i as u64), data[pos + i]);
+                    if self.dirty.len() > MAX_DIRTY {
+                        return Err(Fault::packet(
+                            self.at,
+                            "compute dirty-byte budget exhausted",
+                        ));
+                    }
+                }
+                pos += n;
+            }
+            Ok(())
+        })();
+        self.access(result)
+    }
+}

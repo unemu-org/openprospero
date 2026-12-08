@@ -63,6 +63,7 @@ pub struct Summary {
     pub dma_fill: u64,
     pub dma_zero: u64,
     pub executed_draws: u64,
+    pub executed_dispatches: u64,
     pub skipped_draws: u64,
     pub skipped_dispatches: u64,
     pub nops: u64,
@@ -1255,11 +1256,10 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
             | opcode::INDEX_BASE
             | opcode::DRAW_INDEX_AUTO => Some(2),
             opcode::DISPATCH_INDIRECT => {
-                Some(if header.shader_type() == opgpu_pm4::ShaderType::Compute {
-                    3
-                } else {
-                    2
-                })
+                // SHADER_TYPE selects CS registers, not the queue/ring ABI.
+                // Graphics-queue indirect dispatches also set this bit. Decode
+                // both layouts; the execution lane refuses the ring VA form.
+                Some(if header.body_len() == 3 { 3 } else { 2 })
             }
             opcode::EVENT_WRITE_EOS => Some(4),
             opcode::INDEX_TYPE
@@ -1690,12 +1690,40 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
                     self.backing.cpu_memory_wait();
                 }
             }
+            Op::DispatchDirect { .. } | Op::DispatchIndirect { .. } => {
+                if kind == 1 {
+                    return Err(Fault::packet(at, "dispatch on constant engine"));
+                }
+                // Preserve the explicit synchronization-only (--no-draw) mode.
+                // Compute drains only at dispatch: ordinary draws pay no new cost.
+                if self.draws.is_none() {
+                    log.action = "skipped_no_draw";
+                    self.sum.skipped_dispatches += 1;
+                    return Ok(());
+                }
+                // A CPU wave must see completed graphics writes, including resident
+                // attachments and aliases. Resolve deferred draw faults first.
+                self.flush_draws("compute_dispatch")?;
+                let executed = crate::compute::execute(
+                    self.maps,
+                    self.backing,
+                    self.submit.ctx,
+                    &self.state.regs,
+                    self.state.bases.get(&1).copied(),
+                    &op,
+                    at,
+                )?;
+                self.sum.executed_dispatches += u64::from(executed);
+                log.action = if executed {
+                    "executed_compute"
+                } else {
+                    "compute_no_work"
+                };
+            }
             Op::DrawIndex2 { .. }
             | Op::DrawIndexOffset2 { .. }
             | Op::DrawIndexAuto { .. }
-            | Op::DrawIndirect { .. }
-            | Op::DispatchDirect { .. }
-            | Op::DispatchIndirect { .. } => {
+            | Op::DrawIndirect { .. } => {
                 if kind == 1 {
                     return Err(Fault::packet(at, "draw/dispatch on constant engine"));
                 }
@@ -1743,14 +1771,9 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
                         self.prune_checkpoints();
                         return Ok(());
                     }
-                    log.action = "skipped_compute_executor";
                 }
-                if matches!(op, Op::DispatchDirect { .. } | Op::DispatchIndirect { .. }) {
-                    self.sum.skipped_dispatches += 1;
-                } else {
-                    self.sum.skipped_draws += 1;
-                    self.other_skipped_draws += 1;
-                }
+                self.sum.skipped_draws += 1;
+                self.other_skipped_draws += 1;
             }
             _ => {
                 return Err(Fault::packet(
