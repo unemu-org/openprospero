@@ -9,6 +9,26 @@ fn listing(bytes: &[u8], base: u64) -> String {
             Item::Type3 { header, op, .. } => {
                 let name = opcode::name(header.opcode()).unwrap_or("UNKNOWN");
                 let fields = match op {
+                    Op::EventWrite {
+                        reserved,
+                        event_type,
+                        event_index,
+                        addr,
+                    } => format!(
+                        "event=0x{:08x} type=0x{event_type:02x} index={event_index} control=0x{reserved:08x} inv_l2={} target={addr:?}",
+                        reserved | u32::from(event_type) | (u32::from(event_index) << 8),
+                        reserved & (1 << 20) != 0,
+                    ),
+                    Op::EndOfShader(e) => format!(
+                        "event=0x{:08x} type=0x{:02x} index={} control=0x{:08x} target=0x{:x} data_sel={} value=0x{:08x}",
+                        e.event,
+                        e.event_type(),
+                        e.event_index(),
+                        e.reserved,
+                        e.addr,
+                        e.data_sel,
+                        e.data,
+                    ),
                     Op::EndOfPipe(e) => format!(
                         "target=0x{:x} value=0x{:016x} data_sel={} int_sel={}",
                         e.addr,
@@ -36,7 +56,12 @@ fn listing(bytes: &[u8], base: u64) -> String {
                     ),
                     _ => format!("{op:?}"),
                 };
-                format!("{name} opcode=0x{:02x} {fields}", header.opcode())
+                format!(
+                    "{name} opcode=0x{:02x} shader={:?} header=0x{:08x} {fields}",
+                    header.opcode(),
+                    header.shader_type(),
+                    header.0,
+                )
             }
             _ => format!("{item:?}"),
         };
@@ -96,5 +121,24 @@ mod tests {
             assert!(text.contains(expected), "missing {expected}: {text}");
         }
         assert!(listing(&[1, 2, 3], 0).contains("TrailingBytes"));
+    }
+
+    #[test]
+    fn lists_event_controls_and_eos_address_without_selector_bits() {
+        // Authored SI/CIK layouts: CS_DONE index 6, scalar fence CMD=2;
+        // CACHE_FLUSH_AND_INV index 7 + INV_L2, and CS_PARTIAL_FLUSH index 4.
+        let bytes = to_bytes(&[
+            0xc0034802, 0x62f, 0x1234, 0x400000ff, 1, 0xc0004600, 0x00100716, 0xc0004602, 0x407,
+        ]);
+        let text = listing(&bytes, 0x200000000);
+        for expected in [
+            "EVENT_WRITE_EOS opcode=0x48 shader=Compute header=0xc0034802",
+            "event=0x0000062f type=0x2f index=6 control=0x00000000",
+            "target=0xff00001234 data_sel=2 value=0x00000001",
+            "event=0x00100716 type=0x16 index=7 control=0x00100000 inv_l2=true",
+            "event=0x00000407 type=0x07 index=4",
+        ] {
+            assert!(text.contains(expected), "missing {expected}: {text}");
+        }
     }
 }

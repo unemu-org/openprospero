@@ -1261,6 +1261,7 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
                     2
                 })
             }
+            opcode::EVENT_WRITE_EOS => Some(4),
             opcode::INDEX_TYPE
             | opcode::INDEX_BUFFER_SIZE
             | opcode::NUM_INSTANCES
@@ -1315,24 +1316,59 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
                 event_index,
                 addr,
             } => {
-                // Mesa si_barrier.c: V_028A90_PIPELINESTAT_START/STOP.
-                // Resolve preceding draws before changing counter collection.
-                // Sampling/queries remain unsupported, with no invented values.
-                if kind != 0
-                    || reserved != 0
-                    || event_index != 0
-                    || addr.is_some()
-                    || header.body_len() != 1
-                    || !matches!(event_type, 0x19 | 0x1a)
-                {
+                if kind != 0 || addr.is_some() || header.body_len() != 1 {
                     return Err(Fault::packet(
                         at,
                         "unsupported EVENT_WRITE engine/control/event",
                     ));
                 }
-                self.flush_draws("pipeline_stats_control")?;
-                self.state.pipeline_stats_enabled = Some(event_type == 0x19);
-                self.sum.state += 1;
+                // Linux sid.h EVENT_INDEX/INV_L2 and Mesa VGT_EVENT_TYPE;
+                // Mesa's event_write emits index 4 for partial flushes and 0
+                // for other simple events. SI additionally defines index 7
+                // for CACHE_FLUSH/CACHE_FLUSH_AND_INV with optional INV_L2.
+                // GFX7 CB/DB metadata flushes also use index 7 (ln7 witness),
+                // without INV_L2. Do not extend that alias to other events.
+                let reason = match (event_type, event_index, reserved) {
+                    // Finish prior CS, VS or PS work. The Vulkan backend uses
+                    // one ordered stream; a full dependency is conservative.
+                    (0x07, 4, 0) => "event_cs_partial_flush",
+                    (0x0f, 4, 0) => "event_vs_partial_flush",
+                    (0x10, 4, 0) => "event_ps_partial_flush",
+                    // Publish CB/DB data, invalidating caches for 0x16. The
+                    // backend's publication path resolves both attachments;
+                    // native consumers get its ordinary Vulkan dependencies.
+                    (0x06 | 0x16, 0, 0) | (0x06 | 0x16, 7, 0 | 0x0010_0000) => "event_cache_flush",
+                    // Drain vertex/primitive work before changing VGT state.
+                    (0x24, 0, 0) => "event_vgt_flush",
+                    // DB data+metadata; DB metadata only; CB metadata only;
+                    // CB pixel data only. Publishing all attachment planes is
+                    // stronger than these individual hardware cache actions.
+                    (0x2a | 0x2c | 0x2e | 0x31, 0, 0) => "event_attachment_flush",
+                    (0x2c | 0x2e, 7, 0) => "event_attachment_flush",
+                    // Mesa si_barrier.c PIPELINESTAT_START/STOP: drain prior
+                    // draws before changing collection state. Sampling still
+                    // faults; never fabricate query values.
+                    (0x19 | 0x1a, 0, 0) => {
+                        self.flush_draws("pipeline_stats_control")?;
+                        self.state.pipeline_stats_enabled = Some(event_type == 0x19);
+                        self.sum.state += 1;
+                        return Ok(());
+                    }
+                    _ => {
+                        return Err(Fault::packet(
+                            at,
+                            format!(
+                                "unsupported EVENT_WRITE engine/control/event: kind={kind} shader={:?} type={event_type:#x} index={event_index} control={reserved:#x}",
+                                header.shader_type()
+                            ),
+                        ));
+                    }
+                };
+                log.action = "event_write_barrier";
+                // Do not turn these into CPU-memory acquires or completion
+                // labels. Resolve the recorded prefix through the same GPU
+                // publication barrier used by SURFACE_SYNC/ACQUIRE_MEM.
+                self.barrier(reason)?;
             }
             Op::DrawPreamble { values } => {
                 if kind != 0 {
@@ -1542,6 +1578,37 @@ impl<B: Backing, C: Clock, S: Sink> Run<'_, B, C, S> {
                     _ => unreachable!(),
                 };
                 self.label(at, e.addr, value, width, e.int_sel() as u32)?;
+            }
+            Op::EndOfShader(e) => {
+                log.action = "eos";
+                log.selectors = Some((e.data_sel, 0));
+                if kind != 0
+                    || e.event & !0x0f3f != 0
+                    || e.event_index() != 6
+                    || !matches!(e.event_type(), 0x2f | 0x30)
+                    || e.reserved != 0
+                {
+                    return Err(Fault::packet(
+                        at,
+                        format!(
+                            "unsupported EVENT_WRITE_EOS engine/control/event: kind={kind} {e:?}"
+                        ),
+                    ));
+                }
+                // Mesa sid.h EOS_DATA_SEL_GDS=1, EOS_DATA_SEL_VALUE_32BIT=2;
+                // ac_emit_cp_release_mem emits the latter as a four-dword EOS.
+                // There is no GDS model yet; treating CMD=1 as an immediate
+                // scalar would manufacture completion data (S11).
+                if e.data_sel != 2 {
+                    return Err(Fault::packet(
+                        at,
+                        format!("unsupported EVENT_WRITE_EOS data_sel={} (0 requires append counters, 1 requires GDS, 2 is a scalar fence)", e.data_sel),
+                    ));
+                }
+                // label() completes recorded Vulkan work and publishes prior
+                // render-target writes before the release store and LABEL.
+                // CS_DONE/PS_DONE need no interrupt or 64-bit neighbour store.
+                self.label(at, e.addr, u64::from(e.data), 4, 0)?;
             }
             Op::WriteData(w) => {
                 log.action = if w.wr_confirm() {

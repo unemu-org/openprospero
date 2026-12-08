@@ -6129,6 +6129,111 @@ impl opgpu_runtime::Backing for LabelPages {
         opgpu_runtime::Backing::write(&mut *self.0.borrow_mut(), id, off, b)
     }
 }
+
+#[test]
+#[ignore = "requires headless Vulkan; EOS must publish preceding draw pixels before its exact 32-bit label"]
+fn event_flush_and_eos_publish_draws_before_the_label_callback() {
+    use opgpu_pm4::{header::pkt3, opcode};
+    use opgpu_runtime::{
+        dump::{self, Record},
+        Backing,
+    };
+    struct Observer {
+        pages: LabelPages,
+        output: Output,
+    }
+    impl Sink for Observer {
+        fn event(&mut self, event: Event) {
+            if let Event::Label {
+                value,
+                width,
+                int_sel,
+                ..
+            } = event
+            {
+                assert_eq!((value, width, int_sel), (0x1234, 4, 0));
+                let mut pixels = vec![0; 16384];
+                self.pages.read(2, 0, &mut pixels).unwrap();
+                assert!(
+                    pixels.as_chunks::<4>().0.contains(&[0, 255, 128, 255]),
+                    "EOS label preceded target publication"
+                );
+                let mut neighbor = [0xff; 4];
+                self.pages.read(1, 8196, &mut neighbor).unwrap();
+                assert_eq!(neighbor, [0xa5; 4], "EOS overwrote the next fence");
+            }
+            self.output.event(event);
+        }
+        fn log(&mut self, log: Log) {
+            self.output.log(log);
+        }
+    }
+    for event in [0x62f, 0x630] {
+        for flush in [None, Some(0x407), Some(0x00100716)] {
+            let mut fixture = fixture::fixture();
+            edit_fixture_ib(&mut fixture, |words| {
+                let at = words
+                    .iter()
+                    .position(|&w| w == pkt3(opcode::EVENT_WRITE_EOP, 4, false))
+                    .unwrap();
+                let lo = words[at + 2];
+                let hi = words[at + 3] & 0xffff;
+                let mut tail = Vec::new();
+                if let Some(control) = flush {
+                    tail.extend([pkt3(opcode::EVENT_WRITE, 0, false), control]);
+                }
+                tail.extend([
+                    pkt3(opcode::EVENT_WRITE_EOS, 3, false),
+                    event,
+                    lo,
+                    hi | (2 << 29),
+                    0x1234,
+                ]);
+                words.splice(at..at + 6, tail);
+            });
+            let mut runtime = Runtime::default();
+            runtime.lane.draws = Some(Default::default());
+            let mut pages = LabelPages(Default::default());
+            let mut sink = Observer {
+                pages: pages.clone(),
+                output: Output::default(),
+            };
+            for record in fixture.records {
+                match record {
+                    Record::Page {
+                        id,
+                        offset,
+                        mut bytes,
+                    } => {
+                        if id == 1 {
+                            bytes[8196..8200].fill(0xa5);
+                        }
+                        pages.0.borrow_mut().insert(id, offset, bytes).unwrap()
+                    }
+                    Record::Message(bytes) => {
+                        dump::execute_message(
+                            &mut runtime,
+                            &mut pages,
+                            &bytes,
+                            &mut Time,
+                            &mut sink,
+                        )
+                        .unwrap();
+                    }
+                    Record::Expected(_) => unreachable!(),
+                }
+            }
+            assert_eq!(runtime.last_summary.executed_draws, 1);
+            assert_eq!(runtime.last_summary.labels, 1);
+            assert_eq!(runtime.last_summary.barriers, u64::from(flush.is_some()));
+            assert!(matches!(
+                sink.output.events.as_slice(),
+                [Event::Label { .. }, Event::SubmitComplete { .. }]
+            ));
+        }
+    }
+}
+
 struct LabelTargets {
     backing: LabelPages,
     spans: Vec<Vec<(u32, u64, usize)>>,

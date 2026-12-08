@@ -192,7 +192,7 @@ pub enum Op<'a> {
     Jump(Jump),
     /// `EVENT_WRITE`.
     EventWrite {
-        /// Bits outside `EVENT_TYPE` and `EVENT_INDEX`; retain unsupported controls.
+        /// Bits outside `EVENT_TYPE` and `EVENT_INDEX`, including `INV_L2` bit 20.
         reserved: u32,
         /// `EVENT_TYPE`, bits \[5:0\] (`VGT_EVENT_TYPE`).
         event_type: u8,
@@ -509,7 +509,10 @@ pub struct EndOfShader {
     pub event: u32,
     /// Destination address (high part is bits \[15:0\] of the third dword).
     pub addr: u64,
-    /// `DATA_SEL`, bits \[31:29\] of the third dword: 0 append count, 1 GDS, 2 32-bit data.
+    /// Reserved bits \[28:16\] of the third dword, retained for validation.
+    pub reserved: u32,
+    /// `CMD` (also called `DATA_SEL`), bits \[31:29\]: 0 append count,
+    /// 1 GDS, 2 32-bit packet data (Mesa `sid.h` `EOS_DATA_SEL_*`).
     pub data_sel: u8,
     /// Data dword (or GDS index and size for `data_sel` 1).
     pub data: u32,
@@ -825,6 +828,7 @@ pub fn decode_type3<'a>(header: Header, body: Words<'a>) -> Op<'a> {
         op::EVENT_WRITE_EOS => Op::EndOfShader(EndOfShader {
             event: w(0),
             addr: join(w(1), w(2) & 0xFFFF),
+            reserved: w(2) & 0x1fff_0000,
             data_sel: (w(2) >> 29) as u8,
             data: w(3),
         }),
@@ -1093,6 +1097,48 @@ mod tests {
             }
         ));
         assert!(matches!(dec(op::SET_PREDICATION, &[0]), Op::Short { .. }));
+    }
+
+    #[test]
+    fn eos_and_flush_fields_preserve_controls_for_runtime_validation() {
+        // Mesa sid.h EOS_DATA_SEL and Linux sid.h EVENT_TYPE/EVENT_INDEX.
+        for event in [0x62f, 0x630] {
+            for data_sel in 0..8 {
+                let Op::EndOfShader(e) = dec(
+                    op::EVENT_WRITE_EOS,
+                    &[event, 0xabcd1234, (data_sel << 29) | 0x100ff, 1],
+                ) else {
+                    panic!()
+                };
+                assert_eq!(e.event, event);
+                assert_eq!(e.event_type(), (event & 0x3f) as u8);
+                assert_eq!(e.event_index(), 6);
+                assert_eq!(e.addr, 0xff_abcd1234);
+                assert_eq!(e.reserved, 1 << 16);
+                assert_eq!(u32::from(e.data_sel), data_sel);
+                assert_eq!(e.data, 1);
+            }
+        }
+        for (word, event_type, event_index, reserved) in [
+            (0x407, 0x07, 4, 0),
+            (0x40f, 0x0f, 4, 0),
+            (0x410, 0x10, 4, 0),
+            (0x00100716, 0x16, 7, 1 << 20),
+        ] {
+            assert_eq!(
+                dec(op::EVENT_WRITE, &[word]),
+                Op::EventWrite {
+                    reserved,
+                    event_type,
+                    event_index,
+                    addr: None,
+                }
+            );
+        }
+        assert!(matches!(
+            dec(op::EVENT_WRITE_EOS, &[0x62f; 3]),
+            Op::Short { .. }
+        ));
     }
 
     #[test]

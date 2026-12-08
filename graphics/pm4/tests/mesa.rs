@@ -101,6 +101,12 @@ fn every_case_is_checked() {
         "eop_gfx7",
         "release_mem_gfx7_compute",
         "eos_gfx8",
+        "eos_cs_gfx6",
+        "eos_gds",
+        "event_flush_0",
+        "event_flush_1",
+        "event_flush_2",
+        "event_flush_3",
         "acquire_mem_gfx7_compute",
         "surface_sync_gfx7",
         "pfp_sync_me",
@@ -224,14 +230,43 @@ fn release_mem_compute_gfx7() {
 
 #[test]
 fn end_of_shader() {
-    let c = case("eos_gfx8");
-    let (_, op) = only(&c.items());
-    let Op::EndOfShader(e) = op else { panic!() };
-    assert_eq!(e.event_type() as u32, c.u("event"));
-    assert_eq!(e.event_index() as u32, c.u("index"));
-    assert_eq!(e.data_sel as u32, c.u("data_sel"));
-    assert_eq!(e.addr, c.hex("addr"));
-    assert_eq!(e.data, c.u("data"));
+    for name in ["eos_gfx8", "eos_cs_gfx6", "eos_gds"] {
+        let c = case(name);
+        let (_, op) = only(&c.items());
+        let Op::EndOfShader(e) = op else { panic!() };
+        assert_eq!(e.event_type() as u32, c.u("event"));
+        assert_eq!(e.event_index() as u32, c.u("index"));
+        assert_eq!(e.data_sel as u32, c.u("data_sel"));
+        assert_eq!(e.addr, c.hex("addr"));
+        assert_eq!(e.data, c.u("data"));
+        assert_eq!(e.reserved, 0);
+    }
+}
+
+#[test]
+fn simple_events() {
+    for name in [
+        "event_flush_0",
+        "event_flush_1",
+        "event_flush_2",
+        "event_flush_3",
+    ] {
+        let c = case(name);
+        let (_, op) = only(&c.items());
+        let Op::EventWrite {
+            event_type,
+            event_index,
+            reserved,
+            addr,
+        } = op
+        else {
+            panic!()
+        };
+        assert_eq!(u32::from(event_type), c.u("event"));
+        assert_eq!(u32::from(event_index), c.u("index"));
+        assert_eq!(reserved, c.u("control"));
+        assert_eq!(addr, None);
+    }
 }
 
 #[test]

@@ -9,6 +9,12 @@ wait_mem_ge|addr=f0000040 ref=7 mask=ff function=5 mem_space=1 pfp=0 poll=4|c005
 eop_gfx7|event=28 index=5 actions=28000 dst_sel=0 int_sel=3 data_sel=1 addr=dead0000 data=12345678 bug_addr=beef0000|c0044700 00028528 beef0000 23000000 00000000 00000000 c0044700 00028528 dead0000 23000000 12345678 00000000
 release_mem_gfx7_compute|event=28 index=5 actions=0 dst_sel=1 int_sel=0 data_sel=2 addr=dead0000 data=7|c0054900 00000528 40010000 dead0000 00000000 00000007 00000000
 eos_gfx8|event=30 index=6 data_sel=2 addr=dead0000 data=abcd|c0034800 00000630 dead0000 40000000 0000abcd
+eos_cs_gfx6|event=2f index=6 data_sel=2 addr=dead0000 data=feed|c0034800 0000062f dead0000 40000000 0000feed
+eos_gds|event=2f index=6 data_sel=1 addr=dead0000 data=20003|c0034800 0000062f dead0000 20000000 00020003
+event_flush_0|event=7 index=4 control=0|c0004600 00000407
+event_flush_1|event=f index=4 control=0|c0004600 0000040f
+event_flush_2|event=10 index=4 control=0|c0004600 00000410
+event_flush_3|event=16 index=0 control=0|c0004600 00000016
 acquire_mem_gfx7_compute|coher_cntl=8800000 size=ffffffffff base=0 poll=a compute=1|c0055802 08800000 ffffffff 000000ff 00000000 00000000 0000000a
 surface_sync_gfx7|coher_cntl=8800000 size=ffffffff base=0 poll=a|c0034300 08800000 ffffffff 00000000 0000000a
 pfp_sync_me|pred=1|c0004201 00000000

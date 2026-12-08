@@ -134,6 +134,38 @@ int main(void)
    out("eos_gfx8", "event=%x index=6 data_sel=2 addr=%llx data=abcd", V_028A90_PS_DONE,
        (unsigned long long)va);
 
+   reset();
+   ac_emit_cp_release_mem(&cs, GFX6, AMD_IP_GFX, V_028A90_CS_DONE, 0, EOP_DST_SEL_MEM,
+                          EOP_INT_SEL_NONE, EOP_DATA_SEL_VALUE_32BIT, va, 0xFEED, 0);
+   out("eos_cs_gfx6", "event=%x index=6 data_sel=2 addr=%llx data=feed", V_028A90_CS_DONE,
+       (unsigned long long)va);
+
+   /* rs: same EOS packet layout, using sid.h's GDS selector and data packing.
+    * This must decode distinctly from an immediate fence; execution requires GDS. */
+   reset();
+   EMIT_BEGIN();
+   EMIT(PKT3(PKT3_EVENT_WRITE_EOS, 3, 0));
+   EMIT(EVENT_TYPE(V_028A90_CS_DONE) | EVENT_INDEX(6));
+   EMIT((uint32_t)va);
+   EMIT(((va >> 32) & 0xffff) | EOS_DATA_SEL(EOS_DATA_SEL_GDS));
+   EMIT(EOP_DATA_GDS(3, 2));
+   EMIT_END();
+   out("eos_gds", "event=%x index=6 data_sel=1 addr=%llx data=20003", V_028A90_CS_DONE,
+       (unsigned long long)va);
+
+   /* ac_cmdbuf_event_write is the helper used by radeonsi si_barrier.c. */
+   const unsigned events[] = {V_028A90_CS_PARTIAL_FLUSH, V_028A90_VS_PARTIAL_FLUSH,
+                              V_028A90_PS_PARTIAL_FLUSH, V_028A90_CACHE_FLUSH_AND_INV_EVENT};
+   for (unsigned i = 0; i < 4; i++) {
+      reset();
+      EMIT_BEGIN();
+      ac_cmdbuf_event_write(events[i]);
+      EMIT_END();
+      char name[32];
+      snprintf(name, sizeof(name), "event_flush_%u", i);
+      out(name, "event=%x index=%x control=0", events[i], i < 3 ? 4 : 0);
+   }
+
    /* ac_emit_cp_acquire_mem: GFX7 compute is ACQUIRE_MEM with the compute shader-type bit,
     * GFX7 graphics is SURFACE_SYNC. */
    {

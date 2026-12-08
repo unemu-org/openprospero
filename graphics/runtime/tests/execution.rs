@@ -81,6 +81,12 @@ fn eop(va: u64, data_sel: u32, int_sel: u32, data: u64, release: bool) -> Vec<u3
         &body,
     )
 }
+fn eos(va: u64, event: u32, data_sel: u32, data: u32) -> Vec<u32> {
+    packet(
+        op::EVENT_WRITE_EOS,
+        &[event, va as u32, (va >> 32) as u32 | (data_sel << 29), data],
+    )
+}
 fn packet(op: u8, body: &[u32]) -> Vec<u32> {
     let mut w = vec![pkt3(op, (body.len() - 1) as u16, false)];
     w.extend(body);
@@ -250,6 +256,302 @@ fn all_eop_and_release_selector_combinations_and_32bit_neighbors() {
             }
         }
     }
+}
+
+#[test]
+fn eos_cs_done_and_ps_done_publish_32_bit_fences_and_preserve_neighbors() {
+    // Synthetic equivalent of the reported event=1583 (0x62f), CMD=2, data=1.
+    // AMD's EOS CMD=1 is a GDS copy, unlike EOP's 32-bit immediate selector.
+    for event in [0x62f, 0x630] {
+        for compute in [false, true] {
+            let mut words = eos(LABEL + 4, event, 2, 1);
+            if compute {
+                words[0] |= opgpu_pm4::header::SHADER_TYPE_COMPUTE;
+            }
+            words.extend(packet(
+                op::WAIT_REG_MEM,
+                &[
+                    0x13,
+                    (LABEL + 4) as u32,
+                    (LABEL >> 32) as u32,
+                    1,
+                    u32::MAX,
+                    4,
+                ],
+            ));
+            words.extend(eop(LABEL + 16, 1, 2, 42, false));
+            let (mut r, mut pages, submit) = setup(&words);
+            let mut out = Capture::default();
+            let sum = r
+                .submit(&submit, &mut pages, &mut Time(0), &mut out)
+                .unwrap();
+            assert_eq!(labels(&out), [(LABEL + 4, 1, 4, 0), (LABEL + 16, 42, 4, 2)]);
+            assert_eq!(sum.labels, 2);
+            assert_eq!(read(&r, &pages, 1, LABEL, 4), [0xa5; 4]);
+            assert_eq!(read(&r, &pages, 1, LABEL + 4, 4), 1u32.to_le_bytes());
+            assert_eq!(read(&r, &pages, 1, LABEL + 8, 8), [0xa5; 8]);
+            assert_eq!(out.logs[0].action, "eos");
+            assert_eq!(out.logs[0].selectors, Some((2, 0)));
+        }
+    }
+}
+
+#[test]
+fn eos_invalid_controls_selectors_lengths_and_ce_withhold_later_labels() {
+    let mut cases = Vec::new();
+    for selector in [0, 1, 3, 4, 5, 6, 7] {
+        cases.push((eos(LABEL, 0x62f, selector, 1), 0));
+    }
+    for event in [0x52f, 0x614, 0x62f | (1 << 20), 0x630 | (1 << 6)] {
+        cases.push((eos(LABEL, event, 2, 1), 0));
+    }
+    for bit in 16..29 {
+        let mut words = eos(LABEL, 0x62f, 2, 1);
+        words[3] |= 1 << bit;
+        cases.push((words, 0));
+    }
+    cases.push((packet(op::EVENT_WRITE_EOS, &[0x62f; 3]), 0));
+    cases.push((packet(op::EVENT_WRITE_EOS, &[0x62f; 5]), 0));
+    cases.push((eos(LABEL, 0x62f, 2, 1), 1));
+    for (mut words, kind) in cases {
+        words.extend(eop(LABEL + 16, 1, 2, 42, false));
+        let (mut r, mut pages, mut submit) = setup(&words);
+        submit.ibs[0].kind = kind;
+        let mut out = Capture::default();
+        assert!(
+            matches!(
+                r.submit(&submit, &mut pages, &mut Time(0), &mut out),
+                Err(Fault::BadPacket { .. })
+            ),
+            "{words:x?} kind={kind}"
+        );
+        assert!(labels(&out).is_empty());
+        assert_eq!(read(&r, &pages, 1, LABEL, 64), [0xa5; 64]);
+    }
+}
+
+#[test]
+fn eos_checks_mapping_alignment_and_label_budget_before_publication() {
+    for address in [LABEL + 1, LABEL + 64, 1 << 40, LABEL] {
+        let (mut r, mut pages, submit) = setup(&eos(address, 0x62f, 2, 1));
+        if address == LABEL {
+            r.limits.max_labels = 0;
+        }
+        let mut out = Capture::default();
+        assert!(r
+            .submit(&submit, &mut pages, &mut Time(0), &mut out)
+            .is_err());
+        assert!(labels(&out).is_empty());
+        assert_eq!(read(&r, &pages, 1, LABEL, 64), [0xa5; 64]);
+    }
+    let (mut r, mut pages, submit) = setup(&eos(LABEL, 0x62f, 2, 1));
+    r.device.mappings.unmap(1, LABEL, 64).unwrap();
+    r.device
+        .mappings
+        .map(1, map(LABEL, 64, GPU_READ, 0x5000))
+        .unwrap();
+    let mut out = Capture::default();
+    assert!(matches!(
+        r.submit(&submit, &mut pages, &mut Time(0), &mut out),
+        Err(Fault::BadAddress { .. })
+    ));
+    assert!(labels(&out).is_empty());
+    assert_eq!(read(&r, &pages, 1, LABEL, 64), [0xa5; 64]);
+}
+
+#[test]
+fn eos_only_requires_four_writable_bytes_at_the_end_of_a_mapping() {
+    let target = 0xab_1234_567c;
+    let (mut runtime, mut pages, submit) = setup(&eos(target, 0x630, 2, 0xfeed_beef));
+    runtime.device.mappings.unmap(1, LABEL, 64).unwrap();
+    runtime
+        .device
+        .mappings
+        .map(1, map(target, 4, GPU_READ | GPU_WRITE, 0x5000))
+        .unwrap();
+    let mut out = Capture::default();
+    runtime
+        .submit(&submit, &mut pages, &mut Time(0), &mut out)
+        .unwrap();
+    assert_eq!(labels(&out), [(target, 0xfeed_beef, 4, 0)]);
+    assert_eq!(
+        read(&runtime, &pages, 1, target, 4),
+        0xfeed_beefu32.to_le_bytes()
+    );
+    let mut neighbor = [0; 4];
+    pages.read(9, 0x5004, &mut neighbor).unwrap();
+    assert_eq!(neighbor, [0xa5; 4]);
+}
+
+#[test]
+fn eos_gds_selector_never_publishes_its_index_and_count_as_a_fence() {
+    // Mesa sid.h: EOS_DATA_SEL_GDS + EOP_DATA_GDS(3, 2). The fourth
+    // dword describes two GDS words, not the immediate value 0x20003.
+    for event in [0x62f, 0x630] {
+        let mut words = eos(LABEL, event, 1, 0x0002_0003);
+        words.extend(eop(LABEL + 16, 1, 2, 42, false));
+        let (mut runtime, mut pages, submit) = setup(&words);
+        let mut out = Capture::default();
+        let fault = runtime
+            .submit(&submit, &mut pages, &mut Time(0), &mut out)
+            .unwrap_err();
+        assert!(
+            matches!(fault, Fault::BadPacket { ref reason, .. } if reason.contains("1 requires GDS"))
+        );
+        assert!(labels(&out).is_empty());
+        assert_failed(&out, 5);
+        assert_eq!(read(&runtime, &pages, 1, LABEL, 64), [0xa5; 64]);
+    }
+}
+
+#[test]
+fn event_and_eos_publication_failures_withhold_all_completion() {
+    struct FailedPublication(PageImages);
+    impl Backing for FailedPublication {
+        fn check(&self, id: u32, off: u64, n: usize, write: bool) -> Result<(), String> {
+            self.0.check(id, off, n, write)
+        }
+        fn read(&self, id: u32, off: u64, bytes: &mut [u8]) -> Result<(), String> {
+            self.0.read(id, off, bytes)
+        }
+        fn write(&mut self, id: u32, off: u64, bytes: &[u8]) -> Result<(), String> {
+            self.0.write(id, off, bytes)
+        }
+        fn publish(&mut self) -> Result<(), String> {
+            Err("authored publication failure".into())
+        }
+    }
+    for mut words in [
+        eos(LABEL, 0x62f, 2, 1),
+        packet(op::EVENT_WRITE, &[0x00100716]),
+        packet(op::EVENT_WRITE, &[0x72c]),
+        packet(op::EVENT_WRITE, &[0x72e]),
+    ] {
+        words.extend(eop(LABEL + 16, 1, 2, 42, false));
+        let (mut runtime, pages, submit) = setup(&words);
+        let mut backing = FailedPublication(pages);
+        let mut out = Capture::default();
+        assert!(runtime
+            .submit(&submit, &mut backing, &mut Time(0), &mut out)
+            .is_err());
+        assert!(labels(&out).is_empty());
+        assert_eq!(read(&runtime, &backing, 1, LABEL, 64), [0xa5; 64]);
+        assert!(!out
+            .events
+            .iter()
+            .any(|e| matches!(e, Event::SubmitComplete { .. })));
+    }
+}
+
+#[test]
+fn event_write_flushes_are_barriers_without_labels_or_statistics_changes() {
+    for control in [
+        0x407, 0x40f, 0x410, // CS/VS/PS_PARTIAL_FLUSH.
+        0x006, 0x016, 0x706, 0x716, 0x00100706, 0x00100716, // Cache flush, optional INV_L2.
+        0x024,      // VGT_FLUSH.
+        0x02a, 0x02c, 0x02e, 0x031, // DB cache, DB meta, CB meta, CB pixel data.
+        0x72c, 0x72e, // GFX7 DB/CB metadata cache-flush index (ln7).
+    ] {
+        let (mut r, mut pages, submit) = setup(&packet(op::EVENT_WRITE, &[control]));
+        let mut out = Capture::default();
+        let sum = r
+            .submit(&submit, &mut pages, &mut Time(0), &mut out)
+            .unwrap();
+        assert_eq!(sum.barriers, 1, "{control:#x}");
+        assert_eq!(sum.labels, 0);
+        assert_eq!(r.state(1).unwrap().pipeline_stats_enabled, None);
+        assert!(labels(&out).is_empty());
+        assert_eq!(read(&r, &pages, 1, LABEL, 64), [0xa5; 64]);
+        assert_eq!(out.logs[0].action, "event_write_barrier");
+    }
+}
+
+#[test]
+fn event_write_admitted_types_reject_every_other_index_and_control() {
+    // Mesa ac_cmdbuf_event_write and gfx7.json; Linux sid.h index 7/INV_L2;
+    // ln7 additionally witnesses index 7 for CB/DB metadata, with no controls.
+    for (event, indices, l2_indices) in [
+        (0x07, &[4][..], &[][..]),
+        (0x0f, &[4][..], &[][..]),
+        (0x10, &[4][..], &[][..]),
+        (0x06, &[0, 7][..], &[7][..]),
+        (0x16, &[0, 7][..], &[7][..]),
+        (0x24, &[0][..], &[][..]),
+        (0x2a, &[0][..], &[][..]),
+        (0x2c, &[0, 7][..], &[][..]),
+        (0x2e, &[0, 7][..], &[][..]),
+        (0x31, &[0][..], &[][..]),
+        (0x19, &[0][..], &[][..]),
+        (0x1a, &[0][..], &[][..]),
+    ] {
+        for index in 0..16 {
+            for reserved in [0, 1 << 20, 1 << 31] {
+                let accepted = match reserved {
+                    0 => indices.contains(&index),
+                    0x0010_0000 => l2_indices.contains(&index),
+                    _ => false,
+                };
+                let control = event | index << 8 | reserved;
+                let mut words = packet(op::EVENT_WRITE, &[control]);
+                words.extend(eop(LABEL, 1, 2, 42, false));
+                let (mut runtime, mut pages, submit) = setup(&words);
+                let mut out = Capture::default();
+                let result = runtime.submit(&submit, &mut pages, &mut Time(0), &mut out);
+                if accepted {
+                    let sum = result.unwrap_or_else(|e| panic!("{control:#x}: {e:?}"));
+                    assert_eq!(sum.barriers, u64::from(!matches!(event, 0x19 | 0x1a)));
+                    assert_eq!(labels(&out), [(LABEL, 42, 4, 2)]);
+                } else {
+                    assert!(
+                        matches!(result, Err(Fault::BadPacket { .. })),
+                        "{control:#x}"
+                    );
+                    assert!(labels(&out).is_empty(), "{control:#x}");
+                    assert_eq!(read(&runtime, &pages, 1, LABEL, 64), [0xa5; 64]);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn event_write_invalid_indices_controls_sampling_and_ce_stay_strict() {
+    for body in [
+        vec![0x007],
+        vec![0x00f],
+        vec![0x010], // Partial flush requires index 4.
+        vec![0x406],
+        vec![0x416],      // Cache flush cannot use partial-flush index.
+        vec![0x00100016], // INV_L2 requires cache-flush index 7.
+        vec![0x00100407],
+        vec![0x80000407], // Unknown partial-flush controls.
+        vec![0x62f],
+        vec![0x630],
+        vec![0x514],       // EOS/EOP events use their own opcodes.
+        vec![0x416, 0, 0], // Sampling body is not a cache event.
+        vec![0x16, 0],
+        vec![0x724],
+        vec![0x1e, 0, 0],
+    ] {
+        let mut words = packet(op::EVENT_WRITE, &body);
+        words.extend(eop(LABEL, 1, 2, 42, false));
+        let (mut r, mut pages, submit) = setup(&words);
+        let mut out = Capture::default();
+        assert!(
+            matches!(
+                r.submit(&submit, &mut pages, &mut Time(0), &mut out),
+                Err(Fault::BadPacket { .. })
+            ),
+            "{body:x?}"
+        );
+        assert!(labels(&out).is_empty());
+    }
+    let (mut r, mut pages, mut submit) = setup(&packet(op::EVENT_WRITE, &[0x407]));
+    submit.ibs[0].kind = 1;
+    assert!(matches!(
+        r.submit(&submit, &mut pages, &mut Time(0), &mut Capture::default()),
+        Err(Fault::BadPacket { .. })
+    ));
 }
 
 #[test]
@@ -3219,6 +3521,7 @@ fn cp_publications_and_gpu_barriers_do_not_acquire_cpu_freshness() {
     for (name, mut words, kind, publishes) in [
         ("write_data", write(LABEL, 0x500, &[9]), 0, true),
         ("eop", eop(LABEL, 1, 0, 9, false), 0, true),
+        ("eos", eos(LABEL, 0x62f, 2, 9), 0, true),
         ("release", eop(LABEL, 2, 0, 9, true), 0, true),
         ("dma_copy", dma(0, LABEL + 16, 4), 0, true),
         ("dma_fill", dma(0x40000000, 9, 4), 0, true),
@@ -3230,6 +3533,8 @@ fn cp_publications_and_gpu_barriers_do_not_acquire_cpu_freshness() {
         if kind == 0 {
             words.extend(packet(op::ACQUIRE_MEM, &[0; 6]));
             words.extend(packet(op::SURFACE_SYNC, &[0; 4]));
+            words.extend(packet(op::EVENT_WRITE, &[0x00100716]));
+            words.extend(packet(op::EVENT_WRITE, &[0x407]));
         } else {
             words.extend(packet(op::WAIT_ON_DE_COUNTER_DIFF, &[1]));
         }
@@ -3262,8 +3567,8 @@ fn cp_publications_and_gpu_barriers_do_not_acquire_cpu_freshness() {
 
 #[test]
 fn unimplemented_pm4_memory_writers_fault_before_publication() {
-    // These are not admitted memory write paths. In particular EOS has its
-    // own decoded Op, while COPY_DATA/atomics remain unknown strict faults.
+    // COPY_DATA/atomics remain unknown strict faults. EOS GDS copies need a
+    // GDS storage model and must never manufacture scalar fence values.
     for words in [
         packet(0x40, &[0x500, LABEL as u32, (LABEL >> 32) as u32, 9, 0]),
         packet(
@@ -3273,7 +3578,7 @@ fn unimplemented_pm4_memory_writers_fault_before_publication() {
         packet(0x1d, &[0; 4]),
         packet(
             op::EVENT_WRITE_EOS,
-            &[0x62f, LABEL as u32, (LABEL >> 32) as u32 | (2 << 29), 9],
+            &[0x62f, LABEL as u32, (LABEL >> 32) as u32 | (1 << 29), 9],
         ),
     ] {
         let (mut runtime, mut pages, submit) = setup(&words);
