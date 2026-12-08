@@ -1,0 +1,802 @@
+// Copyright (c) 2026 Mikołaj Mikołajczyk
+// SPDX-License-Identifier: BSD-2-Clause
+//! Legacy geometry-shader draws (S35 batch 15) on the host Vulkan device: authored
+//! gfx701 ES, GS and VS copy shaders (`support/gs/draw_*.s`) against the same triangles
+//! drawn by a plain VS. The fixed-function state is `support/draw_fixture.rs`'s 64x64
+//! RGBA8 target with a constant-colour PS. No private captures or title bytes.
+use opgpu_drawstate::{
+    regs::reg,
+    state::{self, DrawKind, DrawPacket, Missing, PacketState},
+};
+use opgpu_pm4::{header::pkt3, opcode, words::to_bytes, ShadowRegs, Window};
+use opgpu_runtime::{
+    dump::{self, Dump, Record},
+    *,
+};
+
+const CTX: u32 = 2;
+const CODE: u64 = 0x1_0000_4000;
+const ES: u64 = CODE;
+const GS: u64 = CODE + 0x400;
+const VS: u64 = CODE + 0x800;
+const PS: u64 = CODE + 0xc00;
+const IB: u64 = 0x1_0000_8000;
+const DATA: u64 = 0x1_0001_0000;
+const TABLE: u64 = DATA;
+const VB: u64 = DATA + 0x100;
+const REF_VB: u64 = DATA + 0x2000;
+const TARGET: u64 = 0x1_0002_0000;
+const ESGS: u64 = 0x1_0003_0000;
+const GSVS: u64 = 0x1_0003_4000;
+const PAGE: usize = 16384;
+
+fn words(f: fn() -> Vec<u32>) -> Vec<u8> {
+    to_bytes(&f())
+}
+fn draw_es() -> Vec<u32> {
+    include!("support/gs/draw_es.inc")
+}
+fn draw_gs_quad() -> Vec<u32> {
+    include!("support/gs/draw_gs_quad.inc")
+}
+fn draw_gs_tri() -> Vec<u32> {
+    include!("support/gs/draw_gs_tri.inc")
+}
+fn draw_copy_quad() -> Vec<u32> {
+    include!("support/gs/draw_copy_quad.inc")
+}
+fn draw_copy_tri() -> Vec<u32> {
+    include!("support/gs/draw_copy_tri.inc")
+}
+fn draw_ref_vs() -> Vec<u32> {
+    include!("support/gs/draw_ref_vs.inc")
+}
+fn draw_ref_vs_pos1() -> Vec<u32> {
+    include!("support/gs/draw_ref_vs_pos1.inc")
+}
+/// mov v0,.5; mov v1,1; mov v2,0; mov v3,1; exp mrt0; end (`draw_fixture.rs`).
+const PS_CODE: [u32; 7] = [
+    0x7e0002f0, 0x7e0202f2, 0x7e040280, 0x7e0602f2, 0xf800180f, 0x03020100, 0xbf810000,
+];
+
+/// A V#: base, stride, swizzle, records and word 3 (`0x24fac`: XYZW, FLOAT, 32 bits).
+fn vsharp(va: u64, stride: u32, swizzle: bool, records: u32, word3: u32) -> [u32; 4] {
+    [
+        va as u32,
+        (va >> 32) as u32 | stride << 16 | u32::from(swizzle) << 31,
+        records,
+        word3,
+    ]
+}
+
+/// A legacy GS pipeline: GS code, copy shader, VGT_GS_MAX_VERT_OUT, input primitive.
+struct Pipeline {
+    gs: fn() -> Vec<u32>,
+    copy: fn() -> Vec<u32>,
+    max_vert: u32,
+}
+
+/// One draw of `count` vertices of primitive `prim` from `vertices` through `pipeline`,
+/// or, with `None`, the reference VS drawing `reference` as a triangle list.
+fn scene(
+    pipeline: Option<&Pipeline>,
+    prim: u32,
+    vertices: &[[f32; 4]],
+    reference: &[[f32; 4]],
+) -> Dump {
+    scene_with(pipeline, prim, vertices, reference, &[], draw_ref_vs)
+}
+
+/// [`scene`] with `tweak` register writes after the authored state and `reference_vs`
+/// as the plain VS.
+fn scene_with(
+    pipeline: Option<&Pipeline>,
+    prim: u32,
+    vertices: &[[f32; 4]],
+    reference: &[[f32; 4]],
+    tweak: &[(u32, u32)],
+    reference_vs: fn() -> Vec<u32>,
+) -> Dump {
+    let mut code = vec![0; PAGE];
+    let mut put = |va: u64, bytes: Vec<u8>| {
+        let at = (va - CODE) as usize;
+        code[at..at + bytes.len()].copy_from_slice(&bytes);
+    };
+    put(ES, words(draw_es));
+    put(PS, to_bytes(&PS_CODE));
+    let (vs, count) = match pipeline {
+        Some(p) => {
+            put(GS, words(p.gs));
+            put(VS, words(p.copy));
+            (VS, vertices.len() as u32)
+        }
+        None => {
+            put(VS, words(reference_vs));
+            (VS, reference.len() as u32)
+        }
+    };
+    let max_vert = pipeline.map_or(1, |p| p.max_vert);
+    let itemsize = 4 * max_vert;
+    let mut table = Vec::new();
+    // ES write: swizzled, ELEMENT_SIZE 4 bytes, INDEX_STRIDE 64, ADD_TID (radeonsi).
+    table.extend(vsharp(
+        ESGS,
+        0,
+        true,
+        PAGE as u32,
+        0x24fac | 1 << 19 | 3 << 21 | 1 << 23,
+    ));
+    // GS read: linear.
+    table.extend(vsharp(ESGS, 0, false, PAGE as u32, 0x24fac));
+    // GS write: STRIDE 4 * itemsize, ELEMENT_SIZE 4, INDEX_STRIDE 16, ADD_TID, 64 records.
+    table.extend(vsharp(
+        GSVS,
+        4 * itemsize,
+        true,
+        64,
+        0x24fac | 1 << 19 | 1 << 21 | 1 << 23,
+    ));
+    // Copy-shader read: linear.
+    table.extend(vsharp(GSVS, 0, false, PAGE as u32, 0x24fac));
+    table.extend(vsharp(VB, 16, false, vertices.len() as u32, 0x24fac));
+    table.extend(vsharp(REF_VB, 16, false, reference.len() as u32, 0x24fac));
+    let mut data = vec![0; PAGE];
+    let mut write = |va: u64, bytes: Vec<u8>| {
+        let at = (va - DATA) as usize;
+        data[at..at + bytes.len()].copy_from_slice(&bytes);
+    };
+    write(TABLE, to_bytes(&table));
+    let floats =
+        |v: &[[f32; 4]]| -> Vec<u8> { v.iter().flatten().flat_map(|f| f.to_le_bytes()).collect() };
+    write(VB, floats(vertices));
+    write(REF_VB, floats(reference));
+
+    let mut regs = ShadowRegs::new();
+    let mut set = |r: u32, v: &[u32]| {
+        regs.write(r, v.iter().copied()).unwrap();
+    };
+    for (r, v) in [
+        (0xa083, 0xffff),
+        (reg::SPI_SHADER_PGM_LO_VS, (vs >> 8) as u32),
+        (reg::SPI_SHADER_PGM_HI_VS, (vs >> 40) as u32),
+        (reg::SPI_SHADER_PGM_RSRC1_VS, 0x002c0001),
+        (reg::SPI_SHADER_PGM_RSRC2_VS, 2 << 1),
+        (reg::SPI_SHADER_USER_DATA_VS_0, TABLE as u32),
+        (reg::SPI_SHADER_USER_DATA_VS_0 + 1, (TABLE >> 32) as u32),
+        (reg::SPI_SHADER_PGM_LO_PS, (PS >> 8) as u32),
+        (reg::SPI_SHADER_PGM_HI_PS, (PS >> 40) as u32),
+        (reg::SPI_SHADER_PGM_RSRC1_PS, 0x002c0000),
+        (reg::SPI_SHADER_PGM_RSRC2_PS, 0),
+        (reg::SPI_SHADER_POS_FORMAT, 4),
+        (reg::SPI_SHADER_COL_FORMAT, 9),
+        (reg::CB_COLOR_CONTROL, 0xcc0010),
+        (reg::CB_TARGET_MASK, 15),
+        (reg::CB_SHADER_MASK, 15),
+        (reg::CB_COLOR0_BASE, (TARGET >> 8) as u32),
+        (reg::CB_COLOR0_PITCH, 7),
+        (reg::CB_COLOR0_SLICE, 63),
+        (reg::CB_COLOR0_INFO, 0x8828),
+        (reg::CB_COLOR0_ATTRIB, 8),
+        (reg::PA_CL_VPORT_XSCALE, 32f32.to_bits()),
+        (reg::PA_CL_VPORT_XOFFSET, 32f32.to_bits()),
+        (reg::PA_CL_VPORT_YSCALE, (-32f32).to_bits()),
+        (reg::PA_CL_VPORT_YOFFSET, 32f32.to_bits()),
+        (reg::PA_CL_VPORT_ZSCALE, 0.5f32.to_bits()),
+        (reg::PA_CL_VPORT_ZOFFSET, 0.5f32.to_bits()),
+        (reg::PA_CL_VTE_CNTL, 0x43f),
+        (0xa2f9, 0x2d),
+        (reg::PA_SC_VPORT_ZMAX_0, 1f32.to_bits()),
+        (reg::PA_SC_SCREEN_SCISSOR_BR, 64 | (64 << 16)),
+        (reg::PA_SC_WINDOW_SCISSOR_TL, 0x80000000),
+        (reg::PA_SC_WINDOW_SCISSOR_BR, 64 | (64 << 16)),
+        (reg::PA_SC_GENERIC_SCISSOR_TL, 0x80000000),
+        (reg::PA_SC_GENERIC_SCISSOR_BR, 64 | (64 << 16)),
+    ] {
+        set(r, &[v]);
+    }
+    if pipeline.is_some() {
+        // ES real, GS on, VS copy shader; GS_SCENARIO_G, CUT_128, write optimizations.
+        set(reg::VGT_SHADER_STAGES_EN, &[0xb0]);
+        set(reg::VGT_PRIMITIVE_TYPE, &[prim]);
+        set(
+            reg::SPI_SHADER_PGM_LO_ES,
+            &[(ES >> 8) as u32, (ES >> 40) as u32],
+        );
+        set(reg::SPI_SHADER_PGM_RSRC1_ES, &[3 | 2 << 6, 2 << 1]);
+        set(
+            reg::SPI_SHADER_USER_DATA_ES_0,
+            &[TABLE as u32, (TABLE >> 32) as u32],
+        );
+        set(
+            reg::SPI_SHADER_PGM_LO_GS,
+            &[(GS >> 8) as u32, (GS >> 40) as u32],
+        );
+        set(reg::SPI_SHADER_PGM_RSRC1_GS, &[3 | 2 << 6, 2 << 1]);
+        set(
+            reg::SPI_SHADER_USER_DATA_GS_0,
+            &[TABLE as u32, (TABLE >> 32) as u32],
+        );
+        set(reg::VGT_GS_MODE, &[0x180033]);
+        set(reg::VGT_GS_OUT_PRIM_TYPE, &[2]);
+        set(reg::VGT_GS_MAX_VERT_OUT, &[max_vert]);
+        set(reg::VGT_GS_INSTANCE_CNT, &[0]);
+        set(reg::VGT_ESGS_RING_ITEMSIZE, &[4]);
+        set(reg::VGT_GSVS_RING_ITEMSIZE, &[itemsize]);
+        set(reg::VGT_GS_VERT_ITEMSIZE, &[4, 0, 0, 0]);
+        set(reg::VGT_PRIMITIVEID_EN, &[0]);
+    } else {
+        set(reg::VGT_SHADER_STAGES_EN, &[0]);
+        set(reg::VGT_PRIMITIVE_TYPE, &[4]);
+    }
+    for &(r, v) in tweak {
+        set(r, &[v]);
+    }
+    let packet = DrawPacket {
+        kind: DrawKind::Auto,
+        count,
+        initiator: 2,
+        predicate: false,
+    };
+    // All remaining inputs are explicitly authored zeros, as in draw_fixture.rs.
+    for _ in 0..3 {
+        let d = state::derive(
+            &regs,
+            &PacketState {
+                num_instances: Some(1),
+                ..Default::default()
+            },
+            packet,
+        );
+        for m in d.missing {
+            if let Missing::Reg(r) = m {
+                regs.write(r, [0]).unwrap();
+            }
+        }
+    }
+    let mut ib = vec![pkt3(opcode::NUM_INSTANCES, 0, false), 1];
+    for window in Window::ALL {
+        for (r, v) in regs.iter(window) {
+            let (op, base) = match window {
+                Window::Context => (opcode::SET_CONTEXT_REG, 0xa000),
+                Window::Sh => (opcode::SET_SH_REG, 0x2c00),
+                Window::Uconfig => (opcode::SET_UCONFIG_REG, 0xc000),
+                Window::Config => (opcode::SET_CONFIG_REG, 0x2000),
+            };
+            ib.extend([pkt3(op, 1, false), r - base, v]);
+        }
+    }
+    ib.extend([pkt3(opcode::DRAW_INDEX_AUTO, 1, false), count, 2]);
+    ib.extend([
+        pkt3(opcode::EVENT_WRITE_EOP, 4, false),
+        0x514,
+        (IB + 8192) as u32,
+        ((IB + 8192) >> 32) as u32 | (2 << 29) | (2 << 24),
+        0x1234,
+        0,
+    ]);
+    let mut ib_page = vec![0; PAGE];
+    ib_page[..ib.len() * 4].copy_from_slice(&to_bytes(&ib));
+    let mut records = vec![Record::Message(dump::create_message(CTX, 1, 1))];
+    for (id, (va, bytes)) in [
+        (CODE, code),
+        (IB, ib_page),
+        (DATA, data),
+        (TARGET, vec![17; PAGE]),
+        (ESGS, vec![0x5a; PAGE]),
+        (GSVS, vec![0x5a; PAGE]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        records.push(Record::Message(dump::map_message(
+            CTX,
+            &Map {
+                va,
+                size: PAGE as u64,
+                attr: GPU_READ | GPU_WRITE,
+                backing: id as u32,
+                backing_offset: 0,
+            },
+            2,
+        )));
+        records.push(Record::Page {
+            id: id as u32,
+            offset: 0,
+            bytes,
+        });
+    }
+    records.push(Record::Message(dump::submit_message(
+        &Submit {
+            ctx: CTX,
+            queue: 0,
+            submit_id: 1,
+            flip_token: 0,
+            flags: 0,
+            ibs: vec![Ib {
+                va: IB,
+                dwords: ib.len() as u32,
+                kind: 0,
+            }],
+        },
+        3,
+    )));
+    Dump { records }
+}
+
+#[derive(Default)]
+struct Capture;
+impl Sink for Capture {
+    fn event(&mut self, _: Event) {}
+    fn log(&mut self, _: Log) {}
+}
+struct Time;
+impl clock::Clock for Time {
+    fn elapsed_ns(&mut self) -> u128 {
+        0
+    }
+}
+
+/// The target after the draw, and the submit summary.
+fn render(d: &Dump, mode: draw::GpuMode) -> (Vec<u8>, Summary) {
+    let mut r = Runtime::default();
+    let mut engine = draw::DrawEngine::default();
+    engine.mode = mode;
+    r.lane.draws = Some(engine);
+    let mut p = PageImages::default();
+    let sum = d.replay(&mut r, &mut p, &mut Time, &mut Capture).unwrap()[0];
+    // Resident mode publishes the target at the next dependency; this is one.
+    r.lane
+        .draws
+        .as_mut()
+        .unwrap()
+        .flush(&r.device.mappings, &mut p)
+        .unwrap();
+    let mut out = vec![0; PAGE];
+    r.device.mappings.read(&p, CTX, TARGET, &mut out).unwrap();
+    (out, sum)
+}
+
+fn same_as_reference(
+    pipeline: &Pipeline,
+    prim: u32,
+    vertices: &[[f32; 4]],
+    reference: &[[f32; 4]],
+) {
+    for mode in [draw::GpuMode::Faithful, draw::GpuMode::Resident] {
+        let (expected, sum) = render(&scene(None, 4, &[], reference), mode);
+        assert_eq!(sum.executed_draws, 1);
+        assert_ne!(expected, vec![17; PAGE]);
+        let (actual, sum) = render(&scene(Some(pipeline), prim, vertices, reference), mode);
+        assert_eq!((sum.executed_draws, sum.skipped_draws), (1, 0), "{mode:?}");
+        let differ = actual
+            .chunks(4)
+            .zip(expected.chunks(4))
+            .filter(|(a, b)| a != b)
+            .count();
+        assert_eq!(differ, 0, "{mode:?}: {differ} pixels differ");
+    }
+}
+
+#[test]
+#[ignore = "requires host Vulkan; GS point-to-quad expansion over two GS waves against plain VS quads"]
+fn point_to_quad_matches_plain_triangles() {
+    // 70 points (a 64-lane GS wave and a 6-lane one) on a 10 x 7 grid of 4 x 4 pixel quads.
+    let px = 2.0 / 64.0;
+    let points: Vec<[f32; 4]> = (0..70)
+        .map(|i| {
+            let (x, y) = ((i % 10) as f32, (i / 10) as f32);
+            [
+                -1.0 + (3.0 + 6.0 * x) * px,
+                -1.0 + (3.0 + 6.0 * y) * px,
+                2.0 * px,
+                1.0,
+            ]
+        })
+        .collect();
+    let mut reference = Vec::new();
+    for p in &points {
+        let (x, y, s) = (p[0], p[1], p[2]);
+        let v = [
+            [x - s, y - s],
+            [x + s, y - s],
+            [x - s, y + s],
+            [x + s, y + s],
+        ];
+        for k in [0, 1, 2, 1, 3, 2] {
+            reference.push([v[k][0], v[k][1], 0.0, 1.0]);
+        }
+    }
+    let pipeline = Pipeline {
+        gs: draw_gs_quad,
+        copy: draw_copy_quad,
+        max_vert: 4,
+    };
+    same_as_reference(&pipeline, 1, &points, &reference);
+}
+
+#[test]
+#[ignore = "requires host Vulkan; GS triangle passthrough against the same plain VS triangles"]
+fn triangle_passthrough_matches_plain_triangles() {
+    let triangles: Vec<[f32; 4]> = [
+        [-1.0, -1.0],
+        [1.0, -1.0],
+        [-1.0, 1.0],
+        [0.25, 0.25],
+        [0.75, 0.5],
+        [0.5, 0.9],
+    ]
+    .iter()
+    .map(|v| [v[0], v[1], 0.0, 1.0])
+    .collect();
+    let pipeline = Pipeline {
+        gs: draw_gs_tri,
+        copy: draw_copy_tri,
+        max_vert: 3,
+    };
+    same_as_reference(&pipeline, 4, &triangles, &triangles);
+}
+
+/// Also export the loaded position as PARAM0, giving every vertex a distinct varying.
+fn with_position_param(mut code: Vec<u32>) -> Vec<u32> {
+    let end = code.len() - 1;
+    code.splice(end..end, [0xf800020f, 0x07060504]); // exp param0 v4, v5, v6, v7
+    code
+}
+
+fn flat_copy_tri() -> Vec<u32> {
+    with_position_param(draw_copy_tri())
+}
+
+fn flat_copy_quad() -> Vec<u32> {
+    with_position_param(draw_copy_quad())
+}
+
+fn flat_ref_vs() -> Vec<u32> {
+    with_position_param(draw_ref_vs())
+}
+
+/// Read PARAM0 through the ordinary PS interpolation instructions. FLAT_SHADE in
+/// SPI_PS_INPUT_CNTL selects its provoking corner for every component.
+fn flat_ps(dump: &mut Dump) {
+    let ps = [
+        0xbefc0380, // s_mov_b32 m0, 0
+        0xc8100000, 0xc8110001, // v_interp_p1/p2_f32 v4, v0/v1, attr0.x
+        0xc8140100, 0xc8150101, // v5, attr0.y
+        0xc8180200, 0xc8190201, // v6, attr0.z
+        0xc81c0300, 0xc81d0301, // v7, attr0.w
+        0xf800180f, 0x07060504, // exp mrt0 v4, v5, v6, v7 done vm
+        0xbf810000,
+    ];
+    for r in &mut dump.records {
+        if let Record::Page { id: 0, bytes, .. } = r {
+            let at = (PS - CODE) as usize;
+            bytes[at..at + ps.len() * 4].copy_from_slice(&to_bytes(&ps));
+            return;
+        }
+    }
+    panic!("missing code page");
+}
+
+fn flat_state(last: bool) -> [(u32, u32); 8] {
+    [
+        (reg::PA_SU_SC_MODE_CNTL, u32::from(last) << 19),
+        (reg::SPI_VS_OUT_CONFIG, 0),
+        (reg::SPI_PS_INPUT_ENA, 2),
+        (reg::SPI_PS_INPUT_ADDR, 2),
+        (reg::SPI_PS_IN_CONTROL, 1),
+        (reg::SPI_PS_INPUT_CNTL_0, 1 << 10),
+        (reg::SPI_SHADER_PGM_RSRC1_PS, 0x002c0001),
+        (reg::SPI_SHADER_PGM_RSRC2_PS, 0),
+    ]
+}
+
+#[test]
+fn flat_copy_fixture_shaders_validate_without_gpu() {
+    for (copy, max_vert) in [(flat_copy_tri as fn() -> Vec<u32>, 3), (flat_copy_quad, 4)] {
+        let pipeline = Pipeline {
+            gs: draw_gs_tri,
+            copy,
+            max_vert,
+        };
+        let mut dump = scene_with(
+            Some(&pipeline),
+            4,
+            &[[0.0; 4]; 3],
+            &[],
+            &flat_state(true),
+            flat_ref_vs,
+        );
+        flat_ps(&mut dump);
+        let mut r = Runtime::default();
+        let mut pages = PageImages::default();
+        dump.replay(&mut r, &mut pages, &mut Time, &mut Capture)
+            .unwrap();
+        let mut regs = r.state(CTX).unwrap().regs.clone();
+        regs.write(reg::VGT_SHADER_STAGES_EN, [0]).unwrap();
+        let d = state::derive(
+            &regs,
+            &PacketState {
+                num_instances: Some(1),
+                ..Default::default()
+            },
+            DrawPacket {
+                kind: DrawKind::Auto,
+                count: 3,
+                initiator: 2,
+                predicate: false,
+            },
+        );
+        for shader in &d.shaders {
+            let program = draw::read_program(&r.device.mappings, &pages, CTX, shader.addr).unwrap();
+            assert_eq!(draw::DrawEngine::program_refusal(&program), None);
+            let mut abi = shader::GraphicsAbi::new(
+                shader.clone(),
+                d.launch(shader.stage).unwrap(),
+                d.io.col_format,
+                true,
+            )
+            .with_io(d.io);
+            let spv = opgpu_gcn_spirv::compile(&program, &mut abi).unwrap();
+            let path = std::env::temp_dir().join(format!(
+                "s35-esgs-flat-{}-{max_vert}-{:?}.spv",
+                std::process::id(),
+                shader.stage
+            ));
+            std::fs::write(&path, to_bytes(&spv)).unwrap();
+            let result = std::process::Command::new("spirv-val")
+                .args(["--target-env", "vulkan1.1"])
+                .arg(&path)
+                .output()
+                .unwrap();
+            std::fs::remove_file(path).unwrap();
+            assert!(
+                result.status.success(),
+                "{:?}: {}",
+                shader.stage,
+                String::from_utf8_lossy(&result.stderr)
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires host Vulkan; GS copy PARAM0 flat shading, first/last and even/odd strip triangles"]
+fn flat_copy_varyings_match_plain_triangles() {
+    let triangle = [
+        [-0.75, -0.75, 0.25, 1.0],
+        [0.75, -0.75, 0.5, 1.0],
+        [0.0, 0.75, 0.75, 1.0],
+    ];
+    let point = [[0.25, 0.25, 0.25, 1.0]];
+    let quad = [
+        [0.0, 0.0, 0.0, 1.0],
+        [0.5, 0.0, 0.0, 1.0],
+        [0.0, 0.5, 0.0, 1.0],
+        // Odd strip triangle with its first/last provoking vertices in list order.
+        [0.5, 0.0, 0.0, 1.0],
+        [0.5, 0.5, 0.0, 1.0],
+        [0.0, 0.5, 0.0, 1.0],
+    ];
+    for last in [false, true] {
+        let tweak = flat_state(last);
+        // For last provoking, the odd strip triangle must end in emitted vertex 3.
+        let mut quad_ref = quad;
+        if last {
+            quad_ref[3..].rotate_right(1);
+        }
+        for (pipeline, prim, input, reference) in [
+            (
+                Pipeline {
+                    gs: draw_gs_tri,
+                    copy: flat_copy_tri,
+                    max_vert: 3,
+                },
+                4,
+                triangle.as_slice(),
+                triangle.as_slice(),
+            ),
+            (
+                Pipeline {
+                    gs: draw_gs_quad,
+                    copy: flat_copy_quad,
+                    max_vert: 4,
+                },
+                1,
+                point.as_slice(),
+                quad_ref.as_slice(),
+            ),
+        ] {
+            for mode in [draw::GpuMode::Faithful, draw::GpuMode::Resident] {
+                let mut expected = scene_with(None, 4, &[], reference, &tweak, flat_ref_vs);
+                flat_ps(&mut expected);
+                let (expected, sum) = render(&expected, mode);
+                assert_eq!((sum.executed_draws, sum.skipped_draws), (1, 0));
+                assert_ne!(expected, vec![17; PAGE]);
+                if prim == 4 {
+                    // BGRA8 target: the triangle centre must use c2 of vertex 0 or 2.
+                    let pixel = &expected[(32 * 64 + 32) * 4..(32 * 64 + 33) * 4];
+                    assert_eq!(
+                        pixel,
+                        if last {
+                            &[191, 191, 0, 255]
+                        } else {
+                            &[64, 0, 0, 255]
+                        }
+                    );
+                }
+                let mut actual = scene_with(Some(&pipeline), prim, input, &[], &tweak, flat_ref_vs);
+                flat_ps(&mut actual);
+                let (actual, sum) = render(&actual, mode);
+                assert_eq!((sum.executed_draws, sum.skipped_draws), (1, 0));
+                assert_eq!(actual, expected, "prim={prim} last={last} {mode:?}");
+            }
+        }
+    }
+}
+
+/// The engine's refusal and the guest bytes of the target and both rings afterwards.
+fn refusal(d: &Dump) -> (Vec<&'static str>, Vec<u8>) {
+    let mut r = Runtime::default();
+    r.lane.draws = Some(draw::DrawEngine::default());
+    let mut p = PageImages::default();
+    let sum = d.replay(&mut r, &mut p, &mut Time, &mut Capture).unwrap()[0];
+    assert_eq!((sum.executed_draws, sum.skipped_draws), (0, 1));
+    let reasons = r
+        .lane
+        .draws
+        .as_ref()
+        .unwrap()
+        .refusals
+        .keys()
+        .copied()
+        .collect();
+    let mut bytes = vec![0; 3 * PAGE];
+    for (n, va) in [TARGET, ESGS, GSVS].into_iter().enumerate() {
+        r.device
+            .mappings
+            .read(&p, CTX, va, &mut bytes[n * PAGE..(n + 1) * PAGE])
+            .unwrap();
+    }
+    (reasons, bytes)
+}
+
+#[test]
+fn copy_draw_refusals_are_named_and_leave_memory_untouched() {
+    let quad = Pipeline {
+        gs: draw_gs_quad,
+        copy: draw_copy_quad,
+        max_vert: 4,
+    };
+    let point = [[0.0, 0.0, 0.1, 1.0]];
+    let untouched = [vec![17; PAGE], vec![0x5a; 2 * PAGE]].concat();
+    for (tweak, reason) in [
+        (
+            vec![(reg::VGT_GS_OUT_PRIM_TYPE, 0)],
+            "skipped_gs_copy_output_prim",
+        ),
+        (
+            vec![(reg::VGT_GS_OUT_PRIM_TYPE, 1)],
+            "skipped_gs_copy_output_prim",
+        ),
+        // VS_OUT_MISC_VEC_ENA | USE_VTX_RENDER_TARGET_INDX: a layered copy draw.
+        (
+            vec![
+                (reg::SPI_SHADER_POS_FORMAT, 0x44),
+                (reg::PA_CL_VS_OUT_CNTL, MISC_LAYER),
+            ],
+            "skipped_PA_CL_VS_OUT_CNTL_exports",
+        ),
+        // The GS emits four vertices; two are allowed. Found only by running it.
+        (
+            vec![
+                (reg::VGT_GS_MAX_VERT_OUT, 2),
+                (reg::VGT_GSVS_RING_ITEMSIZE, 8),
+            ],
+            "skipped_gs_max_vert_out_exceeded",
+        ),
+    ] {
+        let (reasons, bytes) = refusal(&scene_with(
+            Some(&quad),
+            1,
+            &point,
+            &[],
+            &tweak,
+            draw_ref_vs,
+        ));
+        assert_eq!(reasons, [reason]);
+        assert!(bytes == untouched, "{reason}: guest memory changed");
+    }
+}
+
+#[test]
+fn gs_draw_is_skipped_by_name_without_a_draw_engine() {
+    let pipeline = Pipeline {
+        gs: draw_gs_tri,
+        copy: draw_copy_tri,
+        max_vert: 3,
+    };
+    let mut r = Runtime::default();
+    let mut p = PageImages::default();
+    let sum = scene(Some(&pipeline), 4, &[[0.0; 4]; 3], &[])
+        .replay(&mut r, &mut p, &mut Time, &mut Capture)
+        .unwrap()[0];
+    assert_eq!((sum.executed_draws, sum.skipped_draws), (0, 1));
+}
+
+/// `PA_CL_VS_OUT_CNTL` `VS_OUT_MISC_VEC_ENA` (bit 21) | `USE_VTX_RENDER_TARGET_INDX`
+/// (bit 18), Mesa `gfx7.json`.
+const MISC_LAYER: u32 = 1 << 21 | 1 << 18;
+
+fn plain_triangles() -> Vec<[f32; 4]> {
+    [
+        [-1.0, -1.0],
+        [1.0, -1.0],
+        [-1.0, 1.0],
+        [0.25, 0.25],
+        [0.75, 0.5],
+        [0.5, 0.9],
+    ]
+    .iter()
+    .map(|v| [v[0], v[1], 0.0, 1.0])
+    .collect()
+}
+
+#[test]
+#[ignore = "requires host Vulkan; a VS exporting POS1 with PA_CL_VS_OUT_CNTL 0 draws like a POS0-only VS"]
+fn unused_pos1_export_renders_like_pos0_only() {
+    let triangles = plain_triangles();
+    for mode in [draw::GpuMode::Faithful, draw::GpuMode::Resident] {
+        let (expected, sum) = render(&scene(None, 4, &[], &triangles), mode);
+        assert_eq!(sum.executed_draws, 1);
+        assert_ne!(expected, vec![17; PAGE]);
+        let pos1 = scene_with(
+            None,
+            4,
+            &[],
+            &triangles,
+            &[(reg::SPI_SHADER_POS_FORMAT, 0x44)],
+            draw_ref_vs_pos1,
+        );
+        let (actual, sum) = render(&pos1, mode);
+        assert_eq!((sum.executed_draws, sum.skipped_draws), (1, 0), "{mode:?}");
+        assert!(actual == expected, "{mode:?}: POS1 changed the pixels");
+    }
+}
+
+#[test]
+fn consumed_or_invalid_pos1_is_refused_by_name() {
+    let triangles = plain_triangles();
+    let untouched = [vec![17; PAGE], vec![0x5a; 2 * PAGE]].concat();
+    for (tweak, reason) in [
+        (
+            vec![
+                (reg::SPI_SHADER_POS_FORMAT, 0x44),
+                (reg::PA_CL_VS_OUT_CNTL, MISC_LAYER),
+            ],
+            "skipped_PA_CL_VS_OUT_CNTL_exports",
+        ),
+        // Clip distances 0-3 in the CCDIST0 vector (POS2).
+        (
+            vec![
+                (reg::SPI_SHADER_POS_FORMAT, 0x444),
+                (reg::PA_CL_VS_OUT_CNTL, 1 << 22 | 0xf),
+            ],
+            "skipped_PA_CL_VS_OUT_CNTL_exports",
+        ),
+        // POS1_EXPORT_FORMAT 5 is not an SPI_SHADER_FORMAT value.
+        (
+            vec![(reg::SPI_SHADER_POS_FORMAT, 0x54)],
+            "skipped_unknown_draw_state",
+        ),
+        // POS0 must stay 4COMP.
+        (
+            vec![(reg::SPI_SHADER_POS_FORMAT, 0x42)],
+            "skipped_graphics_io",
+        ),
+    ] {
+        let d = scene_with(None, 4, &[], &triangles, &tweak, draw_ref_vs_pos1);
+        let (reasons, bytes) = refusal(&d);
+        assert_eq!(reasons, [reason]);
+        assert!(bytes == untouched, "{reason}: guest memory changed");
+    }
+}

@@ -194,15 +194,7 @@ fn run<'a, B: Backing>(
     for i in 0..launch.user_sgprs {
         user.push(register(regs, USER_DATA + u32::from(i), at)?);
     }
-    let memory = RefCell::new(Transaction {
-        maps,
-        backing,
-        ctx,
-        at,
-        dirty: BTreeMap::new(),
-        io: 0,
-        fault: None,
-    });
+    let memory = RefCell::new(Transaction::new(maps, backing, ctx, at));
     // Buffer and image accesses share the transaction: one MAP/permission
     // contract, one forwarding map, one budget and one commit/undo.
     let mut port = Port(&memory);
@@ -336,6 +328,32 @@ fn axis_index(axis: Axis) -> usize {
     }
 }
 
+/// What a CPU-executed graphics stage admits beyond compute (`crate::gs`). Compute
+/// passes [`Allow::COMPUTE`]; every other refusal below is shared.
+#[derive(Clone, Copy)]
+pub(crate) struct Allow {
+    /// Prefix of refusal messages.
+    pub stage: &'static str,
+    /// `s_sendmsg` (it reads M0). The caller validates every executed message.
+    pub messages: bool,
+    /// `s_swappc_b64` in a shader and `s_setpc_b64` in a subroutine (fetch-shader calls).
+    /// The caller summarizes each callee at its call site before [`crate::compute_inputs::validate`].
+    pub calls: bool,
+    /// LDS instructions and `s_barrier` (`crate::compute_lds`, workgroup execution).
+    pub lds: bool,
+    /// Image load/store (`crate::compute_images`, the compute image unit).
+    pub images: bool,
+}
+impl Allow {
+    pub const COMPUTE: Allow = Allow {
+        stage: "compute",
+        messages: false,
+        calls: false,
+        lds: true,
+        images: true,
+    };
+}
+
 /// Static refusal at every reachable instruction, including untaken branches.
 /// The interpreter checks ALU allocations dynamically; memory operands need the
 /// additional checks here. Never invent TG_SIZE, scratch or privileged state.
@@ -344,22 +362,42 @@ fn admit(
     launch: &launch::Launch,
     at: u64,
 ) -> Result<crate::compute_inputs::MissingImageCoords, Fault> {
+    let accesses = accesses(program, launch, at, Allow::COMPUTE)?;
+    crate::compute_inputs::validate(program, launch, &accesses, at)
+}
+
+/// [`admit`]'s per-instruction refusals and register accesses, without the
+/// initialization gate.
+pub(crate) fn accesses(
+    program: &Program,
+    launch: &launch::Launch,
+    at: u64,
+    allow: Allow,
+) -> Result<BTreeMap<usize, crate::compute_inputs::Access>, Fault> {
     let tg_size = launch.sgpr(SgprInput::TgSize);
     let mut accesses = BTreeMap::new();
     for &(offset, i) in &program.insts {
         let name = i.name();
+        let stage = allow.stage;
         let refuse =
-            |why: &str| Fault::packet(at, format!("compute {name} at dword {offset}: {why}"));
+            |why: &str| Fault::packet(at, format!("{stage} {name} at dword {offset}: {why}"));
         let unsupported = match i.format {
+            Format::Ds if !allow.lds => Some("LDS/GDS is unsupported"),
+            Format::Mimg if !allow.images => Some("images are unsupported"),
+            _ if name == "s_barrier" && !allow.lds => Some("workgroup barriers are unsupported"),
             Format::Ds => crate::compute_lds::refusal(&i),
             Format::Exp => Some("compute exports are unsupported"),
             Format::Vintrp => Some("pixel interpolation in compute is unsupported"),
             Format::Flat => Some("FLAT/scratch addressing is unsupported"),
-            _ if name.starts_with("s_sendmsg") => Some("compute messages are unsupported"),
+            _ if name.starts_with("s_sendmsg") && !(allow.messages && name == "s_sendmsg") => {
+                Some("compute messages are unsupported")
+            }
             _ if name == "s_memtime" => Some("compute clock is unsupported"),
             _ if name.contains("movrel") => Some("relative register addressing is unsupported"),
             _ if name.starts_with("buffer_atomic") => Some("buffer atomics are unsupported"),
-            _ if name.starts_with("s_swappc") || name.starts_with("s_setpc") => {
+            _ if (name.starts_with("s_swappc") || name.starts_with("s_setpc"))
+                && !(allow.calls && matches!(name, "s_swappc_b64" | "s_setpc_b64")) =>
+            {
                 Some("compute calls are unsupported")
             }
             _ if matches!(name, "v_readlane_b32" | "v_writelane_b32") => {
@@ -413,7 +451,10 @@ fn admit(
                 if name != "s_getpc_b64" {
                     check(ssrc0, a, true)?;
                 }
-                check(sdst, d, false)?;
+                // s_setpc_b64 (a subroutine return) has no destination.
+                if name != "s_setpc_b64" {
+                    check(sdst, d, false)?;
+                }
             }
             Body::Sop2 { sdst, ssrc0, ssrc1 } => {
                 check(ssrc0, a, true)?;
@@ -569,13 +610,15 @@ fn admit(
                     check(o, width, read)?;
                 }
             }
+            // CI ISA S_SENDMSG: GS messages carry the wave id in M0[7:0].
+            Body::Sopp { .. } if name == "s_sendmsg" => check(Operand::M0, 1, true)?,
             Body::Sopp { .. } => (),
             _ => unreachable!("other formats were refused above"),
         }
         access.implicit(&i);
         accesses.insert(offset, access);
     }
-    crate::compute_inputs::validate(program, launch, &accesses, at)
+    Ok(accesses)
 }
 
 // CI ISA VOP3 encodes three fields even for VOP1/VOP2/compare operations.
@@ -631,6 +674,7 @@ fn vop3_sources(i: &opgpu_gcn::decode::Instruction) -> usize {
 
 /// Store forwarding is keyed by translated backing bytes, so two guest VAs for
 /// the same memory observe one value. A failed lane/wave discards the whole map.
+/// Also the ES/GS ring journal (`crate::gs`).
 pub(crate) struct Transaction<'a, B> {
     maps: &'a Mappings,
     backing: &'a mut B,
@@ -640,7 +684,22 @@ pub(crate) struct Transaction<'a, B> {
     io: usize,
     fault: Option<Fault>,
 }
-impl<B: Backing> Transaction<'_, B> {
+impl<'a, B: Backing> Transaction<'a, B> {
+    pub(crate) fn new(maps: &'a Mappings, backing: &'a mut B, ctx: u32, at: u64) -> Self {
+        Transaction {
+            maps,
+            backing,
+            ctx,
+            at,
+            dirty: BTreeMap::new(),
+            io: 0,
+            fault: None,
+        }
+    }
+    /// The fault a failed [`Memory`] access recorded, if any.
+    pub(crate) fn take_fault(&mut self) -> Option<Fault> {
+        self.fault.take()
+    }
     /// Preserve a detailed image-unit refusal across the interpreter's static
     /// string error interface, just as `access` preserves memory faults.
     pub(crate) fn image_fault(&mut self, reason: impl Into<String>) {
@@ -659,7 +718,7 @@ impl<B: Backing> Transaction<'_, B> {
             MemFault
         })
     }
-    fn commit(self) -> Result<(), Fault> {
+    pub(crate) fn commit(self) -> Result<(), Fault> {
         let mut writes: Vec<(u32, u64, Vec<u8>, Vec<u8>)> = Vec::new();
         for ((id, off), byte) in self.dirty {
             if let Some(last) = writes

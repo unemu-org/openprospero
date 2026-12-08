@@ -166,6 +166,34 @@ impl Access {
             self.changes_exec = true;
         }
     }
+    /// One access for a straight-line sequence (a fetch subroutine summarized at its call
+    /// site, `crate::gs`): what it reads before writing, and everything it writes. A step
+    /// that changes EXEC has no such summary under the conservative gate.
+    pub fn sequence<'a>(steps: impl IntoIterator<Item = &'a Access>) -> Option<Access> {
+        let mut out = Access::default();
+        for step in steps {
+            if step.changes_exec {
+                return None;
+            }
+            for &r in &step.reads {
+                if !out.writes.contains(&r) {
+                    out.reads.push(r);
+                }
+            }
+            out.writes.extend_from_slice(&step.writes);
+        }
+        Some(out)
+    }
+    /// Merge `other` after this access (a call followed by its callee's summary).
+    pub fn then(&mut self, other: Access) {
+        for r in other.reads {
+            if !self.writes.contains(&r) {
+                self.reads.push(r);
+            }
+        }
+        self.writes.extend(other.writes);
+        self.changes_exec |= other.changes_exec;
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -215,7 +243,14 @@ pub(crate) fn validate(
         initial.set(r);
     }
     for &(r, input) in &launch.sgprs {
-        if matches!(input, SgprInput::WorkgroupId(_)) {
+        // The ES/GS ring offsets and wave id are written by the CPU launch (`crate::gs`).
+        if matches!(
+            input,
+            SgprInput::WorkgroupId(_)
+                | SgprInput::EsGsOffset
+                | SgprInput::GsVsOffset
+                | SgprInput::GsWaveId
+        ) {
             initial.set(usize::from(r));
         }
     }
@@ -224,7 +259,9 @@ pub(crate) fn validate(
     }
     initial.set(EXEC);
     initial.set(EXEC + 1);
-    if !launch.group.unwrap().size().is_multiple_of(64) && accesses.values().any(|a| a.changes_exec)
+    // ES/GS launches have no workgroup; their caller masks messages to launched lanes.
+    if launch.group.is_some_and(|g| !g.size().is_multiple_of(64))
+        && accesses.values().any(|a| a.changes_exec)
     {
         return Err(Fault::packet(
             at,

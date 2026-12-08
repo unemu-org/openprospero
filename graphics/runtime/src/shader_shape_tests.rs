@@ -1990,5 +1990,57 @@ fn full_range_varying_interfaces_match_and_compact_sparse_offsets() {
     }
 }
 
+#[test]
+fn unused_pos1_to_pos3_exports_write_nothing() {
+    // Draw admission takes POS1-3 only with PA_CL_VS_OUT_CNTL 0 (draw.rs,
+    // pos_format_admitted): no consumer, so the exports are dropped.
+    let pos0_only = [initial(), vec![0xf800_08cf, 0x0706_0504, END]].concat();
+    let with_pos1_3 = [
+        initial(),
+        // exp pos0 v4..7; exp pos1, pos2 v0..3; exp pos3 v0..3 done.
+        vec![
+            0xf800_00cf,
+            0x0706_0504,
+            0xf800_00df,
+            0x0302_0100,
+            0xf800_00ef,
+            0x0302_0100,
+            0xf800_08ff,
+            0x0302_0100,
+            END,
+        ],
+    ]
+    .concat();
+    let a = build(&pos0_only, &mut vertex_abi());
+    let b = build(&with_pos1_3, &mut vertex_abi());
+    // The generic EXP lowering still loads the dropped exports' VGPRs (dead private
+    // loads), but the module has the same outputs, stores and control flow.
+    use opgpu_gcn_spirv::rspirv::{
+        dr::{load_words, Operand},
+        spirv::{Op, StorageClass},
+    };
+    let effects = |words: &[u32]| {
+        let m = load_words(words).unwrap();
+        let outputs = m
+            .types_global_values
+            .iter()
+            .filter(|i| {
+                i.class.opcode == Op::Variable
+                    && i.operands.first() == Some(&Operand::StorageClass(StorageClass::Output))
+            })
+            .count();
+        let stores = m
+            .functions
+            .iter()
+            .flat_map(|f| &f.blocks)
+            .flat_map(|b| &b.instructions)
+            .filter(|i| matches!(i.class.opcode, Op::Store | Op::AtomicOr))
+            .count();
+        (outputs, stores)
+    };
+    assert_eq!(effects(&a.words), effects(&b.words));
+    assert_eq!(a.shape.spirv.control_flow, b.shape.spirv.control_flow);
+}
+
 #[path = "shader_size_tests.rs"]
 mod size;

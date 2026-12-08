@@ -26,6 +26,8 @@ pub(crate) mod colour;
 mod depth_block;
 #[path = "draw_geometry.rs"]
 mod geometry;
+#[path = "draw_gs.rs"]
+mod gs_draw;
 #[path = "draw_programs.rs"]
 mod program_cache;
 use draw_backing::DrawBacking;
@@ -174,6 +176,8 @@ pub struct DrawEngine {
     translations: cache::Translations,
     programs: program_cache::Programs,
     geometry: geometry::Cache,
+    /// The current GS copy draw's vertex list (`draw_gs.rs`), in place of the cache.
+    gs_geometry: Option<std::sync::Arc<geometry::Geometry>>,
     feedback_cache: crate::feedback::Cache,
     // CPU scratch only. Queued launches receive independent owned snapshots.
     runtime_parameters: Vec<Vec<u32>>,
@@ -2731,6 +2735,9 @@ impl DrawEngine {
         // DB_RENDER_CONTROL's compress-disable bits make the draw an in-place
         // DB decompress of the bound depth/stencil surface; CB_COLOR_CONTROL.MODE
         // decides a colour-block operation. Neither reads the pixel shader.
+        // The only cost to draws without extra stages: GS draws drain and draw
+        // their waves unbatched inside run_staged and leave nothing pending.
+        let staged = d.stages_en.0 != 0;
         let mut outcome = if depth_block::operation(&d) {
             match self.depth_block(maps, backing, ctx, regs, &d) {
                 Ok(action) => return Ok(action),
@@ -2744,17 +2751,23 @@ impl DrawEngine {
                 },
                 None => self
                     .expand_before_draw(maps, backing, ctx, regs, &d)
-                    .and_then(|()| self.run(maps, backing, ctx, regs, &d)),
+                    .and_then(|()| {
+                        if staged {
+                            self.run_staged(maps, backing, ctx, regs, &d)
+                        } else {
+                            self.run(maps, backing, ctx, regs, &d)
+                        }
+                    }),
             }
         };
-        if matches!(outcome, Err(DrawError::Skip("retry_resident_feedback"))) {
+        if !staged && matches!(outcome, Err(DrawError::Skip("retry_resident_feedback"))) {
             self.feedback_retries += 1;
             self.flush_for("shader_feedback", maps, backing)?;
             outcome = self.run(maps, backing, ctx, regs, &d);
         }
         match outcome {
             Ok(()) => {
-                if self.gpu.as_ref().is_some_and(|gpu| gpu.deferred()) {
+                if !staged && self.gpu.as_ref().is_some_and(|gpu| gpu.deferred()) {
                     self.pending.push(Pending {
                         serial,
                         ctx,
@@ -3168,9 +3181,9 @@ impl DrawEngine {
         if d.draw.count == 0 {
             return skip("skipped_empty_draw");
         }
-        if d.stages_en.0 != 0 {
-            return skip("skipped_graphics_stage");
-        }
+        // Draws with extra stages take run_staged (execute_inner); its copy draws
+        // have VS/PS only.
+        debug_assert_eq!(d.stages_en.0, 0);
         let draw_class = (matches!(d.draw.kind, DrawKind::Auto) && d.draw.initiator == 2
             || matches!(
                 d.draw.kind,
@@ -4251,9 +4264,12 @@ impl DrawEngine {
         mark = self.other_mark();
         let translated = self.phase_clock();
         let geometry_prep = self.prep_mark();
-        let geometry = self
-            .geometry
-            .prepare(maps, backing, ctx, d, &self.preparation_profile)?;
+        let geometry = match &self.gs_geometry {
+            Some(copy) => copy.clone(),
+            None => self
+                .geometry
+                .prepare(maps, backing, ctx, d, &self.preparation_profile)?,
+        };
         let vertices = &geometry.vertices;
         self.prep_finish(geometry_prep, PrepPhase::VertexGeometry);
         let alias_prep = self.prep_mark();
@@ -5733,7 +5749,7 @@ fn validate_state(regs: &opgpu_pm4::ShadowRegs, d: &DrawState) -> Result<(), Dra
     match (d.targets.first(), storage) {
         // validate_mrt checked every attached slot's export format.
         _ if mrt => {
-            if d.io.ps_inputs() > 32 || d.io.pos_format != 4 || d.io.z_format != 0 {
+            if d.io.ps_inputs() > 32 || !pos_format_admitted(d.io.pos_format) || d.io.z_format != 0 {
                 return skip("skipped_graphics_io");
             }
         }
@@ -5744,13 +5760,13 @@ fn validate_state(regs: &opgpu_pm4::ShadowRegs, d: &DrawState) -> Result<(), Dra
                 d.io.col_format,
                 colour::effective_alpha_to_mask(d, regs.get(0xa2dc)),
             )?;
-            if d.io.ps_inputs() > 32 || d.io.pos_format != 4 || d.io.z_format != 0 {
+            if d.io.ps_inputs() > 32 || !pos_format_admitted(d.io.pos_format) || d.io.z_format != 0 {
                 return skip("skipped_graphics_io");
             }
         }
         _ => {
             if d.io.ps_inputs() > 32
-                || d.io.pos_format != 4
+                || !pos_format_admitted(d.io.pos_format)
                 || d.io.z_format != 0
                 || !matches!(d.io.col_format, 4 | 9)
             {
@@ -5859,11 +5875,25 @@ fn validate_raster(r: &state::Raster) -> Result<(), DrawError> {
         return skip("skipped_PA_SC_MODE_CNTL_0_bits");
     }
     // Clip/cull distances and misc/viewport/layer/kill exports have real effects
-    // and are not provided by this POS0-only graphics ABI.
+    // and are not provided by this POS0-only graphics ABI. With the register 0 the
+    // PA reads no POS1-3 vector, so the ABI drops those exports (pos_format_admitted).
     if r.vs_out_cntl != 0 {
         return skip("skipped_PA_CL_VS_OUT_CNTL_exports");
     }
     Ok(())
+}
+/// `SPI_SHADER_POS_FORMAT`: POS0 is 4COMP; POS1-3 (bits 4-15) may hold any
+/// `SPI_SHADER_FORMAT` (0 NONE .. 4 4COMP, Mesa `gfx7.json`). The PA consumes POS1 only
+/// as the misc vector (`PA_CL_VS_OUT_CNTL.VS_OUT_MISC_VEC_ENA`: point size, edge flag,
+/// render-target and viewport index) and POS2-3 only as clip/cull distances
+/// (`VS_OUT_CCDIST0/1_VEC_ENA`); radeonsi `si_get_vs_out_cntl` and radv
+/// `radv_get_num_pos_exports` export POS1-3 exactly for those uses. `validate_raster`
+/// admits only `PA_CL_VS_OUT_CNTL == 0`, so admitted POS1-3 exports have no consumer
+/// and the graphics ABI drops them (`shader.rs`, `GraphicsAbi::export`).
+fn pos_format_admitted(pos_format: u32) -> bool {
+    pos_format & 0xf == 4
+        && pos_format >> 16 == 0
+        && (1..4).all(|n| (pos_format >> (4 * n)) & 0xf <= 4)
 }
 fn effective_scissor(d: &DrawState) -> [u32; 4] {
     let (width, height) = if let Some(t) = d.targets.first() {

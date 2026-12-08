@@ -45,6 +45,7 @@ pub mod executor;
 mod fault_dump;
 mod feedback;
 pub mod fixture;
+mod gs;
 pub mod input;
 pub mod inventory;
 pub mod memory;

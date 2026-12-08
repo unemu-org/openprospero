@@ -1431,6 +1431,12 @@ impl HostAbi for GraphicsAbi {
             s.store(dest, value)?;
             return Ok(());
         }
+        // POS1-3 feed only PA_CL_VS_OUT_CNTL's misc and clip/cull vectors; draw
+        // admission (draw.rs, pos_format_admitted and validate_raster) requires that
+        // register to be 0, so these exports have no consumer.
+        if self.shader.stage == Stage::Vs && matches!(e.target, ExportTarget::Pos(1..=3)) {
+            return Ok(());
+        }
         // Pixel exports: the CB slot and its export format nibble. A
         // single-slot shader keeps slot 0 and the plain register value.
         let (slot, nibble) = match (self.shader.stage, e.target) {

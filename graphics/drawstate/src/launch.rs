@@ -31,7 +31,17 @@
 //!   SGPR arguments; that the primitive mask is the last of them is radeonsi's
 //!   (`SI_PARAM_PRIM_MASK`), so its place is ASSUMED.
 //!
-//! The LS, HS, ES and GS hardware stages are not decoded yet: [`LaunchError::Stage`].
+//! * export (the ES hardware stage, GFX6-8 legacy geometry): user data, the ES→GS ring
+//!   offset (always), the scratch wave offset; VGPRs as the vertex stage, `VGPR_COMP_CNT + 1`
+//!   of them (radeonsi `si_shader_args.c` `es2gs_offset` and `si_get_vs_vgpr_comp_cnt`, "GFX6-9
+//!   ES,VS (VertexID, InstanceID / StepRate0, VSPrimID, InstanceID)"; radv
+//!   `radv_shader_args.c`). The scratch offset after the ring offset is ASSUMED (ACO order);
+//! * geometry (the GS hardware stage, legacy): user data, the GS→VS ring offset, the GS wave
+//!   id, the scratch wave offset; eight VGPRs, always: vertex offsets 0 and 1, the primitive
+//!   id, vertex offsets 2 to 5, the invocation id (radeonsi and radv agree; `PGM_RSRC1_GS`
+//!   has no `VGPR_COMP_CNT`). No independent oracle: ASSUMED.
+//!
+//! The LS and HS hardware stages are not decoded yet: [`LaunchError::Stage`].
 
 use crate::regs::{enums, fields as f, reg};
 use crate::state::{DrawState, Stage};
@@ -82,6 +92,12 @@ pub enum SgprInput {
     StreamoutWriteIndex,
     /// The offset of streamout buffer `n` (vertex, `SO_BASEn_EN`).
     StreamoutOffset(u8),
+    /// The byte offset of the wave's ES→GS ring region (export, always loaded).
+    EsGsOffset,
+    /// The byte offset of the wave's GS→VS ring region (geometry, always loaded).
+    GsVsOffset,
+    /// The GS wave id `s_sendmsg` GS messages carry in `M0[7:0]` (geometry, always loaded).
+    GsWaveId,
 }
 
 /// A pixel-shader input group (`SPI_PS_INPUT_ENA` / `SPI_PS_INPUT_ADDR`), in bit order.
@@ -206,6 +222,12 @@ pub enum VgprInput {
         /// Component within the group (0 for I, 1 for J, ...).
         component: u8,
     },
+    /// The ES→GS ring dword offset of input vertex `n` of the primitive (geometry).
+    GsVertexOffset(u8),
+    /// The input primitive id (geometry, `v2`).
+    GsPrimitiveId,
+    /// The GS invocation (instance) id (geometry, `v7`).
+    GsInstanceId,
     /// Component of a group `SPI_PS_INPUT_ADDR` allocates and `SPI_PS_INPUT_ENA` leaves
     /// clear: the register is reserved and the SPI writes nothing into it. Source (READ):
     /// radv `nir/radv_nir_lower_opt_fs_frag_pos.c` ("SPI_PS_INPUT_ENA is used to disable
@@ -396,6 +418,11 @@ pub enum LaunchError {
     /// `SPI_SHADER_PGM_RSRC2_VS.OC_LDS_EN`: the VS stage reads off-chip LDS (tessellation);
     /// what the SPI loads for it is not decoded yet.
     OffchipLds,
+    /// `OC_LDS_EN` or `LDS_SIZE` on the ES stage: the ES reads tessellation off-chip LDS or
+    /// writes its outputs to on-chip LDS (GFX9 merged stages); neither is decoded.
+    EsLds,
+    /// `VGT_SHADER_STAGES_EN.ES_EN` is not `ES_STAGE_REAL`: the ES runs a domain shader.
+    EsDomainShader,
     /// `SPI_PS_INPUT_ENA` or `SPI_PS_INPUT_ADDR` sets a bit above the 16 input groups.
     PsInputReserved {
         /// `SPI_PS_INPUT_ENA`.
@@ -428,6 +455,8 @@ impl LaunchError {
             LaunchError::DomainShader => "domain shader",
             LaunchError::CopyShader => "copy shader",
             LaunchError::OffchipLds => "offchip lds",
+            LaunchError::EsLds => "es lds",
+            LaunchError::EsDomainShader => "es domain shader",
             LaunchError::PsInputReserved { .. } => "ps input reserved",
             LaunchError::Inactive(_) => "inactive",
             LaunchError::Missing { .. } => "missing register",
@@ -465,6 +494,8 @@ impl std::fmt::Display for LaunchError {
             LaunchError::DomainShader => write!(fm, "the VS stage runs a domain shader"),
             LaunchError::CopyShader => write!(fm, "the VS stage runs the GS copy shader"),
             LaunchError::OffchipLds => write!(fm, "OC_LDS_EN on the VS stage"),
+            LaunchError::EsLds => write!(fm, "OC_LDS_EN or LDS_SIZE on the ES stage"),
+            LaunchError::EsDomainShader => write!(fm, "the ES stage runs a domain shader"),
             LaunchError::PsInputReserved { ena, addr } => write!(
                 fm,
                 "SPI_PS_INPUT_ENA {ena:#x} / SPI_PS_INPUT_ADDR {addr:#x} set bits above the 16 groups"
@@ -612,6 +643,15 @@ pub fn vertex(rsrc1: u32, rsrc2: u32, primitiveid_en: Option<u32>) -> Result<Lau
     if r::SCRATCH_EN.is_set(rsrc2) {
         sgprs.push(SgprInput::ScratchWaveOffset);
     }
+    let (vgprs, ambiguous) = vertex_vgprs(rsrc1, primitiveid_en);
+    let mut l = pack(Some(Stage::Vs), rsrc1, user, sgprs, vgprs, None);
+    l.ambiguous.extend(ambiguous);
+    Ok(l)
+}
+
+/// The VS-layout VGPRs (`VGPR_COMP_CNT + 1` of them) of a stage that runs a vertex shader,
+/// with `v2` resolved from `VGT_PRIMITIVEID_EN` (`None`: never written, ambiguous).
+fn vertex_vgprs(rsrc1: u32, primitiveid_en: Option<u32>) -> (Vec<VgprInput>, Option<Ambiguous>) {
     let v2 = match primitiveid_en {
         Some(r) if f::vgt_primitiveid_en::PRIMITIVEID_EN.is_set(r) => VgprInput::PrimitiveId,
         Some(_) => VgprInput::InstanceIdStepRate1,
@@ -624,22 +664,55 @@ pub fn vertex(rsrc1: u32, rsrc2: u32, primitiveid_en: Option<u32>) -> Result<Lau
         VgprInput::InstanceId,
     ];
     let count = f::spi_shader_pgm_rsrc1_vs::VGPR_COMP_CNT.get(rsrc1) as usize + 1;
-    let mut l = pack(
-        Some(Stage::Vs),
-        rsrc1,
-        user,
-        sgprs,
-        all[..count].to_vec(),
-        None,
-    );
-    if count > 2 && v2 == VgprInput::PrimitiveIdOrInstanceStep1 {
-        l.ambiguous.push(Ambiguous {
+    let ambiguous =
+        (count > 2 && v2 == VgprInput::PrimitiveIdOrInstanceStep1).then_some(Ambiguous {
             vgpr: 2,
             input: v2,
             missing: reg::VGT_PRIMITIVEID_EN,
         });
+    (all[..count].to_vec(), ambiguous)
+}
+
+/// The launch of the ES hardware stage (legacy geometry: the ES runs the vertex shader and
+/// writes the ES→GS ring) from `SPI_SHADER_PGM_RSRC1_ES`, `SPI_SHADER_PGM_RSRC2_ES` and
+/// `VGT_PRIMITIVEID_EN` (as [`vertex`]). `RSRC1_ES` has the `RSRC1_VS` layout and `RSRC2_ES`
+/// the `RSRC2_ES_VS` one (gfx7.json).
+pub fn export(rsrc1: u32, rsrc2: u32, primitiveid_en: Option<u32>) -> Result<Launch, LaunchError> {
+    use f::spi_shader_pgm_rsrc2_es_vs as r;
+    let user = user_sgprs(r::USER_SGPR.get(rsrc2))?;
+    if r::OC_LDS_EN.is_set(rsrc2) || r::LDS_SIZE.get(rsrc2) != 0 {
+        return Err(LaunchError::EsLds);
     }
+    let mut sgprs = vec![SgprInput::EsGsOffset];
+    if r::SCRATCH_EN.is_set(rsrc2) {
+        sgprs.push(SgprInput::ScratchWaveOffset);
+    }
+    let (vgprs, ambiguous) = vertex_vgprs(rsrc1, primitiveid_en);
+    let mut l = pack(Some(Stage::Es), rsrc1, user, sgprs, vgprs, None);
+    l.ambiguous.extend(ambiguous);
     Ok(l)
+}
+
+/// The launch of the GS hardware stage (legacy geometry) from `SPI_SHADER_PGM_RSRC1_GS` and
+/// `SPI_SHADER_PGM_RSRC2_GS`.
+pub fn geometry(rsrc1: u32, rsrc2: u32) -> Result<Launch, LaunchError> {
+    use f::spi_shader_pgm_rsrc2_gs as r;
+    let user = user_sgprs(r::USER_SGPR.get(rsrc2))?;
+    let mut sgprs = vec![SgprInput::GsVsOffset, SgprInput::GsWaveId];
+    if r::SCRATCH_EN.is_set(rsrc2) {
+        sgprs.push(SgprInput::ScratchWaveOffset);
+    }
+    let vgprs = vec![
+        VgprInput::GsVertexOffset(0),
+        VgprInput::GsVertexOffset(1),
+        VgprInput::GsPrimitiveId,
+        VgprInput::GsVertexOffset(2),
+        VgprInput::GsVertexOffset(3),
+        VgprInput::GsVertexOffset(4),
+        VgprInput::GsVertexOffset(5),
+        VgprInput::GsInstanceId,
+    ];
+    Ok(pack(Some(Stage::Gs), rsrc1, user, sgprs, vgprs, None))
 }
 
 /// The launch of the PS hardware stage from `SPI_SHADER_PGM_RSRC1_PS`,
@@ -711,6 +784,16 @@ impl DrawState {
                     .contains(&crate::Missing::Reg(reg::VGT_PRIMITIVEID_EN));
                 vertex(s.rsrc1, s.rsrc2, written.then_some(self.io.primitive_id_en))
             }
+            Stage::Es if self.stages_en.es() != enums::vgt_stages_es_en::ES_STAGE_REAL => {
+                Err(LaunchError::EsDomainShader)
+            }
+            Stage::Es => {
+                let written = !self
+                    .missing
+                    .contains(&crate::Missing::Reg(reg::VGT_PRIMITIVEID_EN));
+                export(s.rsrc1, s.rsrc2, written.then_some(self.io.primitive_id_en))
+            }
+            Stage::Gs => geometry(s.rsrc1, s.rsrc2),
             Stage::Ps => {
                 need(reg::SPI_PS_INPUT_ENA)?;
                 need(reg::SPI_PS_INPUT_ADDR)?;

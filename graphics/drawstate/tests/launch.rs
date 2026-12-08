@@ -480,3 +480,51 @@ fn llvm_programs() {
 }
 
 const OUTSIDE: usize = 8;
+
+/// Legacy geometry stages (S35 batch 13/14). Layouts from radeonsi/radv `si_shader_args.c`
+/// and `radv_shader_args.c` (ASSUMED: no LLVM oracle states the SPI order of these stages).
+#[test]
+fn export_and_geometry_launch_layouts() {
+    // ES: USER_SGPR 4, VGPR_COMP_CNT 3, VGT_PRIMITIVEID_EN written and clear.
+    let es = launch::export(3 << 24, 4 << 1, Some(0)).unwrap();
+    assert_eq!(es.user_sgprs, 4);
+    assert_eq!(es.sgprs, vec![(4, SgprInput::EsGsOffset)]);
+    assert_eq!(
+        es.vgprs,
+        vec![
+            (0, VgprInput::VertexId),
+            (1, VgprInput::InstanceIdStepRate0),
+            (2, VgprInput::InstanceIdStepRate1),
+            (3, VgprInput::InstanceId),
+        ]
+    );
+    // Scratch follows the ring offset; v2 is ambiguous without VGT_PRIMITIVEID_EN.
+    let es = launch::export(2 << 24, 2 << 1 | 1, None).unwrap();
+    assert_eq!(
+        es.sgprs,
+        vec![
+            (2, SgprInput::EsGsOffset),
+            (3, SgprInput::ScratchWaveOffset)
+        ]
+    );
+    assert_eq!(es.ambiguous.len(), 1);
+    // Tessellation/on-chip ES forms are named refusals.
+    assert_eq!(launch::export(0, 1 << 7, None), Err(LaunchError::EsLds));
+    assert_eq!(launch::export(0, 1 << 20, None), Err(LaunchError::EsLds));
+    // GS: eight VGPRs regardless of RSRC1; ring offset, then wave id.
+    let gs = launch::geometry(0, 6 << 1).unwrap();
+    assert_eq!(
+        gs.sgprs,
+        vec![(6, SgprInput::GsVsOffset), (7, SgprInput::GsWaveId)]
+    );
+    assert_eq!(gs.vgpr(VgprInput::GsVertexOffset(0)), Some(0));
+    assert_eq!(gs.vgpr(VgprInput::GsVertexOffset(1)), Some(1));
+    assert_eq!(gs.vgpr(VgprInput::GsPrimitiveId), Some(2));
+    assert_eq!(gs.vgpr(VgprInput::GsVertexOffset(5)), Some(6));
+    assert_eq!(gs.vgpr(VgprInput::GsInstanceId), Some(7));
+    assert_eq!(gs.loaded_vgprs(), 8);
+    assert_eq!(
+        launch::geometry(0, 17 << 1),
+        Err(LaunchError::UserSgprs { count: 17 })
+    );
+}

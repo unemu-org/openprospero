@@ -1,0 +1,39 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Authored gfx701 GS: triangle passthrough. Output vertex k = input vertex k with
+// components (c0, c1, c2, primitive id). VGT_GS_MAX_VERT_OUT 3, VGT_GS_VERT_ITEMSIZE 4.
+s_load_dwordx4 s[8:11], s[0:1], 0x4
+s_load_dwordx4 s[12:15], s[0:1], 0x8
+s_waitcnt lgkmcnt(0)
+s_mov_b32 m0, s3
+v_lshlrev_b32_e32 v8, 2, v0
+buffer_load_dword v9, v8, s[8:11], 0 offen glc
+buffer_load_dword v10, v8, s[8:11], 0 offen offset:256 glc
+buffer_load_dword v11, v8, s[8:11], 0 offen offset:512 glc
+s_waitcnt vmcnt(0)
+buffer_store_dword v9, off, s[12:15], s2 offset:0 glc slc
+buffer_store_dword v10, off, s[12:15], s2 offset:12 glc slc
+buffer_store_dword v11, off, s[12:15], s2 offset:24 glc slc
+buffer_store_dword v2, off, s[12:15], s2 offset:36 glc slc
+s_sendmsg sendmsg(MSG_GS, GS_OP_EMIT, 0)
+v_lshlrev_b32_e32 v8, 2, v1
+buffer_load_dword v9, v8, s[8:11], 0 offen glc
+buffer_load_dword v10, v8, s[8:11], 0 offen offset:256 glc
+buffer_load_dword v11, v8, s[8:11], 0 offen offset:512 glc
+s_waitcnt vmcnt(0)
+buffer_store_dword v9, off, s[12:15], s2 offset:4 glc slc
+buffer_store_dword v10, off, s[12:15], s2 offset:16 glc slc
+buffer_store_dword v11, off, s[12:15], s2 offset:28 glc slc
+buffer_store_dword v2, off, s[12:15], s2 offset:40 glc slc
+s_sendmsg sendmsg(MSG_GS, GS_OP_EMIT, 0)
+v_lshlrev_b32_e32 v8, 2, v3
+buffer_load_dword v9, v8, s[8:11], 0 offen glc
+buffer_load_dword v10, v8, s[8:11], 0 offen offset:256 glc
+buffer_load_dword v11, v8, s[8:11], 0 offen offset:512 glc
+s_waitcnt vmcnt(0)
+buffer_store_dword v9, off, s[12:15], s2 offset:8 glc slc
+buffer_store_dword v10, off, s[12:15], s2 offset:20 glc slc
+buffer_store_dword v11, off, s[12:15], s2 offset:32 glc slc
+buffer_store_dword v2, off, s[12:15], s2 offset:44 glc slc
+s_sendmsg sendmsg(MSG_GS, GS_OP_EMIT, 0)
+s_sendmsg sendmsg(MSG_GS_DONE, GS_OP_NOP)
+s_endpgm
