@@ -157,6 +157,13 @@ eager publication:
   `CB_COLORn_INFO.ROUND_MODE`. Such draws are admitted with a stored-value difference of at most one
   unit in the last place per channel; this is an accepted gap, not a faithful result. Unblended exports keep the exact shader-side truncation (chapter 09
   amendment 2026-12-08). Programmable blending would close the gap and is not planned.
+  Widened the same day (owner decision 2026-12-08, review debt op-8g1): the one-ulp bound holds
+  only when blend inputs, intermediates and the result are finite and normal. With
+  `CB_COLORn_INFO.SIMPLE_FLOAT=0` GCN applies full IEEE rules to NaN, infinities and -0.0
+  (AMD CIK 3D register reference); with `SIMPLE_FLOAT=1` a zero blend factor yields a zero term even
+  for an infinite or NaN colour. The host blend unit defines neither, so for NaN, infinity, signed
+  zero, subnormal values and overflow the stored value is unspecified within the accepted gap for
+  both `SIMPLE_FLOAT` values.
 
 ## Sources
 

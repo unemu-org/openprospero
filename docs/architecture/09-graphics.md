@@ -843,6 +843,11 @@ Strategy: S10 (`op-5ry.14`).
   are admitted, and their stored value may differ from GCN by at most one unit in the last place of
   the target format per channel. Unblended narrow-float draws stay exact. `ROUND_MODE=0`
   (round-by-half) still refuses until its tie rule is measured. The gap is recorded in ADR-019.
+  Widened the same day (owner decision, review debt op-8g1): the one-ulp bound covers finite,
+  normal inputs and results only. NaN, infinities, -0.0, subnormal values and overflow in a blended
+  narrow-float draw are unspecified within the gap, for both values of `CB_COLORn_INFO.SIMPLE_FLOAT`
+  (0: IEEE special values, Little Nightmares; 1: zero factor gives a zero term, Mesa). Emulating
+  either would need programmable blending.
 
 ## Elements
 
