@@ -564,6 +564,7 @@ impl DrawEngine {
     pub(crate) fn forget_context(&mut self, ctx: u32) {
         self.forget_resident_context(ctx);
         self.mirrors.remove(ctx);
+        self.compute_gpu.forget_context(ctx);
         self.uploaded.remove(&ctx);
         if let Some(gpu) = &self.gpu {
             gpu.retain_context_heaps(&self.mirrors.contexts());
@@ -819,12 +820,19 @@ impl DrawEngine {
         self.batching = false;
         if let Some(gpu) = &self.gpu {
             gpu.set_deferred(false);
-            if gpu.host_import_stats().active_views >= 128
-                && self.resident.is_none()
+            let quiescent = self.resident.is_none()
                 && self.held_depth.is_none()
                 && self.depth_resident.is_none()
-                && self.pending.is_empty()
-            {
+                && self.pending.is_empty();
+            // Same point and conditions as view retirement below: every
+            // interval was observed in end_submit and no retained attachment
+            // holds an imported range. Shader mirrors pin their windows. Only
+            // under a constrained memory plan with an aged unpinned window.
+            if quiescent && gpu.import_release_pending() {
+                self.native_textures.discard_imported();
+                gpu.release_idle_import_windows();
+            }
+            if gpu.host_import_stats().active_views >= 128 && quiescent {
                 self.native_textures.discard_import_views();
                 // No retained attachment or CPU texture descriptor can refer to
                 // a view. Shader mirrors contain direct physical frame BDAs,

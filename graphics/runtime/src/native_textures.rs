@@ -208,6 +208,13 @@ impl Cache {
         self.entries
             .retain(|_, e| e.data.tiled.as_ref().is_none_or(|t| t.imported.is_none()));
     }
+    /// Before import windows are released: no cached texture may keep an
+    /// imported range, including the bounded resident-view descriptors.
+    pub(crate) fn discard_imported(&mut self) {
+        self.discard_import_views();
+        self.resident_views
+            .retain(|_, d| d.tiled.as_ref().is_none_or(|t| t.imported.is_none()));
+    }
 
     pub fn plan(
         &mut self,

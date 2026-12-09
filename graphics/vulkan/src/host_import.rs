@@ -642,10 +642,13 @@ pub enum SharedImportStatus {
     Copy,
 }
 /// Opaque reference into this Vk's retained imports. Never dereferenced by CPU.
+/// `window` names the import window of a direct range (0 for a fragmented
+/// view): a released slot can be reused, so the index alone is not identity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ImportedRange {
     owner: u64,
     index: usize,
+    window: u64,
     offset: u64,
     len: usize,
     address: u64,
@@ -655,6 +658,10 @@ pub struct ImportedRange {
 impl ImportedRange {
     pub fn address(&self) -> u64 {
         self.address
+    }
+    /// The import window of a direct range; `None` for a fragmented view.
+    pub fn window(&self) -> Option<u64> {
+        (!self.fragmented).then_some(self.window)
     }
     pub fn len(&self) -> usize {
         self.len
@@ -687,6 +694,38 @@ pub struct HostImportStats {
     pub active_views: u64,
     pub active_translation_bytes: u64,
     pub retired_views: u64,
+    /// Totals of windows released while the device lives (`regions` and
+    /// `imported_bytes` count live windows only).
+    pub released_windows: u64,
+    pub released_bytes: u64,
+}
+/// A holder of raw device addresses into an import window (a shader mirror)
+/// keeps a pin. A pinned window is never released; the pin needs no device.
+#[derive(Clone, Debug)]
+pub struct ImportPin(std::sync::Arc<PinInner>);
+#[derive(Debug)]
+struct PinInner {
+    window: u64,
+    address: u64,
+    len: u64,
+}
+impl ImportPin {
+    pub fn window(&self) -> u64 {
+        self.0.window
+    }
+    /// First device address of the window.
+    pub fn address(&self) -> u64 {
+        self.0.address
+    }
+    pub fn contains(&self, address: u64) -> bool {
+        address >= self.0.address && address - self.0.address < self.0.len
+    }
+}
+/// Result of one release round at a completed submit boundary.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ImportRelease {
+    pub windows: u64,
+    pub bytes: u64,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HostImportFallbackStats {
@@ -694,18 +733,32 @@ pub struct HostImportFallbackStats {
     pub bytes: u64,
 }
 struct Entry {
+    id: u64,
     file: std::sync::Arc<std::os::fd::OwnedFd>,
     start: u64,
     end: u64,
     buffer: Option<CachedBuffer>,
     mapping: Option<Mapping>,
     failure: Option<&'static str>,
+    // Imported windows only. The entry's own reference is one strong count.
+    pin: Option<ImportPin>,
+    // `Imports::serial` of the last lookup or validation (LRU age).
+    last_use: u64,
+}
+impl Entry {
+    fn pinned(&self) -> bool {
+        self.pin
+            .as_ref()
+            .is_some_and(|p| std::sync::Arc::strong_count(&p.0) > 1)
+    }
 }
 struct View {
     len: usize,
     table: CachedBuffer,
     parts: Vec<ImportedRange>,
     first_offset: usize,
+    // Distinct entry slots of `parts`, to age them on a cached hit.
+    windows: Vec<usize>,
 }
 #[derive(Hash, PartialEq, Eq)]
 struct ReadViewKey {
@@ -749,7 +802,15 @@ struct ReadView {
 }
 #[derive(Default)]
 pub(super) struct Imports {
-    entries: Vec<Entry>,
+    // Slots; a released window leaves `None` until a new window reuses it.
+    entries: Vec<Option<Entry>>,
+    free: Vec<usize>,
+    // (shared file identity, start, end) -> slot. The entry retains the Arc,
+    // so the pointer cannot name another file while the key exists.
+    by_window: std::collections::HashMap<(usize, u64, u64), usize>,
+    next_window: u64,
+    // Completed submit boundaries (`Vk::end_submit`).
+    serial: u64,
     pub(super) stats: HostImportStats,
     fallbacks: std::collections::BTreeMap<&'static str, HostImportFallbackStats>,
     views: Vec<View>,
@@ -764,7 +825,87 @@ const MAX_VIEW_BYTES: usize = 16 * 1024 * 1024;
 fn view_fits(count: usize, bytes: usize, added: usize) -> bool {
     count < MAX_VIEWS && added <= MAX_VIEW_BYTES.saturating_sub(bytes)
 }
+/// Import window size. One readable page pins its whole window, and on RADV
+/// every window is a GTT BO validated with each submission (global BO list),
+/// so a sparse guest layout in 256 MiB windows pinned far more than it used
+/// (S35 ln22: 24 windows, 6 GiB, out of GTT). MoltenVK keeps 256 MiB: unified
+/// memory has no separate GTT limit and fewer buffers mean less per-encoder
+/// residency work.
+pub(super) const WINDOW_BYTES: u64 = 256 * 1024 * 1024;
+pub(super) const RADV_WINDOW_BYTES: u64 = 64 * 1024 * 1024;
+/// Completed submits a window must go unused before release is considered.
+pub const RELEASE_AGE: u64 = 64;
+/// Release only under pressure: an unconstrained host keeps every window.
+fn release_candidate(entry: &Entry, serial: u64, pressure: bool) -> bool {
+    pressure
+        && entry.buffer.is_some()
+        && !entry.pinned()
+        && serial.saturating_sub(entry.last_use) >= RELEASE_AGE
+}
 impl Imports {
+    fn entry(&self, index: usize) -> Option<&Entry> {
+        self.entries.get(index).and_then(Option::as_ref)
+    }
+    fn touch(&mut self, index: usize) {
+        let serial = self.serial;
+        if let Some(e) = self.entries.get_mut(index).and_then(Option::as_mut) {
+            e.last_use = serial;
+        }
+    }
+    fn insert(&mut self, entry: Entry) -> usize {
+        let key = (
+            std::sync::Arc::as_ptr(&entry.file) as usize,
+            entry.start,
+            entry.end,
+        );
+        let index = if let Some(index) = self.free.pop() {
+            self.entries[index] = Some(entry);
+            index
+        } else {
+            self.entries.push(Some(entry));
+            self.entries.len() - 1
+        };
+        self.by_window.insert(key, index);
+        index
+    }
+    fn next_window_id(&mut self) -> u64 {
+        self.next_window += 1;
+        self.next_window
+    }
+    /// Remove every release candidate. The caller retires all views first
+    /// and destroys the returned windows after GPU completion.
+    fn take_releasable(&mut self, pressure: bool) -> Vec<Entry> {
+        let serial = self.serial;
+        let mut released = Vec::new();
+        for index in 0..self.entries.len() {
+            if !self.entries[index]
+                .as_ref()
+                .is_some_and(|e| release_candidate(e, serial, pressure))
+            {
+                continue;
+            }
+            let entry = self.entries[index].take().unwrap();
+            self.by_window.remove(&(
+                std::sync::Arc::as_ptr(&entry.file) as usize,
+                entry.start,
+                entry.end,
+            ));
+            self.free.push(index);
+            let bytes = entry.end - entry.start;
+            self.stats.regions -= 1;
+            self.stats.imported_bytes -= bytes;
+            self.stats.released_windows += 1;
+            self.stats.released_bytes += bytes;
+            released.push(entry);
+        }
+        released
+    }
+    fn releasable(&self, pressure: bool) -> bool {
+        self.entries
+            .iter()
+            .flatten()
+            .any(|e| release_candidate(e, self.serial, pressure))
+    }
     fn make_view_table<T>(
         &mut self,
         bytes: usize,
@@ -813,14 +954,22 @@ impl Imports {
     }
     pub fn destroy(&mut self, device: &ash::Device) {
         self.retire_views(|table| unsafe { table.destroy(device) });
-        for e in self.entries.drain(..) {
-            if let Some(b) = e.buffer {
-                unsafe {
-                    b.destroy(device);
-                }
-            }
-            drop(e.mapping);
+        self.by_window.clear();
+        self.free.clear();
+        for e in self.entries.drain(..).flatten() {
+            unsafe { e.destroy(device) };
         }
+    }
+}
+impl Entry {
+    /// # Safety
+    /// No pending GPU work may use the window. The buffer and its memory are
+    /// destroyed before the CPU alias is unmapped.
+    unsafe fn destroy(self, device: &ash::Device) {
+        if let Some(b) = self.buffer {
+            unsafe { b.destroy(device) };
+        }
+        drop(self.mapping);
     }
 }
 // The mmap is retained, never exposed as a Rust reference, and unmapped only
@@ -842,6 +991,14 @@ impl Vk {
         if let Some(range) = imports.read_views.get(&key).map(|v| v.range) {
             imports.stats.read_view_hits += 1;
             imports.stats.selected_bytes += range.len as u64;
+            if range.fragmented {
+                for i in 0..imports.views[range.index].windows.len() {
+                    let window = imports.views[range.index].windows[i];
+                    imports.touch(window);
+                }
+            } else {
+                imports.touch(range.index);
+            }
             Some(range)
         } else {
             imports.stats.read_view_misses += 1;
@@ -886,6 +1043,94 @@ impl Vk {
             table.destroy(&self.device);
         });
     }
+    /// Count one completed submit boundary for window ages.
+    pub(super) fn age_import_windows(&self) {
+        self.imports.lock().unwrap().serial += 1;
+    }
+    fn import_pressure(&self) -> bool {
+        self.memory_scale_ppm
+            .load(std::sync::atomic::Ordering::Relaxed)
+            < crate::memory_budget::FULL_SCALE_PPM
+    }
+    /// Cheap check for the runtime's submit boundary: the live memory plan is
+    /// constrained and some window is unpinned and unused for `RELEASE_AGE`
+    /// submits. Only then is a release round (and its cache flush) worth it.
+    pub fn import_release_pending(&self) -> bool {
+        self.import_pressure() && self.imports.lock().unwrap().releasable(true)
+    }
+    /// Tests only: install a memory scale as a constrained (or relaxed) plan
+    /// would, until the next plan refresh. Host tests cannot shrink the heap.
+    #[doc(hidden)]
+    pub fn override_memory_scale_for_tests(&self, scale_ppm: u64) {
+        self.memory_scale_ppm
+            .store(scale_ppm, std::sync::atomic::Ordering::Relaxed);
+    }
+    /// Pin the window of a direct range. A pinned window is never released.
+    pub fn pin_import(&self, range: &ImportedRange) -> Option<ImportPin> {
+        if range.owner != self.import_owner() || range.fragmented {
+            return None;
+        }
+        let imports = self.imports.lock().unwrap();
+        imports
+            .entry(range.index)
+            .filter(|e| e.id == range.window)
+            .and_then(|e| e.pin.clone())
+    }
+    /// Release unpinned windows unused for `RELEASE_AGE` submits, under
+    /// memory pressure only, at a completed submit boundary.
+    ///
+    /// The caller is the draw engine at the end of a submit, after
+    /// `end_submit` observed every interval, with no resident target, held
+    /// depth or pending draw and after dropping its imported texture cache
+    /// entries (the same point as `retire_import_views`). Shader mirrors pin
+    /// what they reference. Nothing here waits: work that is not observed
+    /// makes the round a no-op.
+    pub fn release_idle_import_windows(&self) -> ImportRelease {
+        if !self.import_pressure() {
+            return ImportRelease::default();
+        }
+        // Lock order: submission -> textures (released) -> batch -> imports.
+        let _queue = self.submission.lock().expect("queue poisoned");
+        // An image whose GPU conversion was recorded but never observed would
+        // replay its stored dispatch, with a window address, on its next use.
+        if self
+            .textures
+            .lock()
+            .expect("texture cache poisoned")
+            .pending_gpu_conversions()
+        {
+            return ImportRelease::default();
+        }
+        let batch = self.lane.batch.lock().expect("batch poisoned");
+        if !batch.quiescent() {
+            return ImportRelease::default();
+        }
+        let (released, live) = {
+            let mut imports = self.imports.lock().unwrap();
+            let released = imports.take_releasable(true);
+            if !released.is_empty() {
+                // Views and cached read views may name released windows.
+                imports.retire_views(|table| unsafe { table.destroy(&self.device) });
+            }
+            (released, imports.stats)
+        };
+        drop(batch);
+        let result = ImportRelease {
+            windows: released.len() as u64,
+            bytes: released.iter().map(|e| e.end - e.start).sum(),
+        };
+        // SAFETY: the lane is quiescent (every interval observed, nothing
+        // recorded), no pin exists and the caller holds no range into these
+        // windows; the queue lock keeps new work out until they are gone.
+        for entry in released {
+            unsafe { entry.destroy(&self.device) };
+        }
+        if result.windows != 0 {
+            crate::profile_eprintln!("opgpu: phase=host_import_release windows={} bytes={} live_windows={} live_bytes={} released_windows_total={} released_bytes_total={}",
+                result.windows, result.bytes, live.regions, live.imported_bytes, live.released_windows, live.released_bytes);
+        }
+        result
+    }
     pub fn host_import_stats(&self) -> HostImportStats {
         self.imports.lock().unwrap().stats
     }
@@ -910,13 +1155,19 @@ impl Vk {
         if !self.supports_host_import() {
             return SharedImportStatus::Copy;
         }
-        let Ok((start, stop)) = import_window(source, self.import_alignment.max(16384)) else {
+        let Ok((start, stop)) = import_window(
+            source,
+            self.import_alignment.max(16384),
+            self.import_window_bytes(),
+        ) else {
             return SharedImportStatus::Copy;
         };
         let imports = self.imports.lock().unwrap();
-        let entry = imports.entries.iter().find(|e| {
-            std::sync::Arc::ptr_eq(&e.file, &source.file) && e.start == start && e.end == stop
-        });
+        let key = (std::sync::Arc::as_ptr(&source.file) as usize, start, stop);
+        let entry = imports
+            .by_window
+            .get(&key)
+            .and_then(|&index| imports.entry(index));
         match entry {
             None => SharedImportStatus::EligibleUnknown,
             Some(e) => e
@@ -932,7 +1183,11 @@ impl Vk {
     /// Import a bounded aligned window once. Failed windows are retained as
     /// negative cache entries; unsupported/unalignable ranges use the mirror.
     pub fn import_shared(&self, source: &SharedRegion) -> Option<ImportedRange> {
-        let (start, stop) = match import_window(source, self.import_alignment.max(16384)) {
+        let (start, stop) = match import_window(
+            source,
+            self.import_alignment.max(16384),
+            self.import_window_bytes(),
+        ) {
             Ok(window) => window,
             Err(reason) => {
                 self.record_host_import_fallback(reason, source.len);
@@ -940,56 +1195,73 @@ impl Vk {
             }
         };
         let mut imports = self.imports.lock().unwrap();
-        let index = imports
-            .entries
-            .iter()
-            .position(|e| {
-                std::sync::Arc::ptr_eq(&e.file, &source.file) && e.start == start && e.end == stop
-            })
-            .unwrap_or_else(|| {
+        let key = (std::sync::Arc::as_ptr(&source.file) as usize, start, stop);
+        let index = match imports.by_window.get(&key) {
+            Some(&index) => index,
+            None => {
                 let made = self.create_shared_import(&source.file, start, (stop - start) as usize);
-                let (buffer, mapping, failure) = match made {
+                let id = imports.next_window_id();
+                let (buffer, mapping, failure, pin) = match made {
                     Ok((b, m)) => {
                         imports.stats.regions += 1;
                         imports.stats.imported_bytes += stop - start;
-                        crate::profile_eprintln!("opgpu: phase=host_import_window result=imported window_offset={start} window_bytes={} request_offset={} request_bytes={} device_address_low_bits={}",stop-start,source.offset,source.len,b.address&16383);
-                        (Some(b), m,None)
+                        crate::profile_eprintln!("opgpu: phase=host_import_window result=imported window_offset={start} window_bytes={} request_offset={} request_bytes={} device_address_low_bits={} live_windows={} live_bytes={}",stop-start,source.offset,source.len,b.address&16383,imports.stats.regions,imports.stats.imported_bytes);
+                        let pin = ImportPin(std::sync::Arc::new(PinInner {
+                            window: id,
+                            address: b.address,
+                            len: stop - start,
+                        }));
+                        (Some(b), m, None, Some(pin))
                     }
                     Err(reason) => {
                         imports.stats.fallback_regions += 1;
-                        let category=match reason.as_str(){
-                            "host import unavailable"=>"external_host_unavailable",
-                            "no coherent imported memory type"=>"no_coherent_memory_type",
-                            "no cached coherent imported memory type"|"no cached coherent dma-buf memory type"=>"no_cached_coherent_memory_type",
-                            r if r.starts_with("udmabuf incompatible memfd seals")=>"udmabuf_memfd_seals",
-                            r if r.starts_with("UDMABUF_CREATE")=>"udmabuf_create_failed",
-                            "host import shared mmap"|"host import reservation"=>"host_mapping_failed",
-                            "host import exceeds shared file"=>"shared_file_extent",
-                            "host import allocation alignment"=>"allocation_alignment",
-                            _=>"driver_import_failed",
+                        let category = match reason.as_str() {
+                            "host import unavailable" => "external_host_unavailable",
+                            "no coherent imported memory type" => "no_coherent_memory_type",
+                            "no cached coherent imported memory type"
+                            | "no cached coherent dma-buf memory type" => {
+                                "no_cached_coherent_memory_type"
+                            }
+                            r if r.starts_with("udmabuf incompatible memfd seals") => {
+                                "udmabuf_memfd_seals"
+                            }
+                            r if r.starts_with("UDMABUF_CREATE") => "udmabuf_create_failed",
+                            "host import shared mmap" | "host import reservation" => {
+                                "host_mapping_failed"
+                            }
+                            "host import exceeds shared file" => "shared_file_extent",
+                            "host import allocation alignment" => "allocation_alignment",
+                            _ => "driver_import_failed",
                         };
                         // Count each selection below, including negative cache hits.
                         if !imports.fallbacks.contains_key(category) {
                             crate::profile_eprintln!("opgpu: phase=host_import_window result=fallback reason={category} window_offset={start} window_bytes={} detail={reason:?}",stop-start);
                         }
-                        (None, None,Some(category))
+                        (None, None, Some(category), None)
                     }
                 };
-                imports.entries.push(Entry {
+                let last_use = imports.serial;
+                imports.insert(Entry {
+                    id,
                     file: source.file.clone(),
                     start,
                     end: stop,
                     buffer,
                     mapping,
                     failure,
-                });
-                imports.entries.len() - 1
-            });
-        if let Some(reason) = imports.entries[index].failure {
+                    pin,
+                    last_use,
+                })
+            }
+        };
+        imports.touch(index);
+        let entry = imports.entry(index).expect("indexed import window");
+        if let Some(reason) = entry.failure {
             imports.fallback(reason, source.len, "cached_window_failure");
             return None;
         }
-        let b = imports.entries[index]
+        let window = entry.id;
+        let b = entry
             .buffer
             .as_ref()
             .expect("successful import owns a buffer");
@@ -1004,6 +1276,7 @@ impl Vk {
         Some(ImportedRange {
             owner: self.import_owner(),
             index,
+            window,
             offset: source.offset - start,
             len: source.len,
             address,
@@ -1030,6 +1303,7 @@ impl Vk {
         let mut whole = true;
         for part in &parts[1..] {
             if part.index != first.index
+                || part.window != first.window
                 || part.owner != first.owner
                 || part.offset != first.offset + contiguous.len as u64
                 || part.address != first.address + contiguous.len as u64
@@ -1082,11 +1356,15 @@ impl Vk {
                 allocation: table.allocation.take(),
             };
             let index = imports.views.len();
+            let mut windows: Vec<usize> = parts.iter().map(|p| p.index).collect();
+            windows.sort_unstable();
+            windows.dedup();
             imports.views.push(View {
                 len,
                 table: cached,
                 parts: parts.to_vec(),
                 first_offset,
+                windows,
             });
             imports.view_keys.insert(key, index);
             imports.stats.fragmented_views += 1;
@@ -1098,6 +1376,7 @@ impl Vk {
         Ok(Some(ImportedRange {
             owner: self.import_owner(),
             index,
+            window: 0,
             offset: first_offset as u64,
             len,
             address: imports.views[index].table.address | 1,
@@ -1174,10 +1453,11 @@ impl Vk {
         if range.owner != self.import_owner() || range.fragmented {
             return Err("foreign host import".into());
         }
-        let cache = self.imports.lock().map_err(|_| "imports poisoned")?;
+        let mut cache = self.imports.lock().map_err(|_| "imports poisoned")?;
+        // A released window's slot may hold another window: match the id.
         let b = cache
-            .entries
-            .get(range.index)
+            .entry(range.index)
+            .filter(|e| e.id == range.window)
             .and_then(|e| e.buffer.as_ref())
             .ok_or("missing host import")?;
         if range
@@ -1187,7 +1467,15 @@ impl Vk {
         {
             return Err("host import range".into());
         }
-        Ok((b.buffer, range.offset))
+        let buffer = b.buffer;
+        cache.touch(range.index);
+        Ok((buffer, range.offset))
+    }
+    fn import_window_bytes(&self) -> u64 {
+        match self.import_contract {
+            Some(SharedAliasContract::Radv) => RADV_WINDOW_BYTES,
+            _ => WINDOW_BYTES,
+        }
     }
     fn create_shared_import(
         &self,
@@ -1425,8 +1713,12 @@ fn import_frames(parts: &[ImportedRange], first_offset: usize) -> Option<Vec<u64
 }
 
 /// Pure admission arithmetic, shared by the real importer and CPU regressions.
-fn import_window(source: &SharedRegion, alignment: u64) -> Result<(u64, u64), &'static str> {
-    if !alignment.is_power_of_two() {
+fn import_window(
+    source: &SharedRegion,
+    alignment: u64,
+    window_bytes: u64,
+) -> Result<(u64, u64), &'static str> {
+    if !alignment.is_power_of_two() || window_bytes % alignment != 0 {
         return Err("invalid_import_alignment");
     }
     if source.len == 0 {
@@ -1452,7 +1744,9 @@ fn import_window(source: &SharedRegion, alignment: u64) -> Result<(u64, u64), &'
     if source.offset < begin || end > limit {
         return Err("unaligned_region_edge");
     }
-    let window = (256u64 * 1024 * 1024).max(alignment);
+    // A fixed grid from the aligned region start: every page belongs to
+    // exactly one window, so two live buffers never alias the same page.
+    let window = window_bytes.max(alignment);
     let start = begin + (source.offset - begin) / window * window;
     let stop = start
         .checked_add(window)
@@ -1719,6 +2013,7 @@ mod window_tests {
         let range = |address, len| ImportedRange {
             owner: 1,
             index: 0,
+            window: 0,
             offset: 0,
             len,
             address,
@@ -1764,40 +2059,58 @@ mod window_tests {
             offset: 0,
             len: 16384,
         };
-        assert_eq!(import_window(&r, 16384), Ok((0, 32768)));
+        assert_eq!(import_window(&r, 16384, WINDOW_BYTES), Ok((0, 32768)));
         r.offset = 16384;
-        assert_eq!(import_window(&r, 16384), Ok((0, 32768)));
+        assert_eq!(import_window(&r, 16384, WINDOW_BYTES), Ok((0, 32768)));
         r.len = 8192;
         assert_eq!(
-            import_window(&r, 16384),
+            import_window(&r, 16384, WINDOW_BYTES),
             Ok((0, 32768)),
             "D16 plane fits a larger aligned shared region"
         );
         r.region_offset = 4096;
         r.region_len = 32768;
-        assert_eq!(import_window(&r, 16384), Ok((16384, 32768)));
+        assert_eq!(import_window(&r, 16384, WINDOW_BYTES), Ok((16384, 32768)));
         r.offset = 4096;
         r.len = 4096;
-        assert_eq!(import_window(&r, 16384), Err("unaligned_region_edge"));
+        assert_eq!(
+            import_window(&r, 16384, WINDOW_BYTES),
+            Err("unaligned_region_edge")
+        );
         r.offset = 32768;
-        assert_eq!(import_window(&r, 16384), Err("unaligned_region_edge"));
+        assert_eq!(
+            import_window(&r, 16384, WINDOW_BYTES),
+            Err("unaligned_region_edge")
+        );
         r.region_offset = 0;
         r.region_len = 512 * 1024 * 1024;
         r.offset = 256 * 1024 * 1024 - 4096;
         r.len = 8192;
-        assert_eq!(import_window(&r, 16384), Err("crosses_import_window"));
+        assert_eq!(
+            import_window(&r, 16384, WINDOW_BYTES),
+            Err("crosses_import_window")
+        );
         r.offset = 256 * 1024 * 1024;
         r.len = 16384;
         assert_eq!(
-            import_window(&r, 16384),
+            import_window(&r, 16384, WINDOW_BYTES),
             Ok((256 * 1024 * 1024, 512 * 1024 * 1024))
         );
         r.len = 0;
-        assert_eq!(import_window(&r, 16384), Err("empty_import_range"));
+        assert_eq!(
+            import_window(&r, 16384, WINDOW_BYTES),
+            Err("empty_import_range")
+        );
         r.len = 16384;
-        assert_eq!(import_window(&r, 12288), Err("invalid_import_alignment"));
+        assert_eq!(
+            import_window(&r, 12288, WINDOW_BYTES),
+            Err("invalid_import_alignment")
+        );
         r.offset = r.region_len;
-        assert_eq!(import_window(&r, 16384), Err("import_range_outside_region"));
+        assert_eq!(
+            import_window(&r, 16384, WINDOW_BYTES),
+            Err("import_range_outside_region")
+        );
     }
 }
 
@@ -1818,6 +2131,7 @@ mod immutable_view_tests {
                 ImportedRange {
                     owner: gpu.identity,
                     index: 0,
+                    window: 0,
                     offset: 0,
                     len: 4096,
                     address: 4096,
@@ -1827,6 +2141,7 @@ mod immutable_view_tests {
                 ImportedRange {
                     owner: gpu.identity,
                     index: 1,
+                    window: 0,
                     offset: 0,
                     len: 4096,
                     address: 8192,
@@ -1835,10 +2150,12 @@ mod immutable_view_tests {
                 },
             ],
             first_offset: 0,
+            windows: vec![0, 1],
         });
         let range = ImportedRange {
             owner: gpu.identity,
             index: 0,
+            window: 0,
             offset: 0,
             len: 8192,
             address: 4097,
@@ -1876,6 +2193,7 @@ pub(super) fn recording_test_range(len: usize) -> ImportedRange {
     ImportedRange {
         owner: 0,
         index: 0,
+        window: 0,
         offset: 0,
         len,
         address: 0,
@@ -1888,8 +2206,9 @@ pub(super) fn recording_test_range(len: usize) -> ImportedRange {
 pub(super) fn admission_test_range(gpu: &Vk, len: usize) -> ImportedRange {
     // Valid metadata for the host-driver admission test. No import is executed.
     let mut imports = gpu.imports.lock().unwrap();
-    let index = imports.entries.len();
-    imports.entries.push(Entry {
+    let window = imports.next_window_id();
+    let index = imports.insert(Entry {
+        id: window,
         file: std::sync::Arc::new(std::fs::File::open("/dev/null").unwrap().into()),
         start: 0,
         end: len as u64,
@@ -1899,10 +2218,393 @@ pub(super) fn admission_test_range(gpu: &Vk, len: usize) -> ImportedRange {
         }),
         mapping: None,
         failure: None,
+        pin: None,
+        last_use: 0,
     });
     ImportedRange {
         owner: gpu.identity,
         index,
+        window,
         ..recording_test_range(len)
+    }
+}
+
+#[cfg(test)]
+mod window_release_tests {
+    use super::*;
+    use crate::lifetime_tests::{self, Event};
+    use ash::vk::Handle;
+
+    const LEN: u64 = RADV_WINDOW_BYTES;
+
+    fn shared_file() -> std::sync::Arc<std::os::fd::OwnedFd> {
+        std::sync::Arc::new(std::fs::File::open("/dev/null").unwrap().into())
+    }
+
+    // Metadata-only window as import_shared leaves it: live gauges, own pin.
+    fn fake_window(
+        imports: &mut Imports,
+        file: &std::sync::Arc<std::os::fd::OwnedFd>,
+        owner: u64,
+        n: u64,
+    ) -> ImportedRange {
+        let id = imports.next_window_id();
+        let address = 0x10_0000_0000 + n * 0x1_0000_0000;
+        let last_use = imports.serial;
+        let index = imports.insert(Entry {
+            id,
+            file: file.clone(),
+            start: n * LEN,
+            end: (n + 1) * LEN,
+            buffer: Some(CachedBuffer {
+                buffer: vk::Buffer::from_raw(0x5000 + n),
+                memory: vk::DeviceMemory::from_raw(0x6000 + n),
+                size: LEN as usize,
+                address,
+                ..Default::default()
+            }),
+            mapping: None,
+            failure: None,
+            pin: Some(ImportPin(std::sync::Arc::new(PinInner {
+                window: id,
+                address,
+                len: LEN,
+            }))),
+            last_use,
+        });
+        imports.stats.regions += 1;
+        imports.stats.imported_bytes += LEN;
+        ImportedRange {
+            owner,
+            index,
+            window: id,
+            offset: 4096,
+            len: 4096,
+            address: address + 4096,
+            fragmented: false,
+            epoch: 0,
+        }
+    }
+
+    #[test]
+    fn release_policy_needs_pressure_age_no_pin_and_a_buffer() {
+        let file = shared_file();
+        let mut imports = Imports::default();
+        let aged = fake_window(&mut imports, &file, 1, 0);
+        let pinned = fake_window(&mut imports, &file, 1, 1);
+        let pin = imports.entry(pinned.index).unwrap().pin.clone().unwrap();
+        imports.serial = RELEASE_AGE;
+        let recent = fake_window(&mut imports, &file, 1, 2);
+        // A failed (negative-cache) window owns no memory and is never released.
+        let id = imports.next_window_id();
+        let failed = imports.insert(Entry {
+            id,
+            file: file.clone(),
+            start: 3 * LEN,
+            end: 4 * LEN,
+            buffer: None,
+            mapping: None,
+            failure: Some("driver_import_failed"),
+            pin: None,
+            last_use: 0,
+        });
+        assert!(!imports.releasable(false), "no pressure, no release");
+        assert!(imports.take_releasable(false).is_empty());
+        assert!(imports.releasable(true));
+        let released = imports.take_releasable(true);
+        assert_eq!(
+            released.iter().map(|e| e.id).collect::<Vec<_>>(),
+            [aged.window]
+        );
+        assert!(imports.entry(aged.index).is_none());
+        assert!(imports.entry(pinned.index).is_some());
+        assert!(imports.entry(recent.index).is_some());
+        assert!(imports.entry(failed).is_some());
+        assert_eq!(imports.stats.regions, 2);
+        assert_eq!(imports.stats.imported_bytes, 2 * LEN);
+        assert_eq!(
+            (imports.stats.released_windows, imports.stats.released_bytes),
+            (1, LEN)
+        );
+        // Unused for RELEASE_AGE more submits: the recent window ages out,
+        // the pinned one waits for its last pin.
+        imports.serial += RELEASE_AGE;
+        assert_eq!(imports.take_releasable(true).len(), 1);
+        assert!(!imports.releasable(true));
+        drop(pin);
+        assert_eq!(imports.take_releasable(true).len(), 1);
+        assert_eq!(imports.stats.regions, 0);
+        assert_eq!(imports.stats.imported_bytes, 0);
+        assert_eq!(imports.stats.released_windows, 3);
+        // Freed slots are reused with fresh ids.
+        let reused = fake_window(&mut imports, &file, 1, 7);
+        assert!([aged.index, pinned.index, recent.index].contains(&reused.index));
+        assert!(reused.window > recent.window);
+        assert!(imports.by_window.len() == 2 && imports.free.len() == 2);
+    }
+
+    #[test]
+    fn touched_windows_do_not_age() {
+        let file = shared_file();
+        let mut imports = Imports::default();
+        let used = fake_window(&mut imports, &file, 1, 0);
+        let idle = fake_window(&mut imports, &file, 1, 1);
+        for _ in 0..2 * RELEASE_AGE {
+            imports.serial += 1;
+            imports.touch(used.index);
+        }
+        let released = imports.take_releasable(true);
+        assert_eq!(released.len(), 1);
+        assert_eq!(released[0].id, idle.window);
+        assert!(imports.entry(used.index).is_some());
+    }
+
+    #[test]
+    fn released_window_is_destroyed_once_at_a_quiescent_boundary_and_stale_ranges_fail() {
+        let gpu = lifetime_tests::gpu();
+        let file = shared_file();
+        let (aged, pinned_range) = {
+            let mut imports = gpu.imports.lock().unwrap();
+            let owner = gpu.identity;
+            (
+                fake_window(&mut imports, &file, owner, 0),
+                fake_window(&mut imports, &file, owner, 1),
+            )
+        };
+        let pin = gpu.pin_import(&pinned_range).expect("direct range pins");
+        assert!(pin.contains(pinned_range.address()));
+        assert!(!pin.contains(aged.address()));
+        // Validation stamps the window like a lookup does.
+        gpu.imported_buffer(&aged).unwrap();
+        for _ in 0..RELEASE_AGE {
+            gpu.age_import_windows();
+        }
+        // Unconstrained plan: nothing is released, nothing destroyed.
+        assert!(!gpu.import_release_pending());
+        assert_eq!(gpu.release_idle_import_windows(), ImportRelease::default());
+        gpu.memory_scale_ppm.store(
+            crate::memory_budget::MIN_SCALE_PPM,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        assert!(gpu.import_release_pending());
+        // Recorded work keeps every window.
+        gpu.lane
+            .batch
+            .lock()
+            .unwrap()
+            .commands
+            .push(Command::Clear {
+                buffer: vk::Buffer::null(),
+                offset: 0,
+                len: 0,
+            });
+        assert_eq!(gpu.release_idle_import_windows(), ImportRelease::default());
+        gpu.lane.batch.lock().unwrap().commands.clear();
+        let before = lifetime_tests::events().len();
+        assert_eq!(
+            gpu.release_idle_import_windows(),
+            ImportRelease {
+                windows: 1,
+                bytes: LEN
+            }
+        );
+        let events = lifetime_tests::events()[before..].to_vec();
+        assert!(events.contains(&Event::Destroy(0x5000)));
+        assert!(events.contains(&Event::Free(0x6000)));
+        assert!(
+            !events.contains(&Event::Destroy(0x5001)),
+            "pinned window kept"
+        );
+        assert!(
+            gpu.imported_buffer(&aged).is_err(),
+            "stale range after release"
+        );
+        assert!(gpu.pin_import(&aged).is_none());
+        gpu.imported_buffer(&pinned_range).unwrap();
+        // A new window reusing the slot never satisfies the stale range.
+        let reused = {
+            let mut imports = gpu.imports.lock().unwrap();
+            fake_window(&mut imports, &file, gpu.identity, 2)
+        };
+        assert_eq!(reused.index, aged.index);
+        assert!(gpu.imported_buffer(&aged).is_err());
+        gpu.imported_buffer(&reused).unwrap();
+        let stats = gpu.host_import_stats();
+        assert_eq!((stats.regions, stats.imported_bytes), (2, 2 * LEN));
+        assert_eq!((stats.released_windows, stats.released_bytes), (1, LEN));
+        drop(pin);
+        gpu.memory_scale_ppm.store(
+            crate::memory_budget::FULL_SCALE_PPM,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
+    #[test]
+    fn release_retires_views_that_may_name_released_windows() {
+        let gpu = lifetime_tests::gpu();
+        let file = shared_file();
+        let epoch = {
+            let mut imports = gpu.imports.lock().unwrap();
+            let part = fake_window(&mut imports, &file, gpu.identity, 0);
+            imports.views.push(View {
+                len: 4096,
+                table: CachedBuffer {
+                    buffer: vk::Buffer::from_raw(0x7000),
+                    memory: vk::DeviceMemory::from_raw(0x7001),
+                    address: 0x9000,
+                    ..Default::default()
+                },
+                parts: vec![part],
+                first_offset: 0,
+                windows: vec![part.index],
+            });
+            imports.stats.active_views = 1;
+            imports.serial = RELEASE_AGE;
+            imports.view_epoch
+        };
+        let view = ImportedRange {
+            owner: gpu.identity,
+            index: 0,
+            window: 0,
+            offset: 0,
+            len: 4096,
+            address: 0x9001,
+            fragmented: true,
+            epoch,
+        };
+        gpu.validate_import(&view).unwrap();
+        gpu.memory_scale_ppm.store(
+            crate::memory_budget::MIN_SCALE_PPM,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        assert_eq!(gpu.release_idle_import_windows().windows, 1);
+        assert!(gpu.validate_import(&view).is_err());
+        assert!(lifetime_tests::events().contains(&Event::Destroy(0x7000)));
+        assert_eq!(gpu.host_import_stats().active_views, 0);
+        gpu.memory_scale_ppm.store(
+            crate::memory_budget::FULL_SCALE_PPM,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
+    #[test]
+    fn radv_windows_are_smaller_and_the_grid_never_overlaps() {
+        let file = shared_file();
+        let r = |offset, len| SharedRegion {
+            file: file.clone(),
+            region_offset: 0,
+            region_len: 1 << 33,
+            offset,
+            len,
+        };
+        let mib = 1024 * 1024;
+        assert_eq!(
+            import_window(&r(100 * mib, 4096), 16384, RADV_WINDOW_BYTES),
+            Ok((64 * mib, 128 * mib))
+        );
+        assert_eq!(
+            import_window(&r(100 * mib, 4096), 16384, WINDOW_BYTES),
+            Ok((0, 256 * mib))
+        );
+        // Every 4 KiB page maps to exactly one window, and the small grid
+        // refines the large one.
+        for page in (0..(1u64 << 30)).step_by(37 * 4096) {
+            let (a, b) = import_window(&r(page, 4096), 16384, RADV_WINDOW_BYTES).unwrap();
+            assert!(a <= page && page + 4096 <= b && b - a == RADV_WINDOW_BYTES);
+            let (c, d) = import_window(&r(page, 4096), 16384, WINDOW_BYTES).unwrap();
+            assert!(c <= a && b <= d);
+        }
+        assert_eq!(
+            import_window(&r(128 * mib - 4096, 8192), 16384, RADV_WINDOW_BYTES),
+            Err("crosses_import_window")
+        );
+        assert_eq!(
+            import_window(&r(0, 4096), 16384, 3 * 4096),
+            Err("invalid_import_alignment")
+        );
+    }
+
+    fn gpu_file(gpu: &Vk, len: usize) -> std::os::fd::OwnedFd {
+        #[cfg(target_os = "linux")]
+        if gpu.dma_import.is_some() {
+            return crate::udmabuf::sealed_memfd(len).unwrap();
+        }
+        let _ = gpu;
+        let path =
+            std::env::temp_dir().join(format!("opgpu-import-release-{}-{len}", std::process::id()));
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        std::fs::remove_file(path).unwrap();
+        file.set_len(len as u64).unwrap();
+        file.into()
+    }
+
+    #[test]
+    #[ignore = "requires admitted Vulkan host import; pinned windows survive, released windows re-import and round-trip"]
+    fn import_release_round_trip_on_the_device() {
+        let gpu = Vk::new().unwrap();
+        if !gpu.supports_host_import() {
+            crate::profile_eprintln!("SKIP unsupported host import platform");
+            return;
+        }
+        let len = (64 * 1024usize).next_multiple_of(gpu.import_alignment as usize);
+        // CPU write -> GPU read and GPU write -> CPU read, every byte.
+        gpu.probe_shared_file(gpu_file(&gpu, len), len).unwrap();
+        let first = {
+            let imports = gpu.imports.lock().unwrap();
+            assert_eq!(imports.stats.regions, 1);
+            let index = *imports.by_window.values().next().unwrap();
+            let e = imports.entry(index).unwrap();
+            ImportedRange {
+                owner: gpu.identity,
+                index,
+                window: e.id,
+                offset: 0,
+                len,
+                address: e.buffer.as_ref().unwrap().address,
+                fragmented: false,
+                epoch: 0,
+            }
+        };
+        let pin = gpu.pin_import(&first).unwrap();
+        // end_submit re-plans the live budget; force pressure after it.
+        let pressure = || {
+            gpu.memory_scale_ppm.store(
+                crate::memory_budget::MIN_SCALE_PPM,
+                std::sync::atomic::Ordering::Relaxed,
+            )
+        };
+        for _ in 0..RELEASE_AGE {
+            gpu.end_submit();
+        }
+        pressure();
+        assert_eq!(gpu.release_idle_import_windows().windows, 0, "pinned");
+        gpu.imported_buffer(&first).unwrap();
+        for _ in 0..RELEASE_AGE {
+            gpu.end_submit();
+        }
+        drop(pin);
+        pressure();
+        assert!(gpu.import_release_pending());
+        let released = gpu.release_idle_import_windows();
+        assert_eq!(released.windows, 1);
+        assert_eq!(released.bytes, len as u64);
+        assert!(gpu.imported_buffer(&first).is_err());
+        let stats = gpu.host_import_stats();
+        assert_eq!((stats.regions, stats.imported_bytes), (0, 0));
+        // A new window takes the freed slot and works end to end.
+        gpu.probe_shared_file(gpu_file(&gpu, len), len).unwrap();
+        let stats = gpu.host_import_stats();
+        assert_eq!((stats.regions, stats.released_windows), (1, 1));
+        assert!(gpu.imported_buffer(&first).is_err());
+        gpu.memory_scale_ppm.store(
+            crate::memory_budget::FULL_SCALE_PPM,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        crate::profile_eprintln!("import_release_round_trip device={:?} {stats:?}", gpu.name);
     }
 }

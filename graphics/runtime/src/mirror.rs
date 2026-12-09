@@ -242,6 +242,8 @@ struct ResidencyPlan {
     needed_copies: BTreeSet<u64>,
     wide: bool,
     certified: Option<ImportedSelection>,
+    // One pin per import window the probe returned addresses in.
+    pins: Vec<opgpu_vulkan::ImportPin>,
 }
 pub(crate) struct BufferTable {
     bases: [Option<u64>; crate::buffer_ranges::SLOTS],
@@ -279,6 +281,10 @@ pub(crate) struct Mirror {
     // relocated through their slots; imports always retain absolute BDAs.
     pub addresses: Vec<(usize, usize)>,
     imported: BTreeMap<usize, (u64, u64)>,
+    // Every import window an `imported` entry (and so a span, buffer table or
+    // uploaded table word) points into, by window base address, with its
+    // page count. The device never releases a pinned window.
+    import_windows: BTreeMap<u64, (opgpu_vulkan::ImportPin, usize)>,
     shared_layout: SharedLayout,
     // Scoped to immutable MAP identity, context and exact shared layout.
     import_index: Option<ImportedRangeIndex>,
@@ -631,6 +637,8 @@ impl Mirror {
             } else {
                 let address = old.imported[&(va as usize)].1;
                 self.imported.insert(va as usize, (entry as u64, address));
+                let pin = window_pin(&old.import_windows, address).cloned();
+                self.pin_import_page(address, pin.as_ref());
                 self.bytes[entry..entry + 8].copy_from_slice(&(address | 1).to_le_bytes());
             }
             self.add_resident(va, resident.clone());
@@ -668,7 +676,10 @@ impl Mirror {
         {
             return skip("skipped_shader_mirror_budget");
         }
-        self.plan_with_probe(
+        // Pin each window once per plan, never per page: a probed page's
+        // address enters this mirror only together with its window's pin.
+        let mut pins: Vec<opgpu_vulkan::ImportPin> = Vec::new();
+        let mut plan = self.plan_with_probe(
             ranges,
             |id, off, len| {
                 let gpu = gpu?;
@@ -680,7 +691,16 @@ impl Mirror {
                     gpu.record_host_import_fallback("backing_range_unavailable", len);
                     return None;
                 };
-                gpu.import_shared(&region).map(|import| import.address())
+                let import = gpu.import_shared(&region)?;
+                // The plan carries a pin for every window it returns, even
+                // one this mirror holds now: the commit may drop this
+                // mirror's last page of that window before adding new ones.
+                let held = pins.last().is_some_and(|p| p.contains(import.address()))
+                    || pins.iter().any(|p| p.contains(import.address()));
+                if !held {
+                    pins.push(gpu.pin_import(&import)?);
+                }
+                Some(import.address())
             },
             |reason, len| {
                 if let Some(gpu) = gpu {
@@ -688,7 +708,9 @@ impl Mirror {
                 }
             },
             stats,
-        )
+        )?;
+        plan.pins = pins;
+        Ok(plan)
     }
 
     fn page(&self, va: u64) -> &PageInfo {
@@ -761,6 +783,7 @@ impl Mirror {
                     needed_copies: BTreeSet::new(),
                     wide: false,
                     certified: Some(selection),
+                    pins: Vec::new(),
                 });
             }
             stats.certification_misses += 1;
@@ -826,6 +849,7 @@ impl Mirror {
             needed_copies,
             wide: ranges.is_none(),
             certified: None,
+            pins: Vec::new(),
         })
     }
 
@@ -924,6 +948,8 @@ impl Mirror {
             let entry = self.page(va).entry;
             let slot = if let Some(address) = address {
                 self.imported.insert(va as usize, (entry as u64, address));
+                let pin = plan.pins.iter().find(|p| p.contains(address));
+                self.pin_import_page(address, pin);
                 self.bytes[entry..entry + 8].copy_from_slice(&(address | 1).to_le_bytes());
                 None
             } else {
@@ -1037,6 +1063,33 @@ impl Mirror {
             }
         }
     }
+    /// Count one imported page against its window, taking `pin` if this
+    /// mirror does not hold the window yet. Fixture probes without a device
+    /// have no pins and nothing to keep alive.
+    fn pin_import_page(&mut self, address: u64, pin: Option<&opgpu_vulkan::ImportPin>) {
+        if let Some(base) = window_pin(&self.import_windows, address).map(|p| p.address()) {
+            self.import_windows.get_mut(&base).unwrap().1 += 1;
+        } else if let Some(pin) = pin.filter(|p| p.contains(address)) {
+            self.import_windows.insert(pin.address(), (pin.clone(), 1));
+        }
+    }
+    fn unpin_import_page(&mut self, address: u64) {
+        let Some(base) = window_pin(&self.import_windows, address).map(|p| p.address()) else {
+            return;
+        };
+        let count = &mut self.import_windows.get_mut(&base).unwrap().1;
+        *count -= 1;
+        if *count == 0 {
+            self.import_windows.remove(&base);
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn pinned_import_windows(&self) -> Vec<(u64, usize)> {
+        self.import_windows
+            .values()
+            .map(|(p, n)| (p.window(), *n))
+            .collect()
+    }
     fn add_resident(&mut self, va: u64, resident: ResidentPage) {
         let imported = self.imported.get(&(va as usize)).map(|p| p.1);
         if imported.is_some() {
@@ -1073,7 +1126,11 @@ impl Mirror {
     }
     fn remove_resident(&mut self, va: u64) {
         let resident = self.residents.remove(&va).unwrap();
-        let imported = self.imported.remove(&(va as usize)).is_some();
+        let imported = self.imported.remove(&(va as usize));
+        if let Some((_, address)) = imported {
+            self.unpin_import_page(address);
+        }
+        let imported = imported.is_some();
         if imported {
             let page = self.pages.binary_search_by_key(&va, |p| p.va).unwrap();
             if let Some(index) = &mut self.import_index {
@@ -1414,6 +1471,7 @@ impl Mirror {
             bytes,
             addresses: Vec::new(),
             imported: BTreeMap::new(),
+            import_windows: BTreeMap::new(),
             shared_layout: None,
             import_index: pages
                 .values()
@@ -1472,6 +1530,17 @@ fn normalize_into(ranges: &[(u64, u64)], result: &mut Vec<(u64, u64)>) {
         }
     }
     result.truncate(count);
+}
+
+fn window_pin(
+    windows: &BTreeMap<u64, (opgpu_vulkan::ImportPin, usize)>,
+    address: u64,
+) -> Option<&opgpu_vulkan::ImportPin> {
+    windows
+        .range(..=address)
+        .next_back()
+        .map(|(_, (pin, _))| pin)
+        .filter(|pin| pin.contains(address))
 }
 
 fn same_shared_layout(a: &SharedLayout, b: &SharedLayout) -> bool {
@@ -3139,6 +3208,139 @@ mod tests {
         fn write(&mut self, id: u32, off: u64, data: &[u8]) -> Result<(), String> {
             self.pages.write(id, off, data)
         }
+    }
+
+    #[test]
+    #[ignore = "requires admitted Vulkan host import; a mirror pins its import windows until it drops"]
+    fn mirror_pins_keep_import_windows_until_the_mirror_drops() {
+        use std::os::fd::OwnedFd;
+        struct Shared {
+            file: Arc<OwnedFd>,
+            size: u64,
+        }
+        impl Shared {
+            fn region(&self, off: u64, n: usize) -> opgpu_vulkan::SharedRegion {
+                opgpu_vulkan::SharedRegion {
+                    file: self.file.clone(),
+                    region_offset: 0,
+                    region_len: self.size,
+                    offset: off,
+                    len: n,
+                }
+            }
+        }
+        impl Backing for Shared {
+            fn revision(&self) -> Option<u64> {
+                None
+            }
+            fn changes_since(&self, _: u64) -> Option<Vec<(u32, u64, u64)>> {
+                None
+            }
+            fn check(&self, id: u32, off: u64, n: usize, _: bool) -> Result<(), String> {
+                assert_eq!(id, 1);
+                assert!(off + n as u64 <= self.size);
+                Ok(())
+            }
+            fn shared_regions(&self) -> Option<Vec<(u32, u64, opgpu_vulkan::SharedRegion)>> {
+                Some(vec![(1, 0, self.region(0, 1))])
+            }
+            fn shared_region(
+                &self,
+                _: u32,
+                off: u64,
+                n: usize,
+            ) -> Option<opgpu_vulkan::SharedRegion> {
+                Some(self.region(off, n))
+            }
+            fn read(&self, _: u32, _: u64, out: &mut [u8]) -> Result<(), String> {
+                out.fill(0);
+                Ok(())
+            }
+            fn write(&mut self, _: u32, _: u64, _: &[u8]) -> Result<(), String> {
+                unreachable!()
+            }
+        }
+        let gpu = opgpu_vulkan::Vk::new().unwrap();
+        if !gpu.supports_host_import() {
+            eprintln!("SKIP unsupported host import platform");
+            return;
+        }
+        let size = 32 * super::PAGE as u64;
+        #[cfg(target_os = "linux")]
+        let file: OwnedFd = {
+            use std::os::fd::FromRawFd;
+            let fd = unsafe {
+                libc::memfd_create(
+                    c"opgpu-mirror-pins".as_ptr(),
+                    libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+                )
+            };
+            assert!(fd >= 0);
+            let file = unsafe { OwnedFd::from_raw_fd(fd) };
+            assert_eq!(unsafe { libc::ftruncate(fd, size as libc::off_t) }, 0);
+            let seals = libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
+            assert_eq!(unsafe { libc::fcntl(fd, libc::F_ADD_SEALS, seals) }, 0);
+            file
+        };
+        #[cfg(not(target_os = "linux"))]
+        let file: OwnedFd = {
+            let path =
+                std::env::temp_dir().join(format!("opgpu-mirror-pins-{}", std::process::id()));
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .unwrap();
+            std::fs::remove_file(path).unwrap();
+            file.set_len(size).unwrap();
+            file.into()
+        };
+        let backing = Shared {
+            file: Arc::new(file),
+            size,
+        };
+        let mut maps = Mappings::default();
+        maps.create(1).unwrap();
+        maps.map(1, mapping(0, size, GPU_READ, 1)).unwrap();
+        let mut m = Mirror::layout_imported(&maps, &backing, 1, None, Some(&gpu))
+            .unwrap_or_else(|_| panic!("wide import"));
+        assert_eq!(m.imported.len(), 32);
+        let pinned = m.pinned_import_windows();
+        assert_eq!(pinned.len(), 1);
+        assert_eq!(pinned[0].1, 32);
+        let window = pinned[0].0;
+        let age = |gpu: &opgpu_vulkan::Vk| {
+            for _ in 0..opgpu_vulkan::IMPORT_RELEASE_AGE {
+                gpu.end_submit();
+            }
+            gpu.override_memory_scale_for_tests(1);
+        };
+        age(&gpu);
+        assert!(!gpu.import_release_pending(), "the mirror pins its window");
+        assert_eq!(gpu.release_idle_import_windows().windows, 0);
+        // An UNMAP rebuild inherits the remaining imported pages and pins.
+        maps.unmap(1, size / 2, size / 2).unwrap();
+        let mut stats = MirrorStats::default();
+        m.refresh_imported(&maps, &backing, 1, None, &mut stats, Some(&gpu))
+            .unwrap_or_else(|_| panic!("unmap rebuild"));
+        assert_eq!(stats.rebuild_maps, 1);
+        assert_eq!(m.pinned_import_windows(), vec![(window, 16)]);
+        age(&gpu);
+        assert_eq!(gpu.release_idle_import_windows().windows, 0);
+        drop(m);
+        assert!(gpu.import_release_pending());
+        let released = gpu.release_idle_import_windows();
+        assert_eq!(released.windows, 1);
+        assert_eq!(gpu.host_import_stats().regions, 0);
+        // A new mirror re-imports and pins a fresh window.
+        let m = Mirror::layout_imported(&maps, &backing, 1, None, Some(&gpu))
+            .unwrap_or_else(|_| panic!("re-import"));
+        let again = m.pinned_import_windows();
+        assert_eq!(again.len(), 1);
+        assert_ne!(again[0].0, window);
+        assert_eq!(again[0].1, 16);
+        gpu.override_memory_scale_for_tests(1_000_000);
     }
 
     #[test]

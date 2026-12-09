@@ -85,6 +85,17 @@ pub(crate) struct State {
     pub stats: ComputeStats,
 }
 
+impl State {
+    pub(crate) fn forget_context(&mut self, ctx: u32) {
+        // Dispatches observe their fence before returning. Dropping this mirror
+        // therefore releases its import pins without leaving an in-flight BDA.
+        self.mirrors.remove(ctx);
+        if self.uploaded.is_some_and(|(id, _)| id == ctx) {
+            self.uploaded = None;
+        }
+    }
+}
+
 /// One dispatch, decoded and admitted by compute.rs.
 pub(crate) struct Dispatch<'a> {
     pub program: &'a Program,
@@ -385,6 +396,10 @@ pub(crate) fn staged_runs(
 }
 
 #[cfg(test)]
+#[path = "../tests/support/shared_ram.rs"]
+mod shared_ram;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{Map, PageImages, GPU_READ, GPU_WRITE};
@@ -606,6 +621,102 @@ mod tests {
         }
         (maps, p)
     }
+
+    #[test]
+    fn context_teardown_removes_compute_mirror_and_matching_upload_only() {
+        let (mut maps, p) = memory();
+        maps.create(2).unwrap();
+        maps.map(2, maps.entries(1).unwrap()[0].clone()).unwrap();
+        let mut engine = DrawEngine::default();
+        let state = engine.compute_state();
+        for ctx in [1, 2] {
+            state
+                .mirrors
+                .refresh_cached(&maps, &p, ctx, None, &mut state.mirror_stats, None)
+                .unwrap();
+        }
+        state.uploaded = Some((2, 77));
+        engine.forget_context(1);
+        assert_eq!(engine.compute_state().mirrors.contexts(), [2]);
+        assert_eq!(engine.compute_state().uploaded, Some((2, 77)));
+        engine.forget_context(2);
+        assert!(engine.compute_state().mirrors.contexts().is_empty());
+        assert_eq!(engine.compute_state().uploaded, None);
+        engine.forget_context(2); // Repeated revocation is harmless.
+    }
+
+    #[test]
+    #[ignore = "requires Vulkan host import (MoltenVK); compute context destruction releases its pinned windows"]
+    fn destroyed_compute_context_releases_imports_without_another_dispatch() {
+        let mut runtime = crate::Runtime::default();
+        runtime.create(1).unwrap();
+        let size = 2 * 1024 * 1024;
+        let backing = shared_ram::SharedRam::new(&[(1, 0, vec![0; size])], size as u64).unwrap();
+        runtime
+            .device
+            .mappings
+            .map(
+                1,
+                Map {
+                    va: 0x30000,
+                    size: size as u64,
+                    attr: GPU_READ | GPU_WRITE,
+                    backing: 1,
+                    backing_offset: 0,
+                },
+            )
+            .unwrap();
+        let mut engine = DrawEngine::default();
+        if !engine.compute_device().unwrap().0.supports_host_import() {
+            eprintln!("SKIP unsupported host import platform");
+            return;
+        }
+        let program = Program::build(FILL, Kind::Shader).unwrap();
+        let launch = opgpu_drawstate::launch::compute(1 | 1 << 6, 8 | 1 << 7, [64, 1, 1]).unwrap();
+        let user = [0x30000, 4 << 16, 4096, 0x24fac];
+        let dispatch = Dispatch {
+            program: &program,
+            launch: &launch,
+            rsrc: (1 | 1 << 6, 8 | 1 << 7),
+            threads: [64, 1, 1],
+            code_va: 0x20000,
+            user: &user,
+            start: [0; 3],
+            end: [1; 3],
+        };
+        match run(
+            &mut engine,
+            &runtime.device.mappings,
+            &backing,
+            1,
+            &dispatch,
+        ) {
+            Outcome::Staged(runs) => assert!(!runs.is_empty()),
+            Outcome::Refused(class, detail) => panic!("{class}: {detail}"),
+        }
+        assert!(engine.host_import_stats().regions > 0);
+        for _ in 0..opgpu_vulkan::IMPORT_RELEASE_AGE {
+            engine.end_submit();
+        }
+        let (gpu, _) = engine.compute_device().unwrap();
+        gpu.override_memory_scale_for_tests(1);
+        assert!(
+            !gpu.import_release_pending(),
+            "compute mirror pins the window"
+        );
+        runtime.lane.draws = Some(engine);
+        runtime.destroy(1).unwrap();
+        let engine = runtime.lane.draws.as_mut().unwrap();
+        // Only draw submit boundaries follow teardown; the compute cache must
+        // release now rather than waiting for its next dispatch/LRU eviction.
+        engine.end_submit();
+        let (gpu, _) = engine.compute_device().unwrap();
+        gpu.override_memory_scale_for_tests(1);
+        gpu.release_idle_import_windows();
+        assert_eq!(gpu.host_import_stats().regions, 0);
+        assert!(gpu.host_import_stats().released_windows > 0);
+    }
+
     fn page(page: u64, marked: &[std::ops::Range<usize>]) -> (u64, Vec<u8>, Vec<u8>) {
         let mut mask = vec![0; STORE_MASK];
         let data: Vec<u8> = (0..STORE_PAGE).map(|i| i as u8).collect();

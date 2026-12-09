@@ -1456,14 +1456,19 @@ fn pipeline_compile_failure_recovers_prefix_and_cancels_later_intervals() {
                 u32::from(earlier_shader_fault && i == 0),
                 payload,
             );
-            if i == 1 {
+            if i >= 1 {
                 let mut batch = gpu.lane.batch.lock().unwrap();
                 let Command::Draw { prepared, .. } = batch.commands.last_mut().unwrap() else {
                     unreachable!()
                 };
-                prepared.pipeline = pipeline::PipelineRef::failed_for_test(
-                    "graphics pipeline: ERROR_OUT_OF_DEVICE_MEMORY",
-                );
+                prepared.textures = Some(crate::texture::tests::cached_unready_conversion(
+                    &gpu, i as u64,
+                ));
+                if i == 1 {
+                    prepared.pipeline = pipeline::PipelineRef::failed_for_test(
+                        "graphics pipeline: ERROR_OUT_OF_DEVICE_MEMORY",
+                    );
+                }
             }
             gpu.seal_interval(4, [None, None], None, false).unwrap();
         }
@@ -1491,8 +1496,12 @@ fn pipeline_compile_failure_recovers_prefix_and_cancels_later_intervals() {
             u32::from_le_bytes(payload),
             if earlier_shader_fault { 11 } else { 22 }
         );
+        assert!(gpu.textures.lock().unwrap().pending_gpu_conversions());
+        gpu.end_submit();
+        assert!(!gpu.textures.lock().unwrap().pending_gpu_conversions());
+        assert!(gpu.texture_stats().image_evictions >= 1);
         drop(heap);
-        gpu.destroy_resource_pools();
+        crate::texture::tests::drain_descriptors(&gpu);
     }
 }
 

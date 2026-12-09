@@ -31,7 +31,8 @@ mod host_sched;
 #[cfg(target_os = "linux")]
 mod udmabuf;
 pub use host_import::{
-    HostImportFallbackStats, HostImportStats, ImportedRange, SharedImportStatus, SharedRegion,
+    HostImportFallbackStats, HostImportStats, ImportPin, ImportRelease, ImportedRange,
+    SharedImportStatus, SharedRegion, RELEASE_AGE as IMPORT_RELEASE_AGE,
 };
 mod depth_image_pool;
 mod memory_budget;
@@ -393,8 +394,9 @@ impl Vk {
 
     pub fn end_submit(&self) {
         self.discard_intervals_at_boundary();
-        // Rate-limited (memory_budget::REFRESH) or on an import change; caps
-        // apply before the texture trim below uses the new scale.
+        self.age_import_windows();
+        // Driver samples are rate-limited (memory_budget::REFRESH); import
+        // changes replan from the cache. Apply caps before the texture trim.
         self.refresh_memory_budget(false);
         // READ: idle image destruction never waits on a fence. Trim once here,
         // after completion releases draw owners, outside per-draw preparation.
@@ -841,6 +843,7 @@ impl Vk {
             let memory = instance.get_physical_device_memory_properties(pd);
             // Prefer the driver's current heap budget; heap size is the
             // portable fallback (including drivers without EXT_memory_budget).
+            let sampled_at = std::time::Instant::now();
             let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
             if memory_budget_extension {
                 let mut properties =
@@ -929,6 +932,12 @@ impl Vk {
                             unified: props.device_type == vk::PhysicalDeviceType::INTEGRATED_GPU
                                 || memory.memory_heap_count == 1,
                         }),
+                        sampled_at: Some(sampled_at),
+                        sample: memory_budget::Sample::from_properties(
+                            &memory,
+                            memory_budget_extension.then_some(&budget),
+                        ),
+                        refreshes: 1,
                         ..Default::default()
                     }),
                     native_residency: guest_surface::process_residency(),

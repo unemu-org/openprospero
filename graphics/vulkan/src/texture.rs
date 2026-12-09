@@ -499,8 +499,24 @@ impl ImageBudget {
     }
 }
 impl Textures {
+    /// Some image still holds a recorded but unobserved GPU conversion; its
+    /// next upload replays that dispatch, which may name an import window.
+    /// Submit-end trimming evicts abandoned versions after their last draw or
+    /// recovery owner drops, even when they fit within the retained budget.
+    pub(super) fn pending_gpu_conversions(&self) -> bool {
+        self.images
+            .values()
+            .any(|i| i.gpu.is_some() && !i.ready.load(Ordering::Acquire))
+    }
     pub(super) fn working_set_bytes(&self) -> usize {
         self.budget.working_set_bytes()
+    }
+    /// Idle bytes the trim keeps under `limit` (the working set plus one
+    /// maximum-size image), bounded by what the last trim left idle.
+    pub(super) fn kept_idle_bytes(&self, limit: usize) -> usize {
+        self.budget
+            .idle_bytes(limit)
+            .min(self.stats.image_idle_retained_bytes as usize)
     }
     pub(super) fn begin_submit(&mut self) {
         self.budget.begin_submit();
@@ -544,11 +560,20 @@ impl Textures {
         let budget = self.budget.idle_bytes(limit);
         let mut evicted = 0;
         let mut evicted_retained = 0;
-        while idle_bytes > budget {
+        loop {
             let idle = self
                 .images
                 .iter()
-                .filter(|(_, i)| Arc::strong_count(i) == 1)
+                .filter(|(_, i)| {
+                    // A cancelled or failed prepare can leave an unconverted
+                    // image below the warm budget indefinitely. Once only the
+                    // cache owns it, no recording/fence/recovery can replay its
+                    // import BDA. Evict the whole invalid version, so a later
+                    // lookup must rebuild its conversion from validated input.
+                    Arc::strong_count(i) == 1
+                        && (idle_bytes > budget
+                            || i.gpu.is_some() && !i.ready.load(Ordering::Acquire))
+                })
                 .min_by_key(|(id, _)| self.used.get(id).copied().unwrap_or(0))
                 .map(|(&id, _)| id);
             let Some(id) = idle else { break };
@@ -1076,10 +1101,13 @@ impl Vk {
     /// those images are needed again next submit, so evicting them only adds
     /// re-uploads without lowering peak memory. The device bound still wins.
     pub(super) fn texture_idle_limit_for(&self, working_set: usize) -> usize {
-        let heap_bytes = *self.recording_heap_bytes.lock().unwrap();
         let scale = self
             .memory_scale_ppm
             .load(std::sync::atomic::Ordering::Relaxed);
+        self.texture_idle_limit_at(working_set, scale)
+    }
+    pub(super) fn texture_idle_limit_at(&self, working_set: usize, scale: u64) -> usize {
+        let heap_bytes = *self.recording_heap_bytes.lock().unwrap();
         let base = texture_idle_base(heap_bytes);
         (crate::memory_budget::scaled(base as u64, scale) as usize).max(working_set.min(base))
     }
@@ -1870,6 +1898,255 @@ pub(super) mod tests {
             images: vec![Arc::new(i)],
         }
     }
+    pub(crate) fn cached_unready_conversion(gpu: &Vk, id: u64) -> Descriptors {
+        // Host-driver lifetime model: the dispatch is never sent to real Vulkan.
+        let mut descriptors = budget_descriptors(gpu, 8);
+        let image = Arc::get_mut(&mut descriptors.images[0]).unwrap();
+        // The host callback inspects the dispatch's source word at recording.
+        let mut source = Buffer::scratch(
+            gpu,
+            4,
+            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+        )
+        .unwrap();
+        image.staging = CachedBuffer {
+            buffer: std::mem::replace(&mut source.buffer, vk::Buffer::null()),
+            memory: std::mem::replace(&mut source.memory, vk::DeviceMemory::null()),
+            mapped: std::mem::take(&mut source.mapped),
+            size: source.size,
+            address: source.address,
+            allocation: source.allocation.take(),
+            ..Default::default()
+        };
+        let layout = opgpu_tiling::Layout::new(
+            &opgpu_tiling::Tables::liverpool(opgpu_tiling::RowSize::Kib2),
+            opgpu_tiling::Surface {
+                tile_index: 13,
+                element_bytes: 4,
+                pitch: 8,
+                height: 8,
+            },
+        )
+        .unwrap();
+        image.gpu.as_mut().unwrap().dispatch = gpu
+            .surface_dispatch(
+                &TransferPlan::new(layout, 1, 1, 1).unwrap(),
+                0,
+                image.staging.address,
+                0,
+                0,
+            )
+            .unwrap();
+        image.id = id;
+        image.ready.store(false, Ordering::Release);
+        gpu.textures
+            .lock()
+            .unwrap()
+            .images
+            .insert(id, descriptors.images[0].clone());
+        descriptors
+    }
+
+    #[test]
+    fn abandoned_conversions_are_evicted_below_budget_after_last_owner_drops() {
+        for fail_prepare in [false, true] {
+            let gpu = crate::lifetime_tests::gpu();
+            let mut seed = budget_descriptors(&gpu, 8);
+            let idle = seed.images.pop().unwrap();
+            gpu.textures.lock().unwrap().images.insert(1, idle);
+            let mut binding = binding(2, 1);
+            gpu.textures.lock().unwrap().samplers.insert(
+                binding.sampler,
+                Arc::new(Sampler {
+                    device: gpu.device.clone(),
+                    handle: vk::Sampler::null(),
+                }),
+            );
+            let data = Arc::get_mut(&mut binding.data).unwrap();
+            data.pixels = Arc::from([]);
+            let layout = opgpu_tiling::Layout::new(
+                &opgpu_tiling::Tables::liverpool(opgpu_tiling::RowSize::Kib2),
+                opgpu_tiling::Surface {
+                    tile_index: 13,
+                    element_bytes: 4,
+                    pitch: 8,
+                    height: 8,
+                },
+            )
+            .unwrap();
+            let plan = TransferPlan::new(layout, 1, 1, 1).unwrap();
+            data.tiled = Some(TiledData {
+                native: false,
+                imported: Some(crate::host_import::admission_test_range(
+                    &gpu,
+                    plan.tiled_bytes(),
+                )),
+                plan,
+                bytes: data.pixels.clone(),
+                lookup: Arc::from([]),
+                retained: None,
+            });
+            if fail_prepare {
+                crate::lifetime_tests::fail_next("sets");
+            }
+            let prepared =
+                gpu.texture_descriptors([&[binding], &[]], [vk::DescriptorSetLayout::null(); 2]);
+            if fail_prepare {
+                assert!(
+                    prepared.is_err(),
+                    "descriptor failure after caching conversion"
+                );
+            } else {
+                let prepared = prepared.unwrap().unwrap();
+                gpu.end_submit();
+                assert!(
+                    gpu.textures.lock().unwrap().pending_gpu_conversions(),
+                    "queued/recovery owner protects the dispatch"
+                );
+                assert!(gpu.textures.lock().unwrap().images.contains_key(&2));
+                drop(prepared); // Cancellation before submission.
+            }
+            assert!(gpu.textures.lock().unwrap().pending_gpu_conversions());
+            gpu.end_submit();
+            let cache = gpu.textures.lock().unwrap();
+            assert!(!cache.pending_gpu_conversions());
+            assert!(!cache.images.contains_key(&2));
+            assert_eq!(cache.stats.image_evictions, 1);
+            assert!(cache.stats.image_evicted_retained_bytes > 0);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires Vulkan host import (MoltenVK); abandoned conversion must not block unrelated window release"]
+    fn abandoned_import_conversion_releases_windows_on_the_device() {
+        let gpu = Vk::new().unwrap();
+        if !gpu.supports_host_import() {
+            eprintln!("SKIP unsupported host import platform");
+            return;
+        }
+        let len = (64 * 1024usize).next_multiple_of(gpu.import_alignment as usize);
+        let import = |id, range_len| {
+            #[cfg(target_os = "linux")]
+            let file = crate::udmabuf::sealed_memfd(len).unwrap();
+            #[cfg(not(target_os = "linux"))]
+            let file: std::os::fd::OwnedFd = {
+                let path = std::env::temp_dir().join(format!(
+                    "opgpu-abandoned-conversion-{}-{id}",
+                    std::process::id()
+                ));
+                let file = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create_new(true)
+                    .open(&path)
+                    .unwrap();
+                std::fs::remove_file(path).unwrap();
+                file.set_len(len as u64).unwrap();
+                file.into()
+            };
+            let _ = id;
+            gpu.import_shared(&SharedRegion {
+                file: Arc::new(file),
+                region_offset: 0,
+                region_len: len as u64,
+                offset: 0,
+                len: range_len,
+            })
+            .unwrap()
+        };
+        let layout = opgpu_tiling::Layout::new(
+            &opgpu_tiling::Tables::liverpool(opgpu_tiling::RowSize::Kib2),
+            opgpu_tiling::Surface {
+                tile_index: 13,
+                element_bytes: 4,
+                pitch: 8,
+                height: 8,
+            },
+        )
+        .unwrap();
+        let plan = TransferPlan::new(layout, 1, 1, 1).unwrap();
+        let source = import(0, plan.tiled_bytes());
+        let unrelated = import(1, len);
+        let mut binding = binding(1, 1);
+        let data = Arc::get_mut(&mut binding.data).unwrap();
+        data.pixels = Arc::from([]);
+        data.tiled = Some(TiledData {
+            native: false,
+            plan,
+            bytes: data.pixels.clone(),
+            imported: Some(source),
+            retained: None,
+            lookup: Arc::from([]),
+        });
+        let bindings = [binding];
+        let slot = [vk::DescriptorSetLayoutBinding::default()
+            .binding(0)
+            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .descriptor_count(1)
+            .stage_flags(vk::ShaderStageFlags::FRAGMENT)];
+        let layouts = unsafe {
+            [
+                gpu.device
+                    .create_descriptor_set_layout(
+                        &vk::DescriptorSetLayoutCreateInfo::default().bindings(&slot),
+                        None,
+                    )
+                    .unwrap(),
+                gpu.device
+                    .create_descriptor_set_layout(
+                        &vk::DescriptorSetLayoutCreateInfo::default(),
+                        None,
+                    )
+                    .unwrap(),
+            ]
+        };
+        let prepared = gpu
+            .texture_descriptors([&bindings, &[]], layouts)
+            .unwrap()
+            .unwrap();
+        for _ in 0..crate::IMPORT_RELEASE_AGE {
+            gpu.end_submit();
+        }
+        gpu.override_memory_scale_for_tests(1);
+        assert_eq!(
+            gpu.release_idle_import_windows().windows,
+            0,
+            "live conversion owner"
+        );
+        drop(prepared); // No command was submitted; this draw was cancelled.
+        gpu.end_submit();
+        assert!(!gpu.textures.lock().unwrap().pending_gpu_conversions());
+        gpu.override_memory_scale_for_tests(1);
+        assert_eq!(gpu.release_idle_import_windows().windows, 2);
+        assert!(gpu.validate_import(&source).is_err());
+        assert!(gpu.validate_import(&unrelated).is_err());
+        // A new import and preparation must succeed, rather than sampling the
+        // uninitialized image or replaying the now-stale dispatch.
+        let mut fresh = bindings[0].clone();
+        Arc::make_mut(&mut fresh.data)
+            .tiled
+            .as_mut()
+            .unwrap()
+            .imported = Some(import(2, source.len()));
+        let prepared = gpu
+            .texture_descriptors([&[fresh], &[]], layouts)
+            .unwrap()
+            .unwrap();
+        gpu.commands(|d, cmd| unsafe { prepared.uploads(d, cmd, &mut HashSet::new()) })
+            .unwrap();
+        prepared.completed();
+        drop(prepared);
+        gpu.end_submit();
+        assert!(!gpu.textures.lock().unwrap().pending_gpu_conversions());
+        // Descriptor allocations must drop before their layouts and the device.
+        gpu.textures.lock().unwrap().descriptors.clear();
+        unsafe {
+            for layout in layouts {
+                gpu.device.destroy_descriptor_set_layout(layout, None);
+            }
+        }
+    }
+
     // Reproduce res5's retained texture capacity before warming the next frame.
     // Each image stays within normal per-texture admission; only capacities are
     // enlarged, so no hundreds-of-MiB payload is allocated by the host driver.
@@ -2113,7 +2390,17 @@ pub(super) mod tests {
             gpu.texture_stats().image_released_conversion_bytes,
             released
         );
-        assert!(gpu.textures.lock().unwrap().images[&3].gpu.is_some());
+        assert!(!gpu.textures.lock().unwrap().images.contains_key(&3));
+        // The abandoned version was evicted even below the warm budget. Supply
+        // another idle allocation because the host double refuses new images.
+        let mut idle = image(&gpu, 4, plan.output_bytes());
+        idle.tiled = true;
+        idle.allocation = next_textures[0].data.allocation;
+        gpu.textures
+            .lock()
+            .unwrap()
+            .images
+            .insert(4, Arc::new(idle));
         gpu.load_target(1, 1, &[17; 4]).unwrap();
         draw.textures = [&next_textures, &[]];
         gpu.draw_resident(&draw).unwrap();

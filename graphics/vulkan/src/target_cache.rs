@@ -127,8 +127,11 @@ impl Vk {
     /// Releases every idle pair; returns whether any storage was released.
     /// Active and batch-retired pairs (pending commands, recovery) are never
     /// in the idle list, so they are untouched.
-    pub(super) fn limit_idle_targets(&self, cache: &mut TargetCache, limit: u64) {
-        self.evict_cached_targets(cache.set_byte_limit(limit));
+    pub(super) fn limit_idle_targets(&self, cache: &mut TargetCache, limit: u64) -> usize {
+        let evicted = cache.set_byte_limit(limit);
+        let count = evicted.len();
+        self.evict_cached_targets(evicted);
+        count
     }
     pub(super) fn trim_idle_targets(&self, cache: &mut TargetCache) -> bool {
         let reclaimed = !cache.idle.is_empty();

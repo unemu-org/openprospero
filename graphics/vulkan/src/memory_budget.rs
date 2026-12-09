@@ -14,7 +14,8 @@
 //! creation-time values, and textures keep their working set.
 //!
 //! Pure arithmetic only; the device samples and applies the plan outside any
-//! per-draw path (end of submit, rate-limited, and on an import change).
+//! per-draw path (end of submit, rate-limited, and on an import change using
+//! the cached sample).
 use ash::vk;
 
 /// Idle pools whose byte caps follow the plan, in report order.
@@ -47,10 +48,34 @@ pub struct Sample {
     pub heaps: [Heap; vk::MAX_MEMORY_HEAPS],
     pub count: usize,
     pub live: bool,
+    /// Imports already present when these heaps were sampled. Later growth
+    /// must be charged until the next driver query includes it in usage.
+    pub imported: u64,
 }
 impl Sample {
     pub fn heaps(&self) -> &[Heap] {
         &self.heaps[..self.count.min(vk::MAX_MEMORY_HEAPS)]
+    }
+
+    pub(super) fn from_properties(
+        memory: &vk::PhysicalDeviceMemoryProperties,
+        budget: Option<&vk::PhysicalDeviceMemoryBudgetPropertiesEXT<'_>>,
+    ) -> Self {
+        let count = (memory.memory_heap_count as usize).min(vk::MAX_MEMORY_HEAPS);
+        let mut sample = Self {
+            count,
+            live: budget.is_some(),
+            ..Default::default()
+        };
+        for (i, heap) in memory.memory_heaps[..count].iter().enumerate() {
+            sample.heaps[i] = Heap {
+                size: heap.size,
+                budget: budget.map_or(0, |b| b.heap_budget[i]),
+                usage: budget.map_or(0, |b| b.heap_usage[i]),
+                device_local: heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL),
+            };
+        }
+        sample
     }
 }
 
@@ -76,7 +101,11 @@ pub struct Plan {
     /// Free bytes: the sum over heaps of `budget - usage`, each heap at
     /// least 0 (see `plan`).
     pub free: u64,
+    /// Idle bytes the caps can evict.
     pub idle: u64,
+    /// Idle bytes no cap evicts: the texture working set the trim keeps even
+    /// at the floor scale (`texture_idle_limit_for`). Usage, not room.
+    pub protected: u64,
     /// The static recording admission limit plus `MARGIN_BYTES`.
     pub reserve: u64,
     /// Bytes all idle pools may hold together: free + idle - reserve.
@@ -90,6 +119,7 @@ pub struct Plan {
 /// today's texture idle bound); `recording_limit` is today's static recording
 /// admission limit. The plan never changes either of those two limits: only
 /// idle pool caps are scaled. Returns `None` when no heap is usable.
+/// `idle` is evictable idle bytes; `protected` idle bytes count as usage.
 ///
 /// Free space is the sum over heaps of `max(budget - usage, 0)`, never the
 /// total budget minus the total usage. The BC-250's RADV clamps each
@@ -100,12 +130,15 @@ pub struct Plan {
 /// other heap. Per heap and clamped at 0, an over-committed heap contributes
 /// nothing and the device-local heap still shows its share of RADV's total
 /// free space (2/3 of it on an APU): a conservative estimate, never zero
-/// while the driver itself reports headroom.
+/// while the driver itself reports headroom. Import growth since the sample
+/// increases usage and reduces this aggregate free space. Releases never
+/// credit a cached sample: only a new driver query can confirm that headroom.
 pub(super) fn plan(
     sample: &Sample,
     unified: bool,
     imported: u64,
     idle: u64,
+    protected: u64,
     ceilings: [u64; POOL_COUNT],
     recording_limit: u64,
 ) -> Option<Plan> {
@@ -132,13 +165,14 @@ pub(super) fn plan(
         return None;
     }
     let (usage, free) = if sample.live {
+        let growth = imported.saturating_sub(sample.imported);
         (
-            sum(&|h| h.usage, chosen),
-            sum(&|h| heap_budget(true, h).saturating_sub(h.usage), chosen),
+            sum(&|h| h.usage, chosen).saturating_add(growth),
+            sum(&|h| heap_budget(true, h).saturating_sub(h.usage), chosen).saturating_sub(growth),
         )
     } else {
         // Without live usage, assume the imports and the idle pools are all of it.
-        let usage = imported.saturating_add(idle);
+        let usage = imported.saturating_add(idle).saturating_add(protected);
         (usage, budget.saturating_sub(usage))
     };
     let reserve = recording_limit.saturating_add(MARGIN_BYTES);
@@ -155,6 +189,7 @@ pub(super) fn plan(
         imported,
         free,
         idle,
+        protected,
         reserve,
         room,
         scale_ppm,
@@ -181,7 +216,7 @@ pub(super) fn scaled(ceiling: u64, scale_ppm: u64) -> u64 {
     }
 }
 
-/// One bounded summary line: imports, a fresh heap sample, the applied plan
+/// One bounded summary line: imports, the cached heap sample, the applied plan
 /// and every pool's current/cap bytes. Heaps are at most VK_MAX_MEMORY_HEAPS.
 #[derive(Clone, Debug, Default)]
 pub struct MemoryReport {
@@ -223,8 +258,8 @@ impl std::fmt::Display for MemoryReport {
         match &self.plan {
             Some(p) => write!(
                 f,
-                " budget={} usage={} free={} idle={} reserve={} room={} scale_ppm={}",
-                p.budget, p.usage, p.free, p.idle, p.reserve, p.room, p.scale_ppm
+                " budget={} usage={} free={} idle={} protected={} reserve={} room={} scale_ppm={}",
+                p.budget, p.usage, p.free, p.idle, p.protected, p.reserve, p.room, p.scale_ppm
             )?,
             None => write!(f, " plan=none")?,
         }
@@ -257,7 +292,7 @@ pub(super) struct State {
     pub refreshes: u64,
 }
 impl State {
-    /// Due on an import change, on a forced refresh, or after `REFRESH`.
+    /// Replan on import changes or force, independently of driver sampling.
     pub fn due(&self, imported: u64, now: std::time::Instant, force: bool) -> bool {
         self.source.is_some()
             && (force
@@ -265,6 +300,27 @@ impl State {
                 || self
                     .sampled_at
                     .is_none_or(|t| now.saturating_duration_since(t) >= REFRESH))
+    }
+
+    /// All driver sampling uses this cache while holding the state lock.
+    /// Even a forced replan or an unusable sample cannot bypass `REFRESH`.
+    fn sample(
+        &mut self,
+        now: std::time::Instant,
+        imported: u64,
+        query: impl FnOnce(Source) -> Sample,
+    ) -> Option<(Source, Sample)> {
+        let source = self.source?;
+        if self
+            .sampled_at
+            .is_none_or(|t| now.saturating_duration_since(t) >= REFRESH)
+        {
+            self.sample = query(source);
+            self.sample.imported = imported;
+            self.sampled_at = Some(now);
+            self.refreshes += 1;
+        }
+        Some((source, self.sample))
     }
 }
 
@@ -286,25 +342,7 @@ impl crate::Vk {
             };
             properties.memory_properties
         };
-        let count = (memory.memory_heap_count as usize).min(vk::MAX_MEMORY_HEAPS);
-        let mut sample = Sample {
-            count,
-            live: source.live,
-            ..Default::default()
-        };
-        for (i, heap) in memory.memory_heaps[..count].iter().enumerate() {
-            sample.heaps[i] = Heap {
-                size: heap.size,
-                budget: if source.live {
-                    budget.heap_budget[i]
-                } else {
-                    0
-                },
-                usage: if source.live { budget.heap_usage[i] } else { 0 },
-                device_local: heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL),
-            };
-        }
-        sample
+        Sample::from_properties(&memory, source.live.then_some(&budget))
     }
 
     /// Current idle bytes and configured ceilings, in `POOLS` order. Each
@@ -346,40 +384,51 @@ impl crate::Vk {
         ]
     }
 
+    /// Idle texture bytes no plan can evict: the trim keeps the working set
+    /// (plus one maximum-size image) even at the floor scale, because those
+    /// images return next submit. Counting them as idle room inflated the
+    /// plan (ln22: idle 1.15 GiB, caps at the floor, evicted=0).
+    fn protected_texture_idle(&self) -> u64 {
+        let textures = self.textures.lock().expect("texture cache poisoned");
+        let limit = self.texture_idle_limit_at(textures.working_set_bytes(), MIN_SCALE_PPM);
+        textures.kept_idle_bytes(limit) as u64
+    }
+
     /// Re-derive the idle pool caps from the live budget. Called at device
     /// creation and at the end of a submit (rate-limited, or at once after
-    /// an import window changed the pinned bytes); never per draw. Lowered
-    /// caps evict idle entries immediately; only completed, unreferenced
-    /// storage is ever idle, so destruction here is the same as a trim.
+    /// an import window changed the pinned bytes using the cached sample);
+    /// driver sampling always honours `REFRESH`, even when forced. Never per
+    /// draw. Lowered caps evict idle entries immediately; only completed,
+    /// unreferenced storage is ever idle, so destruction here is the same as a trim.
     pub(super) fn refresh_memory_budget(&self, force: bool) {
         let (imported, windows) = {
             let imports = self.imports.lock().unwrap();
             (imports.stats.imported_bytes, imports.stats.regions)
         };
         let now = std::time::Instant::now();
-        let source = {
+        let (source, sample) = {
             let mut state = self.memory_budget.lock().unwrap();
             if !state.due(imported, now, force) {
                 return;
             }
-            state.sampled_at = Some(now);
-            state.refreshes += 1;
-            state.source.expect("due requires a source")
+            state
+                .sample(now, imported, |source| self.memory_sample(source))
+                .expect("due requires a source")
         };
-        let sample = self.memory_sample(source);
         let pools = self.idle_pools();
-        let idle = pools.iter().map(|p| p.0).fold(0u64, u64::saturating_add);
+        let total_idle = pools.iter().map(|p| p.0).fold(0u64, u64::saturating_add);
+        let protected = self.protected_texture_idle().min(pools[TEXTURE].0);
         let plan = plan(
             &sample,
             source.unified,
             imported,
-            idle,
+            total_idle - protected,
+            protected,
             pools.map(|p| p.1),
             self.recording_budget_bytes() as u64,
         );
         let previous = {
             let mut state = self.memory_budget.lock().unwrap();
-            state.sample = sample;
             let previous = state.plan;
             if plan.is_some() {
                 state.plan = plan;
@@ -394,15 +443,16 @@ impl crate::Vk {
                 || p.scale_ppm.abs_diff(plan.scale_ppm) >= FULL_SCALE_PPM / 16
         });
         if moved {
-            crate::profile_eprintln!("opgpu: phase=memory_budget import_windows={windows} import_bytes={imported} budget={} usage={} free={} idle={idle} reserve={} room={} scale_ppm={} caps={:?} evicted={evicted}",
-                plan.budget, plan.usage, plan.free, plan.reserve, plan.room, plan.scale_ppm, plan.caps);
+            crate::profile_eprintln!("opgpu: phase=memory_budget import_windows={windows} import_bytes={imported} budget={} usage={} free={} idle={} protected={} reserve={} room={} scale_ppm={} caps={:?} evicted={evicted}",
+                plan.budget, plan.usage, plan.free, plan.idle, plan.protected, plan.reserve, plan.room, plan.scale_ppm, plan.caps);
         }
     }
 
     /// Install a plan: the idle texture scale and every idle pool cap.
     /// Recording admission and the texture device bound are not touched.
-    /// Returns the number of idle buffers/images destroyed (targets are
-    /// profiled).
+    /// Returns the number of idle buffers, images and target pairs destroyed.
+    /// Idle textures are trimmed right after, in `end_submit`, with the new
+    /// scale; they are not counted here.
     pub(super) fn apply_memory_plan(&self, plan: &Plan) -> usize {
         self.memory_scale_ppm
             .store(plan.scale_ppm, std::sync::atomic::Ordering::Relaxed);
@@ -423,11 +473,11 @@ impl crate::Vk {
                 .unwrap()
                 .set_max_bytes(plan.caps[3]),
         );
-        {
+        let targets = {
             let mut cache = self.lane.target_cache.lock().unwrap();
-            self.limit_idle_targets(&mut cache, plan.caps[4]);
-        }
-        let evicted = buffers.len() + staging.len() + images.len();
+            self.limit_idle_targets(&mut cache, plan.caps[4])
+        };
+        let evicted = buffers.len() + staging.len() + images.len() + targets;
         // SAFETY: idle pool entries have no command, framebuffer or recovery
         // owner left (reuse.rs); they are destroyed exactly as by a trim.
         unsafe {
@@ -442,14 +492,15 @@ impl crate::Vk {
         evicted
     }
 
-    /// The periodic summary's memory line. Samples the heaps afresh but does
-    /// not apply anything: caps are those of the last refresh.
+    /// The periodic summary's memory line. Reuses the last sampled heaps and
+    /// applied caps without querying the driver or changing the sampling clock.
     pub fn memory_report(&self) -> MemoryReport {
         let stats = self.host_import_stats();
-        let (source, refreshes, plan, age) = {
+        let (source, heaps, refreshes, plan, age) = {
             let state = self.memory_budget.lock().unwrap();
             (
                 state.source,
+                state.sample,
                 state.refreshes,
                 state.plan,
                 state
@@ -457,7 +508,6 @@ impl crate::Vk {
                     .map_or(0, |t| t.elapsed().as_millis() as u64),
             )
         };
-        let heaps = source.map_or_else(Sample::default, |s| self.memory_sample(s));
         let idle = self.idle_pools();
         let mut pools = [(0, 0); POOL_COUNT];
         pools[0] = (idle[0].0, self.buffer_pool.lock().unwrap().max_bytes());
@@ -530,9 +580,10 @@ mod tests {
     const GTT_HEAP: u64 = 2_835_132_416;
     const VIS_HEAP: u64 = 5_670_273_024;
 
-    fn sample(live: bool, heaps: &[(u64, u64, u64, bool)]) -> Sample {
+    fn sample(live: bool, imported: u64, heaps: &[(u64, u64, u64, bool)]) -> Sample {
         let mut s = Sample {
             live,
+            imported,
             count: heaps.len(),
             ..Default::default()
         };
@@ -547,7 +598,7 @@ mod tests {
         s
     }
     fn run(s: &Sample, unified: bool, imported: u64, idle: u64) -> Plan {
-        plan(s, unified, imported, idle, FIXED, RECORDING).unwrap()
+        plan(s, unified, imported, idle, 0, FIXED, RECORDING).unwrap()
     }
 
     /// RADV on the BC-250 as it reports: one total free space split 2/3 to
@@ -560,6 +611,7 @@ mod tests {
         let gtt_usage = own_gtt + imported;
         sample(
             true,
+            imported,
             &[
                 (
                     GTT_HEAP,
@@ -581,7 +633,7 @@ mod tests {
         for counted in [false, true] {
             let imported = 16 * GIB;
             let usage = 3 * GIB + if counted { imported } else { 0 };
-            let s = sample(true, &[(64 * GIB, 55_662_788_608, usage, true)]);
+            let s = sample(true, imported, &[(64 * GIB, 55_662_788_608, usage, true)]);
             let p = run(&s, true, imported, 2 * GIB);
             assert_eq!(p.scale_ppm, FULL_SCALE_PPM);
             assert_eq!(p.caps, FIXED);
@@ -601,6 +653,7 @@ mod tests {
     fn celeste() -> (Sample, u64, u64) {
         let s = sample(
             true,
+            4_831_838_208,
             &[
                 (GTT_HEAP, GTT_HEAP, 6_742_900_736 - 84_307_968, false),
                 (VIS_HEAP, 4_380_192_768 - GTT_HEAP, 84_307_968, true),
@@ -636,6 +689,7 @@ mod tests {
         // ln21 (Little Nightmares, 20 windows, 5.0 GiB): the last memory line.
         let s = sample(
             true,
+            5_367_922_688,
             &[
                 (GTT_HEAP, GTT_HEAP, 5_609_353_216, false),
                 (VIS_HEAP, 1_735_761_920, 41_697_280, true),
@@ -707,20 +761,53 @@ mod tests {
     fn without_the_extension_imports_are_subtracted_from_the_heap_size() {
         // No VK_EXT_memory_budget: the largest device-local heap size, as the
         // creation-time budget used, minus imports and idle pools.
-        let s = sample(false, &[(8 * GIB, 0, 0, true), (16 * GIB, 0, 0, false)]);
-        let p = plan(&s, false, 0, 0, FIXED, RECORDING).unwrap();
+        let s = sample(false, 0, &[(8 * GIB, 0, 0, true), (16 * GIB, 0, 0, false)]);
+        let p = plan(&s, false, 0, 0, 0, FIXED, RECORDING).unwrap();
         assert_eq!((p.budget, p.free), (8 * GIB, 8 * GIB));
         assert_eq!(p.scale_ppm, FULL_SCALE_PPM);
-        let p = plan(&s, false, 6 * GIB, 256 * MIB, FIXED, RECORDING).unwrap();
+        let p = plan(&s, false, 6 * GIB, 256 * MIB, 0, FIXED, RECORDING).unwrap();
         assert_eq!(p.usage, 6 * GIB + 256 * MIB);
         assert_eq!(p.free, 2 * GIB - 256 * MIB);
         assert!(p.scale_ppm < FULL_SCALE_PPM);
     }
 
     #[test]
+    fn protected_texture_idle_is_usage_not_room() {
+        // ln22 at t=147 s: 24 windows (6 GiB), 1.15 GiB idle with the caps
+        // already at the floor and evicted=0. Most of that idle was the
+        // texture working set the trim keeps at any scale.
+        let s = bc250(500 * MIB, 40 * MIB, 6 * GIB, 250 * MIB);
+        let idle = 1150 * MIB;
+        let all_idle = plan(&s, true, 6 * GIB, idle, 0, FIXED, RECORDING).unwrap();
+        let honest = plan(&s, true, 6 * GIB, 150 * MIB, 1000 * MIB, FIXED, RECORDING).unwrap();
+        assert_eq!(all_idle.free, honest.free, "live usage already has both");
+        assert_eq!(
+            all_idle.room.saturating_sub(honest.room),
+            (1000 * MIB).min(all_idle.room)
+        );
+        assert!(honest.scale_ppm <= all_idle.scale_ppm);
+        assert_eq!(honest.protected, 1000 * MIB);
+        // Without the extension the protected bytes are usage.
+        let s = sample(false, 0, &[(8 * GIB, 0, 0, true)]);
+        let p = plan(&s, false, GIB, 256 * MIB, 512 * MIB, FIXED, RECORDING).unwrap();
+        assert_eq!(p.usage, GIB + 768 * MIB);
+        assert_eq!(p.free, 8 * GIB - GIB - 768 * MIB);
+        assert_eq!(p.room, p.free + 256 * MIB - p.reserve);
+        assert!(format!(
+            "{}",
+            MemoryReport {
+                plan: Some(p),
+                ..Default::default()
+            }
+        )
+        .contains(" protected=536870912 "));
+    }
+
+    #[test]
     fn discrete_uses_the_largest_device_local_heap_only() {
         let s = sample(
             true,
+            0,
             &[
                 (8 * GIB, 7 * GIB, GIB, true),
                 (32 * GIB, 30 * GIB, 0, false),
@@ -741,7 +828,7 @@ mod tests {
         let ceilings = gpu.idle_pools().map(|p| p.1);
         assert_eq!(ceilings, FIXED);
         let (s, imported, idle) = celeste();
-        let p = plan(&s, true, imported, idle, ceilings, recording as u64).unwrap();
+        let p = plan(&s, true, imported, idle, 0, ceilings, recording as u64).unwrap();
         gpu.apply_memory_plan(&p);
         assert_eq!(*gpu.recording_heap_bytes.lock().unwrap(), 5_400_000_000);
         assert_eq!(gpu.recording_budget_bytes(), recording);
@@ -823,7 +910,7 @@ mod tests {
 
     #[test]
     fn report_line_is_bounded_and_names_every_pool() {
-        let mut heaps = sample(true, &[(GIB, GIB / 2, GIB / 4, false)]);
+        let mut heaps = sample(true, 0, &[(GIB, GIB / 2, GIB / 4, false)]);
         heaps.count = 64; // clamped to VK_MAX_MEMORY_HEAPS
         let line = MemoryReport {
             source: "ext",
@@ -859,7 +946,7 @@ mod tests {
 
     #[test]
     fn empty_heaps_change_nothing() {
-        assert!(plan(&Sample::default(), true, 0, 0, FIXED, RECORDING).is_none());
+        assert!(plan(&Sample::default(), true, 0, 0, 0, FIXED, RECORDING).is_none());
     }
 
     #[test]
@@ -879,5 +966,216 @@ mod tests {
         assert!(state.due(256 * MIB, now, false), "import changed");
         assert!(state.due(0, now, true));
         assert!(state.due(0, now + REFRESH, false));
+    }
+
+    #[test]
+    fn driver_sampling_is_throttled_independently_of_replanning() {
+        let now = std::time::Instant::now();
+        let mut state = State::default();
+        assert!(state.sample(now, 0, |_| panic!("no source")).is_none());
+        state.source = Some(Source {
+            physical: vk::PhysicalDevice::null(),
+            live: true,
+            unified: true,
+        });
+        let first = sample(true, 0, &[(8 * GIB, 7 * GIB, GIB, true)]);
+        assert_eq!(state.sample(now, 0, |_| first).unwrap().1, first);
+        assert_eq!(state.refreshes, 1);
+        state.plan = Some(run(&first, true, 0, 0));
+
+        for elapsed in [0, 1, 125, 249] {
+            let at = now + std::time::Duration::from_millis(elapsed);
+            for force in [false, true] {
+                assert!(state.due(256 * MIB, at, force), "imports replan");
+                let cached = state
+                    .sample(at, 256 * MIB, |_| panic!("sampling too soon"))
+                    .unwrap()
+                    .1;
+                assert_eq!(cached, first);
+                assert_eq!(state.sampled_at, Some(now));
+                assert_eq!(state.refreshes, 1);
+                let adjusted = run(&cached, true, 256 * MIB, 0);
+                assert_eq!(adjusted.imported, 256 * MIB);
+            }
+        }
+
+        // A sample with no usable heaps still consumes the sampling interval:
+        // the missing plan must not cause another driver call next submit.
+        let at = now + REFRESH;
+        assert_eq!(
+            state.sample(at, 0, |_| Sample::default()).unwrap().1,
+            Sample::default()
+        );
+        assert_eq!(state.sampled_at, Some(at));
+        assert_eq!(state.refreshes, 2);
+        state.plan = None;
+        assert!(state.due(0, at, true));
+        state.sample(at, 0, |_| panic!("empty samples are throttled too"));
+        assert_eq!(state.refreshes, 2);
+    }
+
+    #[test]
+    fn cached_live_import_growth_shrinks_idle_caps_without_another_query() {
+        let now = std::time::Instant::now();
+        let mut state = State {
+            source: Some(Source {
+                physical: vk::PhysicalDevice::null(),
+                live: true,
+                unified: true,
+            }),
+            ..Default::default()
+        };
+        let baseline = GIB;
+        let idle = 512 * MIB;
+        let first = state
+            .sample(now, baseline, |_| {
+                sample(true, 0, &[(4 * GIB, 4 * GIB, 2 * GIB, true)])
+            })
+            .unwrap()
+            .1;
+        assert_eq!(first.imported, baseline);
+        state.plan = Some(run(&first, true, baseline, idle));
+        assert!(state.plan.unwrap().caps[0] >= idle);
+
+        // Several new windows inside the cache interval must be charged
+        // against the original snapshot, even after intervening replans.
+        for (elapsed, growth) in [(1, 256 * MIB), (125, GIB), (249, 1920 * MIB)] {
+            let at = now + std::time::Duration::from_millis(elapsed);
+            let imported = baseline + growth;
+            assert!(state.due(imported, at, false));
+            let cached = state
+                .sample(at, imported, |_| panic!("sampling too soon"))
+                .unwrap()
+                .1;
+            assert_eq!(cached, first);
+            let adjusted = run(&cached, true, imported, idle);
+            assert_eq!(adjusted.usage, 2 * GIB + growth);
+            assert_eq!(adjusted.free, 2 * GIB - growth);
+            assert!(adjusted.scale_ppm <= state.plan.unwrap().scale_ppm);
+            state.plan = Some(adjusted);
+        }
+        let squeezed = state.plan.unwrap();
+        assert_eq!(squeezed.free, 128 * MIB);
+        assert_eq!(squeezed.caps[0], 128 * MIB);
+        // The old plan kept 512 MiB idle with only 128 MiB free, so a new
+        // incompatible 256 MiB buffer could fail. Lowering the cap reclaims
+        // enough completed storage for that allocation.
+        assert!(idle - squeezed.caps[0] + squeezed.free >= 256 * MIB);
+        assert_eq!(state.sampled_at, Some(now));
+        assert_eq!(state.refreshes, 1);
+
+        // Force cannot double-charge growth or bypass the query throttle.
+        let at = now + std::time::Duration::from_millis(249);
+        assert!(state.due(squeezed.imported, at, true));
+        let cached = state
+            .sample(at, squeezed.imported, |_| panic!("forced query too soon"))
+            .unwrap()
+            .1;
+        assert_eq!(run(&cached, true, squeezed.imported, idle), squeezed);
+
+        // A fresh query includes the windows in its usage. Reset the import
+        // baseline so the same bytes are not charged a second time.
+        let fresh = state
+            .sample(now + REFRESH, squeezed.imported, |_| {
+                sample(true, 0, &[(4 * GIB, 4 * GIB, squeezed.usage, true)])
+            })
+            .unwrap()
+            .1;
+        assert_eq!(fresh.imported, squeezed.imported);
+        assert_eq!(run(&fresh, true, squeezed.imported, idle), squeezed);
+        assert_eq!(state.refreshes, 2);
+        let next = run(&fresh, true, squeezed.imported + 256 * MIB, idle);
+        assert_eq!(next.usage, squeezed.usage + 256 * MIB);
+        assert_eq!(next.free, 0, "growth saturates free space at zero");
+        let released = run(&fresh, true, 0, idle);
+        assert_eq!(
+            released.free, squeezed.free,
+            "no speculative release credit"
+        );
+        assert_eq!(released.usage, squeezed.usage);
+    }
+
+    #[test]
+    fn cached_import_growth_reduces_free_space_across_radv_heaps() {
+        let (s, imported, idle) = celeste();
+        let before = run(&s, true, imported, idle);
+        let after = run(&s, true, imported + 256 * MIB, idle);
+        // The GTT heap is already over budget, but additional imports also
+        // consume physical memory backing the device-local heap's headroom.
+        assert_eq!(after.usage, before.usage + 256 * MIB);
+        assert_eq!(after.free, before.free - 256 * MIB);
+        assert!(after.scale_ppm < before.scale_ppm);
+        let saturated = run(&s, true, u64::MAX, idle);
+        assert_eq!(saturated.usage, u64::MAX);
+        assert_eq!(saturated.free, 0);
+    }
+
+    #[test]
+    fn reports_and_import_changes_reuse_the_cached_snapshot() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static QUERIES: AtomicU64 = AtomicU64::new(0);
+        unsafe extern "system" fn query(
+            _: vk::PhysicalDevice,
+            _: *mut vk::PhysicalDeviceMemoryProperties2<'_>,
+        ) {
+            QUERIES.fetch_add(1, Ordering::Relaxed);
+        }
+
+        let mut gpu = crate::lifetime_tests::gpu();
+        // SAFETY: this test table only counts unexpected driver queries. No
+        // real Vulkan handles are used, and the test device is ManuallyDrop.
+        std::sync::Arc::get_mut(&mut gpu.shared).unwrap().instance = unsafe {
+            ash::Instance::load_with(
+                |name| {
+                    if name == c"vkGetPhysicalDeviceMemoryProperties2" {
+                        query as *const () as *const _
+                    } else {
+                        std::ptr::null()
+                    }
+                },
+                vk::Instance::null(),
+            )
+        };
+
+        for live in [false, true] {
+            let cached = sample(live, 0, &[(8 * GIB, 7 * GIB, GIB, true)]);
+            // Hold the clock beyond this test so scheduling cannot make it
+            // flaky. Exact REFRESH boundaries are tested with synthetic time.
+            let sampled_at = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            *gpu.memory_budget.lock().unwrap() = State {
+                source: Some(Source {
+                    physical: vk::PhysicalDevice::null(),
+                    live,
+                    unified: true,
+                }),
+                sampled_at: Some(sampled_at),
+                sample: cached,
+                refreshes: 1,
+                ..Default::default()
+            };
+            gpu.refresh_memory_budget(true);
+            for imported in [256 * MIB, 512 * MIB, 0] {
+                gpu.imports.lock().unwrap().stats.imported_bytes = imported;
+                gpu.refresh_memory_budget(false);
+                for _ in 0..2 {
+                    let report = gpu.memory_report();
+                    assert_eq!(report.heaps, cached);
+                    assert_eq!(report.source, if live { "ext" } else { "heap_size" });
+                    assert_eq!(report.import_bytes, imported);
+                    let plan = report.plan.unwrap();
+                    assert_eq!(plan.imported, imported);
+                    let usage = if live { GIB + imported } else { imported };
+                    let budget = if live { 7 * GIB } else { 8 * GIB };
+                    assert_eq!(plan.usage, usage);
+                    assert_eq!(plan.free, budget - usage);
+                    assert_eq!(report.refreshes, 1);
+                }
+                assert_eq!(
+                    gpu.memory_budget.lock().unwrap().sampled_at,
+                    Some(sampled_at)
+                );
+                assert_eq!(QUERIES.load(Ordering::Relaxed), 0);
+            }
+        }
     }
 }

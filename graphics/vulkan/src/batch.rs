@@ -92,6 +92,10 @@ pub(super) struct Batch {
     pub completed: Option<std::time::Instant>,
 }
 impl Batch {
+    /// No recorded, sealed or joined (possibly in-flight) work on this lane.
+    pub(super) fn quiescent(&self) -> bool {
+        self.commands.is_empty() && self.sealed.is_empty() && self.join.is_none()
+    }
     pub(super) fn recorded_commands(&self) -> impl Iterator<Item = &Command> {
         self.commands
             .iter()
