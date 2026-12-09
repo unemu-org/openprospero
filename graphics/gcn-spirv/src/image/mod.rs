@@ -519,11 +519,7 @@ fn emit_site(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
                         .map_err(|why| unsupported(o, i, why))?
                         != 0
                     {
-                        return Err(unsupported(
-                            o,
-                            i,
-                            "sampler anisotropy requires a supported native route",
-                        ));
+                        return Err(unsupported(o, i, reason.anisotropy_refusal()));
                     }
                     sampling::evaluate(c, o, op, r, Some(s), addr, xy, q, unorm, go)?
                 };

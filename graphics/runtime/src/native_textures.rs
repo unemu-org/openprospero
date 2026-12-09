@@ -333,6 +333,24 @@ impl Cache {
                             );
                         }
                         let format = native_format_reason(i, r, s)?;
+                        // An anisotropic sample that may select a level past
+                        // zero binds the whole chain (S35 ln25); every other
+                        // admitted form reads level zero only.
+                        if let Some(s) = s.filter(|s| {
+                            opgpu_gcn::interp::texture::Sampler::anisotropy(s.words())
+                                .expect("admitted sampler")
+                                != 0
+                                && opgpu_gcn_spirv::image::host_sampler_levels(r, Some(s)).0 != 0
+                        }) {
+                            return self.plan_anisotropic_chain(
+                                r,
+                                s,
+                                (maps, backing, ctx),
+                                &supported,
+                                &mut snapshots,
+                                &mut bindings,
+                            );
+                        }
                         let expanded_format = opgpu_vulkan::texture_format(
                             if matches!(format.number, 4 | 5) {
                                 format.bits

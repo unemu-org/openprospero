@@ -25,6 +25,18 @@ macro_rules! reasons {
                     ),)*
                 }
             }
+            /// Compile refusal of an anisotropic sample without a native
+            /// route, naming the planner's reason (S35 ln25: the bare message
+            /// did not say why the native route was missing).
+            pub fn anisotropy_refusal(self) -> &'static str {
+                match self {
+                    $(Self::$variant => concat!(
+                        "sampler anisotropy requires a supported native route (",
+                        $label,
+                        ")"
+                    ),)*
+                }
+            }
         }
     }
 }

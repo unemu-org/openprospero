@@ -12,6 +12,9 @@ use opgpu_surface::resolve::Refusal;
 #[path = "shader_gradient_tests.rs"]
 mod gradients;
 
+#[path = "shader_aniso_chain_tests.rs"]
+mod aniso_chains;
+
 const LINEAR: u32 = 8;
 const THIN_1D: u32 = 13;
 

@@ -980,7 +980,7 @@ fn over_budget_anisotropic_border_atlas_keeps_expanded_or_refuses() {
                 let error = opgpu_gcn_spirv::compile(&program, &mut a).unwrap_err();
                 assert_eq!(
                     error.reason(),
-                    "sampler anisotropy requires a supported native route"
+                    "sampler anisotropy requires a supported native route (native_texture_budget)"
                 );
             }
 

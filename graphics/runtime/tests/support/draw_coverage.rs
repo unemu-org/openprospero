@@ -359,6 +359,54 @@ fn gpu_anisotropic_sampling_ratios_and_minified_footprint() {
     }
 }
 
+/// An 8x anisotropic, mip-point sampler over a four-level RGBA8 chain
+/// (S35 ln25). Texture coordinates span `scale` texels per pixel on both axes,
+/// so the footprint is isotropic and selects level log2(scale), clamped to
+/// the last level. Levels past zero are constant (`CHAIN_COLOURS`), so the
+/// implementation-dependent tap kernel cannot change the expected pixel.
+fn anisotropic_chain_fixture(scale: f32) -> Dump {
+    let mut dump = super::textured_chain_fixture(false, 8, 64, 64, 4);
+    let ratio = 3;
+    let sampler = [
+        2 | 2 << 3 | 1 << 12 | ratio << 9 | (ratio >> 1) << 16 | ratio << 21,
+        (15 * 256) << 12 | (ratio + 6) << 24,
+        3 << 20 | 3 << 22 | 1 << 26,
+        0,
+    ];
+    page_mut(&mut dump, 0)[3104..3120].copy_from_slice(&opgpu_pm4::words::to_bytes(&sampler));
+    edit_register(&mut dump, reg::CB_BLEND0_CONTROL, 0);
+    for (n, uv) in [[0f32, 0.], [scale, 0.], [0., scale], [scale, scale]]
+        .into_iter()
+        .enumerate()
+    {
+        let at = 4096 + n * 32 + 16;
+        page_mut(&mut dump, 0)[at..at + 8].copy_from_slice(&opgpu_pm4::words::to_bytes(&[
+            uv[0].to_bits(),
+            uv[1].to_bits(),
+        ]));
+    }
+    dump
+}
+
+#[test]
+#[ignore = "requires Vulkan/MoltenVK; anisotropic sampling selects levels of a native RGBA8 mip chain"]
+fn gpu_anisotropic_mip_chain_selects_the_footprint_level() {
+    for (scale, level) in [(2f32, 1usize), (4., 2), (8., 3), (32., 3)] {
+        let (pixels, engine) =
+            hybrid_run_pixels(anisotropic_chain_fixture(scale), Default::default());
+        assert!(engine.native_texture_stats().native_sites > 0);
+        // CB comp_swap=1 publishes BGRA bytes.
+        let [r, g, b, a] = super::CHAIN_COLOURS[level];
+        for (x, y) in [(8usize, 8usize), (40, 20), (20, 50), (55, 55)] {
+            assert_eq!(
+                &pixels[(y * 64 + x) * 4..(y * 64 + x + 1) * 4],
+                &[b, g, r, a],
+                "scale={scale} at {x},{y}"
+            );
+        }
+    }
+}
+
 fn state_refusal(dump: &Dump) -> Option<&'static str> {
     let (regs, packets, draw) = rectangle_capture_snapshots(dump).2.pop().unwrap();
     opgpu_runtime::draw::DrawEngine::state_refusal(&regs, &packets, draw)

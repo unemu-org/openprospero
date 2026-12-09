@@ -1444,7 +1444,22 @@ impl HostAbi for GraphicsAbi {
                     let slot = match input {
                         PsInput::PerspCenter | PsInput::PerspCentroid => 0,
                         PsInput::LinearCenter | PsInput::LinearCentroid => 1,
-                        _ => return Err(AbiError::Unsupported("PS system input")),
+                        // Named per SPI_PS_INPUT_ENA group (S35 ln25: the bare
+                        // message did not say which input a title reads).
+                        other => {
+                            return Err(AbiError::Unsupported(match other {
+                                PsInput::PerspSample => "PS system input (PERSP_SAMPLE)",
+                                PsInput::PerspPullModel => "PS system input (PERSP_PULL_MODEL)",
+                                PsInput::LinearSample => "PS system input (LINEAR_SAMPLE)",
+                                PsInput::LineStippleTex => "PS system input (LINE_STIPPLE_TEX)",
+                                PsInput::PosZFloat => "PS system input (POS_Z_FLOAT)",
+                                PsInput::PosWFloat => "PS system input (POS_W_FLOAT)",
+                                PsInput::Ancillary => "PS system input (ANCILLARY)",
+                                PsInput::SampleCoverage => "PS system input (SAMPLE_COVERAGE)",
+                                PsInput::PosFixedPt => "PS system input (POS_FIXED_PT)",
+                                _ => "PS system input",
+                            }))
+                        }
                     };
                     let v2 = s.b.type_vector(s.t.f32, 2);
                     let v = s.load(v2, self.bary[slot])?;

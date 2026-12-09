@@ -96,6 +96,88 @@ impl Cache {
         Ok((slot as u32, SampleType::NativeFloat))
     }
 
+    /// Anisotropic sample of a plain 1D/2D mip chain in an unpacked format (S35
+    /// ln25, docs/research/s35-aniso-route.md). The single-level anisotropic
+    /// route's contract, extended to the chain: every level is converted
+    /// exactly into RGBA32F, and the host sampler filters it with the guest
+    /// ratio and the level range of `host_sampler_levels`, as the host-format
+    /// route does for BCn chains. `native_format_reason` has admitted the
+    /// instruction and sampler (gcn-spirv native.rs). No compact fallback: a
+    /// chain over the budget reports `TextureBudget`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn plan_anisotropic_chain(
+        &mut self,
+        r: &Resource,
+        s: &Sampler,
+        (maps, backing, ctx): (&Mappings, &impl Backing, u32),
+        supported: &impl Fn(i32, bool, u32, u32) -> bool,
+        snapshots: &mut Snapshots,
+        bindings: &mut Vec<TextureBinding>,
+    ) -> Result<(u32, SampleType), NativeReason> {
+        let t = r.descriptor();
+        let words = s.words();
+        let modes =
+            opgpu_gcn::interp::texture::Sampler::decode_native(words).expect("admitted sampler");
+        let max_anisotropy =
+            opgpu_gcn::interp::texture::Sampler::anisotropy(words).expect("admitted sampler");
+        let (max_level, mip_linear) = host_sampler_levels(r, Some(s));
+        let format = opgpu_vulkan::texture_format(32, 4, 7).ok_or(NativeReason::VulkanFormat)?;
+        let height = if t.rsrc_type() == 8 { 1 } else { t.height() };
+        if !supported(
+            format,
+            modes.xy.contains(&1) || mip_linear,
+            t.width(),
+            height,
+        ) {
+            return Err(NativeReason::DeviceCapability);
+        }
+        let sampler = TextureSampler {
+            compare: None,
+            max_anisotropy,
+            linear: modes.xy[1] == 1,
+            mag_linear: modes.xy[0] == 1,
+            // native_format_reason admitted only 0/1/2/6 on the used dimensions.
+            address: [
+                modes.clamp[0],
+                if t.rsrc_type() == 8 {
+                    2
+                } else {
+                    modes.clamp[1]
+                },
+                2,
+            ],
+            border: modes.border,
+            integer: false,
+            max_level,
+            mip_linear,
+        };
+        let key = (chain_words(r), format);
+        let data = if let Some(result) = snapshots.get(&key) {
+            if result.is_ok() {
+                self.stats.snapshot_hits += 1;
+                self.stats.hits += 1;
+            }
+            result.clone()?
+        } else {
+            let result = self.get_packed_as(maps, backing, ctx, r, format, true);
+            snapshots.insert(key, result.clone());
+            result?
+        };
+        let slot = if let Some(slot) = bindings
+            .iter()
+            .position(|b| b.data.id == data.id && b.sampler == sampler)
+        {
+            slot
+        } else {
+            if bindings.len() >= 16 {
+                return Err(NativeReason::DescriptorLimit);
+            }
+            bindings.push(TextureBinding { data, sampler });
+            bindings.len() - 1
+        };
+        Ok((slot as u32, SampleType::NativeFloat))
+    }
+
     /// Scalar float comparison gathers bind a real depth image, never a colour
     /// image used with a comparison sampler. Snapshot/cache ownership is shared.
     #[allow(clippy::too_many_arguments)]
@@ -296,6 +378,24 @@ impl Cache {
         r: &Resource,
         format: i32,
     ) -> Result<Arc<TextureData>, NativeReason> {
+        self.get_packed_as(maps, backing, ctx, r, format, false)
+    }
+
+    /// `get_packed`, or with `expand` the same chain with every guest element
+    /// converted exactly (GCN `texture::component`, the single-level expanded
+    /// route's conversion) into RGBA32F `format`: missing components zero,
+    /// missing alpha one. Visible float NaN/infinity/denormal values refuse
+    /// (`FloatSpecial`), as for the single-level expansion. An expanded chain
+    /// has its own cache key (`chain_words`).
+    fn get_packed_as(
+        &mut self,
+        maps: &Mappings,
+        backing: &impl Backing,
+        ctx: u32,
+        r: &Resource,
+        format: i32,
+        expand: bool,
+    ) -> Result<Arc<TextureData>, NativeReason> {
         self.clock += 1;
         let used = self.clock;
         let started = std::time::Instant::now();
@@ -315,13 +415,28 @@ impl Cache {
         let levels = view.levels;
         // Snapshot texel size is independent of the Vulkan upload route. A
         // single-mip BASE_LEVEL view is plain and uses the ordinary row upload.
-        let block = opgpu_vulkan::texture_layout(format).ok_or(NativeReason::VulkanFormat)?;
+        let (bits, components) = r.component_layout();
+        let element = if expand {
+            // The guest element, detiled unchanged before the conversion.
+            opgpu_vulkan::texture_format(bits, components, 4).ok_or(NativeReason::VulkanFormat)?
+        } else {
+            format
+        };
+        let block = opgpu_vulkan::texture_layout(element).ok_or(NativeReason::VulkanFormat)?;
+        let out_block = opgpu_vulkan::texture_layout(format).ok_or(NativeReason::VulkanFormat)?;
         let height = view.height;
         let size = usize::try_from(surface.bytes).map_err(|_| NativeReason::TextureExtent)?;
-        let packed: usize = (0..levels)
-            .map(|l| opgpu_vulkan::packed_level_bytes(block, view.width, height, shape, l))
-            .sum();
-        if size > MAX_NATIVE_TEXTURE_BYTES || packed > MAX_NATIVE_TEXTURE_BYTES {
+        let packed_with = |block| -> usize {
+            (0..levels)
+                .map(|l| opgpu_vulkan::packed_level_bytes(block, view.width, height, shape, l))
+                .sum()
+        };
+        let packed = packed_with(block);
+        let output = packed_with(out_block);
+        if size > MAX_NATIVE_TEXTURE_BYTES
+            || packed > MAX_NATIVE_TEXTURE_BYTES
+            || output > MAX_NATIVE_TEXTURE_BYTES
+        {
             return Err(NativeReason::TextureBudget);
         }
         let segments = maps
@@ -332,7 +447,15 @@ impl Cache {
             .map(|(id, off, n)| backing.generation(id, off, n).map(|v| (id, off, n, v)))
             .collect::<Result<Vec<_>, _>>()
             .map_err(|_| NativeReason::BackingGeneration)?;
-        let key = (ctx, r.words().to_vec(), format);
+        let key = (
+            ctx,
+            if expand {
+                chain_words(r)
+            } else {
+                r.words().to_vec()
+            },
+            format,
+        );
         let entry = self.entries.remove(&key);
         if entry.as_ref().is_some_and(|e| e.unchanged(&spans)) {
             let mut entry = entry.unwrap();
@@ -400,6 +523,11 @@ impl Cache {
         }
         debug_assert_eq!(pixels.len(), packed);
         self.stats.bytes_detiled += pixels.len() as u64;
+        if expand {
+            pixels = expand_elements(&pixels, bits, components, r.descriptor().num_format())?;
+            debug_assert_eq!(pixels.len(), output);
+            self.stats.converted_bytes += pixels.len() as u64;
+        }
         self.stats.tiling_us += tiling.elapsed().as_micros() as u64;
         let id = NEXT_TEXTURE.fetch_add(1, Ordering::Relaxed);
         let data = Arc::new(TextureData {
@@ -449,4 +577,54 @@ impl Cache {
         );
         Ok(data)
     }
+}
+
+/// Cache and per-draw snapshot key of an expanded anisotropic chain: the T#
+/// words plus a word no T# has (a T# is four or eight words), so the chain never
+/// aliases the single-level expanded snapshot of the same T# and format.
+fn chain_words(r: &Resource) -> Vec<u32> {
+    let mut words = r.words().to_vec();
+    words.push(u32::MAX);
+    words
+}
+
+/// Exact conversion of packed guest elements into RGBA32F texels, as the
+/// single-level expansion in `get_imported_inner` converts each texel.
+fn expand_elements(
+    source: &[u8],
+    bits: u32,
+    components: u32,
+    number: u32,
+) -> Result<Vec<u8>, NativeReason> {
+    let width = bits as usize / 8;
+    let element = width * components as usize;
+    let lookup = converted_lookup(bits, number);
+    let mut out = Vec::with_capacity(source.len() / element * 16);
+    for source in source.chunks_exact(element) {
+        let mut texel = [0, 0, 0, 1f32.to_bits()];
+        for (k, value) in texel.iter_mut().enumerate().take(components as usize) {
+            let mut raw = [0; 4];
+            raw[..width].copy_from_slice(&source[k * width..(k + 1) * width]);
+            let raw = u32::from_le_bytes(raw);
+            if number == 7 {
+                let (exp, mant, mask) = if bits == 16 {
+                    (raw & 0x7c00, raw & 0x3ff, 0x7c00)
+                } else {
+                    (raw & 0x7f80_0000, raw & 0x7f_ffff, 0x7f80_0000)
+                };
+                if exp == mask || (exp == 0 && mant != 0) {
+                    return Err(NativeReason::FloatSpecial);
+                }
+            }
+            *value = match lookup {
+                Some(table) => table[raw as usize],
+                None => opgpu_gcn::interp::texture::component(raw, bits, number as u8)
+                    .map_err(|_| NativeReason::Conversion)?,
+            };
+        }
+        for value in texel {
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+    Ok(out)
 }

@@ -2044,3 +2044,33 @@ fn unused_pos1_to_pos3_exports_write_nothing() {
 
 #[path = "shader_size_tests.rs"]
 mod size;
+
+#[test]
+fn unsupported_ps_system_inputs_are_refused_by_name() {
+    // LINEAR_CENTER (I, J in v0/v1) and ANCILLARY (v2): the LN ln25 layered
+    // pass's SPI_PS_INPUT_ENA 0x2020. The shader reads the ancillary word.
+    let mut a = abi();
+    a.launch = launch::pixel(a.shader.rsrc1, a.shader.rsrc2, 0x2020, 0x2020).unwrap();
+    let mut a = a.with_io(opgpu_drawstate::state::ShaderIo {
+        vs_out_config: 0,
+        pos_format: 4,
+        ps_input_ena: 0x2020,
+        ps_input_addr: 0x2020,
+        ps_in_control: 1,
+        baryc_cntl: 0,
+        z_format: 0,
+        col_format: 9,
+        ps_input_cntl: [0; 32],
+        primitive_id_en: 0,
+    });
+    let mut code = vec![0x7e00_0000 | 4 << 17 | 1 << 9 | (256 + 2)]; // v_mov_b32 v4, v2
+    for r in 5..8 {
+        code.extend(mov(r, 0));
+    }
+    let code = finish(code);
+    let p = Program::build(&code, Kind::Shader).unwrap();
+    let error = opgpu_gcn_spirv::compile(&p, &mut a)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("PS system input (ANCILLARY)"), "{error}");
+}

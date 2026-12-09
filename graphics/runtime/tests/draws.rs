@@ -3758,6 +3758,18 @@ fn p1_p2_fixture_exports_opaque_alpha_and_distinct_intermediates_on_cpu() {
 
 // Authored LLVM gfx701 streams, padded with NOPs solely to exercise the public
 // capture class lengths. They do not contain compositor code or texture bytes.
+/// RGBA8 constant colours of mip levels 1.. in `textured_chain_fixture`.
+const CHAIN_COLOURS: [[u8; 4]; 8] = [
+    [0, 0, 0, 0],
+    [255, 0, 255, 255],
+    [0, 255, 255, 255],
+    [255, 255, 0, 255],
+    [128, 0, 0, 255],
+    [0, 128, 0, 255],
+    [0, 0, 128, 255],
+    [128, 128, 128, 255],
+];
+
 fn textured_fixture(filtered: bool, tile: u32) -> opgpu_runtime::dump::Dump {
     textured_size_fixture(filtered, tile, 64, 64)
 }
@@ -3767,6 +3779,19 @@ fn textured_size_fixture(
     tile: u32,
     width: u32,
     height: u32,
+) -> opgpu_runtime::dump::Dump {
+    textured_chain_fixture(filtered, tile, width, height, 1)
+}
+
+/// `textured_size_fixture` with `levels` mip levels (POW2_PAD as Mesa sets it
+/// for mipmapped surfaces). One level keeps the original T# words. Level `l`
+/// past zero is filled with `CHAIN_COLOURS[l]`.
+fn textured_chain_fixture(
+    filtered: bool,
+    tile: u32,
+    width: u32,
+    height: u32,
+    levels: u32,
 ) -> opgpu_runtime::dump::Dump {
     use opgpu_drawstate::regs::reg;
     use opgpu_pm4::words::to_bytes;
@@ -3807,18 +3832,27 @@ fn textured_size_fixture(
     )
     .unwrap();
     let pitch_align = probe.pitch_align().max(if tile == 8 { 64 } else { 1 });
-    let pitch = width.div_ceil(pitch_align) * pitch_align;
-    let t = [
-        (tex_va >> 8) as u32,
-        10 << 20,
-        (width - 1) | (height - 1) << 14,
-        0xfac | tile << 20 | 9 << 28,
-        (pitch - 1) << 13,
-        0,
-        0,
-        0,
-    ];
-    let resource = opgpu_gcn_spirv::image::Resource::new(&t).unwrap();
+    let mut pitch = width.div_ceil(pitch_align) * pitch_align;
+    let (t, resource) = loop {
+        let t = [
+            (tex_va >> 8) as u32,
+            10 << 20,
+            (width - 1) | (height - 1) << 14,
+            0xfac | tile << 20 | 9 << 28 | (levels - 1) << 16 | u32::from(levels > 1) << 25,
+            (pitch - 1) << 13,
+            0,
+            0,
+            0,
+        ];
+        // A chain's pitch is the resolver's layout pitch (AddrLib).
+        match opgpu_gcn_spirv::image::Resource::new(&t) {
+            Ok(resource) => break (t, resource),
+            Err(opgpu_gcn_spirv::image::AdmissionError::Surface(
+                opgpu_surface::resolve::Refusal::Pitch { layout, .. },
+            )) if levels > 1 && layout != pitch => pitch = layout,
+            Err(e) => panic!("textured fixture T#: {e}"),
+        }
+    };
     let sampler = [
         2 | 2 << 3 | 1 << 12,
         0,
@@ -3869,6 +3903,14 @@ fn textured_size_fixture(
             texture[at..at + 4].copy_from_slice(
                 &colours[(u32::from(x >= width / 2) + 2 * u32::from(y >= height / 2)) as usize],
             );
+        }
+    }
+    for l in &resource.surface().levels[1..] {
+        for y in 0..(height >> l.level).max(1) {
+            for x in 0..(width >> l.level).max(1) {
+                let at = (l.offset + l.layout.offset(x, y, 0)) as usize;
+                texture[at..at + 4].copy_from_slice(&CHAIN_COLOURS[l.level as usize]);
+            }
         }
     }
     let submit = dump.records.pop().unwrap();

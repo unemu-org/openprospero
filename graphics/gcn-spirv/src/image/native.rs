@@ -69,7 +69,9 @@ pub fn native_format(
 }
 
 /// Typed native-image admission; native filtering and exact hybrid fetching
-/// have separate contracts. A host view contains only mip zero.
+/// have separate contracts. A host view contains only mip zero, except for an
+/// anisotropic sample of a mip chain, whose view holds the chain levels the
+/// Vulkan sampler may select (`host_sampler_levels`).
 pub fn native_format_reason(
     i: &Instruction,
     r: &Resource,
@@ -114,11 +116,19 @@ pub fn native_format_reason(
             .map_err(|_| N::SamplerFeature)?;
         let aniso = opgpu_gcn::interp::texture::Sampler::anisotropy(sampler.words())
             .map_err(|_| N::SamplerFeature)?;
-        if r.desc.last_level() != 0 && !(aniso == 0 && (op.zero || s.mip == 0)) {
+        // Isotropic sampling of a mip chain keeps GCN's level selection in the
+        // shader, which needs the levels in the host view: refuse unless the
+        // form can only address level zero.
+        if r.desc.last_level() != 0 && aniso == 0 && !(op.zero || s.mip == 0) {
             return Err(N::Multilevel);
         }
         if aniso != 0 {
-            // Preserve the existing hardware-anisotropy quality profile exactly.
+            // The hardware-anisotropy quality profile. A mip chain is admitted
+            // under the same rule as the host-format route (host.rs
+            // `route_reason`): the Vulkan sampler states the LOD range, so no
+            // bias, no lower clamp, and an upper clamp at or above the last
+            // level. The runtime then binds the whole chain (S35 ln25,
+            // docs/research/s35-aniso-route.md).
             if matches!(i.body, Body::Mimg { unorm: true, .. })
                 || r.desc.rsrc_type() != 9
                 || matches!(r.desc.num_format(), 4 | 5)
@@ -131,6 +141,7 @@ pub fn native_format_reason(
                 || s.bias != 0.0
                 || s.lod[0] != 0.0
                 || r.desc.min_lod() != 0
+                || (s.mip != 0 && s.lod[1] < r.desc.last_level() as f32)
             {
                 return Err(N::Anisotropy);
             }
