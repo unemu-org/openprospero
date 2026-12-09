@@ -2548,3 +2548,115 @@ fn shared_dynamic_blend_pipeline_sets_exact_guest_state_on_every_draw_and_replay
         .collect();
     assert_eq!(observed, expected);
 }
+
+fn mrt_validation_info() -> Draw<'static> {
+    Draw {
+        profile_key: 0,
+        guest_key: 0,
+        raster_discard: false,
+        pipeline_fallback: None,
+        vs: &[1],
+        ps: &[2],
+        push: &[0; 96],
+        width: 1,
+        height: 1,
+        viewport: [0., 0., 1., 1.],
+        depth: [0., 1.],
+        scissor: [0, 0, 1, 1],
+        cull: 0,
+        clockwise: false,
+        write_mask: 15,
+        count: 3,
+        instances: 1,
+        blend: Default::default(),
+        blend_constants: [0.; 4],
+        depth_buffer: None,
+        textures: [&[], &[]],
+    }
+}
+
+fn mrt_validation_gpu() -> ManuallyDrop<Vk> {
+    let mut gpu = gpu();
+    let shared = std::sync::Arc::get_mut(&mut gpu.shared).unwrap();
+    shared.limits.max_color_attachments = 8;
+    shared.limits.max_image_dimension2_d = 16384;
+    shared.colour_formats[ColourFormat::Bgra8.index()] = vk::FormatFeatureFlags::COLOR_ATTACHMENT
+        | vk::FormatFeatureFlags::TRANSFER_SRC
+        | vk::FormatFeatureFlags::TRANSFER_DST;
+    gpu
+}
+
+#[test]
+fn mrt_attachment_validation_precedes_device_work() {
+    for (width, height) in [(128, 32768), (32768, 128), (127, 128), (128, 127)] {
+        let gpu = mrt_validation_gpu();
+        let mut info = mrt_validation_info();
+        info.width = 128;
+        info.height = 128;
+        info.viewport = [0., 0., 128., 128.];
+        info.scissor = [0, 0, 128, 128];
+        let pixels = vec![17; 128 * 128 * 4];
+        let mut attachments = [0, 1].map(|slot| MrtAttachment {
+            slot,
+            format: ColourFormat::Bgra8,
+            width: 128,
+            height: 128,
+            pixels: &pixels,
+            tiling: None,
+            blend: Default::default(),
+            write_mask: 15,
+        });
+        attachments[1].width = width;
+        attachments[1].height = height;
+        // The small scissor/framebuffer passes the ordinary raster limits.
+        gpu.check_draw_limits(&info).unwrap();
+        assert_eq!(
+            gpu.draw_mrt(&info, &attachments, None, None).err().unwrap(),
+            "MRT attachment extent"
+        );
+        assert_eq!(gpu.pipeline_stats().pipelines_created, 0);
+        assert!(
+            events().is_empty(),
+            "validation must precede device allocation or commands"
+        );
+        assert!(gpu.lane.batch.lock().unwrap().commands.is_empty());
+        assert_eq!(gpu.lane.batch.lock().unwrap().stats.command_buffers, 0);
+    }
+}
+
+#[test]
+fn mrt_checks_slots_formats_blend_and_uploads() {
+    for (case, expected) in [
+        (0, "MRT attachment slots"),
+        (1, "MRT attachment slots"),
+        (2, "unsupported Vulkan colour attachment format"),
+        (3, "MRT attachments need independentBlend"),
+        (4, "MRT attachment upload extent"),
+    ] {
+        let gpu = mrt_validation_gpu();
+        let info = mrt_validation_info();
+        let mut attachments = [0, 1].map(|slot| MrtAttachment {
+            slot,
+            format: ColourFormat::Bgra8,
+            width: 1,
+            height: 1,
+            pixels: &[17; 4],
+            tiling: None,
+            blend: Default::default(),
+            write_mask: 15,
+        });
+        match case {
+            0 => attachments[1].slot = 0,
+            1 => attachments[1].slot = 8,
+            2 => attachments[1].format = ColourFormat::Rgba16Float,
+            3 => attachments[1].write_mask = 3,
+            4 => attachments[1].pixels = &[],
+            _ => unreachable!(),
+        }
+        assert_eq!(
+            gpu.draw_mrt(&info, &attachments, None, None).err().unwrap(),
+            expected
+        );
+        assert!(events().is_empty());
+    }
+}

@@ -198,34 +198,12 @@ impl Vk {
         Ok(pass)
     }
 
-    /// Immediate draw into several colour attachments. `info.width/height`
-    /// is the framebuffer extent; `info.write_mask/blend` are ignored (each
-    /// attachment carries its own). Attachments are in strictly increasing
-    /// slot order. Returns every attachment's bytes after the draw; on a
-    /// shader refusal the caller discards them like any immediate result.
-    pub fn draw_mrt(
+    /// Validate every attachment before any device work.
+    fn validate_mrt_attachments(
         &self,
         info: &Draw<'_>,
         attachments: &[MrtAttachment<'_>],
-        prepass: Option<(&[u32], usize)>,
-        shader_owners: Option<&[std::sync::Arc<[u32]>]>,
-    ) -> Result<MrtOutput, String> {
-        if self.deferred() {
-            return Err("MRT draws are immediate".into());
-        }
-        if let Some(words) = shader_owners {
-            if words.len() != 2
-                || !std::ptr::eq(words[0].as_ref(), info.vs)
-                || !std::ptr::eq(words[1].as_ref(), info.ps)
-            {
-                return Err("draw shader owner mismatch".into());
-            }
-        }
-        let _queue_guard = self
-            .submission
-            .lock()
-            .map_err(|_| "Vulkan queue mutex poisoned")?;
-        self.check_draw_limits(info)?;
+    ) -> Result<Arc<pipeline::MrtLayout>, String> {
         if info.push.len() != 96 {
             return Err("draw ABI extent".into());
         }
@@ -291,6 +269,38 @@ impl Vk {
                 return Err("depth attachment extent or comparison".into());
             }
         }
+        Ok(mrt_layout)
+    }
+
+    /// Immediate draw into several colour attachments. `info.width/height`
+    /// is the framebuffer extent; `info.write_mask/blend` are ignored (each
+    /// attachment carries its own). Attachments are in strictly increasing
+    /// slot order. Returns every attachment's bytes after the draw; on a
+    /// shader refusal the caller discards them like any immediate result.
+    pub fn draw_mrt(
+        &self,
+        info: &Draw<'_>,
+        attachments: &[MrtAttachment<'_>],
+        prepass: Option<(&[u32], usize)>,
+        shader_owners: Option<&[std::sync::Arc<[u32]>]>,
+    ) -> Result<MrtOutput, String> {
+        if self.deferred() {
+            return Err("MRT draws are immediate".into());
+        }
+        if let Some(words) = shader_owners {
+            if words.len() != 2
+                || !std::ptr::eq(words[0].as_ref(), info.vs)
+                || !std::ptr::eq(words[1].as_ref(), info.ps)
+            {
+                return Err("draw shader owner mismatch".into());
+            }
+        }
+        let _queue_guard = self
+            .submission
+            .lock()
+            .map_err(|_| "Vulkan queue mutex poisoned")?;
+        self.check_draw_limits(info)?;
+        let mrt_layout = self.validate_mrt_attachments(info, attachments)?;
         let d = &self.device;
 
         let mut staged = Vec::with_capacity(attachments.len());

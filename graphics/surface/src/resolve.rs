@@ -18,7 +18,8 @@ use crate::mip::{chain, chain_bytes, ChainInput, Level, MipError, Shape};
 pub struct Resolved {
     /// What the surface is.
     pub source: Source,
-    /// GPU VA of level 0, slice 0.
+    /// GPU VA of level 0, slice 0. For a colour target, slice 0 is the view's first slice
+    /// (`CB_COLOR*_VIEW.SLICE_START`): see [`color_target`].
     pub base: u64,
     /// Bytes from `base` the whole surface (every level and slice) spans.
     pub bytes: u64,
@@ -99,6 +100,9 @@ pub enum Refusal {
     BaseLevelTiling,
     /// T# `TYPE` is not an image type this crate addresses (MSAA, reserved).
     ImageType(u32),
+    /// The view's first slice is not a fixed byte distance from slice 0
+    /// (`opgpu_tiling::Layout::slice_view`).
+    SliceView(u32),
 }
 
 impl Refusal {
@@ -115,6 +119,7 @@ impl Refusal {
             Refusal::Pitch { .. } => "pitch disagrees with the layout rules",
             Refusal::BaseLevelTiling => "BASE_LEVEL > 0 on a 1D slot",
             Refusal::ImageType(_) => "image type",
+            Refusal::SliceView(_) => "view slice not at a fixed offset",
         }
     }
 }
@@ -171,7 +176,15 @@ fn single(
     Ok(levels)
 }
 
-/// Resolve a colour target.
+/// Resolve a colour target: the slices its view addresses, from the first.
+///
+/// The CB addresses slice `SLICE_START + n` of the surface at `CB_COLOR*_BASE` (GFX6-8 Mesa
+/// `ac_init_gfx6_cb_surface`: `BASE` is the level's base, `VIEW` the first and last layer),
+/// with the surface's own per-slice addressing. The result starts at the first slice:
+/// `base` is that slice's address and `levels[0].layout` a slice view
+/// (`opgpu_tiling::Layout::slice_view`) that keeps a 2D surface's per-slice bank rotation, so
+/// slice `n` of the result is exactly surface slice `SLICE_START + n`. A view whose first
+/// slice is not at a fixed byte distance is refused ([`Refusal::SliceView`]).
 pub fn color_target(tables: &Tables, t: &ColorTarget) -> Result<Resolved, Refusal> {
     let element = color_element(t.format())?;
     let samples = f::cb_color0_attrib::NUM_SAMPLES.get(t.attrib);
@@ -179,17 +192,28 @@ pub fn color_target(tables: &Tables, t: &ColorTarget) -> Result<Resolved, Refusa
         return Err(Refusal::Multisample(1 << samples));
     }
     let (first, count) = t.slices();
-    let slices = first + count;
-    let levels = single(
+    let mut levels = single(
         tables,
         t.tile_mode_index() as u8,
         element,
         t.pitch_px(),
         t.height_px(),
-        slices,
+        count,
     )?;
     let base = t.addr();
     check_base(base, &levels)?;
+    // The CB strides slices by `SLICE.TILE_MAX`; the layout by its padded pitch * height.
+    if (first, count) != (0, 1)
+        && t.slice_px() * u64::from(element.bytes) != levels[0].layout.slice_bytes()
+    {
+        return Err(Refusal::SliceView(first));
+    }
+    let (delta, view) = levels[0]
+        .layout
+        .slice_view(first)
+        .ok_or(Refusal::SliceView(first))?;
+    levels[0].layout = view;
+    let base = base + delta;
     Ok(Resolved {
         source: Source::Color(t.slot),
         base,

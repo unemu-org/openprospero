@@ -8188,10 +8188,10 @@ pub(crate) fn target_format_refusal(
     if t.info & (1 << 18) != 0 && !storage.is_some_and(|f| f.is_float()) {
         return Some("skipped_CB_COLOR0_INFO_ROUND_MODE");
     }
-    if t.slot != 0 || storage.is_none() || t.slices() != (0, 1) || color_control != 0xcc0010 {
+    if t.slot != 0 || storage.is_none() || color_control != 0xcc0010 {
         return Some("skipped_target_format_or_blend");
     }
-    None
+    colour::slice_refusal(t)
 }
 
 /// The same software graphics ABI for live translation and static admission.

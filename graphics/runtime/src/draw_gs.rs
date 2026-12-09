@@ -34,6 +34,11 @@ impl DrawEngine {
         if !gs::is_legacy_gs(d) {
             return skip("skipped_graphics_stage");
         }
+        // Layered copy draws need ordered writes across physical aliases and a
+        // cumulative ring view; per-slice splitting does not provide either.
+        if fields::pa_cl_vs_out_cntl::USE_VTX_RENDER_TARGET_INDX.is_set(d.raster.vs_out_cntl) {
+            return skip("skipped_gs_layer");
+        }
         let cfg = gs::config(regs, d)?;
         // The draw path assembles triangle lists only.
         if cfg.output != Output::TriangleStrip {

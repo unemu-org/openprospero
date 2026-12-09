@@ -158,7 +158,7 @@ impl TransferPlan {
             },
         )
     }
-    pub(super) fn key(&self, direction: u32) -> Result<[u32; 19], String> {
+    pub(super) fn key(&self, direction: u32) -> Result<[u32; 20], String> {
         Self::new(self.layout, self.width, self.height, self.slices)?;
         if self.attachment.is_some()
             && (self.depth_clear.is_some()
@@ -229,7 +229,7 @@ impl TransferPlan {
         if direction > 2 || (direction == 2 && self.conversion.is_none()) {
             return Err("compute transfer direction".into());
         }
-        let mut k = [0; 19];
+        let mut k = [0; 20];
         k[0] = direction;
         k[1] = s.element_bytes;
         k[2] = match self.layout.tile_mode().array_mode {
@@ -252,6 +252,12 @@ impl TransferPlan {
                     _ => return Err("compute pipe configuration".into()),
                 },
             ]);
+            // A colour view of slices SLICE_START.. (opgpu-tiling `Layout::slice_view`): the
+            // bank rotation counts slices from it. Only its residue modulo the bank count
+            // changes an address, which bounds the pipeline variants.
+            k[19] = self.layout.first_slice() % g.banks.banks;
+        } else if self.layout.first_slice() != 0 {
+            return Err("compute slice view without bank rotation".into());
         }
         for (axis, (x, y)) in [(1, 0), (2, 0), (4, 0), (0, 1), (0, 2), (0, 4)]
             .into_iter()
@@ -311,7 +317,7 @@ impl TransferPlan {
 pub(super) struct ComputeStore {
     module: vk::ShaderModule,
     layout: vk::PipelineLayout,
-    pipelines: BTreeMap<[u32; 20], vk::Pipeline>,
+    pipelines: BTreeMap<[u32; 21], vk::Pipeline>,
     counters: std::sync::Arc<SurfaceCounters>,
 }
 impl ComputeStore {
@@ -326,7 +332,7 @@ impl ComputeStore {
             self.module = vk::ShaderModule::null();
         }
     }
-    fn pipeline(&mut self, d: &ash::Device, key: [u32; 20]) -> Result<vk::Pipeline, String> {
+    fn pipeline(&mut self, d: &ash::Device, key: [u32; 21]) -> Result<vk::Pipeline, String> {
         unsafe {
             if let Some(p) = self.pipelines.get(&key) {
                 return Ok(*p);
@@ -352,7 +358,7 @@ impl ComputeStore {
                     )
                     .map_err(err("surface compute layout"))?;
             }
-            let entries: Vec<_> = (0..20)
+            let entries: Vec<_> = (0..21)
                 .map(|i| vk::SpecializationMapEntry {
                     constant_id: i,
                     offset: i * 4,
@@ -528,7 +534,7 @@ enum DispatchMode {
 }
 fn dispatch_profile(
     plan: &TransferPlan,
-    base: &[u32; 19],
+    base: &[u32; 20],
     direction: u32,
     dst: u64,
     mode: DispatchMode,
@@ -711,9 +717,11 @@ impl Vk {
                 .iter()
                 .zip(self.limits.max_compute_work_group_count)
                 .all(|(&groups, limit)| groups <= limit);
-        let mut key = [0; 20];
-        key[..19].copy_from_slice(&base);
+        // Specialization constants 0..18 are the plan, 19 FAST, 20 FIRST_SLICE.
+        let mut key = [0; 21];
+        key[..19].copy_from_slice(&base[..19]);
         key[19] = if fast { profile } else { 0 };
+        key[20] = base[19];
         let pipeline = store.pipeline(&self.device, key)?;
         let mut push: Vec<_> = [src, dst, lut]
             .into_iter()

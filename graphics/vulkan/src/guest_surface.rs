@@ -2058,6 +2058,9 @@ fn native_texture_plan_compatible(
         && source.layout.tile_mode() == plan.layout.tile_mode()
         && source.layout.micro_order() == plan.layout.micro_order()
         && source.layout.macro_geometry() == plan.layout.macro_geometry()
+        // A 2D slice view rotates banks even at the same byte base. Keep the
+        // tiled conversion unless both layouts count from the same slice.
+        && source.layout.first_slice() == plan.layout.first_slice()
         && source.width >= plan.width
         && source.height >= plan.height
 }
@@ -2139,6 +2142,117 @@ mod native_sample_contract_tests {
             ));
         }
     }
+    #[test]
+    fn native_sample_slice_views_require_matching_bank_rotation() {
+        let raw = vk::Format::R8G8B8A8_UINT.as_raw();
+        for tile in [8, 13, 14] {
+            let texture = plan(tile, 128, 64);
+            for first in [1, 3] {
+                let (delta, layout) = texture.layout.slice_view(first).unwrap();
+                assert_eq!(delta, u64::from(first) * 32768);
+                let source = TransferPlan::new(layout, 128, 64, 1).unwrap();
+                let rotated = tile == 14;
+                assert_eq!(
+                    native_texture_plan_compatible(&source, None, &texture, raw),
+                    !rotated,
+                    "tile={tile} first={first}"
+                );
+                assert_eq!(
+                    native_texture_plan_compatible(&texture, None, &source, raw),
+                    !rotated
+                );
+                assert!(native_texture_plan_compatible(&source, None, &source, raw));
+                if tile == 14 && first == 1 {
+                    // Review 4: a target at B viewing slice 1 and a texture at
+                    // B + 32768 have different relative addresses for (0, 0).
+                    assert_eq!(source.layout.offset(0, 0, 0), 14336);
+                    assert_eq!(texture.layout.offset(0, 0, 0), 0);
+                }
+                // Publication tiles using the producer view; fallback sampling
+                // detiles those same bytes using the texture's own layout.
+                let pixels: Vec<u8> = (0..source.linear_bytes() / 4)
+                    .flat_map(|i| (i as u32).to_le_bytes())
+                    .collect();
+                let mut tiled = vec![0; source.tiled_bytes()];
+                source.layout.tile(&pixels, 128, 64, 1, &mut tiled).unwrap();
+                let mut sampled = vec![0; texture.linear_bytes()];
+                texture
+                    .layout
+                    .detile(&tiled, 128, 64, 1, &mut sampled)
+                    .unwrap();
+                for y in 0..64 {
+                    for x in 0..128 {
+                        let at = texture.layout.offset(x, y, 0) as usize;
+                        let pixel = ((y * 128 + x) * 4) as usize;
+                        assert_eq!(&sampled[pixel..pixel + 4], &tiled[at..at + 4]);
+                    }
+                }
+                assert_eq!(sampled == pixels, !rotated);
+            }
+        }
+    }
+
+    #[test]
+    fn native_slice_identity_survives_retention_and_publication_planning() {
+        let gpu = crate::lifetime_tests::gpu_with_native_images();
+        gpu.set_deferred(true);
+        let texture = plan(14, 128, 64);
+        let raw = vk::Format::R8G8B8A8_UINT.as_raw();
+        let mut source = texture.clone();
+        source.layout = source.layout.slice_view(1).unwrap().1;
+        let token = gpu.reserve_native_surface(&source, None).unwrap();
+        assert!(gpu.native_texture_compatible(token, &source, raw));
+        assert!(!gpu.native_texture_compatible(token, &texture, raw));
+        assert!(gpu.native_texture_source(token, &texture, raw).is_err());
+        let mut attachment = source.clone();
+        attachment.attachment = Some(token);
+        gpu.validate_native_plan(&attachment, None).unwrap();
+        attachment.layout = texture.layout;
+        assert!(gpu.validate_native_plan(&attachment, None).is_err());
+
+        gpu.materialize_surface_mode(token, true).unwrap();
+        let batch = gpu.lane.batch.lock().unwrap();
+        let conversion = batch
+            .recorded_commands()
+            .find_map(|command| match command {
+                Command::SurfaceConversion(work) if work.result == token => Some(work),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(conversion.plan.layout, source.layout);
+        assert_ne!(conversion.plan.key(0).unwrap(), texture.key(0).unwrap());
+        assert_eq!(conversion.plan.key(0).unwrap()[19], 1);
+        drop(batch);
+
+        // Same-sized targets may share native storage, but every LOAD must
+        // retain its own transfer layout, including the slice bank rotation.
+        let pixels = vec![0; source.tiled_bytes()];
+        gpu.load_target_tiled(&source, &pixels).unwrap();
+        let handles = {
+            let cache = gpu.lane.target_cache.lock().unwrap();
+            let target = cache.active.as_ref().unwrap();
+            (target.front.image, target.scratch.image)
+        };
+        gpu.load_target_tiled(&texture, &pixels).unwrap();
+        let batch = gpu.lane.batch.lock().unwrap();
+        let loads: Vec<_> = batch
+            .recorded_commands()
+            .filter_map(|command| match command {
+                Command::Load {
+                    front,
+                    scratch,
+                    tiling: Some(plan),
+                    ..
+                } => {
+                    assert_eq!((*front, *scratch), handles);
+                    Some(plan.layout)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(loads, [source.layout, texture.layout]);
+    }
+
     #[test]
     fn d32s8_projection_requires_attachment_and_matching_z_metadata_and_crop() {
         let gpu = crate::lifetime_tests::gpu_with_native_images();

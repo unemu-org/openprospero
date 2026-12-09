@@ -26,8 +26,8 @@ const TABLE: u64 = DATA;
 const VB: u64 = DATA + 0x100;
 const REF_VB: u64 = DATA + 0x2000;
 const TARGET: u64 = 0x1_0002_0000;
-const ESGS: u64 = 0x1_0003_0000;
-const GSVS: u64 = 0x1_0003_4000;
+const ESGS: u64 = 0x1_0008_0000;
+const GSVS: u64 = 0x1_0008_4000;
 const PAGE: usize = 16384;
 
 fn words(f: fn() -> Vec<u32>) -> Vec<u8> {
@@ -96,6 +96,27 @@ fn scene_with(
     reference: &[[f32; 4]],
     tweak: &[(u32, u32)],
     reference_vs: fn() -> Vec<u32>,
+) -> Dump {
+    scene_sized(
+        pipeline,
+        prim,
+        vertices,
+        reference,
+        tweak,
+        reference_vs,
+        PAGE,
+    )
+}
+
+/// [`scene_with`] with `target_bytes` of target memory (up to 384 KiB) at `TARGET`.
+fn scene_sized(
+    pipeline: Option<&Pipeline>,
+    prim: u32,
+    vertices: &[[f32; 4]],
+    reference: &[[f32; 4]],
+    tweak: &[(u32, u32)],
+    reference_vs: fn() -> Vec<u32>,
+    target_bytes: usize,
 ) -> Dump {
     let mut code = vec![0; PAGE];
     let mut put = |va: u64, bytes: Vec<u8>| {
@@ -281,7 +302,7 @@ fn scene_with(
         (CODE, code),
         (IB, ib_page),
         (DATA, data),
-        (TARGET, vec![17; PAGE]),
+        (TARGET, vec![17; target_bytes]),
         (ESGS, vec![0x5a; PAGE]),
         (GSVS, vec![0x5a; PAGE]),
     ]
@@ -292,7 +313,7 @@ fn scene_with(
             CTX,
             &Map {
                 va,
-                size: PAGE as u64,
+                size: bytes.len() as u64,
                 attr: GPU_READ | GPU_WRITE,
                 backing: id as u32,
                 backing_offset: 0,
@@ -338,6 +359,11 @@ impl clock::Clock for Time {
 
 /// The target after the draw, and the submit summary.
 fn render(d: &Dump, mode: draw::GpuMode) -> (Vec<u8>, Summary) {
+    render_sized(d, mode, PAGE)
+}
+
+/// [`render`] reading `bytes` of target memory.
+fn render_sized(d: &Dump, mode: draw::GpuMode, bytes: usize) -> (Vec<u8>, Summary) {
     let mut r = Runtime::default();
     let mut engine = draw::DrawEngine::default();
     engine.mode = mode;
@@ -351,7 +377,7 @@ fn render(d: &Dump, mode: draw::GpuMode) -> (Vec<u8>, Summary) {
         .unwrap()
         .flush(&r.device.mappings, &mut p)
         .unwrap();
-    let mut out = vec![0; PAGE];
+    let mut out = vec![0; bytes];
     r.device.mappings.read(&p, CTX, TARGET, &mut out).unwrap();
     (out, sum)
 }
@@ -636,8 +662,14 @@ fn flat_copy_varyings_match_plain_triangles() {
 
 /// The engine's refusal and the guest bytes of the target and both rings afterwards.
 fn refusal(d: &Dump) -> (Vec<&'static str>, Vec<u8>) {
+    refusal_in_mode(d, draw::GpuMode::Faithful)
+}
+
+fn refusal_in_mode(d: &Dump, mode: draw::GpuMode) -> (Vec<&'static str>, Vec<u8>) {
     let mut r = Runtime::default();
-    r.lane.draws = Some(draw::DrawEngine::default());
+    let mut engine = draw::DrawEngine::default();
+    engine.mode = mode;
+    r.lane.draws = Some(engine);
     let mut p = PageImages::default();
     let sum = d.replay(&mut r, &mut p, &mut Time, &mut Capture).unwrap()[0];
     assert_eq!((sum.executed_draws, sum.skipped_draws), (0, 1));
@@ -678,12 +710,34 @@ fn copy_draw_refusals_are_named_and_leave_memory_untouched() {
             vec![(reg::VGT_GS_OUT_PRIM_TYPE, 1)],
             "skipped_gs_copy_output_prim",
         ),
-        // VS_OUT_MISC_VEC_ENA | USE_VTX_RENDER_TARGET_INDX: a layered copy draw.
+        // USE_VTX_RENDER_TARGET_INDX refuses before the ES/GS or copy shader runs.
         (
             vec![
                 (reg::SPI_SHADER_POS_FORMAT, 0x44),
                 (reg::PA_CL_VS_OUT_CNTL, MISC_LAYER),
             ],
+            "skipped_gs_layer",
+        ),
+        // Additional misc-vector exports still refuse by the same layered-draw name.
+        (
+            vec![
+                (reg::SPI_SHADER_POS_FORMAT, 0x44),
+                (reg::PA_CL_VS_OUT_CNTL, MISC_LAYER | 1 << 16),
+            ],
+            "skipped_gs_layer",
+        ),
+        // The full layer-only register combination and a multi-slice view also
+        // refuse without reading POS1 or selecting a slice.
+        (
+            vec![
+                (reg::SPI_SHADER_POS_FORMAT, 0x44),
+                (reg::PA_CL_VS_OUT_CNTL, MISC_LAYER | 1 << 24),
+                (reg::CB_COLOR0_VIEW, 3 << 13),
+            ],
+            "skipped_gs_layer",
+        ),
+        (
+            vec![(reg::PA_CL_VS_OUT_CNTL, 1 << 16)],
             "skipped_PA_CL_VS_OUT_CNTL_exports",
         ),
         // The GS emits four vertices; two are allowed. Found only by running it.
@@ -695,16 +749,15 @@ fn copy_draw_refusals_are_named_and_leave_memory_untouched() {
             "skipped_gs_max_vert_out_exceeded",
         ),
     ] {
-        let (reasons, bytes) = refusal(&scene_with(
-            Some(&quad),
-            1,
-            &point,
-            &[],
-            &tweak,
-            draw_ref_vs,
-        ));
-        assert_eq!(reasons, [reason]);
-        assert!(bytes == untouched, "{reason}: guest memory changed");
+        let dump = scene_with(Some(&quad), 1, &point, &[], &tweak, draw_ref_vs);
+        for mode in [draw::GpuMode::Faithful, draw::GpuMode::Resident] {
+            let (reasons, bytes) = refusal_in_mode(&dump, mode);
+            assert_eq!(reasons, [reason]);
+            assert!(
+                bytes == untouched,
+                "{reason} {mode:?}: guest memory changed"
+            );
+        }
     }
 }
 
@@ -798,5 +851,137 @@ fn consumed_or_invalid_pos1_is_refused_by_name() {
         let (reasons, bytes) = refusal(&d);
         assert_eq!(reasons, [reason]);
         assert!(bytes == untouched, "{reason}: guest memory changed");
+    }
+}
+
+/// RGBA8 target registers for a `pitch` x `height` surface on tile slot `tile`, viewing
+/// slices `first..=last` (`CB_COLOR0_VIEW`).
+fn target_state(tile: u32, pitch: u32, height: u32, first: u32, last: u32) -> Vec<(u32, u32)> {
+    vec![
+        (reg::CB_COLOR0_PITCH, pitch / 8 - 1),
+        (reg::CB_COLOR0_SLICE, pitch * height / 64 - 1),
+        (reg::CB_COLOR0_VIEW, first | last << 13),
+        (reg::CB_COLOR0_ATTRIB, tile),
+    ]
+}
+
+fn parent_layout(tile: u32, pitch: u32, height: u32) -> opgpu_tiling::Layout {
+    opgpu_tiling::Layout::new(
+        &opgpu_tiling::Tables::liverpool(opgpu_tiling::RowSize::Kib2),
+        opgpu_tiling::Surface {
+            tile_index: tile as u8,
+            element_bytes: 4,
+            pitch,
+            height,
+        },
+    )
+    .unwrap()
+}
+
+/// Triangle `i` in cell `i` of an 8 x 8 grid of 8 x 8 pixel cells, its legs 2..7 pixels
+/// long by `i`, so that cells moved to the wrong place do not match by chance.
+fn cell_triangle(i: usize) -> [[f32; 2]; 3] {
+    let px = 2.0 / 64.0;
+    let (x, y) = ((i % 8) as f32 * 8.0, (i / 8 % 8) as f32 * 8.0);
+    let at = |dx: f32, dy: f32| [-1.0 + (x + dx) * px, -1.0 + (y + dy) * px];
+    let (w, h) = ((2 + i % 6) as f32, (2 + i / 6 % 6) as f32);
+    [at(1.0, 1.0), at(1.0 + w, 1.0), at(1.0, 1.0 + h)]
+}
+
+/// Every element of slice `slice` of `actual` equals element of slice 0 of `expected`.
+fn assert_slice(l: &opgpu_tiling::Layout, actual: &[u8], slice: u32, expected: &[u8], what: &str) {
+    let s = l.surface();
+    for y in 0..s.height {
+        for x in 0..s.pitch {
+            let (a, b) = (l.offset(x, y, slice) as usize, l.offset(x, y, 0) as usize);
+            assert_eq!(actual[a..a + 4], expected[b..b + 4], "{what}: ({x},{y})");
+        }
+    }
+}
+
+/// The 1D (slot 13) and 2D (slot 14, per-slice bank rotation) RGBA8 surfaces.
+const SLICED: [(u32, u32, u32); 2] = [(13, 64, 64), (14, 128, 64)];
+
+#[test]
+#[ignore = "requires host Vulkan; a one-slice CB view renders like slice 0 into its own slice only"]
+fn one_slice_views_render_like_slice_zero() {
+    let triangles: Vec<[f32; 4]> = (0..10)
+        .flat_map(cell_triangle)
+        .map(|v| [v[0], v[1], 0.0, 1.0])
+        .collect();
+    for (tile, pitch, height) in SLICED {
+        let l = parent_layout(tile, pitch, height);
+        let slice = l.slice_bytes() as usize;
+        for mode in [draw::GpuMode::Faithful, draw::GpuMode::Resident] {
+            let zero = target_state(tile, pitch, height, 0, 0);
+            let one = scene_sized(None, 4, &[], &triangles, &zero, draw_ref_vs, slice);
+            let (expected, sum) = render_sized(&one, mode, slice);
+            assert_eq!((sum.executed_draws, sum.skipped_draws), (1, 0));
+            assert_ne!(expected, vec![17; slice]);
+            for first in [1, 3] {
+                let view = target_state(tile, pitch, height, first, first);
+                let d = scene_sized(None, 4, &[], &triangles, &view, draw_ref_vs, 4 * slice);
+                let (actual, sum) = render_sized(&d, mode, 4 * slice);
+                assert_eq!((sum.executed_draws, sum.skipped_draws), (1, 0), "{mode:?}");
+                let what = format!("slot {tile} slice {first} {mode:?}");
+                assert_slice(&l, &actual, first, &expected, &what);
+                for other in (0..4).filter(|&z| z != first) {
+                    let range = other as usize * slice..(other as usize + 1) * slice;
+                    assert!(
+                        actual[range].iter().all(|&b| b == 17),
+                        "{what}: slice {other}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// The draw state after replaying `d`, for the static gate.
+fn replayed_state(d: &Dump, count: u32) -> (ShadowRegs, PacketState, DrawPacket) {
+    let mut r = Runtime::default();
+    let mut pages = PageImages::default();
+    d.replay(&mut r, &mut pages, &mut Time, &mut Capture)
+        .unwrap();
+    (
+        r.state(CTX).unwrap().regs.clone(),
+        PacketState {
+            num_instances: Some(1),
+            ..Default::default()
+        },
+        DrawPacket {
+            kind: DrawKind::Auto,
+            count,
+            initiator: 2,
+            predicate: false,
+        },
+    )
+}
+
+#[test]
+fn slice_views_are_admitted_or_refused_by_name() {
+    let triangles = plain_triangles();
+    let (tile, pitch, height) = SLICED[0];
+    let mut cases = vec![
+        (target_state(tile, pitch, height, 2, 2), None),
+        (target_state(tile, pitch, height, 5, 5), None),
+        // Several slices require unsupported layered rendering.
+        (
+            target_state(tile, pitch, height, 0, 3),
+            Some("skipped_target_slice_view"),
+        ),
+    ];
+    // A CB slice stride the layout does not have (73 rows of 64; the 1D layout pads to 80).
+    let mut stride = target_state(tile, 64, 64, 2, 2);
+    stride[1].1 = 73 - 1;
+    cases.push((stride, Some("skipped_target_slice_layout")));
+    for (tweak, reason) in cases {
+        let d = scene_with(None, 4, &[], &triangles, &tweak, draw_ref_vs);
+        let (regs, packets, packet) = replayed_state(&d, 6);
+        assert_eq!(
+            draw::DrawEngine::state_refusal(&regs, &packets, packet),
+            reason,
+            "{tweak:x?}"
+        );
     }
 }

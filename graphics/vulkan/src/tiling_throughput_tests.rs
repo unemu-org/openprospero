@@ -55,6 +55,22 @@ fn plans() -> Vec<TransferPlan> {
             }
         }
     }
+    // Colour views of slices SLICE_START.. (Layout::slice_view): a 2D view rotates its
+    // banks from the first slice (FIRST_SLICE), the others are the parent layout.
+    for slot in [0, 4, 10, 13, 14, 28] {
+        for e in [2, 4, 8] {
+            for first in [1, 3, 6, 21] {
+                let w = 1 + random(&mut seed) % 129;
+                let h = 1 + random(&mut seed) % 67;
+                let parent = layout(RowSize::Kib2, slot, e, w, h, 0);
+                let Some((_, view)) = parent.slice_view(first) else {
+                    continue;
+                };
+                assert_eq!(view.first_slice() != 0, parent.macro_geometry().is_some());
+                plans.push(TransferPlan::new(view, w, h, 1 + first % 2).unwrap());
+            }
+        }
+    }
     plans
 }
 fn inverse(plan: &TransferPlan) -> [(u32, u32); 64] {
@@ -75,7 +91,7 @@ fn inverse(plan: &TransferPlan) -> [(u32, u32); 64] {
 
 // Direct transcription of fast_tile_offset. The CPU oracle below is Layout,
 // whose independent AddrLib goldens are exercised by the tiling crate's suite.
-fn fast_offset(k: &[u32; 19], p: &TransferPlan, x: u32, y: u32, z: u32, mut el: u32) -> u32 {
+fn fast_offset(k: &[u32; 20], p: &TransferPlan, x: u32, y: u32, z: u32, mut el: u32) -> u32 {
     let [_, e, kind, bw, bh, banks, aspect, split_bytes, pipe_cfg, ..] = *k;
     let s = p.layout.surface();
     if kind == 0 {
@@ -125,7 +141,7 @@ fn fast_offset(k: &[u32; 19], p: &TransferPlan, x: u32, y: u32, z: u32, mut el: 
         4 => (bit(tx, 0) ^ bit(ty, 1)) | ((bit(tx, 1) ^ bit(ty, 0)) << 1),
         _ => bit(tx, 0) ^ bit(ty, 0),
     };
-    let bank = (bank ^ ((banks / 2 - 1) * z) ^ ((banks / 2 + 1) * split)) & (banks - 1);
+    let bank = (bank ^ ((banks / 2 - 1) * (z + k[19])) ^ ((banks / 2 + 1) * split)) & (banks - 1);
     (total & 255) | (pipe << 8) | (bank << 11) | ((total >> 8) << (11 + banks.trailing_zeros()))
 }
 #[test]

@@ -90,6 +90,9 @@ pub struct Layout {
     tile_mode: TileMode,
     order: MicroTileMode,
     kind: Kind,
+    /// The slice of the parent surface this layout's slice 0 is ([`Layout::slice_view`]). Only
+    /// the 2D per-slice bank rotation counts from it; 0 for every other layout.
+    first_slice: u32,
 }
 
 fn log2(v: u32) -> u32 {
@@ -137,6 +140,7 @@ impl Layout {
             tile_mode: tm,
             order,
             kind,
+            first_slice: 0,
         };
         let (pa, ha) = (layout.pitch_align(), layout.height_align());
         if !surface.pitch.is_multiple_of(pa) || surface.pitch == 0 {
@@ -213,6 +217,67 @@ impl Layout {
                 g.pipes * g.banks.bank_width * g.banks.banks * g.banks.bank_height * tile
             }
         }
+    }
+
+    /// The slice of the parent surface this layout's slice 0 is (0 unless the layout came
+    /// from [`Layout::slice_view`] of a 2D surface).
+    pub fn first_slice(&self) -> u32 {
+        self.first_slice
+    }
+
+    /// Slices `first..` of this surface as a surface of their own, e.g. the slices a colour
+    /// target view addresses from `CB_COLOR*_VIEW.SLICE_START`: the byte distance of slice
+    /// `first` from this surface's base, and a layout such that
+    /// `delta + view.offset(x, y, z) == self.offset(x, y, first + z)` for every element.
+    ///
+    /// Linear and 1D slices are a whole-slice stride (`ComputeSurfaceAddrFromCoordLinear` and
+    /// `ComputeSurfaceAddrFromCoordMicroTiled` add `slice * sliceBytes`), so the view is this
+    /// layout. A 2D slice is the stride plus the per-slice bank rotation of
+    /// `ComputeBankFromCoord`; the view keeps that rotation by counting slices from `first`.
+    /// `None` when the 2D stride of one bank/pipe channel is not a whole pipe interleave: the
+    /// distance would then carry into the pipe and bank bits and is not a fixed byte offset.
+    pub fn slice_view(&self, first: u32) -> Option<(u64, Layout)> {
+        match self.kind {
+            Kind::Linear | Kind::Micro => Some((u64::from(first) * self.slice_bytes(), *self)),
+            Kind::Macro(g) => {
+                let (channel, per_tile) = self.macro_slice_stride(g);
+                let stride = channel * u64::from(per_tile) * u64::from(first);
+                if !stride.is_multiple_of(u64::from(PIPE_INTERLEAVE_BYTES)) {
+                    return None;
+                }
+                let delta = (stride >> log2(PIPE_INTERLEAVE_BYTES))
+                    << (log2(PIPE_INTERLEAVE_BYTES) + log2(g.pipes) + log2(g.banks.banks));
+                let view = Layout {
+                    first_slice: self.first_slice.checked_add(first)?,
+                    ..*self
+                };
+                Some((delta, view))
+            }
+        }
+    }
+
+    /// Bytes of one slice in one pipe/bank channel and the split planes per micro tile, as
+    /// `macro_element_offset` strides slices.
+    fn macro_slice_stride(&self, g: MacroGeometry) -> (u64, u32) {
+        let s = self.surface;
+        let b = g.banks;
+        let full = MICRO_TILE_ELEMENTS * s.element_bytes;
+        let (micro_tile_bytes, per_tile) = if full > g.tile_split_bytes {
+            (g.tile_split_bytes, full / g.tile_split_bytes)
+        } else {
+            (full, 1)
+        };
+        let macro_pitch = MICRO_TILE_DIM * b.bank_width * g.pipes * b.macro_aspect;
+        let macro_height = MICRO_TILE_DIM * b.bank_height * b.banks / b.macro_aspect;
+        let macro_bytes = u64::from(micro_tile_bytes)
+            * u64::from(macro_pitch / MICRO_TILE_DIM)
+            * u64::from(macro_height / MICRO_TILE_DIM)
+            / u64::from(g.pipes * b.banks);
+        let per_row = u64::from(s.pitch / macro_pitch);
+        (
+            per_row * u64::from(s.height / macro_height) * macro_bytes,
+            per_tile,
+        )
     }
 
     /// Bytes one slice occupies, i.e. the stride between slices.
@@ -308,7 +373,13 @@ impl Layout {
         let total = slice_offset + macro_offset + u64::from(element_offset) + tile_offset;
 
         let pipe = u64::from(pipe_from_coord(g.pipe_config, x, y));
-        let bank = u64::from(bank_from_coord(g, x, y, slice, split_slice));
+        let bank = u64::from(bank_from_coord(
+            g,
+            x,
+            y,
+            slice.wrapping_add(self.first_slice),
+            split_slice,
+        ));
 
         let interleave_bits = log2(PIPE_INTERLEAVE_BYTES);
         let pipe_bits = log2(g.pipes);
@@ -538,6 +609,7 @@ fn pipe_from_coord(cfg: PipeConfig, x: u32, y: u32) -> u32 {
 
 /// `EgBasedLib::ComputeBankFromCoord` for `ADDR_TM_2D_TILED_THIN1`, no swizzle. The P8
 /// configurations get no `HwlPreAdjustBank` (SiLib applies it to P4_32x32 and P8_32x64_32x32).
+/// `slice` is the slice of the whole surface (a view's slice plus its first slice).
 fn bank_from_coord(g: MacroGeometry, x: u32, y: u32, slice: u32, split_slice: u32) -> u32 {
     let b = g.banks;
     let tx = x / MICRO_TILE_DIM / (b.bank_width * g.pipes);
@@ -551,7 +623,7 @@ fn bank_from_coord(g: MacroGeometry, x: u32, y: u32, slice: u32, split_slice: u3
         4 => (x3 ^ y4) | ((x4 ^ y3) << 1),
         _ => x3 ^ y3,
     };
-    let slice_rotation = (b.banks / 2 - 1) * slice;
+    let slice_rotation = (b.banks / 2 - 1).wrapping_mul(slice);
     let split_rotation = (b.banks / 2 + 1) * split_slice;
     ((bank ^ slice_rotation) ^ split_rotation) & (b.banks - 1)
 }

@@ -56,6 +56,28 @@ pub(crate) fn storage(format: u32, number: u32, swap: u32) -> Option<ColourForma
     })
 }
 
+/// Slice view of a colour target (`CB_COLOR*_VIEW`). One slice is admitted: the target
+/// resolves from its first slice (`opgpu_surface::resolve::color_target`, exact for every
+/// layout `opgpu_tiling::Layout::slice_view` admits), so a cube face or array layer renders
+/// like slice 0 of its own surface. Several slices require layered rendering and are a
+/// named refusal. Slice 0 alone (Celeste) costs one comparison.
+pub(crate) fn slice_refusal(t: &ColorTarget) -> Option<&'static str> {
+    match t.slices() {
+        (0, 1) => None,
+        (_, 1) => match opgpu_surface::resolve::color_target(
+            &opgpu_tiling::Tables::liverpool(opgpu_tiling::RowSize::Kib2),
+            t,
+        ) {
+            Err(opgpu_surface::resolve::Refusal::SliceView(_)) => {
+                Some("skipped_target_slice_layout")
+            }
+            // Other layout refusals keep their draw-time name (skipped_target_layout).
+            _ => None,
+        },
+        _ => Some("skipped_target_slice_view"),
+    }
+}
+
 pub(crate) fn target_storage(t: &ColorTarget) -> Option<ColourFormat> {
     storage(t.format(), t.number_type(), t.comp_swap())
 }
@@ -355,8 +377,8 @@ pub(crate) fn validate_mrt(d: &DrawState, alpha_to_mask: Option<u32>) -> Result<
         if t.info & (1 << 18) != 0 && !format.is_float() {
             return skip("skipped_CB_COLOR0_INFO_ROUND_MODE");
         }
-        if t.slices() != (0, 1) {
-            return skip("skipped_target_format_or_blend");
+        if let Some(reason) = slice_refusal(t) {
+            return skip(reason);
         }
         if t.blend_enabled()
             && (fields::cb_color0_info::BLEND_OPT_DONT_RD_DST.get(t.info) >= 2

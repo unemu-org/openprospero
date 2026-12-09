@@ -25,6 +25,9 @@ layout(constant_id=17) const uint INTEGER=0;
 layout(constant_id=18) const uint LOOKUP=0;
 // 0: original byte shader; 1: one micro-tile/group; 2: batched RGBA8 expansion.
 layout(constant_id=19) const uint FAST=0;
+// Slice of the parent surface the plan's slice 0 is (a colour view's SLICE_START, opgpu-tiling
+// Layout::slice_view), modulo BANKS: the 2D bank rotation counts slices from it.
+layout(constant_id=20) const uint FIRST_SLICE=0;
 layout(buffer_reference, std430, buffer_reference_align=4) buffer Words { uint v[]; };
 layout(buffer_reference, std430, buffer_reference_align=16) buffer Quads { uvec4 v[]; };
 layout(buffer_reference, std430, buffer_reference_align=8) readonly buffer Frames { uint64_t v[]; };
@@ -68,7 +71,7 @@ uint tile_offset(uint x, uint y, uint z, uint el) {
     else if (BANKS==8) bank=(bit(tx,0)^bit(ty,2))|((bit(tx,1)^bit(ty,1)^bit(ty,2))<<1)|((bit(tx,2)^bit(ty,0))<<2);
     else if (BANKS==4) bank=(bit(tx,0)^bit(ty,1))|((bit(tx,1)^bit(ty,0))<<1);
     else bank=bit(tx,0)^bit(ty,0);
-    bank=(bank^((BANKS/2-1)*z)^((BANKS/2+1)*split))&(BANKS-1);
+    bank=(bank^((BANKS/2-1)*(z+FIRST_SLICE))^((BANKS/2+1)*split))&(BANKS-1);
     uint bank_bits=uint(findLSB(BANKS));
     return (total&255)|(pipe<<8)|(bank<<11)|((total>>8)<<(11+bank_bits));
 }
@@ -97,7 +100,7 @@ uint fast_tile_offset(uint x, uint y, uint z, uint el) {
     else if (BANKS==8) bank=(bit(tx,0)^bit(ty,2))|((bit(tx,1)^bit(ty,1)^bit(ty,2))<<1)|((bit(tx,2)^bit(ty,0))<<2);
     else if (BANKS==4) bank=(bit(tx,0)^bit(ty,1))|((bit(tx,1)^bit(ty,0))<<1);
     else bank=bit(tx,0)^bit(ty,0);
-    bank=(bank^((BANKS/2-1)*z)^((BANKS/2+1)*split))&(BANKS-1);
+    bank=(bank^((BANKS/2-1)*(z+FIRST_SLICE))^((BANKS/2+1)*split))&(BANKS-1);
     uint bank_bits=uint(findLSB(BANKS));
     return (total&255)|(pipe<<8)|(bank<<11)|((total>>8)<<(11+bank_bits));
 }

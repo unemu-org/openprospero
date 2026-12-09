@@ -2104,18 +2104,10 @@ fn refusal_state_key_excludes_markers_and_names_shaders_masks_and_formats() {
     }
     // Another context's markers stay separate.
     summaries.note_nop(2, opgpu_pm4::Words::new(&push(b"Compositor")).unwrap());
-    assert!(
-        refusal_summary::draw_state_signature(3, "skipped_draw_class", &regs, &d)
-            .is_none()
-    );
+    assert!(refusal_summary::draw_state_signature(3, "skipped_draw_class", &regs, &d).is_none());
     assert_eq!(summaries.marker(3), "Frame/DecompressDepth");
-    let line = refusal_summary::draw_state_signature(
-        3,
-        "skipped_depth_render_control",
-        &regs,
-        &d,
-    )
-    .unwrap();
+    let line = refusal_summary::draw_state_signature(3, "skipped_depth_render_control", &regs, &d)
+        .unwrap();
     assert!(line.starts_with(
         "draw refusal state ctx=3 reason=skipped_depth_render_control ps=present null_ps=false cb_target_mask=0x0 cb_shader_mask=0xf cb_mode=1"
     ), "{line}");
@@ -3637,6 +3629,225 @@ fn physical_barrier_tracks_later_depth_writes_after_a_read_only_load() {
 
 pub(super) fn resident_fixture(swap: u32) -> Resident {
     setup(swap).2
+}
+
+/// A sliced target and an ordinary slice-0 target at different VAs naming the
+/// same physical bytes. The other bound target uses two MAP fragments and may
+/// overlap all, part, or none of those bytes.
+fn slice_alias_state(
+    tile: u32,
+    first: u32,
+    delta: i64,
+) -> (Mappings, PageImages, DrawState, state::ColorTarget) {
+    const ALIAS: u64 = 0x1_000a_0000;
+    const ZERO: u64 = 0x1_000c_0000;
+    let (_, _, mut draws) = crate::capture_states::rectangle_capture_states(&fixture::fixture());
+    let mut d = draws.remove(0);
+    let pitch = if tile == 14 { 128 } else { 64 };
+    let stride = u64::from(pitch) * 64 * 4;
+    let mut target = d.targets[0];
+    target.attrib = tile;
+    target.pitch = pitch / 8 - 1;
+    target.slice = pitch - 1;
+    target.view = first | first << 13;
+    let mut maps = Mappings::default();
+    maps.create(fixture::CTX).unwrap();
+    for (va, offset, size) in [
+        (target.addr(), 0, 5 * stride),
+        (ZERO, u64::from(first) * stride, stride),
+        (
+            ALIAS,
+            (i64::from(first) * stride as i64 + delta) as u64,
+            4096,
+        ),
+        (
+            ALIAS + 4096,
+            (i64::from(first) * stride as i64 + delta) as u64 + 4096,
+            stride - 4096,
+        ),
+    ] {
+        maps.map(
+            fixture::CTX,
+            crate::Map {
+                va,
+                size,
+                attr: crate::GPU_READ | crate::GPU_WRITE,
+                backing: 3,
+                backing_offset: offset,
+            },
+        )
+        .unwrap();
+    }
+    let mut pages = PageImages::default();
+    pages.insert(3, 0, vec![17; (5 * stride) as usize]).unwrap();
+    d.targets = vec![
+        target,
+        state::ColorTarget {
+            slot: 1,
+            base: (ALIAS >> 8) as u32,
+            view: 0,
+            ..target
+        },
+    ];
+    d.blend.shader_mask = 0xff;
+    d.io.col_format = 0x99;
+    let zero = state::ColorTarget {
+        base: (ZERO >> 8) as u32,
+        view: 0,
+        ..target
+    };
+    (maps, pages, d, zero)
+}
+
+#[test]
+fn one_slice_residency_identity_includes_bank_rotation() {
+    let (_, _, d, _) = slice_alias_state(14, 1, 0);
+    let surface =
+        opgpu_surface::resolve::color_target(&Tables::liverpool(RowSize::Kib2), &d.targets[0])
+            .unwrap();
+    let mut resident = resident_fixture(1);
+    resident.surface = surface.clone();
+    for deferred in [false, true] {
+        resident.deferred = deferred;
+        assert!(resident.reusable(resident.ctx, &surface, 1, resident.colour, deferred));
+        // Hold VA, byte range, view metadata and dimensions equal. Only bank
+        // rotation distinguishes these physical interpretations of the bytes.
+        let mut other = surface.clone();
+        other.levels[0].layout = opgpu_tiling::Layout::new(
+            &Tables::liverpool(RowSize::Kib2),
+            surface.levels[0].layout.surface(),
+        )
+        .unwrap();
+        assert_eq!(surface.levels[0].layout.first_slice(), 1);
+        assert_eq!(other.levels[0].layout.first_slice(), 0);
+        assert!(!resident.reusable(resident.ctx, &other, 1, resident.colour, deferred));
+    }
+}
+
+#[test]
+fn one_slice_mrt_aliases_follow_slice_zero_overlap_rules() {
+    for tile in [13, 14] {
+        let stride = if tile == 14 { 32768 } else { 16384 };
+        for first in [1, 3] {
+            for (delta, overlaps) in [(0, true), (stride - 256, true), (-stride, false)] {
+                let (maps, _, mut d, zero) = slice_alias_state(tile, first, delta);
+                let sliced = d.targets[0];
+                for mode in [GpuMode::Faithful, GpuMode::Resident] {
+                    let engine = DrawEngine {
+                        mode,
+                        ..Default::default()
+                    };
+                    for target in [sliced, zero] {
+                        d.targets[0] = target;
+                        colour::validate_mrt(&d, Some(0)).unwrap();
+                        match engine.mrt_targets(&maps, fixture::CTX, &d, None, None) {
+                            Err(DrawError::Skip("skipped_mrt_target_overlap")) if overlaps => (),
+                            Ok(targets) if !overlaps => assert_eq!(targets.len(), 2),
+                            _ => panic!("tile={tile} first={first} delta={delta} {mode:?}"),
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn one_slice_texture_aliases_follow_slice_zero_feedback_rules() {
+    let program = Program::build(&[0xc0c00900, 0xf0000f00, 0, 0xbf810000], Kind::Shader).unwrap();
+    let shader = state::Shader {
+        stage: Stage::Ps,
+        addr: 0x400,
+        rsrc1: 0x42,
+        rsrc2: 10 << 1,
+        user_data: vec![0, 0, 0, 0, 0, 0, 0, 0, 0x10000, 0],
+    };
+    for tile in [13, 14] {
+        let stride = if tile == 14 { 32768 } else { 16384 };
+        let pitch = if tile == 14 { 128 } else { 64 };
+        for first in [1, 3] {
+            for (delta, overlaps) in [(0, true), (stride - 256, true), (-stride, false)] {
+                let (mut maps, mut pages, d, zero) = slice_alias_state(tile, first, delta);
+                maps.map(
+                    fixture::CTX,
+                    crate::Map {
+                        va: 0x10000,
+                        size: 4096,
+                        attr: crate::GPU_READ,
+                        backing: 9,
+                        backing_offset: 0,
+                    },
+                )
+                .unwrap();
+                let descriptor: [u32; 8] = [
+                    d.targets[1].base,
+                    10 << 20,
+                    (pitch - 1) | 63 << 14,
+                    0xfac | tile << 20 | 9 << 28,
+                    (pitch - 1) << 13,
+                    0,
+                    0,
+                    0,
+                ];
+                pages
+                    .insert(9, 0, opgpu_pm4::words::to_bytes(&descriptor))
+                    .unwrap();
+                assert!(crate::textures::discover(
+                    &maps,
+                    &pages,
+                    fixture::CTX,
+                    &shader,
+                    &program,
+                    &[]
+                )
+                .is_ok());
+                for mode in [GpuMode::Faithful, GpuMode::Resident] {
+                    let mut physical = Vec::new();
+                    for target in [d.targets[0], zero] {
+                        let mut resident = resident_fixture(1);
+                        resident.surface = opgpu_surface::resolve::color_target(
+                            &Tables::liverpool(RowSize::Kib2),
+                            &target,
+                        )
+                        .unwrap();
+                        let engine = DrawEngine {
+                            mode,
+                            resident: Some(resident),
+                            ..Default::default()
+                        };
+                        let spans = engine.pending_physical(&maps).unwrap();
+                        if physical.is_empty() {
+                            physical = spans.clone();
+                        }
+                        assert_eq!(spans, physical);
+                        let aliases = engine.pending_aliases(&maps, fixture::CTX);
+                        let found = crate::textures::discover(
+                            &maps,
+                            &pages,
+                            fixture::CTX,
+                            &shader,
+                            &program,
+                            &aliases,
+                        );
+                        assert_eq!(
+                            matches!(found, Err(crate::textures::Error::Resident)),
+                            overlaps,
+                            "tile={tile} first={first} delta={delta} {mode:?}: {found:?}"
+                        );
+                        assert_eq!(
+                            engine.needs_memory_read(
+                                &maps,
+                                fixture::CTX,
+                                d.targets[1].addr(),
+                                stride as u64
+                            ),
+                            overlaps
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[test]
