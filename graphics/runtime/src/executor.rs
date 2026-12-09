@@ -380,10 +380,29 @@ impl Runtime {
         clock: &mut impl Clock,
         sink: &mut impl Sink,
     ) -> Result<Summary, Fault> {
+        // Admission: own every root command stream once, before the census.
+        // The census and the walker consume these bytes, so a guest rewrite
+        // during the scan cannot give them different streams (S35 ln18: the
+        // walker read a shorter, later frame with the admitted length). A
+        // resumed or refused submit acquires nothing new. Without the census
+        // submit_execute acquires at the same point, with no scan before it.
+        let admitted = (!self.pending.contains_key(&submit.ctx)
+            && self.lane.states.contains_key(&submit.ctx)
+            && submit_envelope(submit).is_ok())
+        .then(|| acquire_roots(&self.device.mappings, backing, submit, self.limits));
         let mut inventory = self.inventory.take().expect("inventory enabled");
         // A resumed (previously yielded) submit was scanned when it arrived.
         if !self.resumes(submit) {
-            inventory.scan(self, backing, submit);
+            let roots: Vec<Option<&[u8]>> = admitted.as_ref().map_or_else(Vec::new, |roots| {
+                roots
+                    .iter()
+                    .map(|r| match &r.bytes {
+                        Some(Ok(bytes)) => Some(bytes.as_slice()),
+                        _ => None,
+                    })
+                    .collect()
+            });
+            inventory.scan_admitted(self, backing, submit, admitted.as_ref().map(|_| &roots[..]));
         }
         let discovery = inventory.discovery_enabled();
         let mut observed = crate::inventory::Observed {
@@ -391,9 +410,9 @@ impl Runtime {
             sink,
         };
         let result = if discovery {
-            self.submit_execute::<true>(submit, backing, clock, &mut observed)
+            self.submit_execute::<true>(submit, admitted, backing, clock, &mut observed)
         } else {
-            self.submit_inner(submit, backing, clock, &mut observed)
+            self.submit_execute::<false>(submit, admitted, backing, clock, &mut observed)
         };
         // A yielded submit completes later; its summary accumulates until then.
         if !(result.is_ok() && self.resumes(submit)) {
@@ -412,12 +431,13 @@ impl Runtime {
         clock: &mut impl Clock,
         sink: &mut impl Sink,
     ) -> Result<Summary, Fault> {
-        self.submit_execute::<false>(submit, backing, clock, sink)
+        self.submit_execute::<false>(submit, None, backing, clock, sink)
     }
 
     fn submit_execute<const DISCOVERY: bool>(
         &mut self,
         submit: &Submit,
+        admitted: Option<Vec<RootCommands>>,
         backing: &mut impl Backing,
         clock: &mut impl Clock,
         sink: &mut impl Sink,
@@ -453,19 +473,12 @@ impl Runtime {
                 .states
                 .get_mut(&submit.ctx)
                 .ok_or(Fault::NoContext(submit.ctx))?;
-            if submit.queue != 0
-                || submit.flags != 0
-                || (submit.ibs.is_empty() && submit.flip_token != 0)
-                || submit.ibs.len() > 128
-            {
-                return Err(Fault::BadMessage("SUBMIT queue/flags/count".into()));
-            }
-            for ib in &submit.ibs {
-                validate_ib(*ib)?;
-            }
+            submit_envelope(submit)?;
             // Acquire the submitted command streams before the first observable
             // EOP/WRITE_DATA can release their producer's command-ring storage.
-            // Shader/resource memory is still read at its ordered use point.
+            // With the census they were acquired before its scan (`admitted`).
+            // Shader/resource memory and nested IBs are still read at their
+            // ordered use point.
             // S4b: the cross-lane producer join must precede this acquisition,
             // not merely Run::flush_command_dependency below (finding 4).
             let mut commands = if let Some(p) = saved.as_mut() {
@@ -475,7 +488,14 @@ impl Runtime {
                     trace: None,
                 }
             } else {
-                CommandBacking::new(&self.device.mappings, backing, submit, self.limits)
+                let roots = admitted.unwrap_or_else(|| {
+                    acquire_roots(&self.device.mappings, backing, submit, self.limits)
+                });
+                CommandBacking {
+                    inner: backing,
+                    roots,
+                    trace: None,
+                }
             };
             commands.trace = trace.as_ref();
             let mut run = Run::<_, _, _, DISCOVERY> {
@@ -889,9 +909,64 @@ pub(crate) struct RingResume {
     frames: Vec<Frame>,
 }
 
-struct RootCommands {
+pub(crate) struct RootCommands {
     segments: Vec<(u32, u64, usize)>,
     bytes: Option<Result<Vec<u8>, Fault>>,
+}
+
+/// Envelope checks that need no memory: run before root acquisition, so a
+/// refused SUBMIT reads nothing.
+fn submit_envelope(submit: &Submit) -> Result<(), Fault> {
+    if submit.queue != 0
+        || submit.flags != 0
+        || (submit.ibs.is_empty() && submit.flip_token != 0)
+        || submit.ibs.len() > 128
+    {
+        return Err(Fault::BadMessage("SUBMIT queue/flags/count".into()));
+    }
+    for ib in &submit.ibs {
+        validate_ib(*ib)?;
+    }
+    Ok(())
+}
+
+/// Copy every root IB of one submit within the submit's dword budget. Each
+/// root is read exactly once; a later root's read fault is kept and reported
+/// at its execution position, so completed prefix labels keep their ordinary
+/// semantics. The budget bounds the copy (limits.max_dwords, 16 MiB), so no
+/// root is ever executed from live memory and no fingerprint fallback exists.
+fn acquire_roots<B: Backing>(
+    maps: &Mappings,
+    inner: &B,
+    submit: &Submit,
+    limits: Limits,
+) -> Vec<RootCommands> {
+    let mut budget = 0u64;
+    submit
+        .ibs
+        .iter()
+        .map(|ib| {
+            budget = budget.saturating_add(u64::from(ib.dwords));
+            let mut segments = Vec::new();
+            let bytes = if budget > limits.max_dwords {
+                Err(Fault::packet(
+                    ib.va,
+                    "IB dword budget exhausted (root acquisition)",
+                ))
+            } else {
+                (|| {
+                    let mut bytes = vec![0; ib.dwords as usize * 4];
+                    segments = maps.read_segments(submit.ctx, ib.va, bytes.len())?;
+                    maps.read(inner, submit.ctx, ib.va, &mut bytes)?;
+                    Ok(bytes)
+                })()
+            };
+            RootCommands {
+                segments,
+                bytes: Some(bytes),
+            }
+        })
+        .collect()
 }
 
 /// Own root command bytes for one submit, while preserving ordered GPU writes
@@ -904,35 +979,9 @@ struct CommandBacking<'a, B> {
     trace: Option<&'a std::cell::RefCell<crate::fault_dump::Trace>>,
 }
 impl<'a, B: Backing> CommandBacking<'a, B> {
+    #[cfg(test)]
     fn new(maps: &Mappings, inner: &'a mut B, submit: &Submit, limits: Limits) -> Self {
-        let mut budget = 0u64;
-        let roots = submit
-            .ibs
-            .iter()
-            .map(|ib| {
-                budget = budget.saturating_add(u64::from(ib.dwords));
-                let mut segments = Vec::new();
-                let bytes = if budget > limits.max_dwords {
-                    Err(Fault::packet(
-                        ib.va,
-                        "IB dword budget exhausted (root acquisition)",
-                    ))
-                } else {
-                    (|| {
-                        let mut bytes = vec![0; ib.dwords as usize * 4];
-                        segments = maps.read_segments(submit.ctx, ib.va, bytes.len())?;
-                        maps.read(inner, submit.ctx, ib.va, &mut bytes)?;
-                        Ok(bytes)
-                    })()
-                };
-                // Defer a later root's acquisition fault to its execution position:
-                // completed prefix labels must retain their ordinary semantics.
-                RootCommands {
-                    segments,
-                    bytes: Some(bytes),
-                }
-            })
-            .collect();
+        let roots = acquire_roots(maps, inner, submit, limits);
         Self {
             inner,
             roots,

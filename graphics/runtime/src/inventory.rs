@@ -706,13 +706,27 @@ impl Inventory {
             )
         });
     }
-    /// All byte reads refer to this submit's ingress snapshot. Inline register
-    /// updates are followed; memory writes/CE transfers are never simulated.
+    /// Scan with root bytes read live (offline sources and tests). Inline
+    /// register updates are followed; memory writes/CE transfers are never
+    /// simulated.
     pub fn scan(
         &mut self,
         runtime: &Runtime,
         backing: &impl Backing,
         submit: &Submit,
+    ) -> Option<State> {
+        self.scan_admitted(runtime, backing, submit, None)
+    }
+    /// Live scan: `roots` are the root IB bytes the executor acquired at
+    /// admission and will execute (None for a root whose acquisition failed).
+    /// The census describes exactly the admitted stream; nested IBs, shaders
+    /// and descriptors are still read from memory.
+    pub(crate) fn scan_admitted(
+        &mut self,
+        runtime: &Runtime,
+        backing: &impl Backing,
+        submit: &Submit,
+        roots: Option<&[Option<&[u8]>]>,
     ) -> Option<State> {
         self.submits += 1;
         self.current_queue = submit.queue;
@@ -731,7 +745,8 @@ impl Inventory {
             return None;
         };
         let mut budget = runtime.limits.max_dwords;
-        for &ib in &submit.ibs {
+        for (index, &ib) in submit.ibs.iter().enumerate() {
+            let admitted = roots.map(|roots| roots.get(index).copied().flatten());
             self.ib(
                 runtime,
                 backing,
@@ -740,6 +755,7 @@ impl Inventory {
                 0,
                 &mut budget,
                 &mut shadow,
+                admitted,
             );
         }
         Some(shadow)
@@ -754,6 +770,9 @@ impl Inventory {
         depth: u8,
         budget: &mut u64,
         shadow: &mut State,
+        // Some: this root was acquired at admission (Some(None): its
+        // acquisition failed). A chain target is always read from memory.
+        mut admitted: Option<Option<&[u8]>>,
     ) {
         // Chains stay at the same depth and consume the shared dword budget.
         loop {
@@ -766,17 +785,26 @@ impl Inventory {
                 return;
             }
             *budget -= u64::from(ib.dwords);
-            let mut bytes = vec![0; ib.dwords as usize * 4];
-            if runtime
-                .device
-                .mappings
-                .read(backing, ctx, ib.va, &mut bytes)
-                .is_err()
-            {
+            let bytes = match admitted.take() {
+                Some(Some(bytes)) if bytes.len() == ib.dwords as usize * 4 => {
+                    Some(std::borrow::Cow::Borrowed(bytes))
+                }
+                Some(_) => None,
+                None => {
+                    let mut bytes = vec![0; ib.dwords as usize * 4];
+                    runtime
+                        .device
+                        .mappings
+                        .read(backing, ctx, ib.va, &mut bytes)
+                        .is_ok()
+                        .then_some(std::borrow::Cow::Owned(bytes))
+                }
+            };
+            let Some(bytes) = bytes else {
                 self.gap("IB", "unavailable mapped bytes");
                 forget_registers(shadow);
                 return;
-            }
+            };
             let mut resume = 0;
             let mut chain = None;
             loop {
@@ -877,6 +905,7 @@ impl Inventory {
                     depth.saturating_add(1),
                     budget,
                     shadow,
+                    None,
                 );
             }
             match chain {
@@ -2879,6 +2908,85 @@ mod tests {
             1
         );
     }
+    /// S35 ln18: a guest rewrote a root IB with a shorter frame between the
+    /// census read and the executor's read, and the walker parsed the new
+    /// content with the old length (BadPacket at a stale tail dword). Roots
+    /// are now read once at admission; census and execution share the bytes.
+    #[test]
+    fn root_ib_is_read_once_at_admission_and_a_later_rewrite_is_not_executed() {
+        struct Rewriting {
+            pages: std::cell::RefCell<PageImages>,
+            ib_reads: std::cell::Cell<usize>,
+            rewrite: Vec<u8>,
+        }
+        impl Backing for Rewriting {
+            fn check(&self, id: u32, offset: u64, len: usize, write: bool) -> Result<(), String> {
+                self.pages.borrow().check(id, offset, len, write)
+            }
+            fn read(&self, id: u32, offset: u64, out: &mut [u8]) -> Result<(), String> {
+                self.pages.borrow().read(id, offset, out)?;
+                if id == 1 {
+                    // The guest writes its next, shorter frame right after
+                    // the first read of the command buffer.
+                    self.ib_reads.set(self.ib_reads.get() + 1);
+                    self.pages.borrow_mut().write(1, 0, &self.rewrite)?;
+                }
+                Ok(())
+            }
+            fn write(&mut self, id: u32, offset: u64, data: &[u8]) -> Result<(), String> {
+                self.pages.get_mut().write(id, offset, data)
+            }
+        }
+        // Admitted: NOP(2 body dwords) + WRITE_DATA 99. Rewritten: WRITE_DATA
+        // 77 over the first 5 dwords; the stale tail starts with 0x8000, a
+        // type-0 header for a register outside every window.
+        let words = [
+            pkt3(opcode::NOP, 1, false),
+            0,
+            0,
+            pkt3(opcode::WRITE_DATA, 3, false),
+            0x500,
+            0x8000,
+            0,
+            99,
+        ];
+        let rewrite = to_bytes(&[pkt3(opcode::WRITE_DATA, 3, false), 0x500, 0x8000, 0, 77]);
+        for census in [false, true] {
+            let (mut runtime, pages, s) = mapped(&words);
+            if census {
+                runtime.inventory = Some(Inventory::default());
+            }
+            let mut backing = Rewriting {
+                pages: std::cell::RefCell::new(pages),
+                ib_reads: std::cell::Cell::new(0),
+                rewrite: rewrite.clone(),
+            };
+            let mut out = Events::default();
+            runtime
+                .submit(
+                    &s,
+                    &mut backing,
+                    &mut crate::clock::HostClock::default(),
+                    &mut out,
+                )
+                .unwrap_or_else(|e| panic!("census={census}: {e:?}"));
+            assert_eq!(backing.ib_reads.get(), 1, "census={census}");
+            let mut label = [0; 4];
+            backing.pages.borrow().read(2, 0, &mut label).unwrap();
+            assert_eq!(u32::from_le_bytes(label), 99, "census={census}");
+            if census {
+                let i = runtime.inventory.as_ref().unwrap();
+                assert_eq!(i.completed_submits, 1);
+                assert_eq!(
+                    count(i, "malformed_pm4", "form", json!("type0"), "decoded")
+                        + count(i, "pm4", "form", json!("type0"), "decoded"),
+                    0,
+                    "the census described the admitted stream, not the rewrite"
+                );
+            }
+        }
+    }
+
     #[test]
     fn nested_and_independent_roots_continue_but_malformed_stream_does_not_resync() {
         let words = [
