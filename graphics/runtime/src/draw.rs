@@ -2916,6 +2916,42 @@ impl DrawEngine {
             }
         }
     }
+    fn report_exec_mask(
+        &mut self,
+        ctx: u32,
+        stage: Stage,
+        code_va: u64,
+        program: &program_cache::Analyzed,
+    ) {
+        if let Some(refusal) = &program.exec_mask_refusal {
+            self.report_mask_refusal(ctx, stage, code_va, program, refusal);
+        }
+    }
+    /// First occurrence per code VA (a callee's own VA for a callee refusal).
+    fn report_mask_refusal(
+        &mut self,
+        ctx: u32,
+        stage: Stage,
+        code_va: u64,
+        program: &program_cache::Analyzed,
+        (why, words): &(crate::textures::MaskRefusal, Vec<u32>),
+    ) {
+        let class = format!("exec mask {code_va:#x}");
+        if self.reported.len() >= 256 || self.reported.contains(&class) {
+            return;
+        }
+        let instruction = &program
+            .insts
+            .iter()
+            .find(|(offset, _)| *offset == why.instruction)
+            .unwrap()
+            .1;
+        self.report_class(class, format!(
+            "shader EXEC mask refusal ctx={ctx} stage={stage:?} code_va={code_va:#x} reason={} offending_dw={} offending_opcode={} rule={:?}{}",
+            why.reason, why.instruction, instruction.name(), why.rule,
+            refusal_summary::instruction_detail(words, instruction),
+        ));
+    }
     fn inventory(
         &mut self,
         maps: &Mappings,
@@ -3366,6 +3402,7 @@ impl DrawEngine {
                     validate_rectangle_interp(d, q)?;
                 }
                 if let Err(reason) = q.validation {
+                    self.report_exec_mask(ctx, shader.stage, code_va, q);
                     let error = DrawError::Skip(reason);
                     if let DrawError::Skip(reason) = &error {
                         if let Some((offset, instruction)) = q
@@ -3380,6 +3417,17 @@ impl DrawEngine {
                         }
                     }
                     return Err(error);
+                }
+            }
+            // An image program's call contract has a callee side
+            // (`textures::coverage_callee_refusal`); image-free callers keep
+            // the buffer-only gate alone.
+            if p.images {
+                for (&code_va, sub) in &subs {
+                    if let Some(refusal) = &sub.callee_coverage_refusal {
+                        self.report_mask_refusal(ctx, shader.stage, code_va, sub, refusal);
+                        return skip(refusal.0.reason);
+                    }
                 }
             }
             prepared.push(self.programs.prepare(p.clone(), subs));
@@ -7532,7 +7580,11 @@ fn exec_access(body: Body) -> (bool, bool) {
         Body::Sop1 { sdst, ssrc0 } => (is_exec(ssrc0), is_exec(sdst)),
         Body::Sop2 { sdst, ssrc0, ssrc1 } => (is_exec(ssrc0) || is_exec(ssrc1), is_exec(sdst)),
         Body::Sopc { ssrc0, ssrc1 } => (is_exec(ssrc0) || is_exec(ssrc1), false),
-        Body::Sopk { sdst, .. } | Body::Smrd { sdst, .. } => (false, is_exec(sdst)),
+        Body::Sopk { sdst, .. } => (false, is_exec(sdst)),
+        Body::Smrd { sdst, offset, .. } => (
+            matches!(offset, opgpu_gcn::decode::SmrdOffset::Sgpr(o) if is_exec(o)),
+            is_exec(sdst),
+        ),
         Body::Vop1 { vdst, src0 } => (is_exec(src0), is_exec(vdst)),
         Body::Vop2 {
             vdst, src0, vsrc1, ..

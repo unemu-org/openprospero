@@ -1467,6 +1467,35 @@ fn textured_tail(tail: &[u32]) -> opgpu_runtime::dump::Dump {
     dump
 }
 
+/// The host launches image programs with all-ones EXEC. With guest EXEC=1,
+/// hardware instead obtains 0xe (WQM minus EXEC) or !1 (ANDN2-saveexec).
+/// Hardware continues to the export, while the host would branch to EXIT.
+#[test]
+fn image_exec_coverage_reviewer_programs_are_refused() {
+    for tail in [
+        vec![
+            0xbe900a7e, // s_wqm_b64 s[16:17], exec
+            0x8afe7e10, // s_andn2_b64 exec, s[16:17], exec
+            0xbf880003, // s_cbranch_execz EXIT
+            0xbefe0410, // s_mov_b64 exec, s[16:17]
+            0xf800180f, 0x07060504, // exp mrt0 v4..v7 done vm
+            0xbf810000, // EXIT: s_endpgm
+        ],
+        vec![
+            0xbe9027c1, // s_andn2_saveexec_b64 s[16:17], -1
+            0xbf880003, 0xbefe0410, 0xf800180f, 0x07060504, 0xbf810000,
+        ],
+    ] {
+        let mut dump = textured_tail(&tail);
+        // Keep the launch coverage intact for the reviewer's EXEC=1 example.
+        // Explicit-LOD sampling needs no initial in-place WQM expansion.
+        let first = &mut page_mut(&mut dump, 0)[256..260];
+        assert_eq!(first, &0xbefe0a7eu32.to_le_bytes());
+        first.copy_from_slice(&0xbf800000u32.to_le_bytes());
+        assert_refusal_preserves_pixels_and_eop(dump, "skipped_image_exec_coverage");
+    }
+}
+
 #[test]
 fn kill_on_the_scc_of_the_live_mask_is_admitted_and_validates() {
     for kill_all in [false, true] {
@@ -2656,10 +2685,12 @@ fn private_rectangle_headless_replay_changes_nonuniform_pixels() {
         "skipped_target_format_or_blend",
         "skipped_depth_stencil",
     ] {
-        assert_eq!(
-            engine.refusals.get(reason),
-            None,
-            "{reason}: {:?}",
+        // skipped_target_format_or_blend has named sub-reasons (prefix).
+        assert!(
+            !engine.refusals.keys().any(|k| *k == reason
+                || (reason == "skipped_target_format_or_blend" && k.starts_with(reason))),
+            "{reason}: {:?} {:?}",
+            engine.refusals,
             engine.shader_refusals
         );
     }
@@ -12214,5 +12245,240 @@ fn vertex_stage_image_load_matches_vertex_colours() {
         assert_eq!(stats.vertex_prepasses > 0, prepass);
         assert_eq!(pixels, reference, "prepass={prepass}");
         assert!(reference.as_chunks::<4>().0.iter().any(|p| *p == [255, 0, 255, 255]));
+    }
+}
+
+#[test]
+fn image_exec_coverage_review1_aliases_are_refused_and_saveexec_identity_validates() {
+    for prefix in [
+        vec![
+            0x87907e7e, // s_and_b64 s[16:17], exec, exec
+            0xbe920a10, // s_wqm_b64 s[18:19], s[16:17]
+            0x8afe7e12, // s_andn2_b64 exec, s[18:19], exec
+        ],
+        vec![
+            0xbe90047e, // s_mov_b64 s[16:17], exec
+            0xbefe0a7e, // s_wqm_b64 exec, exec
+            0x89fe107e, // s_xor_b64 exec, exec, s[16:17]
+        ],
+        vec![
+            0xbe90047e, // s_mov_b64 s[16:17], exec
+            0x8afe10c1, // s_andn2_b64 exec, -1, s[16:17]
+        ],
+    ] {
+        let mut tail = prefix;
+        tail.extend([
+            0xbf880003, // s_cbranch_execz EXIT
+            0xbefe0410, // s_mov_b64 exec, s[16:17]
+            0xf800180f, 0x07060504, // exp mrt0 v4..v7 done vm
+            0xbf810000, // EXIT: s_endpgm
+        ]);
+        let mut dump = textured_tail(&tail);
+        // As in the original op-pm5 regression, preserve partial launch coverage.
+        let first = &mut page_mut(&mut dump, 0)[256..260];
+        assert_eq!(first, &0xbefe0a7eu32.to_le_bytes());
+        first.copy_from_slice(&0xbf800000u32.to_le_bytes());
+        assert_refusal_preserves_pixels_and_eop(dump, "skipped_image_exec_coverage");
+    }
+    // Review 1's safe replacement for AND EXEC,EXEC,-1: same EXEC and SCC,
+    // plus a saved EXEC pair. Exercise full admission and SPIR-V validation.
+    let mut dump = scc_guarded_export_fixture();
+    page_mut(&mut dump, 0)[512..516].copy_from_slice(&0xbe8224c1u32.to_le_bytes());
+    compile_frame(dump);
+}
+
+#[test]
+fn image_exec_coverage_review2_partial_access_refuses_and_conditional_masks_validate() {
+    // Guest EXEC=1: NOT gives vcc_hi=-1 and reaches the export. Host
+    // EXEC=-1: vcc_hi=0 and SCC1 skips it. Keep launch EXEC in the prologue.
+    let mut dump = textured_tail(&[
+        0xbeea087e, // s_not_b64 vcc, exec
+        0xbe90036b, // s_mov_b32 s16, vcc_hi
+        0xbf068010, // s_cmp_eq_u32 s16, 0
+        0xbf850002, // s_cbranch_scc1 EXIT
+        0xf800180f, 0x07060504, 0xbf810000,
+    ]);
+    page_mut(&mut dump, 0)[256..260].copy_from_slice(&0xbf800000u32.to_le_bytes());
+    assert_refusal_preserves_pixels_and_eop(dump, "skipped_image_exec_coverage");
+
+    // A uniform SCC condition selects either kill-all or launch coverage.
+    // Both alternatives must pass admission and native/spill SPIR-V validation.
+    for compare in [0xbf068080, 0xbf068180] {
+        let mut dump = textured_tail(&[
+            compare,    // s_cmp_eq_u32 0, 0 / 0, 1
+            0xbf850002, // s_cbranch_scc1 ONES
+            0xbe900480, // s_mov_b64 s[16:17], 0
+            0xbf820001, // s_branch JOIN
+            0xbe9004c1, // ONES: s_mov_b64 s[16:17], -1
+            0x87fe107e, // JOIN: s_and_b64 exec, exec, s[16:17]
+            0xf800180f, 0x07060504, 0xbf810000,
+        ]);
+        edit_register(
+            &mut dump,
+            opgpu_drawstate::regs::reg::SPI_SHADER_PGM_RSRC1_PS,
+            0x002c0082,
+        );
+        compile_frame(dump);
+    }
+}
+
+#[test]
+fn image_exec_coverage_review3_scc_copy_refuses_and_zeroed_half_validates() {
+    let mut dump = textured_tail(&[
+        0xbeea087e, // s_not_b64 vcc,exec
+        0xbe9003fd, // s_mov_b32 s16,scc
+        0xbf068010, // s_cmp_eq_u32 s16,0
+        0xbf850002, // s_cbranch_scc1 EXIT
+        0xf800180f, 0x07060504, 0xbf810000,
+    ]);
+    // Guest EXEC=1 reaches the export; host EXEC=-1 would skip it.
+    page_mut(&mut dump, 0)[256..260].copy_from_slice(&0xbf800000u32.to_le_bytes());
+    assert_refusal_preserves_pixels_and_eop(dump, "skipped_image_exec_coverage");
+
+    let mut dump = textured_tail(&[
+        0xbe90047e, // s_mov_b64 s[16:17],exec
+        0x87128011, // s_and_b32 s18,s17,0
+        0xf800180f, 0x07060504, 0xbf810000,
+    ]);
+    page_mut(&mut dump, 0)[256..260].copy_from_slice(&0xbf800000u32.to_le_bytes());
+    edit_register(
+        &mut dump,
+        opgpu_drawstate::regs::reg::SPI_SHADER_PGM_RSRC1_PS,
+        0x002c0082,
+    );
+    compile_frame(dump);
+}
+
+#[test]
+fn image_exec_coverage_review4_wide_numeric_reads_refuse() {
+    // Review 4's NOT/64-bit vector shift, plus a permitted EXEC save followed
+    // by the same numeric consumer. The latter must refuse at the vector read.
+    for first in [0xbe90087e, 0xbe90047e] {
+        let mut dump = textured_tail(&[
+            first,
+            0xd2c40004,
+            16 | (191 << 9), // v_lshr_b64 v[4:5],s[16:17],63
+            0x7e080d04,      // v_cvt_f32_u32 v4,v4
+            0xf800180f,
+            0x07060504,
+            0xbf810000,
+        ]);
+        page_mut(&mut dump, 0)[256..260].copy_from_slice(&0xbf800000u32.to_le_bytes());
+        edit_register(
+            &mut dump,
+            opgpu_drawstate::regs::reg::SPI_SHADER_PGM_RSRC1_PS,
+            0x002c0082,
+        );
+        assert_refusal_preserves_pixels_and_eop(dump, "skipped_image_exec_coverage");
+    }
+}
+
+#[test]
+fn image_exec_coverage_review4_calls_with_live_caller_masks_refuse() {
+    use opgpu_drawstate::regs::reg;
+    for first in [0xbeea087e, 0x87907e7e] {
+        // Exact reviewer NOT-vcc form and an admitted AND alias: the second
+        // must refuse at the call without inspecting the image-free callee.
+        let mut dump = textured_tail(&[
+            first, 0xbe942102, // s_swappc_b64 s[20:21],s[2:3]
+            0xf800180f, 0x07060504, 0xbf810000,
+        ]);
+        page_mut(&mut dump, 0)[256..260].copy_from_slice(&0xbf800000u32.to_le_bytes());
+        let sub = [0xbe9003fd, 0x7e080c10, 0xbe802014]; // SCC -> s16 -> v4; return s[20:21]
+        page_mut(&mut dump, 0)[2048..2048 + sub.len() * 4]
+            .copy_from_slice(&opgpu_pm4::words::to_bytes(&sub));
+        edit_register(&mut dump, reg::SPI_SHADER_USER_DATA_PS_0 + 2, 0x4800);
+        edit_register(&mut dump, reg::SPI_SHADER_USER_DATA_PS_0 + 3, 1);
+        edit_register(&mut dump, reg::SPI_SHADER_PGM_RSRC2_PS, 8);
+        edit_register(&mut dump, reg::SPI_SHADER_PGM_RSRC1_PS, 0x002c0082);
+        assert_refusal_preserves_pixels_and_eop(dump, "skipped_image_exec_coverage");
+    }
+}
+
+#[test]
+fn image_exec_coverage_review4_same_half_xor_validates() {
+    let mut dump = textured_tail(&[
+        0xbe90047e, // s_mov_b64 s[16:17],exec
+        0x89121111, // s_xor_b32 s18,s17,s17
+        0xbf850002, // s_cbranch_scc1 EXIT (always false)
+        0xf800180f, 0x07060504, 0xbf810000,
+    ]);
+    page_mut(&mut dump, 0)[256..260].copy_from_slice(&0xbf800000u32.to_le_bytes());
+    edit_register(
+        &mut dump,
+        opgpu_drawstate::regs::reg::SPI_SHADER_PGM_RSRC1_PS,
+        0x002c0082,
+    );
+    compile_frame(dump);
+}
+
+/// The instancing VS image fixture with `prefix` before its fetch shader's
+/// buffer loads and `suffix` before its return.
+fn vertex_image_fetch_fixture(prefix: &[u32], suffix: &[u32]) -> opgpu_runtime::dump::Dump {
+    let mut dump = vertex_image_fixture(true);
+    let fetch: Vec<u32> = prefix
+        .iter()
+        .chain(&[0xe00c2000, 0x80000400, 0xe00c2010, 0x80000800, 0xbf8c0f70])
+        .chain(suffix)
+        .chain(&[0xbe802006])
+        .copied()
+        .collect();
+    assert!(fetch.len() <= 32);
+    page_mut(&mut dump, 0)[128..128 + fetch.len() * 4]
+        .copy_from_slice(&opgpu_pm4::words::to_bytes(&fetch));
+    dump
+}
+
+/// The callee side of the image-program call contract: a fetch shader that
+/// leaves a per-lane mask in scalar state, or reads its own carry, is refused
+/// for a VS with images, before any shader translation or device work.
+#[test]
+fn vertex_image_callee_lane_masks_are_refused() {
+    for suffix in [
+        &[0x7d840080][..],         // v_cmp_eq_u32 vcc,0,v0
+        &[0x4a000080, 0x00020480], // v_add_i32 v0,vcc,0,v0; v_cndmask_b32 v1,0,v2,vcc
+    ] {
+        assert_refusal_preserves_pixels_and_eop(
+            vertex_image_fetch_fixture(&[], suffix),
+            "skipped_image_exec_coverage",
+        );
+    }
+}
+
+/// After the fetch call, VCC may hold the fetch shader's carry: a VS that
+/// copies it numerically is refused, even though the copy is dead.
+#[test]
+fn vertex_image_vcc_live_after_the_call_is_refused() {
+    let mut dump = vertex_image_fixture(true);
+    let page = page_mut(&mut dump, 0);
+    let mut vs: Vec<u32> = page[..128]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|w| u32::from_le_bytes(*w))
+        .collect();
+    assert_eq!(vs[0], 0xbe862104); // s_swappc_b64 s[6:7], s[4:5]
+    vs.insert(1, 0xbe90046a); // s_mov_b64 s[16:17], vcc
+    vs.truncate(32);
+    page[..128].copy_from_slice(&opgpu_pm4::words::to_bytes(&vs));
+    assert_refusal_preserves_pixels_and_eop(dump, "skipped_image_exec_coverage");
+}
+
+/// GCN2 fetch shaders with a base offset add it with `v_add_i32`, which always
+/// writes a VCC carry. Such a fetch shader is admitted, and the VS image read
+/// after it gives the vertex-record result.
+#[test]
+#[ignore = "requires Vulkan; an offset fetch shader (v_add_i32 carry) before a VS image_load, direct and through the export prepass"]
+fn vertex_image_with_offset_fetch_matches_vertex_colours() {
+    // v_add_i32 v0, vcc, 0, v0 (VOP2) and its VOP3b form with sdst=vcc.
+    for prefix in [&[0x4a000080][..], &[0xd24a6a00, 0x20080]] {
+        for prepass in [false, true] {
+            let (reference, _) =
+                synthetic_pixels_with_prepass(vertex_image_fixture(false), prepass);
+            let (pixels, stats) =
+                synthetic_pixels_with_prepass(vertex_image_fetch_fixture(prefix, &[]), prepass);
+            assert_eq!(stats.vertex_prepasses > 0, prepass);
+            assert_eq!(pixels, reference, "prepass={prepass} {prefix:x?}");
+        }
     }
 }

@@ -37,6 +37,11 @@ pub(super) struct Analyzed {
     /// per-lane SCC rule may consult
     /// (`opgpu_gcn_spirv::scc_scalar_load_sites`).
     pub scc_loads: std::collections::BTreeSet<usize>,
+    pub exec_mask_refusal: Option<(crate::textures::MaskRefusal, Vec<u32>)>,
+    /// A subroutine's refusal as the callee of an image program
+    /// (`textures::coverage_callee_refusal`), with its words like
+    /// `exec_mask_refusal`. Always None for a main program.
+    pub callee_coverage_refusal: Option<(crate::textures::MaskRefusal, Vec<u32>)>,
 }
 impl Analyzed {
     /// Use the cached classification before descriptor discovery, including on
@@ -95,6 +100,20 @@ impl Analyzed {
             lds: program.insts.iter().any(|(_, i)| {
                 i.format == Format::Ds || matches!(i.body, Body::Buffer { lds: true, .. })
             }),
+            exec_mask_refusal: if validation
+                .is_err_and(|reason| reason.starts_with("skipped_image_exec_"))
+            {
+                crate::textures::validate_masks_detail(&program)
+                    .err()
+                    .map(|why| (why, Vec::new()))
+            } else {
+                None
+            },
+            callee_coverage_refusal: if program.kind == Kind::Subroutine {
+                crate::textures::coverage_callee_refusal(&program).map(|why| (why, Vec::new()))
+            } else {
+                None
+            },
             program,
             validation,
         }
@@ -195,7 +214,25 @@ impl Programs {
         else {
             return Ok(None);
         };
-        let analyzed = Arc::new(Analyzed::new(program));
+        let mut analyzed = Analyzed::new(program);
+        let insts = &analyzed.program.insts;
+        for (why, raw) in [
+            &mut analyzed.exec_mask_refusal,
+            &mut analyzed.callee_coverage_refusal,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let instruction = &insts
+                .iter()
+                .find(|(offset, _)| *offset == why.instruction)
+                .unwrap()
+                .1;
+            raw.extend_from_slice(
+                &words[why.instruction..why.instruction + usize::from(instruction.dwords)],
+            );
+        }
+        let analyzed = Arc::new(analyzed);
         if entries.len() >= CAPACITY {
             entries.clear();
         }
@@ -499,6 +536,81 @@ mod tests {
         assert_ne!(first, changed);
         assert_eq!(translations.stats.compiled, 2);
         assert_eq!(translations.stats.hits, 1);
+    }
+
+    #[test]
+    fn exec_mask_diagnostic_keeps_snapshot_and_reports_once_per_code_va() {
+        // Authored image instruction, WQM of EXEC, ANDN2, branch, restore, export.
+        let code = [
+            0xf0800f00, 0, 0xbe900a7e, 0x8afe7e10, 0xbf880003, 0xbefe0410, 0xf800180f, 0x07060504,
+            0xbf810000,
+        ];
+        let (maps, mut mem) = memory(&code);
+        let cache = Programs::default();
+        let first = read(&cache, &maps, &mem, 0x4000, Kind::Shader);
+        assert_eq!(first.validation, Err("skipped_image_exec_coverage"));
+        let (why, words) = first.exec_mask_refusal.as_ref().unwrap();
+        assert_eq!(why.instruction, 3);
+        assert_eq!(
+            why.rule,
+            "instruction is not an admitted use of EXEC-derived state"
+        );
+        assert_eq!(words, &code[3..4]);
+        let mut engine = super::super::DrawEngine::default();
+        engine.report_exec_mask(7, opgpu_drawstate::state::Stage::Ps, 0x4000, &first);
+        let count = engine.reported.len();
+        assert_eq!(count, 1);
+        engine.report_exec_mask(8, opgpu_drawstate::state::Stage::Vs, 0x4000, &first);
+        assert_eq!(engine.reported.len(), count);
+        engine.report_exec_mask(7, opgpu_drawstate::state::Stage::Ps, 0x5000, &first);
+        assert_eq!(engine.reported.len(), count + 1);
+        let replacement = 0x89fe7e10u32; // XOR of WQM and initial EXEC
+        mem.write(1, 3 * 4, &replacement.to_le_bytes()).unwrap();
+        let changed = read(&cache, &maps, &mem, 0x4000, Kind::Shader);
+        assert_eq!(first.exec_mask_refusal.as_ref().unwrap().1, code[3..4]);
+        assert_eq!(changed.exec_mask_refusal.as_ref().unwrap().1, [replacement]);
+        // The pre-existing silent image-mask refusal gains the same detail.
+        mem.write(1, 2 * 4, &0xbefe04ffu32.to_le_bytes()).unwrap(); // literal -> EXEC
+        let unsupported = read(&cache, &maps, &mem, 0x4000, Kind::Shader);
+        assert_eq!(unsupported.validation, Err("skipped_image_exec_mask"));
+        assert_eq!(
+            unsupported.exec_mask_refusal.as_ref().unwrap().1,
+            [0xbefe04ff, replacement]
+        );
+        assert_eq!(
+            unsupported
+                .exec_mask_refusal
+                .as_ref()
+                .unwrap()
+                .0
+                .instruction,
+            2
+        );
+    }
+
+    #[test]
+    fn callee_coverage_refusal_is_a_subroutine_snapshot_and_reports_once_per_callee_va() {
+        // v_cmp_eq_u32 vcc,0,v0; s_setpc_b64 s[6:7]: valid buffer-only code.
+        let code = [0x7d840080, 0xbe802006];
+        let (maps, mut mem) = memory(&code);
+        let cache = Programs::default();
+        let sub = read(&cache, &maps, &mem, 0x4000, Kind::Subroutine);
+        assert_eq!(sub.validation, Ok(()));
+        assert!(sub.exec_mask_refusal.is_none());
+        let refusal = sub.callee_coverage_refusal.as_ref().unwrap();
+        assert_eq!(
+            (refusal.0.reason, refusal.0.instruction, &refusal.1[..]),
+            ("skipped_image_exec_coverage", 0, &code[..1])
+        );
+        let mut engine = super::super::DrawEngine::default();
+        let stage = opgpu_drawstate::state::Stage::Vs;
+        engine.report_mask_refusal(7, stage, 0x4000, &sub, refusal);
+        engine.report_mask_refusal(7, stage, 0x4000, &sub, refusal);
+        assert_eq!(engine.reported.len(), 1);
+        // A main program never carries the callee-side refusal.
+        mem.write(1, 4, &0xbf810000u32.to_le_bytes()).unwrap();
+        let main = read(&cache, &maps, &mem, 0x4000, Kind::Shader);
+        assert!(main.callee_coverage_refusal.is_none());
     }
 
     #[test]

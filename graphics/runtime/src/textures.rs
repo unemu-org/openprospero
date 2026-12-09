@@ -655,19 +655,840 @@ fn invalidate(r: &mut Registers, d: Operand, count: usize) {
 /// narrowing/parking and refuses reductions of per-lane VCC/EXEC. This needs no
 /// wave64 subgroup: only each invocation's predicate and its raster quad matter.
 pub(crate) fn validate_masks(p: &Program) -> Result<(), &'static str> {
-    let mut incoming: Vec<Option<[bool; 108]>> = vec![None; p.blocks.len()];
-    incoming[0] = Some([false; 108]);
+    validate_masks_detail(p).map_err(|why| why.reason)
+}
+
+/// The offending site belongs to the immutable decoded program; raw words are
+/// attached by the byte-checked program cache, never reread for diagnostics.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MaskRefusal {
+    pub reason: &'static str,
+    pub instruction: usize,
+    pub rule: &'static str,
+}
+
+/// Semantic proofs for the coverage allow-list, not a general SALU value
+/// analysis. EXEC is mutable: Exec0 denotes only its launch value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CoverageValue {
+    Exec0,
+    WqmExec0,
+    Const(u64),
+    Unknown,
+}
+
+/// None is a comparison/predicate expression supported by the existing lane
+/// model; it makes no claim to be an exact wave-wide coverage value. In contrast,
+/// Some(Unknown) has no allow-list proof. A derived read of it must refuse
+/// immediately; it must never be propagated through arbitrary instructions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CoverageFact {
+    value: Option<CoverageValue>,
+    // When value is a per-lane predicate, retain its coverage bound. Mixing a
+    // comparison into WQM must not erase the difference from initial EXEC.
+    predicate_coverage: CoverageValue,
+    exec_derived: bool,
+}
+impl CoverageFact {
+    const UNKNOWN: Self = Self {
+        value: Some(CoverageValue::Unknown),
+        predicate_coverage: CoverageValue::Unknown,
+        exec_derived: false,
+    };
+    fn known(value: CoverageValue) -> Self {
+        Self {
+            value: Some(value),
+            predicate_coverage: CoverageValue::Unknown,
+            exec_derived: matches!(value, CoverageValue::Exec0 | CoverageValue::WqmExec0),
+        }
+    }
+    fn unsupported(self) -> bool {
+        self.value == Some(CoverageValue::Unknown)
+    }
+    fn coverage(self) -> CoverageValue {
+        self.value.unwrap_or(self.predicate_coverage)
+    }
+    fn predicate(self) -> Self {
+        if self.unsupported() {
+            self
+        } else {
+            Self {
+                value: None,
+                predicate_coverage: self.coverage(),
+                ..self
+            }
+        }
+    }
+    fn not(self) -> Self {
+        use CoverageValue::*;
+        let value = match self.value {
+            Some(Const(c)) => Some(Const(!c)),
+            None if self.predicate_coverage == Const(u64::MAX) => None,
+            _ => Some(Unknown),
+        };
+        Self { value, ..self }
+    }
+    fn wqm(self) -> Self {
+        use CoverageValue::*;
+        let value = self.value.map(|v| match v {
+            Exec0 | WqmExec0 => WqmExec0,
+            Const(c) => Const((0..16).fold(0, |r, q| {
+                r | if c & (15 << (q * 4)) != 0 {
+                    15 << (q * 4)
+                } else {
+                    0
+                }
+            })),
+            Unknown => Unknown,
+        });
+        let predicate_coverage = if self.value.is_none() {
+            Self::known(self.predicate_coverage).wqm().value.unwrap()
+        } else {
+            self.predicate_coverage
+        };
+        Self {
+            value,
+            predicate_coverage,
+            ..self
+        }
+    }
+    fn binary(op: &str, a: Self, b: Self) -> Self {
+        use CoverageValue::*;
+        // Saveexec includes the complemented forms too; apply the same algebra.
+        match op {
+            "nand" => return Self::binary("and", a, b).not(),
+            "nor" => return Self::binary("or", a, b).not(),
+            "xnor" => return Self::binary("xor", a, b).not(),
+            _ => (),
+        }
+        let (av, bv) = (a.value, b.value);
+        let zero = Some(Const(0));
+        let ones = Some(Const(u64::MAX));
+        let value = if let (Some(Const(a)), Some(Const(b))) = (av, bv) {
+            Some(Const(match op {
+                "and" => a & b,
+                "or" => a | b,
+                "andn2" => a & !b,
+                "orn2" => a | !b,
+                "xor" => a ^ b,
+                _ => return Self::UNKNOWN,
+            }))
+        } else {
+            match op {
+                "and" if av == zero || bv == zero => zero,
+                "and" if av == ones => bv,
+                "and" if bv == ones => av,
+                "or" if av == ones || bv == ones => ones,
+                "or" | "xor" if av == zero => bv,
+                "or" | "xor" | "andn2" if bv == zero => av,
+                "andn2" if av == zero || bv == ones => zero,
+                "andn2" if av == ones => b.not().value,
+                "orn2" if av == ones || bv == zero => ones,
+                "orn2" if bv == ones => av,
+                "orn2" if av == zero => b.not().value,
+                "xor" if av == ones => b.not().value,
+                "xor" if bv == ones => a.not().value,
+                // Equal *known* values are aliases. Two Unknowns need not agree.
+                "and" | "or" if av == bv && av.is_some() && av != Some(Unknown) => av,
+                "andn2" | "xor" if av == bv && av.is_some() && av != Some(Unknown) => zero,
+                "orn2" if av == bv && av.is_some() && av != Some(Unknown) => ones,
+                "and"
+                    if matches!(
+                        (av, bv),
+                        (Some(Exec0), Some(WqmExec0)) | (Some(WqmExec0), Some(Exec0))
+                    ) =>
+                {
+                    Some(Exec0)
+                }
+                "or" if matches!(
+                    (av, bv),
+                    (Some(Exec0), Some(WqmExec0)) | (Some(WqmExec0), Some(Exec0))
+                ) =>
+                {
+                    Some(WqmExec0)
+                }
+                "andn2" if (av, bv) == (Some(Exec0), Some(WqmExec0)) => zero,
+                "orn2" if (av, bv) == (Some(WqmExec0), Some(Exec0)) => ones,
+                _ if av == Some(Unknown) || bv == Some(Unknown) => Some(Unknown),
+                // Retain the established comparison-mask operations (e.g. W3).
+                _ if av.is_none() || bv.is_none() => None,
+                _ => Some(Unknown),
+            }
+        };
+        let mut result = Self {
+            value,
+            predicate_coverage: Unknown,
+            exec_derived: !matches!(value, Some(Const(_))) && (a.exec_derived || b.exec_derived),
+        };
+        if value.is_none() {
+            let (ac, bc) = (a.coverage(), b.coverage());
+            result.predicate_coverage = match op {
+                "and" | "or" => Self::binary(op, Self::known(ac), Self::known(bc))
+                    .value
+                    .unwrap(),
+                "andn2" if ac == bc || ac == Exec0 && bc == WqmExec0 => ac,
+                "xor" if ac == bc => ac,
+                // Constant identities retain the selected predicate's bound.
+                "xor" | "andn2" if bv == zero => ac,
+                "xor" if av == zero => bc,
+                "orn2" if bv == ones => ac,
+                "andn2" | "orn2" | "xor" => Unknown,
+                _ => Unknown,
+            };
+            if result.predicate_coverage == Unknown {
+                result.value = Some(Unknown);
+            }
+        }
+        result
+    }
+}
+
+/// A bounded disjunction of path values. Transfers examine every alternative;
+/// losing the bound produces Unknown with the union of EXEC provenance.
+#[derive(Clone, Copy, Debug)]
+struct CoverageSet {
+    values: [CoverageFact; 4],
+    len: usize,
+}
+impl CoverageSet {
+    const UNKNOWN: Self = Self::one(CoverageFact::UNKNOWN);
+    const fn one(value: CoverageFact) -> Self {
+        Self {
+            values: [value; 4],
+            len: 1,
+        }
+    }
+    fn known(value: CoverageValue) -> Self {
+        Self::one(CoverageFact::known(value))
+    }
+    fn members(&self) -> &[CoverageFact] {
+        &self.values[..self.len]
+    }
+    fn exec_derived(self) -> bool {
+        self.members().iter().any(|v| v.exec_derived)
+    }
+    fn unknown(exec_derived: bool) -> Self {
+        Self::one(CoverageFact {
+            exec_derived,
+            ..CoverageFact::UNKNOWN
+        })
+    }
+    fn insert(&mut self, value: CoverageFact) {
+        if self.members().contains(&value) {
+            return;
+        }
+        if self.len == self.values.len() {
+            *self = Self::unknown(self.exec_derived() || value.exec_derived);
+        } else {
+            self.values[self.len] = value;
+            self.len += 1;
+        }
+    }
+    fn join(&mut self, other: Self) {
+        for &value in other.members() {
+            self.insert(value);
+        }
+    }
+    fn map(self, f: impl Fn(CoverageFact) -> CoverageFact) -> Self {
+        let mut result = Self::one(f(self.values[0]));
+        for &value in &self.members()[1..] {
+            result.insert(f(value));
+        }
+        result
+    }
+    fn unsupported(self) -> bool {
+        self.members().iter().any(|v| v.unsupported())
+    }
+    fn unsupported_branch(self) -> bool {
+        self.members()
+            .iter()
+            .any(|v| v.exec_derived && v.unsupported())
+    }
+    fn constant_mask(self) -> bool {
+        self.members()
+            .iter()
+            .all(|v| matches!(v.value, Some(CoverageValue::Const(0 | u64::MAX))))
+    }
+    fn predicate(self) -> Self {
+        self.map(CoverageFact::predicate)
+    }
+    fn not(self) -> Self {
+        self.map(CoverageFact::not)
+    }
+    fn wqm(self) -> Self {
+        self.map(CoverageFact::wqm)
+    }
+    fn binary(op: &str, a: Self, b: Self) -> Self {
+        let mut result = Self::one(CoverageFact::binary(op, a.values[0], b.values[0]));
+        for &a in a.members() {
+            for &b in b.members() {
+                result.insert(CoverageFact::binary(op, a, b));
+            }
+        }
+        result
+    }
+}
+
+#[derive(Clone, Copy)]
+struct MaskPatterns {
+    // Exact pair values and provenance of each 32-bit half are separate. A
+    // partial overwrite invalidates the pair but preserves the untouched half.
+    pairs: [CoverageSet; 128],
+    derived_halves: u128,
+    scc: CoverageSet,
+}
+impl MaskPatterns {
+    fn initial() -> Self {
+        let mut state = Self {
+            pairs: [CoverageSet::UNKNOWN; 128],
+            derived_halves: 3 << 126,
+            scc: CoverageSet::UNKNOWN,
+        };
+        state.pairs[125] = CoverageSet::unknown(true);
+        state.pairs[126] = CoverageSet::known(CoverageValue::Exec0);
+        state.pairs[127] = CoverageSet::unknown(true);
+        state
+    }
+    fn pair(o: Operand) -> Option<usize> {
+        match o {
+            Operand::Sgpr(n) => Some(n as usize),
+            Operand::FlatScratchLo => Some(104),
+            Operand::FlatScratchHi => Some(105),
+            Operand::VccLo => Some(106),
+            Operand::VccHi => Some(107),
+            Operand::TbaLo => Some(108),
+            Operand::TbaHi => Some(109),
+            Operand::TmaLo => Some(110),
+            Operand::TmaHi => Some(111),
+            Operand::Ttmp(n) => Some(112 + n as usize),
+            Operand::M0 => Some(124),
+            Operand::ExecLo => Some(126),
+            Operand::ExecHi => Some(127),
+            _ => None,
+        }
+    }
+    fn read(&self, o: Operand) -> CoverageSet {
+        match o {
+            Operand::Int(c) => CoverageSet::known(CoverageValue::Const(c as i64 as u64)),
+            Operand::Literal(c) => CoverageSet::known(CoverageValue::Const(u64::from(c))),
+            Operand::Float(c) => CoverageSet::known(CoverageValue::Const(c.value().to_bits())),
+            // SCC stores a mask-test fact for branches, not the numeric 0/1
+            // value observed by SALU. Numeric copies must retain provenance.
+            Operand::Scc => CoverageSet::unknown(self.scc.exec_derived()),
+            Operand::Vccz => CoverageSet::unknown(self.depends(Operand::VccLo, 2)),
+            Operand::Execz => CoverageSet::unknown(self.depends(Operand::ExecLo, 2)),
+            _ => Self::pair(o).map_or(CoverageSet::UNKNOWN, |n| self.pairs[n]),
+        }
+    }
+    fn reg_bits(o: Operand, width: u8) -> u128 {
+        Self::pair(o).map_or(0, |n| {
+            (n..(n + width as usize).min(128)).fold(0u128, |r, n| r | (1 << n))
+        })
+    }
+    fn depends(&self, o: Operand, width: u8) -> bool {
+        match o {
+            Operand::Scc => self.scc.exec_derived(),
+            Operand::Vccz => self.depends(Operand::VccLo, 2),
+            Operand::Execz => self.depends(Operand::ExecLo, 2),
+            _ => self.derived_halves & Self::reg_bits(o, width) != 0,
+        }
+    }
+    fn read_width(&self, o: Operand, width: u8) -> CoverageSet {
+        if let (Operand::Float(c), 1) = (o, width) {
+            return CoverageSet::known(CoverageValue::Const(u64::from(
+                (c.value() as f32).to_bits(),
+            )));
+        }
+        if width == 1 && Self::pair(o).is_some() {
+            // A numeric half has no whole-mask interpretation. Only a
+            // constant identity in this same instruction can discharge it.
+            CoverageSet::unknown(self.depends(o, width))
+        } else {
+            self.read(o).map(|f| {
+                if width == 1 {
+                    CoverageFact {
+                        value: f.value.map(|v| match v {
+                            CoverageValue::Const(c) => {
+                                CoverageValue::Const(c & u64::from(u32::MAX))
+                            }
+                            v => v,
+                        }),
+                        ..f
+                    }
+                } else {
+                    f
+                }
+            })
+        }
+    }
+    fn pair_bits(n: usize) -> u128 {
+        (1u128 << n) | if n < 127 { 1u128 << (n + 1) } else { 0 }
+    }
+    fn join(&mut self, other: Self) {
+        self.derived_halves |= other.derived_halves;
+        for (a, b) in self.pairs.iter_mut().zip(other.pairs) {
+            a.join(b);
+        }
+        self.scc.join(other.scc);
+    }
+    /// All numeric scalar reads must be independent of EXEC. Whole predicate
+    /// operands have a separate, deliberately narrow contract below. This match
+    /// is exhaustive over decoded bodies; no new encoding gets an empty read set.
+    fn independent_reads(&self, i: &opgpu_gcn::decode::Instruction) -> bool {
+        let name = i.name();
+        if ["readlane", "readfirstlane", "writelane", "mbcnt"]
+            .iter()
+            .any(|n| name.contains(n))
+        {
+            return false;
+        }
+        if name.starts_with("v_movrel") && self.depends(Operand::M0, 1) {
+            return false;
+        }
+        let widths = opgpu_gcn::disasm::widths::alu(name);
+        let independent = |o, width| !self.depends(o, width);
+        let predicate =
+            |o| !self.depends(o, 2) || self.read(o).members().iter().all(|f| f.value.is_none());
+        let mask_input = matches!(
+            name,
+            "v_cndmask_b32" | "v_addc_u32" | "v_subb_u32" | "v_subbrev_u32"
+        );
+        match i.body {
+            Body::Sop1 { sdst, ssrc0 } => {
+                // Relative addressing has no admitted coverage contract, even
+                // when its encoded source itself is independent.
+                if name.starts_with("s_movrel") {
+                    return false;
+                }
+                (name == "s_getpc_b64" || independent(ssrc0, widths[1]))
+                    && (!matches!(name, "s_cmov_b32" | "s_cmov_b64")
+                        || independent(Operand::Scc, 1))
+                    && (!matches!(
+                        name,
+                        "s_cmov_b32"
+                            | "s_cmov_b64"
+                            | "s_bitset0_b32"
+                            | "s_bitset1_b32"
+                            | "s_bitset0_b64"
+                            | "s_bitset1_b64"
+                    ) || independent(sdst, widths[0]))
+            }
+            Body::Sop2 { ssrc0, ssrc1, .. } => {
+                independent(ssrc0, widths[1])
+                    && independent(ssrc1, widths[2])
+                    && (!matches!(
+                        name,
+                        "s_cselect_b32" | "s_cselect_b64" | "s_addc_u32" | "s_subb_u32"
+                    ) || independent(Operand::Scc, 1))
+            }
+            Body::Sopc { ssrc0, ssrc1 } => {
+                independent(ssrc0, widths[1]) && independent(ssrc1, widths[2])
+            }
+            Body::Sopk { sdst, .. } => {
+                (matches!(name, "s_movk_i32" | "s_getreg_b32" | "s_setreg_imm32_b32")
+                    || independent(sdst, 1))
+                    && (name != "s_cmovk_i32" || independent(Operand::Scc, 1))
+            }
+            Body::Sopp { .. } if name == "s_ttracedata" => {
+                // Compiler debug marker: the shared interpreter/lowering
+                // NO_EFFECT contract has no shader-visible result. Its scalar
+                // payload must still be independent of raster coverage.
+                independent(Operand::M0, 1) && independent(Operand::VccLo, 2)
+            }
+            Body::Sopp { .. } => {
+                // Branch conditions are checked using their mask-test facts.
+                // Other SOPP side effects have no admitted EXEC contract.
+                matches!(
+                    name,
+                    "s_nop"
+                        | "s_endpgm"
+                        | "s_branch"
+                        | "s_cbranch_execz"
+                        | "s_cbranch_execnz"
+                        | "s_cbranch_scc0"
+                        | "s_cbranch_scc1"
+                        | "s_cbranch_vccz"
+                        | "s_cbranch_vccnz"
+                        | "s_waitcnt"
+                )
+            }
+            Body::Vop1 { src0, .. } => {
+                !matches!(name, "v_readfirstlane_b32" | "v_readlane_b32")
+                    && independent(src0, widths[1])
+            }
+            Body::Vop2 { src0, vsrc1, .. } => {
+                independent(src0, widths[1])
+                    && independent(vsrc1, widths[2])
+                    && (!mask_input || predicate(Operand::VccLo))
+            }
+            Body::Vopc { src0, vsrc1 } => {
+                independent(src0, widths[1]) && independent(vsrc1, widths[2])
+            }
+            Body::Vop3 {
+                vdst,
+                mut src,
+                abs,
+                neg,
+                ..
+            } => {
+                let count = match i.op {
+                    0..=255 => 2,
+                    256..=319 if mask_input => 3,
+                    256..=319 if matches!(name, "v_mac_f32" | "v_mac_legacy_f32") => {
+                        src[2] = vdst;
+                        3
+                    }
+                    256..=319 => 2,
+                    320..=383
+                        if matches!(
+                            name,
+                            "v_mul_lo_u32"
+                                | "v_mul_hi_u32"
+                                | "v_mul_lo_i32"
+                                | "v_mul_hi_i32"
+                                | "v_lshl_b64"
+                                | "v_lshr_b64"
+                                | "v_ashr_i64"
+                        ) =>
+                    {
+                        2
+                    }
+                    320..=383 => 3,
+                    _ if name == "v_nop" => 0,
+                    _ => 1,
+                };
+                src.into_iter().zip(&widths[1..]).take(count).enumerate()
+                    .all(|(k, (o, &width))| {
+                        if mask_input && k == 2 {
+                            (abs | neg) & 4 == 0 && predicate(o)
+                        } else {
+                            independent(o, width)
+                        }
+                    })
+                    // DIV_FMAS also reads VCC implicitly, but has no proved
+                    // coverage pattern. Do not treat it as an ordinary FMA.
+                    && (!matches!(name, "v_div_fmas_f32" | "v_div_fmas_f64")
+                        || independent(Operand::VccLo, 2))
+            }
+            Body::Smrd { sbase, offset, .. } => {
+                independent(
+                    Operand::Sgpr(sbase),
+                    if name.starts_with("s_buffer_") { 4 } else { 2 },
+                ) && !matches!(offset, opgpu_gcn::decode::SmrdOffset::Sgpr(o)
+                        if !independent(o, 1))
+            }
+            Body::Buffer {
+                srsrc,
+                soffset,
+                lds,
+                ..
+            } => {
+                independent(Operand::Sgpr(srsrc), 4)
+                    && independent(soffset, 1)
+                    && (!lds || independent(Operand::M0, 1))
+            }
+            Body::Mimg {
+                srsrc, ssamp, r128, ..
+            } => {
+                independent(Operand::Sgpr(srsrc), if r128 { 4 } else { 8 })
+                    && independent(Operand::Sgpr(ssamp), 4)
+            }
+            Body::Vintrp { .. } | Body::Ds { .. } => independent(Operand::M0, 1),
+            Body::Exp { .. } => true,
+            // No contract for FLAT's scratch/aperture state in image PSs.
+            Body::Flat { .. } => false,
+        }
+    }
+
+    /// The allow-list. A coverage-dependent instruction either matches one of
+    /// these semantic patterns now, or is refused now, even if its result is dead.
+    /// There is deliberately no transfer for arbitrary EXEC-derived arithmetic.
+    fn admit(&mut self, i: &opgpu_gcn::decode::Instruction) -> Result<(), &'static str> {
+        use opgpu_gcn::cfg::exec::scalar_writes;
+        let name = i.name();
+        let writes = scalar_writes(i);
+        let widths = opgpu_gcn::disasm::widths::alu(name);
+        let mut dest = None;
+        let mut exec = None;
+        let mut scc = None;
+        let mut admitted = false;
+        let mut call = false;
+        match i.body {
+            Body::Sop1 { sdst, ssrc0 } => {
+                let a = self.read_width(ssrc0, widths[1]);
+                match name {
+                    "s_mov_b64" | "s_wqm_b64" => {
+                        let out = if name == "s_wqm_b64" { a.wqm() } else { a };
+                        // Whole masks and constants can be copied; unknown
+                        // independent data can only be copied as ordinary data.
+                        admitted = !out.unsupported();
+                        dest = Some((sdst, out));
+                        if name == "s_wqm_b64" {
+                            scc = Some(out);
+                        }
+                    }
+                    "s_and_saveexec_b64" | "s_or_saveexec_b64" => {
+                        let old = self.read(Operand::ExecLo);
+                        let op = if name == "s_and_saveexec_b64" {
+                            "and"
+                        } else {
+                            "or"
+                        };
+                        let out = CoverageSet::binary(op, a, old);
+                        if out.unsupported() {
+                            return Err("saveexec operands have no admitted coverage pattern");
+                        }
+                        admitted = true;
+                        dest = Some((sdst, old));
+                        exec = Some(out);
+                        scc = Some(out);
+                    }
+                    // The callee (a cfg `Kind::Subroutine`: no call, no
+                    // end, returns in place) is not part of this program.
+                    // Its side of the contract is `coverage_callee_refusal`,
+                    // checked per draw. This side: nothing the callee can
+                    // read numerically is EXEC-derived (EXEC itself is
+                    // closed to it), and EXEC is an admitted fact for its
+                    // implicit gating and EXECZ tests.
+                    "s_swappc_b64" => {
+                        if self.derived_halves & !(3 << 126) != 0 || self.scc.exec_derived() {
+                            return Err("call with EXEC-derived scalar state live");
+                        }
+                        if self.read(Operand::ExecLo).unsupported() {
+                            return Err("call under EXEC without an admitted coverage pattern");
+                        }
+                        call = true;
+                    }
+                    "s_setpc_b64" | "s_rfe_b64" => {
+                        return Err("indirect transfer in image program has no coverage contract");
+                    }
+                    _ if name.contains("saveexec") => {
+                        return Err("saveexec opcode is not in the coverage allow-list");
+                    }
+                    // Independent constants need no coverage contract. They
+                    // are retained only to recognize later clear/identity masks.
+                    "s_not_b64" if !self.depends(ssrc0, 2) => {
+                        dest = Some((sdst, a.not()));
+                        scc = Some(a.not());
+                    }
+                    _ => (),
+                }
+            }
+            Body::Sop2 { sdst, ssrc0, ssrc1 } => {
+                let extend = |v: CoverageSet| {
+                    if widths[0] != 1 {
+                        return v;
+                    }
+                    v.map(|f| match f.value {
+                        Some(CoverageValue::Const(c)) => {
+                            CoverageFact::known(CoverageValue::Const(c as u32 as i32 as i64 as u64))
+                        }
+                        _ => f,
+                    })
+                };
+                let (a, b) = (
+                    extend(self.read_width(ssrc0, widths[1])),
+                    extend(self.read_width(ssrc1, widths[2])),
+                );
+                if let Some(
+                    op @ ("and" | "or" | "andn2" | "orn2" | "xor" | "nand" | "nor" | "xnor"),
+                ) = name
+                    .strip_prefix("s_")
+                    .and_then(|n| n.strip_suffix("_b64").or_else(|| n.strip_suffix("_b32")))
+                {
+                    // Equal operand *identity* is a proof even for an unknown
+                    // numeric half. Equal abstract Unknowns are never aliases.
+                    let mut out = if ssrc0 == ssrc1
+                        && matches!(op, "xor" | "andn2" | "xnor" | "orn2")
+                    {
+                        CoverageSet::known(CoverageValue::Const(if matches!(op, "xor" | "andn2") {
+                            0
+                        } else {
+                            u64::MAX
+                        }))
+                    } else {
+                        CoverageSet::binary(op, a, b)
+                    };
+                    if widths[0] == 1 {
+                        out = out.map(|f| match f.value {
+                            Some(CoverageValue::Const(c)) => {
+                                CoverageFact::known(CoverageValue::Const(u64::from(c as u32)))
+                            }
+                            _ => f,
+                        });
+                        // Numeric reads are admitted only when annihilated to
+                        // a proved constant in this very instruction.
+                        admitted = out
+                            .members()
+                            .iter()
+                            .all(|f| matches!(f.value, Some(CoverageValue::Const(_))));
+                    } else {
+                        admitted = !out.unsupported();
+                    }
+                    dest = Some((sdst, out));
+                    scc = Some(out);
+                }
+            }
+            Body::Vopc { .. } => {
+                dest = Some((Operand::VccLo, self.read(Operand::ExecLo).predicate()));
+            }
+            Body::Vop2 { .. } if writes.regs & (3 << 106) != 0 => {
+                dest = Some((Operand::VccLo, self.read(Operand::ExecLo).predicate()));
+            }
+            Body::Vop3 { vdst, sdst, .. } => {
+                if i.op < 256 {
+                    dest = Some((vdst, self.read(Operand::ExecLo).predicate()));
+                } else if let Some(d) = sdst {
+                    dest = Some((d, self.read(Operand::ExecLo).predicate()));
+                }
+            }
+            _ => (),
+        }
+        // Explicit numeric EXEC reads keep the existing diagnostic category.
+        if !admitted && !self.independent_reads(i) {
+            return Err("instruction is not an admitted use of EXEC-derived state");
+        }
+        if name.starts_with("v_cmpx_") || name.starts_with("v_cmpsx_") {
+            exec = Some(CoverageSet::binary(
+                "and",
+                self.read(Operand::ExecLo),
+                self.read(Operand::ExecLo).predicate(),
+            ));
+        }
+        let exec_bits = 3 << 126;
+        if writes.regs & exec_bits != 0 && exec.is_none() {
+            exec = dest.filter(|(d, _)| *d == Operand::ExecLo).map(|(_, f)| f);
+        }
+        if writes.regs & exec_bits != 0
+            && (writes.regs & exec_bits != exec_bits || exec.is_none_or(|f| f.unsupported()))
+        {
+            return Err("EXEC write has no admitted coverage pattern");
+        }
+        // Coverage masks may only live in ordinary SGPR pairs, VCC, or
+        // EXEC. Do not let a copy configure M0, scratch/aperture or trap state
+        // whose implicit consumers would need a different semantic contract.
+        if dest.is_some_and(|(d, f)| {
+            f.exec_derived()
+                && !matches!(d, Operand::Sgpr(0..=102) | Operand::VccLo | Operand::ExecLo)
+        }) {
+            return Err("EXEC-derived mask destination is not in the coverage allow-list");
+        }
+        // Every derived input has already been accounted for by a listed
+        // pattern. Unlisted instructions can therefore only write independent
+        // data; they never propagate an unknown derived result.
+        self.derived_halves &= !writes.regs;
+        let dest = dest.and_then(|(d, out)| Self::pair(d).map(|n| (n, out)));
+        let exec = exec.map(|out| (126, out));
+        for (n, out) in dest.into_iter().chain(exec) {
+            let written = writes.regs & Self::pair_bits(n);
+            if out.exec_derived() {
+                self.derived_halves |= written;
+            }
+        }
+        for (n, fact) in self.pairs.iter_mut().enumerate() {
+            let pair = Self::pair_bits(n);
+            if writes.regs & pair != 0 {
+                *fact = CoverageSet::unknown(self.derived_halves & pair != 0);
+            }
+        }
+        if let Some(fact) = scc {
+            self.scc = fact;
+        } else if name.starts_with("s_cmp_")
+            || name.starts_with("s_cmpk_")
+            || name.starts_with("s_bitcmp")
+            || matches!(
+                name,
+                "s_add_u32"
+                    | "s_sub_u32"
+                    | "s_add_i32"
+                    | "s_sub_i32"
+                    | "s_addc_u32"
+                    | "s_subb_u32"
+                    | "s_min_i32"
+                    | "s_min_u32"
+                    | "s_max_i32"
+                    | "s_max_u32"
+                    | "s_lshl_b32"
+                    | "s_lshl_b64"
+                    | "s_lshr_b32"
+                    | "s_lshr_b64"
+                    | "s_ashr_i32"
+                    | "s_ashr_i64"
+                    | "s_bfe_u32"
+                    | "s_bfe_i32"
+                    | "s_bfe_u64"
+                    | "s_bfe_i64"
+                    | "s_absdiff_i32"
+                    | "s_addk_i32"
+                    | "s_not_b32"
+                    | "s_abs_i32"
+            )
+        {
+            // Only definite, independent SCC definitions discharge a live
+            // mask test. A may-write set is insufficient (e.g. MULK/SETVSKIP).
+            // Every input has already passed independent_reads above.
+            self.scc = CoverageSet::UNKNOWN;
+        }
+        for (n, out) in dest.into_iter().chain(exec) {
+            let pair = Self::pair_bits(n);
+            if writes.regs & pair == pair {
+                self.pairs[n] = out;
+            }
+        }
+        if call {
+            // The callee may write any scalar register except EXEC with
+            // EXEC-independent data (its contract), so every exact value is
+            // lost. VCC alone may also hold its add/sub carry: a per-lane
+            // predicate of this EXEC, like the caller's own `v_add_i32`, or
+            // the old independent value. Both alternatives stay; the carry
+            // keeps VCC derived, so a later call or numeric use refuses.
+            let carry = self.read(Operand::ExecLo).predicate();
+            for pair in &mut self.pairs[..125] {
+                *pair = CoverageSet::UNKNOWN;
+            }
+            self.pairs[106].join(carry);
+            self.derived_halves |= 3 << 106;
+            self.scc = CoverageSet::UNKNOWN;
+        }
+        Ok(())
+    }
+    fn unsupported_branch(&self, term: opgpu_gcn::cfg::Terminator) -> bool {
+        use opgpu_gcn::cfg::{Cond, Terminator};
+        let Terminator::Branch { cond, .. } = term else {
+            return false;
+        };
+        let fact = match cond {
+            Cond::Execz | Cond::Execnz => return self.read(Operand::ExecLo).unsupported(),
+            Cond::Scc0 | Cond::Scc1 => self.scc,
+            Cond::Vccz | Cond::Vccnz => self.read(Operand::VccLo),
+        };
+        fact.unsupported_branch()
+    }
+}
+
+pub(crate) fn validate_masks_detail(p: &Program) -> Result<(), MaskRefusal> {
+    let mut incoming = vec![None; p.blocks.len()];
+    incoming[0] = Some(([false; 108], MaskPatterns::initial()));
     for (index, block) in p.blocks.iter().enumerate() {
-        let Some(mut masks) = incoming[index] else {
+        let Some((mut masks, mut coverage)) = incoming[index] else {
             continue;
         };
-        for (_, i) in &p.insts[block.insts.clone()] {
+        for &(offset, ref i) in &p.insts[block.insts.clone()] {
+            let refusal = |reason, rule| MaskRefusal {
+                reason,
+                instruction: offset,
+                rule,
+            };
             if crate::draw::explicit_exec(i.body)
                 && !matches!(i.body, Body::Sop1 { .. } | Body::Sop2 { .. })
             {
-                return Err("skipped_image_exec_observation");
+                return Err(refusal(
+                    "skipped_image_exec_observation",
+                    "numeric EXEC observation",
+                ));
             }
             let is_mask = |o: Operand| match o {
+                _ if coverage.read(o).constant_mask() => true,
                 Operand::ExecLo | Operand::Int(0) | Operand::Int(-1) => true,
                 Operand::VccLo => masks[106] && masks[107],
                 Operand::Sgpr(n) => {
@@ -682,14 +1503,18 @@ pub(crate) fn validate_masks(p: &Program) -> Result<(), &'static str> {
                 Body::Sop1 { sdst, ssrc0 } => {
                     dest = Some((sdst, if i.name().ends_with("b64") { 2 } else { 1 }));
                     tag = is_mask(ssrc0)
-                        && matches!(i.name(), "s_mov_b64" | "s_wqm_b64" | "s_and_saveexec_b64");
+                        && (matches!(i.name(), "s_mov_b64" | "s_wqm_b64" | "s_not_b64")
+                            || i.name().ends_with("_saveexec_b64"));
                     if (matches!(sdst, Operand::ExecLo | Operand::ExecHi | Operand::Execz)
                         || matches!(ssrc0, Operand::ExecLo | Operand::ExecHi | Operand::Execz)
                         || i.name().contains("saveexec")
                         || i.name().contains("wqm"))
                         && !tag
                     {
-                        return Err("skipped_image_exec_mask");
+                        return Err(refusal(
+                            "skipped_image_exec_mask",
+                            "unsupported EXEC mask operand",
+                        ));
                     }
                 }
                 Body::Sop2 { sdst, ssrc0, ssrc1 } => {
@@ -698,14 +1523,17 @@ pub(crate) fn validate_masks(p: &Program) -> Result<(), &'static str> {
                         && is_mask(ssrc1)
                         && matches!(
                             i.name(),
-                            "s_and_b64" | "s_andn2_b64" | "s_or_b64" | "s_xor_b64"
+                            "s_and_b64" | "s_andn2_b64" | "s_or_b64" | "s_orn2_b64" | "s_xor_b64"
                         );
                     if [sdst, ssrc0, ssrc1]
                         .into_iter()
                         .any(|o| matches!(o, Operand::ExecLo | Operand::ExecHi | Operand::Execz))
                         && !tag
                     {
-                        return Err("skipped_image_exec_mask");
+                        return Err(refusal(
+                            "skipped_image_exec_mask",
+                            "unsupported EXEC mask operand",
+                        ));
                     }
                 }
                 Body::Sopk { sdst, .. } => dest = Some((sdst, 1)),
@@ -739,7 +1567,10 @@ pub(crate) fn validate_masks(p: &Program) -> Result<(), &'static str> {
                         matches!(o, Operand::ExecLo | Operand::ExecHi | Operand::Execz)
                     }) =>
                 {
-                    return Err("skipped_image_exec_observation")
+                    return Err(refusal(
+                        "skipped_image_exec_observation",
+                        "numeric EXEC observation",
+                    ))
                 }
                 _ => (),
             }
@@ -751,26 +1582,178 @@ pub(crate) fn validate_masks(p: &Program) -> Result<(), &'static str> {
                     _ => None,
                 };
                 if let Some(index) = index {
-                    for item in masks.iter_mut().skip(index).take(count) {
-                        *item = tag;
+                    for word in index..(index + count).min(masks.len()) {
+                        masks[word] = tag;
                     }
                 }
             }
+            if let Err(rule) = coverage.admit(i) {
+                return Err(refusal("skipped_image_exec_coverage", rule));
+            }
+        }
+        if coverage.unsupported_branch(block.term) {
+            return Err(MaskRefusal {
+                reason: "skipped_image_exec_coverage",
+                instruction: p.insts[block.insts.end - 1].0,
+                rule: "EXEC-derived branch has unrepresentable coverage",
+            });
+        }
+        if matches!(block.term, opgpu_gcn::cfg::Terminator::Call { .. }) {
+            // The callee may overwrite any tagged register with plain data.
+            masks = [false; 108];
         }
         for next in block.term.successors() {
             if next <= index {
-                return Err("skipped_graphics_loop");
+                return Err(MaskRefusal {
+                    reason: "skipped_graphics_loop",
+                    instruction: p.insts[block.insts.end - 1].0,
+                    rule: "back edge",
+                });
             }
-            if let Some(old) = &mut incoming[next] {
-                for (a, b) in old.iter_mut().zip(masks) {
+            if let Some((old_masks, old_coverage)) = &mut incoming[next] {
+                for (a, b) in old_masks.iter_mut().zip(masks) {
                     *a &= b;
                 }
+                old_coverage.join(coverage);
             } else {
-                incoming[next] = Some(masks);
+                incoming[next] = Some((masks, coverage));
             }
         }
     }
     Ok(())
+}
+
+/// The callee side of the call contract in `MaskPatterns::admit`, for every
+/// subroutine an image program calls (the GNM fetch shader). The caller has
+/// no EXEC-derived scalar state live at the call, so the callee may read any
+/// scalar register. It must not observe or change EXEC itself, including
+/// through register ranges that reach EXEC. The only EXEC-derived state it may
+/// write is a VOP2/VOP3b add/sub carry into VCC (GCN2 `v_add_i32` always writes
+/// one, e.g. for a fetch base offset), and then it must not read that carry.
+/// The caller treats VCC as such a carry after every call. Any other vector
+/// write to scalar state (compares, other VOP3b destinations, readlane) is a
+/// per-lane mask the caller cannot see, and refuses. Everything else the
+/// callee computes is per-invocation or from independent inputs, like the
+/// caller's own instructions. Byte-only and stage-independent.
+pub(crate) fn coverage_callee_refusal(p: &Program) -> Option<MaskRefusal> {
+    use opgpu_gcn::cfg::{exec::scalar_writes, Cond, Terminator};
+    const VCC: u128 = 3 << 106;
+    const EXEC: u128 = 3 << 126;
+    let refusal = |instruction, rule| {
+        Some(MaskRefusal {
+            reason: "skipped_image_exec_coverage",
+            instruction,
+            rule,
+        })
+    };
+    // A register range (operand code, width) that includes EXEC.
+    let reaches_exec = |start: usize, width: usize| start < 128 && start + width > 126;
+    let operand_reaches_exec = |o: Operand, width: usize| {
+        MaskPatterns::pair(o).is_some_and(|start| reaches_exec(start, width))
+    };
+    // Per block: the VCC halves that may hold a carry on some path into it.
+    let mut incoming = vec![None::<u128>; p.blocks.len()];
+    incoming[0] = Some(0);
+    for (index, block) in p.blocks.iter().enumerate() {
+        let Some(mut carry) = incoming[index] else {
+            continue;
+        };
+        for &(offset, ref i) in &p.insts[block.insts.clone()] {
+            let name = i.name();
+            let writes = scalar_writes(i).regs;
+            let ranges_reach_exec = match i.body {
+                Body::Smrd { sdst, sbase, .. } => {
+                    reaches_exec(
+                        usize::from(sbase),
+                        if name.starts_with("s_buffer_") { 4 } else { 2 },
+                    ) || operand_reaches_exec(
+                        sdst,
+                        opgpu_gcn::disasm::widths::mem_data(name) as usize,
+                    )
+                }
+                Body::Buffer { srsrc, .. } => reaches_exec(usize::from(srsrc), 4),
+                Body::Mimg { .. } => {
+                    return refusal(
+                        offset,
+                        "image instruction in a subroutine of an image program",
+                    )
+                }
+                _ => false,
+            };
+            if crate::draw::explicit_exec(i.body)
+                || ["saveexec", "wqm", "cmpx", "cmpsx"]
+                    .iter()
+                    .any(|n| name.contains(n))
+                || name.starts_with("s_movrel")
+                || writes & EXEC != 0
+                || ranges_reach_exec
+            {
+                return refusal(
+                    offset,
+                    "subroutine of an image program observes or writes EXEC",
+                );
+            }
+            // Every numeric or per-lane read of a live carry refuses; before
+            // any carry nothing in the callee is EXEC-derived.
+            if carry != 0 {
+                let state = MaskPatterns {
+                    pairs: [CoverageSet::UNKNOWN; 128],
+                    derived_halves: carry,
+                    scc: CoverageSet::UNKNOWN,
+                };
+                if !state.independent_reads(i) {
+                    return refusal(offset, "subroutine of an image program reads its VCC carry");
+                }
+            }
+            let vector = matches!(
+                i.body,
+                Body::Vop1 { .. }
+                    | Body::Vop2 { .. }
+                    | Body::Vopc { .. }
+                    | Body::Vop3 { .. }
+                    | Body::Vintrp { .. }
+            );
+            let carry_out = vector
+                && writes == VCC
+                && matches!(
+                    name,
+                    "v_add_i32"
+                        | "v_sub_i32"
+                        | "v_subrev_i32"
+                        | "v_addc_u32"
+                        | "v_subb_u32"
+                        | "v_subbrev_u32"
+                );
+            if vector && writes != 0 && !carry_out {
+                return refusal(
+                    offset,
+                    "subroutine of an image program writes a per-lane mask to scalar state",
+                );
+            }
+            carry = (carry & !writes) | if carry_out { VCC } else { 0 };
+        }
+        if carry != 0
+            && matches!(
+                block.term,
+                Terminator::Branch {
+                    cond: Cond::Vccz | Cond::Vccnz,
+                    ..
+                }
+            )
+        {
+            return refusal(
+                p.insts[block.insts.end - 1].0,
+                "subroutine of an image program branches on its VCC carry",
+            );
+        }
+        for next in block.term.successors() {
+            if next <= index {
+                return refusal(p.insts[block.insts.end - 1].0, "back edge");
+            }
+            *incoming[next].get_or_insert(0) |= carry;
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -1308,6 +2291,778 @@ mod tests {
         ));
         assert_eq!(snapshots, [(t[..4].to_vec(), None)]);
     }
+    fn mask_program(words: &[u32]) -> Program {
+        let mut words = words.to_vec();
+        words.push(0xbf810000);
+        Program::build(&words, Kind::Shader).unwrap()
+    }
+
+    #[test]
+    fn coverage_review4_wide_vector_reads_refuse_at_the_first_unlisted_use() {
+        let shift = [0xd2c40004, 16 | (191 << 9)]; // v_lshr_b64 v[4:5],s[16:17],63
+        let p = mask_program(&[0xbe90087e, shift[0], shift[1], 0x7e080d04]);
+        let why = validate_masks_detail(&p).unwrap_err();
+        assert_eq!(
+            (why.reason, why.instruction),
+            ("skipped_image_exec_coverage", 0)
+        );
+        // An allowed save must not make the vector read safe. Check each
+        // surviving half separately as well as an intact pair.
+        for overwrite in [None, Some(0xbe900380), Some(0xbe910380)] {
+            let mut words = vec![0xbe90047e];
+            words.extend(overwrite);
+            let at = words.len();
+            words.extend(shift);
+            let why = validate_masks_detail(&mask_program(&words)).unwrap_err();
+            assert_eq!(
+                (why.reason, why.instruction),
+                ("skipped_image_exec_coverage", at)
+            );
+        }
+        // Numeric reads at every explicit VOP3 source position and width.
+        use opgpu_gcn::decode::{Format, Instruction};
+        for (op, count) in [(354, 2), (332, 3), (374, 3), (33, 2)] {
+            for k in 0..count {
+                let mut src = [Operand::Vgpr(0); 3];
+                src[k] = Operand::Sgpr(16);
+                let i = Instruction {
+                    format: Format::Vop3,
+                    op,
+                    dwords: 2,
+                    body: Body::Vop3 {
+                        vdst: Operand::Vgpr(4),
+                        sdst: None,
+                        src,
+                        abs: 0,
+                        neg: 0,
+                        clamp: false,
+                        omod: 0,
+                    },
+                };
+                let mut state = MaskPatterns::initial();
+                state
+                    .admit(&opgpu_gcn::decode::decode(&[0xbe90047e]).unwrap())
+                    .unwrap();
+                assert!(state.admit(&i).is_err(), "{} src{k}", i.name());
+            }
+        }
+    }
+
+    #[test]
+    fn coverage_calls_refuse_with_live_exec_derived_scalar_state() {
+        for (words, at) in [
+            (vec![0xbeea087e, 0xbe942102], 0), // review: NOT vcc,exec; call
+            (vec![0xbe90047e, 0xbe942102], 1), // allowed save; call
+            // Only SCC retains launch provenance at this call.
+            (vec![0x87907e7e, 0xbe900480, 0xbefe0480, 0xbe942102], 3),
+            // Only VCC retains launch provenance at this call.
+            (vec![0xbeea047e, 0xbefe0480, 0xbe942102], 2),
+        ] {
+            let why = validate_masks_detail(&mask_program(&words)).unwrap_err();
+            assert_eq!(
+                (why.reason, why.instruction),
+                ("skipped_image_exec_coverage", at)
+            );
+            if at != 0 {
+                assert_eq!(why.rule, "call with EXEC-derived scalar state live");
+            }
+        }
+        // This image-free callee has no local EXEC read to trigger the gate;
+        // its numeric SCC read is safe only because of the caller-side rule.
+        let sub = Program::build(&[0xbe9003fd, 0x7e080c10, 0xbe802014], Kind::Subroutine).unwrap();
+        assert_eq!(crate::draw::DrawEngine::program_refusal(&sub), None);
+        assert_eq!(coverage_callee_refusal(&sub), None);
+    }
+
+    /// S35 VS images after the fetch call: launch EXEC alone is closed to the
+    /// callee, so the call is admitted. What the callee may write is unknown
+    /// afterwards, including a constant mask the caller had proved.
+    #[test]
+    fn coverage_call_with_only_launch_exec_live_admits_and_forgets_scalar_facts() {
+        assert_eq!(validate_masks(&mask_program(&[0xbe942102])), Ok(()));
+        // s_swappc_b64 s[6:7],s[4:5]; v_mov_b32 v12,0; v_mov_b32 v13,0;
+        // image_load v[8:11],v[12:13],s[8:15]: the instancing VS shape.
+        let vs = [0xbe862104, 0x7e180280, 0x7e1a0280, 0xf0000f00, 0x0002080c];
+        assert_eq!(validate_masks(&mask_program(&vs)), Ok(()));
+        // s_mov_b64 s[16:17],-1; [call;] s_and_b64 exec,exec,s[16:17]
+        let and = 0x87fe107e;
+        let i = opgpu_gcn::decode::decode(&[and]).unwrap();
+        assert_eq!(i.name(), "s_and_b64");
+        assert_eq!(validate_masks(&mask_program(&[0xbe9004c1, and])), Ok(()));
+        // The original mask tags end at the call, and so do the coverage facts.
+        let why = validate_masks_detail(&mask_program(&[0xbe9004c1, 0xbe942102, and])).unwrap_err();
+        assert_eq!(
+            (why.reason, why.instruction),
+            ("skipped_image_exec_mask", 2)
+        );
+        let mut state = MaskPatterns::initial();
+        for word in [0xbe9004c1, 0xbe942102] {
+            state
+                .admit(&opgpu_gcn::decode::decode(&[word]).unwrap())
+                .unwrap();
+        }
+        assert!(state.read(Operand::Sgpr(16)).unsupported());
+        assert!(!state.read(Operand::Sgpr(16)).exec_derived());
+        assert_eq!(
+            state.admit(&i),
+            Err("instruction is not an admitted use of EXEC-derived state")
+        );
+        // A constant SCC/VCC before the call is no longer known after it.
+        let why = validate_masks_detail(&mask_program(&[
+            0xbeea0480, // s_mov_b64 vcc,0
+            0xbe942102, // call
+            0xbf870001, // s_cbranch_vccz +1 (independent: admitted)
+            0xbefe046a, // s_mov_b64 exec,vcc: unknown data is not a mask
+        ]))
+        .unwrap_err();
+        assert_eq!(why.instruction, 3);
+        // Indirect transfers keep their refusal.
+        let p = Program::build(&[0xbe802006], Kind::Subroutine).unwrap();
+        let mut state = MaskPatterns::initial();
+        assert_eq!(
+            state.admit(&p.insts[0].1),
+            Err("indirect transfer in image program has no coverage contract")
+        );
+    }
+
+    #[test]
+    fn coverage_callee_contract_admits_fetch_shaders_and_refuses_exec_and_lane_masks() {
+        let decode = |w: &[u32]| opgpu_gcn::decode::decode(w).unwrap().name();
+        assert_eq!(decode(&[0x7d840080]), "v_cmp_eq_u32");
+        assert_eq!(decode(&[0x4a000080]), "v_add_i32");
+        assert_eq!(decode(&[0xd24a6a00, 0x20080]), "v_add_i32");
+        assert_eq!(decode(&[0x00020480]), "v_cndmask_b32");
+        assert_eq!(decode(&[0xbe802e01]), "s_movrels_b32");
+        // buffer_load_format_xyzw x2, s_waitcnt, s_setpc_b64 s[6:7]
+        let fetch = [
+            0xe00c2000, 0x80000400, 0xe00c2010, 0x80000800, 0xbf8c0f70, 0xbe802006,
+        ];
+        let sub = |prefix: &[u32]| {
+            let words: Vec<u32> = prefix.iter().chain(&fetch).copied().collect();
+            coverage_callee_refusal(&Program::build(&words, Kind::Subroutine).unwrap())
+                .map(|why| (why.reason, why.instruction, why.rule))
+        };
+        assert_eq!(sub(&[]), None);
+        // s_load_dwordx4 s[8:11],s[2:3],0; s_mov_b32 s16,scc; s_mov_b32 m0,s16
+        assert_eq!(sub(&[0xc0840300, 0xbe9003fd, 0xbefc0310]), None);
+        // Fetch base offsets: v_add_i32 v0,vcc,0,v0 (VOP2) and its VOP3b form
+        // with sdst=vcc, also twice (vertex and instance offsets).
+        assert_eq!(sub(&[0x4a000080]), None);
+        assert_eq!(sub(&[0xd24a6a00, 0x20080]), None);
+        assert_eq!(sub(&[0x4a000080, 0x4a000080]), None);
+        // A carry overwritten by independent scalar data is no longer a carry.
+        assert_eq!(sub(&[0x4a000080, 0xbeea0480, 0xbe90046a]), None);
+        let lane_mask = "subroutine of an image program writes a per-lane mask to scalar state";
+        let exec = "subroutine of an image program observes or writes EXEC";
+        let reads_carry = "subroutine of an image program reads its VCC carry";
+        for (prefix, at, rule) in [
+            (vec![0x7d840080], 0, lane_mask), // v_cmp_eq_u32 vcc,0,v0
+            (vec![0xd1840010, 0x00020080], 0, lane_mask), // v_cmp_eq_u32 s[16:17],0,v0
+            (vec![0xd24a1000, 0x20080], 0, lane_mask), // v_add_i32 v0,s[16:17],0,v0
+            (vec![0x4a000080, 0x00020480], 1, reads_carry), // carry; v_cndmask_b32 v1,0,v2,vcc
+            (vec![0x4a000080, 0xbe90046a], 1, reads_carry), // carry; s_mov_b64 s[16:17],vcc
+            (vec![0xbe90047e], 0, exec),      // s_mov_b64 s[16:17],exec
+            (vec![0xbe90246a], 0, exec),      // s_and_saveexec_b64 s[16:17],vcc
+            (vec![0xc0407f00], 0, exec),      // s_load_dwordx2 s[0:1],s[126:127],0
+            (vec![0xc0be0300], 0, exec),      // s_load_dwordx4 m0..exec_hi,s[2:3],0
+            (vec![0xe00c2000, 0x801f0400], 0, exec), // buffer_load_format, s[124:127]
+            (vec![0xbe802e01], 0, exec),      // s_movrels_b32 s0,s1
+            (vec![0xc200047e], 0, exec),      // s_buffer_load_dword s0,s[4:7],exec_lo
+            (vec![0xc000027e], 0, exec),      // s_load_dword s0,s[2:3],exec_lo
+            (
+                vec![0xf0000f00, 0x00020000], // image_load
+                0,
+                "image instruction in a subroutine of an image program",
+            ),
+        ] {
+            assert_eq!(
+                sub(&prefix),
+                Some(("skipped_image_exec_coverage", at, rule)),
+                "{prefix:x?}"
+            );
+        }
+        // carry; s_cbranch_vccz +0: a branch on the carry.
+        assert_eq!(
+            sub(&[0x4a000080, 0xbf870000]),
+            Some((
+                "skipped_image_exec_coverage",
+                1,
+                "subroutine of an image program branches on its VCC carry"
+            ))
+        );
+    }
+
+    /// After every call VCC may hold the callee's carry: it stays derived, so a
+    /// second call or a numeric use with it live refuses; an overwrite clears it.
+    #[test]
+    fn coverage_vcc_after_a_call_is_a_possible_carry() {
+        let call = 0xbe942102;
+        assert_eq!(validate_masks(&mask_program(&[call])), Ok(()));
+        for (words, at) in [
+            (vec![call, call], 1),
+            (vec![call, 0xbe90046a], 1), // s_mov_b64 s[16:17],vcc
+            (vec![call, 0x00020480], 1), // v_cndmask_b32 v1,0,v2,vcc
+        ] {
+            let why = validate_masks_detail(&mask_program(&words)).unwrap_err();
+            assert_eq!(
+                (why.reason, why.instruction),
+                ("skipped_image_exec_coverage", at),
+                "{words:x?}"
+            );
+        }
+        let why = validate_masks_detail(&mask_program(&[call, call])).unwrap_err();
+        assert_eq!(why.rule, "call with EXEC-derived scalar state live");
+        // s_mov_b64 vcc,0 between the calls; a VCC branch after the call.
+        assert_eq!(
+            validate_masks(&mask_program(&[call, 0xbeea0480, call])),
+            Ok(())
+        );
+        assert_eq!(validate_masks(&mask_program(&[call, 0xbf870000])), Ok(()));
+    }
+
+    #[test]
+    fn coverage_review4_same_half_xor_has_a_constant_result_and_scc() {
+        for source in [16, 17] {
+            let xor = 0x89120000 | (source << 8) | source;
+            let p = mask_program(&[0xbe90047e, xor, 0xbf850002, 0xf800180f, 0x07060504]);
+            assert_eq!(validate_masks(&p), Ok(()));
+            let mut state = MaskPatterns::initial();
+            for (_, i) in &p.insts[..2] {
+                state.admit(i).unwrap();
+            }
+            assert!(!state.depends(Operand::Sgpr(18), 1));
+            assert!(!state.scc.exec_derived());
+            assert_eq!(
+                state.scc.members(),
+                &[CoverageFact::known(CoverageValue::Const(0))]
+            );
+        }
+        let different = mask_program(&[0xbe90047e, 0x89121110]);
+        assert_eq!(
+            validate_masks(&different),
+            Err("skipped_image_exec_coverage")
+        );
+    }
+
+    #[test]
+    fn coverage_allowlist_rejects_dead_arithmetic_memory_and_special_destinations() {
+        for (words, at) in [
+            (vec![0xbe90047e, 0x80128010], 1), // s_add_u32 s18,s16,0 (dead)
+            (vec![0xbe90047e, 0xbe920310], 1), // numeric copy (dead)
+            (vec![0xbe90047e, 0xc0091100], 1), // s_load_dword s18,s[16:17],0
+            (vec![0xbe90047e, 0xe0700000, 16 << 24], 1), // store with derived soffset
+            (vec![0xbefc047e], 0),             // saved EXEC cannot configure M0
+            (vec![0xbee8047e], 0),             // or flat_scratch
+            (vec![0xbeea047e, 0x00020100], 1), // saved EXEC is not a cndmask predicate
+        ] {
+            let why = validate_masks_detail(&mask_program(&words)).unwrap_err();
+            assert_eq!(
+                (why.reason, why.instruction),
+                ("skipped_image_exec_coverage", at),
+                "{words:x?}"
+            );
+        }
+    }
+
+    #[test]
+    fn coverage_review3_scc_copy_refuses() {
+        let unsafe_code = mask_program(&[
+            0xbeea087e, // s_not_b64 vcc,exec
+            0xbe9003fd, // s_mov_b32 s16,scc
+            0xbf068010, // s_cmp_eq_u32 s16,0
+            0xbf850002, // s_cbranch_scc1 EXIT
+            0xf800180f, 0x07060504,
+        ]);
+        assert_eq!(
+            validate_masks(&unsafe_code),
+            Err("skipped_image_exec_coverage")
+        );
+    }
+
+    #[test]
+    fn coverage_review3_annihilated_half_read_validates() {
+        let safe_code = mask_program(&[
+            0xbe90047e, // s_mov_b64 s[16:17],exec
+            0x87128011, // s_and_b32 s18,s17,0
+            0xf800180f, 0x07060504,
+        ]);
+        assert_eq!(validate_masks(&safe_code), Ok(()));
+    }
+
+    #[test]
+    fn coverage_salu_audit_preserves_each_explicit_operand_provenance() {
+        use opgpu_gcn::decode::{Format, Instruction};
+        let aliases = [
+            Operand::Sgpr(16),
+            Operand::Sgpr(17),
+            Operand::VccLo,
+            Operand::VccHi,
+            Operand::M0,
+            Operand::ExecLo,
+            Operand::ExecHi,
+            Operand::Scc,
+            Operand::Vccz,
+            Operand::Execz,
+        ];
+        for format in [Format::Sop1, Format::Sop2, Format::Sopk, Format::Sopc] {
+            for &(op, name) in format.table() {
+                // No data input: immediates, PC and MODE reads. The CFG
+                // separately handles indirect PC transfers and fork/join.
+                if matches!(
+                    name,
+                    "s_movk_i32" | "s_getreg_b32" | "s_setreg_imm32_b32" | "s_getpc_b64"
+                ) {
+                    continue;
+                }
+                for source in 0..if matches!(format, Format::Sop2 | Format::Sopc) {
+                    2
+                } else {
+                    1
+                } {
+                    for alias in aliases {
+                        let (a, b) = if source == 0 {
+                            (alias, Operand::Sgpr(24))
+                        } else {
+                            (Operand::Sgpr(24), alias)
+                        };
+                        let body = match format {
+                            Format::Sop1 => Body::Sop1 {
+                                sdst: Operand::Sgpr(32),
+                                ssrc0: a,
+                            },
+                            Format::Sop2 => Body::Sop2 {
+                                sdst: Operand::Sgpr(32),
+                                ssrc0: a,
+                                ssrc1: b,
+                            },
+                            Format::Sopc => Body::Sopc { ssrc0: a, ssrc1: b },
+                            // SOPK reads its destination rather than a source
+                            // field; use each alias there to audit that read.
+                            Format::Sopk => Body::Sopk {
+                                sdst: a,
+                                simm16: 7,
+                                imm32: None,
+                            },
+                            _ => unreachable!(),
+                        };
+                        let i = Instruction {
+                            format,
+                            op,
+                            body,
+                            dwords: 1,
+                        };
+                        let mut state = MaskPatterns {
+                            pairs: [CoverageSet::UNKNOWN; 128],
+                            derived_halves: 0,
+                            scc: CoverageSet::UNKNOWN,
+                        };
+                        match alias {
+                            Operand::Scc => state.scc = CoverageSet::unknown(true),
+                            _ => {
+                                let alias = match alias {
+                                    Operand::Vccz => Operand::VccLo,
+                                    Operand::Execz => Operand::ExecLo,
+                                    a => a,
+                                };
+                                let n = MaskPatterns::pair(alias).unwrap();
+                                state.derived_halves |= MaskPatterns::pair_bits(n);
+                                state.pairs[n] = CoverageSet::unknown(true);
+                            }
+                        }
+                        assert!(
+                            state.admit(&i).is_err(),
+                            "unlisted {name} src{source}={alias:?} must refuse immediately"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn coverage_salu_audit_implicit_scc_m0_and_old_destination_reads() {
+        use opgpu_gcn::decode::decode;
+        for word in [
+            0xbe900580, // s_cmov_b32 s16,0
+            0xbe900680, // s_cmov_b64 s[16:17],0
+            0xb1100007, // s_cmovk_i32 s16,7
+            0x85108180, // s_cselect_b32 s16,0,1
+            0x85908180, // s_cselect_b64 s[16:17],0,1
+            0x82108180, // s_addc_u32 s16,0,1
+            0x82908180, // s_subb_u32 s16,0,1
+        ] {
+            let i = decode(&[word]).unwrap();
+            let mut state = MaskPatterns::initial();
+            state.scc = CoverageSet::unknown(true);
+            assert!(state.admit(&i).is_err(), "{}", i.name());
+        }
+        for op in [46, 47, 48, 49] {
+            let i = decode(&[0xbe900010 | (op << 8)]).unwrap();
+            for input in [Operand::M0, Operand::Sgpr(80)] {
+                let mut state = MaskPatterns::initial();
+                state.derived_halves |= MaskPatterns::reg_bits(input, 1);
+                assert!(state.admit(&i).is_err(), "{} {input:?}", i.name());
+            }
+        }
+        for word in [0xbe901b80, 0xbe901c80, 0xbe900580, 0xbe900680, 0xb1100007] {
+            let i = decode(&[word]).unwrap();
+            let mut state = MaskPatterns::initial();
+            state.derived_halves |= 3 << 16;
+            assert!(state.admit(&i).is_err(), "{}", i.name());
+        }
+        // A mask-test SCC may be safe to branch on while its numeric copy,
+        // or a value selected by it, has no exact coverage interpretation.
+        for fact in [
+            CoverageSet::known(CoverageValue::Exec0),
+            CoverageSet::unknown(true),
+        ] {
+            let mut state = MaskPatterns::initial();
+            state.scc = fact;
+            assert!(state.read(Operand::Scc).unsupported_branch());
+        }
+    }
+
+    #[test]
+    fn coverage_half_read_folding_and_dead_temporaries_are_operation_specific() {
+        // All of these 32-bit bitwise operations have constant results despite
+        // reading a tainted high half. Their SCC branches are uniform too.
+        for (op, immediate) in [
+            (14, 128),
+            (16, 193),
+            (20, 193),
+            (22, 128),
+            (24, 128),
+            (26, 193),
+        ] {
+            let word = 0x80000000 | (op << 23) | (18 << 16) | (immediate << 8) | 17;
+            assert_eq!(
+                validate_masks(&mask_program(&[0xbe90047e, word, 0xbf850000])),
+                Ok(())
+            );
+        }
+        // Dead numeric copies are outside the allow-list too.
+        for code in [
+            vec![0xbe90047e, 0xbe920311], // dead half copy
+            vec![0xbeea087e, 0xbe9003fd], // dead SCC copy
+            vec![0xbeea087e, 0xbe9003fd, 0xbe900380, 0xbf068010, 0xbf850000], // overwrite
+        ] {
+            assert_eq!(
+                validate_masks(&mask_program(&code)),
+                Err("skipped_image_exec_coverage")
+            );
+        }
+        // A 32-bit inline float is its f32 encoding, not the low word of
+        // its f64 encoding (which would incorrectly fold these ANDs to zero).
+        for inline in 240..=247 {
+            let and = 0x87110000 | (inline << 8) | 16;
+            assert_eq!(
+                validate_masks(&mask_program(&[0xbe90047e, and, 0xbf850000])),
+                Err("skipped_image_exec_coverage")
+            );
+        }
+        // SETVSKIP and MULK preserve SCC in the interpreter and lowering,
+        // even though scalar_writes conservatively lists them as may-writes.
+        for word in [0xbf108080, 0xb8100007] {
+            assert_eq!(
+                validate_masks(&mask_program(&[0xbeea087e, word, 0xbf850000])),
+                Err("skipped_image_exec_coverage")
+            );
+        }
+        // MODE is an observable consumer: tainted register writes must not
+        // launder provenance through a later GETREG.
+        for code in [vec![0xbe90047e, 0xb9900001], vec![0xbe90047e, 0xbf108010]] {
+            assert_eq!(
+                validate_masks(&mask_program(&code)),
+                Err("skipped_image_exec_coverage")
+            );
+        }
+    }
+
+    #[test]
+    fn coverage_sets_bound_joins_and_require_every_alternative_to_be_safe() {
+        use CoverageValue::*;
+        let mut masks = CoverageSet::known(Const(0));
+        masks.join(CoverageSet::known(Const(u64::MAX)));
+        masks.join(CoverageSet::known(Const(0)));
+        assert_eq!(masks.len, 2);
+        assert!(masks.constant_mask());
+        let exec = CoverageSet::known(Exec0);
+        let safe = CoverageSet::binary("and", exec, masks);
+        assert_eq!(safe.len, 2);
+        assert!(!safe.unsupported());
+        assert!(safe.members().contains(&CoverageFact::known(Exec0)));
+        assert!(safe.members().contains(&CoverageFact::known(Const(0))));
+        assert!(!safe.unsupported_branch());
+        // One arm computing !launch_EXEC remains unsafe despite the clear arm.
+        let unsafe_mask = CoverageSet::binary("andn2", masks, exec);
+        assert!(unsafe_mask.unsupported());
+        assert!(unsafe_mask.unsupported_branch());
+        assert!(safe.not().unsupported());
+        assert!(!safe.wqm().unsupported());
+        assert!(!safe.predicate().unsupported());
+
+        // A uniform unknown on one arm must not acquire another arm's
+        // EXEC provenance merely because the register halves join by union.
+        let mut uniform = MaskPatterns::initial();
+        let mut rooted = uniform;
+        rooted.pairs[106] = exec;
+        rooted.derived_halves |= 3 << 106;
+        uniform.join(rooted);
+        assert!(!uniform.read(Operand::VccLo).unsupported_branch());
+
+        let mut bounded = exec;
+        for c in 0..3 {
+            bounded.join(CoverageSet::known(Const(c)));
+        }
+        assert_eq!(bounded.len, 4);
+        assert!(!bounded.unsupported());
+        bounded.join(CoverageSet::known(WqmExec0));
+        assert!(bounded.len <= 4);
+        assert!(bounded.unsupported());
+        assert!(bounded.exec_derived());
+        // Further joins must retain the overflow's conservative provenance.
+        bounded.join(masks);
+        assert!(bounded.len <= 4);
+        assert!(bounded.unsupported_branch());
+        assert!(!CoverageSet::binary("and", bounded, CoverageSet::known(Const(0))).unsupported());
+    }
+
+    #[test]
+    fn coverage_review2_retains_each_half_across_partial_reads_and_writes() {
+        for (prefix, compare) in [
+            (vec![0xbeea087e, 0xbe90036b], Some(0xbf068010)), // MOV s16,vcc_hi
+            (vec![0xbe90087e, 0xbe920311], Some(0xbf068012)), // MOV s18,s17
+            (vec![0xbe90047e, 0xbe910380, 0xbe920310], Some(0xbf068012)), // surviving low
+            (vec![0xbeea047e, 0xbeea0380, 0xbe90036b], Some(0xbf068010)), // surviving high
+            (vec![0xbe90047e, 0xbe920310], Some(0xbf068012)), // low-half copy
+            (vec![0xbe90047e, 0xbf061110], None),             // CMP reads both halves
+            (vec![0xbe90047e, 0xbe911b80], Some(0xbf068011)), // BITSET old destination
+            (vec![0xbe90047e, 0xbe910580], Some(0xbf068011)), // CMOV old destination
+        ] {
+            let mut words = prefix;
+            words.extend(compare);
+            words.extend([
+                0xbf850002, // s_cbranch_scc1 EXIT
+                0xf800180f, 0x07060504,
+            ]);
+            let why = validate_masks_detail(&mask_program(&words)).unwrap_err();
+            assert_eq!(why.reason, "skipped_image_exec_coverage", "{words:x?}");
+            assert!(why.instruction < words.len() - 3, "{words:x?}");
+            assert_eq!(
+                why.rule,
+                "instruction is not an admitted use of EXEC-derived state"
+            );
+        }
+        // The unlisted NOT now refuses before its numeric vector consumer.
+        let p = mask_program(&[0xbeea087e, 0x7e00026b]);
+        assert_eq!(validate_masks_detail(&p).unwrap_err().instruction, 0);
+        // Reusing an overwritten half is safe; the other half may remain dead.
+        for code in [
+            vec![0xbe90047e, 0xbe910380, 0xbe920311, 0xbf068012, 0xbf850000],
+            vec![0xbeea047e, 0xbeea0380, 0xbe90036a, 0xbf068010, 0xbf850000],
+            vec![0xbe90047e, 0xb0100000, 0xbe920310, 0xbf068012, 0xbf850000],
+        ] {
+            assert_eq!(validate_masks(&mask_program(&code)), Ok(()));
+        }
+        // A whole-pair overwrite removes provenance before partial access.
+        assert_eq!(
+            validate_masks(&mask_program(&[
+                0xbe90047e, 0xbe900480, 0xbe920311, 0xbf068012, 0xbf850000,
+            ])),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn coverage_numeric_half_reads_do_not_include_whole_lane_mask_consumers() {
+        // VOP3 cndmask's third source consumes a whole predicate, even with
+        // the b32 numeric suffix. It must not be mistaken for a low-half read.
+        let p = mask_program(&[0x7c020300, 0xd2000000, 256 | (257 << 9) | (106 << 18)]);
+        assert_eq!(validate_masks(&p), Ok(()));
+    }
+
+    #[test]
+    fn coverage_review2_admits_every_safe_conditional_mask_alternative() {
+        for mask in [0xbe900480, 0xbe9004c1] {
+            let p = mask_program(&[
+                0xbf068080, 0xbf850002, mask, 0xbf820001, 0xbe9004c1, 0x87fe107e, 0xf800180f,
+                0x07060504,
+            ]);
+            assert_eq!(validate_masks(&p), Ok(()));
+        }
+    }
+
+    #[test]
+    fn coverage_tracks_reviewer_aliases_in_place_wqm_and_saveexec_identity() {
+        // All five unsafe examples include EXECZ, restore and export, rather
+        // than merely producing an unused wave value. The sixth is the safe
+        // AND-saveexec replacement for the existing SCC-guarded export.
+        for (prefix, at) in [
+            (vec![0xbe900a7e, 0x8afe7e10], 1), // original op-pm5 WQM
+            (vec![0xbe9027c1], 0),             // original op-pm5 saveexec
+            (vec![0x87907e7e, 0xbe920a10, 0x8afe7e12], 2), // AND alias
+            (vec![0xbe90047e, 0xbefe0a7e, 0x89fe107e], 2), // in-place WQM
+            (vec![0xbe90047e, 0x8afe10c1], 1), // complement alias
+        ] {
+            let mut words = prefix;
+            words.extend([0xbf880003, 0xbefe0410, 0xf800180f, 0x07060504]);
+            let why = validate_masks_detail(&mask_program(&words)).unwrap_err();
+            assert_eq!(why.reason, "skipped_image_exec_coverage", "{words:x?}");
+            assert_eq!(why.instruction, at);
+        }
+        assert_eq!(
+            validate_masks(&mask_program(&[
+                0xbe9024c1, 0xbf840002, 0xf800180f, 0x07060504,
+            ])),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn coverage_folds_identities_restores_constants_and_wqm_idempotence() {
+        for code in [
+            vec![0xbe900a7e],                         // unused WQM
+            vec![0xbefe0a7e, 0xbefe0a7e],             // WQM(WQM(EXEC))
+            vec![0xbe900a7e, 0xbefe0410],             // WQM alias restore
+            vec![0xbe90047e, 0xbefe0a10],             // WQM saved EXEC
+            vec![0x87907e7e, 0xbefe0410],             // x & x = x
+            vec![0x8790c17e, 0xbefe0410],             // x & -1 = x
+            vec![0x8890807e, 0xbefe0410],             // x | 0 = x
+            vec![0xbe900a7e, 0x87fe107e],             // EXEC & WQM(EXEC)
+            vec![0xbe900a7e, 0x88fe107e],             // EXEC | WQM(EXEC)
+            vec![0xbe90047e, 0x89fe107e],             // EXEC ^ saved EXEC = 0
+            vec![0xbe900a7e, 0xbe90047e, 0xbefe0410], // overwrite kills WQM
+            vec![0xbefe0480],                         // explicit kill
+            vec![0xbe902480],                         // AND-saveexec zero
+            vec![0xbe9024c1],                         // AND-saveexec -1
+            vec![0xbe9008c1, 0xbefe0410],             // NOT -1 = 0
+            vec![0x8b9080c1, 0xbefe0410],             // -1 OR NOT 0 = -1
+            vec![0xbe900481, 0x87908010, 0xbefe0410], // fold untagged constant & 0
+            vec![0x7c020300, 0xbefe0a6a],             // predicate WQM
+        ] {
+            assert_eq!(validate_masks(&mask_program(&code)), Ok(()), "{code:x?}");
+        }
+    }
+
+    #[test]
+    fn coverage_refuses_unlisted_uses_even_when_dead_or_overwritten() {
+        // The allow-list refuses the operation itself, including dead results.
+        for code in [vec![0xbe90087e], vec![0xbe90087e, 0xbe90047e, 0xbefe0410]] {
+            let why = validate_masks_detail(&mask_program(&code)).unwrap_err();
+            assert_eq!(
+                (why.reason, why.instruction),
+                ("skipped_image_exec_coverage", 0)
+            );
+        }
+        for (code, at) in [
+            (vec![0x7c020300, 0xbe900a6a, 0x8afe7e10], 2), // predicate keeps WQM bound
+            (vec![0xbe90087e, 0xbefe0410], 0),             // NOT alias -> EXEC
+            (vec![0xbe900a7e, 0x89907e10, 0xbf840000], 1), // XOR -> SCC0
+            (vec![0xbe900a7e, 0x8aea7e10, 0xbf870000], 1), // ANDN2 -> VCCNZ
+            (vec![0xbe90047e, 0xbe910380, 0x89908010, 0xbf850000], 2), // partial overwrite -> SCC1
+        ] {
+            let why = validate_masks_detail(&mask_program(&code)).unwrap_err();
+            assert_eq!(why.reason, "skipped_image_exec_coverage", "{code:x?}");
+            assert_eq!(why.instruction, at);
+        }
+        // Replacing SCC later cannot make an earlier unlisted operation legal.
+        assert_eq!(
+            validate_masks(&mask_program(&[
+                0xbe900a7e, 0x89907e10, 0xbe92047e, 0xbf068080, 0xbf850000,
+            ])),
+            Err("skipped_image_exec_coverage")
+        );
+    }
+
+    #[test]
+    fn coverage_known_transfers_match_concrete_masks() {
+        use CoverageValue::*;
+        let concretize = |v, exec: u64| match v {
+            Exec0 => exec,
+            WqmExec0 => (0..16).fold(0, |r, q| {
+                r | if exec & (15 << (q * 4)) != 0 {
+                    15 << (q * 4)
+                } else {
+                    0
+                }
+            }),
+            Const(c) => c,
+            Unknown => panic!("cannot concretize unknown"),
+        };
+        let values = [
+            Exec0,
+            WqmExec0,
+            Const(0),
+            Const(u64::MAX),
+            Const(1),
+            Const(0x1234),
+            Const(0x8000000000000000),
+        ];
+        for a in values {
+            for b in values {
+                for op in ["and", "or", "andn2", "orn2", "xor", "nand", "nor", "xnor"] {
+                    let result =
+                        CoverageFact::binary(op, CoverageFact::known(a), CoverageFact::known(b));
+                    if let Some(v) = result.value.filter(|v| *v != Unknown) {
+                        for exec in [0, 1, 0x10, 0x8421, 0x1234567887654321, u64::MAX] {
+                            let (a, b) = (concretize(a, exec), concretize(b, exec));
+                            let expected = match op {
+                                "and" => a & b,
+                                "or" => a | b,
+                                "andn2" => a & !b,
+                                "orn2" => a | !b,
+                                "xor" => a ^ b,
+                                "nand" => !(a & b),
+                                "nor" => !(a | b),
+                                "xnor" => !(a ^ b),
+                                _ => unreachable!(),
+                            };
+                            assert_eq!(concretize(v, exec), expected, "{op}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn coverage_provenance_joins_without_changing_predicate_mask_joins() {
+        // Either WQM or initial EXEC reaches the join. ANDN2 is unsupported
+        // for one alternative, so retaining both still refuses the write.
+        let p = Program::build(
+            &[
+                0xbe90047e, 0xbf068080, 0xbf850002, 0xbe900a7e, 0xbf820001, 0xbe90047e, 0x8afe7e10,
+                0xbf810000,
+            ],
+            Kind::Shader,
+        )
+        .unwrap();
+        let why = validate_masks_detail(&p).unwrap_err();
+        assert_eq!(
+            (why.reason, why.instruction),
+            ("skipped_image_exec_coverage", 6)
+        );
+        // Both constant alternatives are safe: preserve coverage or kill all.
+        let p = Program::build(
+            &[
+                0xbf068080, 0xbf850002, 0xbe900480, 0xbf820001, 0xbe9004c1, 0x87fe107e, 0xbf810000,
+            ],
+            Kind::Shader,
+        )
+        .unwrap();
+        assert_eq!(validate_masks(&p), Ok(()));
+        // Equal identities arriving from both paths retain the exact value.
+        let p = mask_program(&[
+            0xbf068080, 0xbf850002, 0x8790c17e, 0xbf820001, 0x8890807e, 0xbefe0410,
+        ]);
+        assert_eq!(validate_masks(&p), Ok(()));
+        // EXEC itself is mutable state at merges, including constant kills.
+        let p = mask_program(&[
+            0xbf068080, 0xbf850002, 0xbefe0480, 0xbf820001, 0xbefe04c1, 0xbf880000,
+        ]);
+        assert_eq!(validate_masks(&p), Ok(()));
+    }
+
     #[test]
     fn predicate_masks_admit_saved_exec_but_refuse_literal_lane_selection() {
         let saved = Program::build(&[0xbe8c047e, 0x87fe0c7e, 0xbf810000], Kind::Shader).unwrap();
