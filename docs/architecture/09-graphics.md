@@ -872,6 +872,12 @@ Strategy: S10 (`op-5ry.14`).
   reads are admitted, writes, exports and LDS still require the lane to be out of EXEC, and a host
   fault in such a lane fails the draw by name instead of producing output. Recorded in ADR-019.
 
+- **Amendment 2026-12-09 (S35 Little Nightmares, op-1y2.22, owner decision): pixel position Z and
+  W.** Pixel shaders that read the interpolated depth (`POS_Z_FLOAT`) or clip W (`POS_W_FLOAT`) get
+  the host's `FragCoord.z` and `1 / FragCoord.w`. Everything but the last bits of the
+  interpolation is exact, and states where more could differ are refused by name; the owner
+  accepted the 1 to 2 ulp difference as a named gap, recorded in ADR-019.
+
 ## Elements
 
 | Element | Location |

@@ -204,6 +204,17 @@ eager publication:
   publish and retry, and a refused descriptor form is a named skip. The result is never silently
   wrong.
 
+- **Amendment 2026-12-09 (accepted numeric gap, owner decision, op-1y2.22): pixel-shader position
+  Z and W.** `POS_Z_FLOAT` is read from the host's `FragCoord.z` and `POS_W_FLOAT` (the
+  perspective-interpolated clip W, per Mesa radeonsi/RADV) from `1 / FragCoord.w`. The quantity,
+  the location (pixel centre), the viewport depth transform and the absence of depth bias are
+  exact; draws where any of them could differ (polygon offset, GL clip space, an inexact host depth
+  scale, a possible ZMIN/ZMAX clamp, POS_W without a perspective group) are refused by name. The
+  last-bit precision of the interpolation, and of the reciprocal for W, is implementation-defined
+  in Vulkan and undocumented for GCN, as for the host-interpolated attributes. Measured on
+  MoltenVK: at most 4.5e-8 absolute in Z and 2.6e-7 relative in W (1 to 2 ulp) on a perspective
+  triangle. This is an accepted gap, not a faithful result.
+
 ## Sources
 
 - `docs/architecture/09-graphics.md` (publication rules, host import, S33 decision).
