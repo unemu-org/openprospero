@@ -16,11 +16,13 @@
 //! https://github.com/chaotic-cx/mesa-mirror/blob/main/src/gallium/drivers/radeonsi/gfx/si_blit.c
 //! https://github.com/chaotic-cx/mesa-mirror/blob/main/src/amd/vulkan/meta/radv_meta_decompress.c
 //!
-//! The profile is the Z-only HTILE of `draw_htile.rs` (TILE_STENCIL_DISABLE):
-//! a uniformly cleared HTILE is materialised (the clear depth into every
-//! element, then HTILE marked expanded), an expanded one is a no-op, and every
-//! other metadata state is a named refusal, never a guess. Stencil has no
-//! metadata in this profile, so its decompress is a no-op.
+//! The profile is the Z-only HTILE of `draw_htile.rs` (TILE_STENCIL_DISABLE)
+//! on a Z_32_FLOAT or Z_16 plane: a uniformly cleared HTILE is materialised
+//! (the clear depth, in the plane's format, into every element, then HTILE
+//! marked expanded), an expanded one is a no-op, and every other metadata
+//! state is a named refusal, never a guess. Stencil has no metadata in this
+//! profile, so its decompress is a no-op. A Z_16 clear is admitted only where
+//! its UNORM code does not depend on rounding (`htile::Layout::clear_bits`).
 use super::*;
 #[cfg(test)]
 #[path = "../tests/support/draw_fixture.rs"]
@@ -29,6 +31,14 @@ mod fixture;
 /// Flush reason: every earlier draw completes and every resident reaches RAM
 /// before the DB reads and rewrites the surface (as for DMA_DATA).
 const REASON: &str = "db_decompress_in_place";
+
+/// Outcomes of a completed DB block operation (`draw::completed_action`).
+pub(super) const COMPLETED: [&str; 4] = [
+    REASON,
+    "db_decompress_expanded",
+    "db_decompress_uncompressed",
+    "db_decompress_stencil_uncompressed",
+];
 
 /// Whether the draw is an in-place DB decompress. One decoded register field.
 pub(super) fn operation(d: &DrawState) -> bool {
@@ -289,7 +299,15 @@ mod tests {
             (reg::DB_RENDER_CONTROL, 0x60),
             (reg::DB_DEPTH_CONTROL, 0),
             (reg::DB_Z_INFO, 0xa000_0000 | z_format),
-            (reg::DB_STENCIL_INFO, 0x2000_0001),
+            // Z_16: the ln19 shadow maps have no stencil plane.
+            (
+                reg::DB_STENCIL_INFO,
+                if z_format == 1 {
+                    0x2000_0000
+                } else {
+                    0x2000_0001
+                },
+            ),
             (
                 reg::DB_DEPTH_INFO,
                 0xc40
@@ -460,9 +478,16 @@ mod tests {
                 read(&c, HTILE, HTILE_BYTES),
                 htile::EXPANDED.to_le_bytes().repeat(HTILE_BYTES / 4)
             );
+            // The next decompress of the same surface is a no-op.
+            overwrite(&mut c, PLANE, &vec![STALE; PLANE_BYTES]);
+            assert_eq!(
+                execute(&mut engine, &mut c).unwrap(),
+                "db_decompress_expanded"
+            );
+            untouched(&c, htile::EXPANDED);
         }
         // 0.75 * 65535 is not an integer: the DB's rounding is unknown.
-        for clear in [0.75f32, 0.5, 1.0 / 65535.0] {
+        for clear in [0.75f32, 0.5, 0.25, 1.0 / 65535.0] {
             let mut c = case_format(CLEAR_WORD, GPU_READ | GPU_WRITE, Some(clear), 1);
             assert_eq!(
                 execute(&mut DrawEngine::default(), &mut c).unwrap(),
@@ -478,7 +503,26 @@ mod tests {
             "db_decompress_expanded"
         );
         untouched(&c, htile::EXPANDED);
-        // Z_16 with combined Z/S metadata keeps its refusal.
+        // Compressed tiles and a missing or out-of-range clear register keep
+        // the Z_32 names.
+        for (word, clear, reason) in [
+            (0x5, Some(1.0), "skipped_htile_compressed_zmask"),
+            (CLEAR_WORD, None, "skipped_htile_clear_register_missing"),
+            (CLEAR_WORD, Some(1.5), "skipped_htile_clear_value_range"),
+            (CLEAR_WORD, Some(-0.0), "db_decompress_in_place"),
+        ] {
+            let mut c = case_format(word, GPU_READ | GPU_WRITE, clear, 1);
+            let action = execute(&mut DrawEngine::default(), &mut c).unwrap();
+            assert_eq!(action, reason, "{clear:?}");
+            if action != "db_decompress_in_place" {
+                untouched(&c, word);
+            } else {
+                // -0.0 is the code 0 under every conversion.
+                assert!(read(&c, PLANE, Z16_BYTES).iter().all(|&b| b == 0));
+            }
+        }
+        // Z_16 with combined Z/S metadata keeps its refusal; Z_24 is outside
+        // the HTILE profile.
         let mut c = case_format(CLEAR_WORD, GPU_READ | GPU_WRITE, Some(1.0), 1);
         put(&mut c.regs, reg::DB_STENCIL_INFO, 0x0000_0001);
         assert_eq!(
@@ -486,6 +530,40 @@ mod tests {
             "skipped_htile_combined_z_stencil"
         );
         untouched(&c, CLEAR_WORD);
+        let mut c = case_format(CLEAR_WORD, GPU_READ | GPU_WRITE, Some(1.0), 2);
+        assert_eq!(
+            execute(&mut DrawEngine::default(), &mut c).unwrap(),
+            "skipped_htile_layout"
+        );
+        untouched(&c, CLEAR_WORD);
+    }
+
+    #[test]
+    fn completed_outcomes_are_not_discovery_skips() {
+        for action in COMPLETED {
+            assert!(crate::draw::completed_action(action), "{action}");
+        }
+        for refusal in [
+            "skipped_db_decompress_pixel_shader",
+            "skipped_htile_clear_value_z16_rounding",
+            "skipped_empty_draw",
+        ] {
+            assert!(!crate::draw::completed_action(refusal), "{refusal}");
+        }
+        // Every outcome a decompress returns is in the list.
+        let mut c = case(CLEAR_WORD, GPU_READ | GPU_WRITE);
+        let mut engine = DrawEngine::default();
+        for _ in 0..2 {
+            let action = execute(&mut engine, &mut c).unwrap();
+            assert!(crate::draw::completed_action(action), "{action}");
+        }
+        for (control, z_info) in [(0x60, 0x8000_0003), (0x20, 0xa000_0003)] {
+            let mut c = case(CLEAR_WORD, GPU_READ | GPU_WRITE);
+            put(&mut c.regs, reg::DB_RENDER_CONTROL, control);
+            put(&mut c.regs, reg::DB_Z_INFO, z_info);
+            let action = execute(&mut DrawEngine::default(), &mut c).unwrap();
+            assert!(crate::draw::completed_action(action), "{action}");
+        }
     }
 
     #[test]

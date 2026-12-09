@@ -50,6 +50,9 @@ const REASON: &str = "cb_eliminate_fast_clear";
 /// Flush reason of a CB_NORMAL draw that expands cleared CMASK tiles first.
 const EXPAND_REASON: &str = "cmask_expand";
 
+/// Outcomes of a completed colour-block operation (`draw::completed_action`).
+pub(super) const COMPLETED: [&str; 2] = [REASON, "cb_eliminate_fast_clear_expanded"];
+
 const CMASK_EXPANDED_BYTE: u8 = cmask::EXPANDED << 4 | cmask::EXPANDED;
 
 /// `Some(mode)` when the draw is a colour-block operation: MODE is neither
@@ -783,6 +786,11 @@ mod tests {
         assert_eq!(engine.executed, 0);
         assert!(engine.refusals.is_empty());
         engine.end_submit();
+        // Both outcomes complete the packet: discovery records no skip.
+        for action in COMPLETED {
+            assert!(crate::draw::completed_action(action), "{action}");
+        }
+        assert!(!crate::draw::completed_action("skipped_cmask_compressed"));
     }
 
     #[test]

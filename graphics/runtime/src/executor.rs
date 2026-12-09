@@ -2595,7 +2595,7 @@ impl<B: Backing, C: Clock, S: Sink, const DISCOVERY: bool> Run<'_, B, C, S, DISC
                                     .unwrap_or_default();
                                 self.skip(item, kind, &format!("{}: {fault}", log.action));
                                 log.action = "discovery_skipped";
-                            } else if log.action != "draw_executed" {
+                            } else if !crate::draw::completed_action(log.action) {
                                 self.skip(item, kind, log.action);
                                 log.action = "discovery_skipped";
                             }

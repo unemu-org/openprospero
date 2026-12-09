@@ -1382,6 +1382,298 @@ fn gpu_z_read_only_view_preserves_depth_and_htile() {
     }
 }
 
+/// Little Nightmares' Z_16 shadow map (S35 ln19/ln21 refusal lines), the
+/// 256x256 surface: DB_Z_INFO 0xa0000001 (Z_16, tile index 0,
+/// TILE_SURFACE_ENABLE, ZRANGE_PRECISION), DB_STENCIL_INFO 0x20000000 (no
+/// stencil, Z-only HTILE), DB_HTILE_SURFACE 8, DB_DEPTH_CONTROL 0x736 (Z
+/// LEQUAL + write). The fixture's draw writes Z=0.5 over its rectangle; RAM
+/// holds 0.25 (0x4000), which a cleared HTILE hides. `htile: None` is the
+/// reference: the same surface without metadata, RAM filled with the clear's
+/// UNORM16 code.
+fn z16_shadow_fixture(clear: f32, htile: Option<u32>, colour: bool) -> Dump {
+    let mut dump = setup_depth_fixture(0x736, colour);
+    let tables = opgpu_tiling::Tables::liverpool(opgpu_tiling::RowSize::Kib2);
+    let probe = opgpu_tiling::Layout::new(
+        &tables,
+        opgpu_tiling::Surface {
+            tile_index: 0,
+            element_bytes: 2,
+            pitch: 256,
+            height: 256,
+        },
+    )
+    .unwrap();
+    let b = probe.macro_geometry().unwrap().banks;
+    let depth_info = 0xc40
+        | b.bank_width.trailing_zeros() << 13
+        | b.bank_height.trailing_zeros() << 15
+        | b.macro_aspect.trailing_zeros() << 17
+        | (b.banks.trailing_zeros() - 1) << 19;
+    inject_setup_context(
+        &mut dump,
+        &[
+            (
+                reg::DB_Z_INFO,
+                if htile.is_some() {
+                    0xa000_0001
+                } else {
+                    0x8000_0001
+                },
+            ),
+            (reg::DB_STENCIL_INFO, 0x2000_0000),
+            (reg::DB_DEPTH_INFO, depth_info),
+            (reg::DB_DEPTH_SIZE, 0xf81f),
+            (reg::DB_DEPTH_SLICE, 0x3ff),
+            (reg::DB_DEPTH_CLEAR, clear.to_bits()),
+            (reg::DB_HTILE_DATA_BASE, (HTILE_VA >> 8) as u32),
+            (reg::DB_HTILE_SURFACE, 8),
+        ],
+    );
+    let (_, _, states) = rectangle_capture_states(&dump);
+    let z = opgpu_surface::resolve::depth_plane(&tables, &states[0].depth.target.unwrap()).unwrap();
+    assert_eq!(
+        (z.bytes, z.levels[0].layout.surface().element_bytes),
+        (131072, 2)
+    );
+    let fill = match htile {
+        Some(_) => 0x4000,
+        None => z16_reference_code(clear),
+    };
+    for record in &mut dump.records {
+        match record {
+            Record::Message(m)
+                if m[6..8] == 0x20u16.to_le_bytes() && m[40..44] == 4u32.to_le_bytes() =>
+            {
+                m[20..28].copy_from_slice(&z.base.to_le_bytes());
+                m[28..36].copy_from_slice(&z.bytes.to_le_bytes());
+            }
+            Record::Page { id: 4, bytes, .. } => {
+                *bytes = fill.to_le_bytes().repeat(z.bytes as usize / 2)
+            }
+            _ => (),
+        }
+    }
+    if let Some(word) = htile {
+        let submit = dump.records.pop().unwrap();
+        dump.records.push(Record::Message(dump::map_message(
+            2,
+            &opgpu_runtime::Map {
+                va: HTILE_VA,
+                size: 16384,
+                attr: opgpu_runtime::GPU_READ | opgpu_runtime::GPU_WRITE,
+                backing: 6,
+                backing_offset: 0,
+            },
+            2,
+        )));
+        dump.records.push(Record::Page {
+            id: 6,
+            offset: 0,
+            bytes: word.to_le_bytes().repeat(4096),
+        });
+        dump.records.push(submit);
+    }
+    dump
+}
+
+/// The exact UNORM16 codes the fixture uses (0.0 and 1.0 only).
+fn z16_reference_code(clear: f32) -> u16 {
+    assert!(
+        clear == 0.0 || clear == 1.0,
+        "only exact clears have a reference"
+    );
+    if clear == 1.0 {
+        0xffff
+    } else {
+        0
+    }
+}
+
+/// HTILE words of a ZMASK=0 tile whose HiZ bounds are MINZ = MAXZ = the clear
+/// (Mesa HTILE_Z_CLEAR_REG, 14-bit bounds).
+fn z16_clear_word(clear: f32) -> u32 {
+    let hiz = (clear * 0x3fff as f32) as u32;
+    hiz << 4 | hiz << 18
+}
+
+#[test]
+fn z16_shadow_htile_admits_and_compiles_and_refuses_inexact_clears() {
+    for clear in [1.0f32, 0.0] {
+        for htile in [Some(z16_clear_word(clear)), Some(HTILE_EXPANDED), None] {
+            for colour in [false, true] {
+                let dump = z16_shadow_fixture(clear, htile, colour);
+                assert_eq!(state_refusal(&dump), None, "{clear} {htile:?}");
+                compile_frame(dump);
+            }
+        }
+    }
+    // A clear whose UNORM16 code depends on the DB's rounding is never
+    // guessed at; expanded metadata does not read the register at all.
+    for clear in [0.5f32, 0.75, 1.0 / 65535.0] {
+        assert_refusal_preserves_pixels_and_eop(
+            z16_shadow_fixture(clear, Some(z16_clear_word(clear)), true),
+            "skipped_htile_clear_value_z16_rounding",
+        );
+    }
+    // Compressed tiles keep their refusal on Z_16 as on Z_32.
+    assert_refusal_preserves_pixels_and_eop(
+        z16_shadow_fixture(1.0, Some(0x5), true),
+        "skipped_htile_compressed_zmask",
+    );
+}
+
+/// Guest memory after replaying `dump` with one engine configuration: the
+/// Z_16 plane, the HTILE words (if mapped) and the colour target.
+fn z16_shadow_run(
+    dump: &Dump,
+    mode: opgpu_runtime::draw::GpuMode,
+    immediate_htile: bool,
+    cpu_depth_tiling: bool,
+) -> (Vec<u8>, Option<Vec<u8>>, Vec<u8>) {
+    let (_, _, states) = rectangle_capture_states(dump);
+    let tables = opgpu_tiling::Tables::liverpool(opgpu_tiling::RowSize::Kib2);
+    let z = opgpu_surface::resolve::depth_plane(&tables, &states[0].depth.target.unwrap()).unwrap();
+    let mut runtime = Runtime::default();
+    let mut engine = opgpu_runtime::draw::DrawEngine::default();
+    engine.mode = mode;
+    engine.immediate_htile = immediate_htile;
+    engine.cpu_depth_stencil_tiling = cpu_depth_tiling;
+    runtime.lane.draws = Some(engine);
+    let mut pages = PageImages::default();
+    let mut out = Output::default();
+    let summaries = dump
+        .replay(&mut runtime, &mut pages, &mut Time, &mut out)
+        .unwrap();
+    let engine = runtime.lane.draws.as_mut().unwrap();
+    assert_eq!(
+        (summaries[0].executed_draws, summaries[0].skipped_draws),
+        (1, 0),
+        "{:?}",
+        engine.refusals
+    );
+    assert!(engine.refusals.is_empty(), "{:?}", engine.refusals);
+    assert_label_and_interrupt(&out);
+    // Resident mode keeps the result GPU-owned until a host consumer.
+    engine
+        .flush_for("byte_capture", &runtime.device.mappings, &mut pages)
+        .unwrap();
+    let read = |va: u64, n: usize| {
+        let mut bytes = vec![0; n];
+        runtime
+            .device
+            .mappings
+            .read(&pages, 2, va, &mut bytes)
+            .unwrap();
+        bytes
+    };
+    let htile = states[0]
+        .depth
+        .target
+        .unwrap()
+        .htile()
+        .then(|| read(HTILE_VA, 16384));
+    (
+        read(z.base, z.bytes as usize),
+        htile,
+        read(fixture::TARGET, 16384),
+    )
+}
+
+#[test]
+#[ignore = "requires Vulkan; Z_16 shadow draws on cleared Z-only HTILE match an explicitly filled D16 plane (CPU detile reference)"]
+fn gpu_z16_shadow_htile_matches_the_filled_plane_reference() {
+    use opgpu_runtime::draw::GpuMode;
+    let (_, _, states) = rectangle_capture_states(&z16_shadow_fixture(1.0, None, true));
+    let z = opgpu_surface::resolve::depth_plane(
+        &opgpu_tiling::Tables::liverpool(opgpu_tiling::RowSize::Kib2),
+        &states[0].depth.target.unwrap(),
+    )
+    .unwrap();
+    let pixel = |plane: &[u8], x: u32, y: u32| {
+        let at = z.levels[0].layout.offset(x, y, 0) as usize;
+        u16::from_le_bytes(plane[at..at + 2].try_into().unwrap())
+    };
+    for clear in [1.0f32, 0.0] {
+        let code = z16_reference_code(clear);
+        // LEQUAL: fragment 0.5 passes against 1.0 and fails against 0.0.
+        let passes = clear == 1.0;
+        for colour in [true, false] {
+            // CPU reference: no metadata, RAM holds the clear code, depth
+            // tiling on the CPU.
+            let (reference, none, reference_colour) = z16_shadow_run(
+                &z16_shadow_fixture(clear, None, colour),
+                GpuMode::Faithful,
+                true,
+                true,
+            );
+            assert!(none.is_none());
+            let mut written = 0;
+            for (i, p) in reference.as_chunks::<2>().0.iter().enumerate() {
+                let p = u16::from_le_bytes(*p);
+                if p != code {
+                    assert!(passes, "clear={clear} element {i}: {p:#x}");
+                    assert!((i32::from(p) - 0x8000).abs() <= 1, "element {i}: {p:#x}");
+                    written += 1;
+                }
+            }
+            assert_eq!(written > 0, passes, "clear={clear} colour={colour}");
+            assert_eq!(pixel(&reference, 55, 8), code);
+            assert_eq!(pixel(&reference, 200, 200), code);
+            if !passes {
+                assert_eq!(pixel(&reference, 8, 55), code);
+            }
+            let at = {
+                let (_, _, baseline) = rectangle_capture_states(&fixture::fixture());
+                opgpu_surface::resolve::color_target(
+                    &opgpu_tiling::Tables::liverpool(opgpu_tiling::RowSize::Kib2),
+                    &baseline[0].targets[0],
+                )
+                .unwrap()
+                .levels[0]
+                    .layout
+                    .offset(8, 55, 0) as usize
+            };
+            assert_eq!(
+                &reference_colour[at..at + 4],
+                if passes && colour {
+                    &[0, 255, 128, 255]
+                } else {
+                    &[17; 4]
+                },
+                "clear={clear} colour={colour}"
+            );
+            // Every HTILE path: deferred and per-draw, GPU and CPU depth
+            // tiling, faithful and resident.
+            for (mode, immediate, cpu) in [
+                (GpuMode::Faithful, false, false),
+                (GpuMode::Faithful, true, false),
+                (GpuMode::Faithful, true, true),
+                (GpuMode::Resident, false, false),
+            ] {
+                let case = format!(
+                    "clear={clear} colour={colour} {mode:?} immediate={immediate} cpu={cpu}"
+                );
+                let (plane, htile, colour_bytes) = z16_shadow_run(
+                    &z16_shadow_fixture(clear, Some(z16_clear_word(clear)), colour),
+                    mode,
+                    immediate,
+                    cpu,
+                );
+                assert!(
+                    plane == reference,
+                    "{case}: Z_16 plane differs from the reference"
+                );
+                assert_eq!(
+                    htile.unwrap(),
+                    HTILE_EXPANDED.to_le_bytes().repeat(4096),
+                    "{case}: metadata"
+                );
+                assert!(colour_bytes == reference_colour, "{case}: colour");
+            }
+        }
+    }
+}
+
 fn separate_nonwriting_depth_fixture(d32_stencil: bool, read_only_view: bool) -> Dump {
     use opgpu_drawstate::regs::fields::db_depth_view;
     use opgpu_pm4::{header::pkt3, opcode};

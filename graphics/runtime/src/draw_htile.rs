@@ -53,7 +53,12 @@ impl Layout {
         // https://github.com/chaotic-cx/mesa-mirror/blob/main/src/amd/vulkan/radv_image.h
         // https://github.com/chaotic-cx/mesa-mirror/blob/main/src/gallium/drivers/radeonsi/si_clear.c
         // https://github.com/chaotic-cx/mesa-mirror/blob/main/src/amd/addrlib/src/core/addrlib1.cpp
-        if !matches!(t.z_format(), 1 | 3) || t.tile_mode_index() > 4 || t.slices() != (0, 1) {
+        // READ: AddrLib1 ADDR_COMPUTE_HTILE_INFO_INPUT (addrinterface.h) has no
+        // depth element size either. Z_24 stays outside this profile.
+        if !matches!(t.z_format(), Z_16 | Z_32_FLOAT)
+            || t.tile_mode_index() > 4
+            || t.slices() != (0, 1)
+        {
             return skip("skipped_htile_layout");
         }
         let control = regs
@@ -86,7 +91,7 @@ impl Layout {
             base,
             bytes: bytes as usize,
             clear_value: regs.get(reg::DB_DEPTH_CLEAR),
-            z16: t.z_format() == 1,
+            z16: t.z_format() == Z_16,
         })
     }
 
@@ -105,15 +110,33 @@ impl Layout {
         if !self.z16 {
             return Ok(bits);
         }
-        // The DB's float-to-UNORM16 rounding of the clear register is not
-        // documented. Admit only values that every rounding maps alike: those
-        // whose product with 65535 is an integer (0 and 1 among them).
-        let scaled = f64::from(value) * 65535.0;
-        if scaled.fract() != 0.0 {
-            return skip("skipped_htile_clear_value_z16_rounding");
-        }
-        Ok((scaled as u32) * 0x0001_0001)
+        // READ: Mesa ac_descriptors.h (a cleared Z-only word holds only HiZ;
+        // "the DB register contain[s] the full clear values"); radeonsi
+        // programs DB_DEPTH_CLEAR as a float for every Z format, Z_16
+        // included (si_state.c), so the DB converts it to the plane format.
+        let code =
+            z16_code(value).ok_or(DrawError::Skip("skipped_htile_clear_value_z16_rounding"))?;
+        Ok(u32::from(code) * 0x0001_0001)
     }
+}
+
+/// `DB_Z_INFO.FORMAT` values (gfx7.json ZFormat) with HTILE support here.
+const Z_16: u32 = opgpu_drawstate::regs::enums::zformat::Z_16;
+const Z_32_FLOAT: u32 = opgpu_drawstate::regs::enums::zformat::Z_32_FLOAT;
+
+/// The Z_16 UNORM code of a clear depth in [0, 1], only where every conforming
+/// float-to-UNORM conversion agrees: `depth * 65535` is an integer (exact in
+/// f64: a 24-bit mantissa times a 16-bit integer). Otherwise the code would
+/// depend on the DB's rounding, which no public source states. Only 0.0 and
+/// 1.0 qualify: an f32 in (0, 1) is a dyadic fraction and 65535 is odd.
+/// READ: Vulkan spec, "Conversion From Floating-Point to Normalized
+/// Fixed-Point": c = convertFloatToUint(f * (2^b - 1), b), which returns one
+/// of the two integers closest to its argument (round to nearest is only
+/// recommended); an integral argument has a single answer.
+/// https://registry.khronos.org/vulkan/specs/latest/html/vkspec.html#fundamentals-fpfixedconv
+fn z16_code(depth: f32) -> Option<u16> {
+    let scaled = f64::from(depth) * 65535.0;
+    ((0.0..=65535.0).contains(&scaled) && scaled.fract() == 0.0).then_some(scaled as u16)
 }
 
 /// Planned semantic interpretation, carried with each immutable depth version.
@@ -268,6 +291,29 @@ impl Frame {
 mod tests {
     use super::*;
     use crate::{Map, PageImages, GPU_READ, GPU_WRITE};
+
+    #[test]
+    fn z16_clear_codes_are_exact_only() {
+        for (depth, code) in [(0.0f32, Some(0u16)), (-0.0, Some(0)), (1.0, Some(0xffff))] {
+            assert_eq!(z16_code(depth), code, "{depth}");
+        }
+        // Every f32 in (0, 1) is a dyadic fraction; 65535 is odd, so none is
+        // an exact UNORM16 code. Sample the nearest and the halfway values.
+        for depth in [
+            0.5f32,
+            0.25,
+            0.75,
+            1.0 / 65535.0,
+            32768.0 / 65535.0,
+            f32::MIN_POSITIVE,
+            1.0 - f32::EPSILON,
+        ] {
+            assert_eq!(z16_code(depth), None, "{depth}");
+        }
+        for depth in [1.5f32, -0.5, f32::NAN, f32::INFINITY] {
+            assert_eq!(z16_code(depth), None, "{depth}");
+        }
+    }
 
     pub(super) fn setup(
         write_metadata: bool,

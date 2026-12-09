@@ -7299,6 +7299,16 @@ pub(crate) fn discovery_program_unreadable(
         .then(|| format!("{what} program va={va:#x} unreadable: {e}"))
 }
 
+/// Whether an `execute` outcome completed the packet's whole effect: an
+/// executed draw, or a CB/DB block operation done in packet order, including
+/// its no-op outcomes (nothing compressed, already expanded). Every other
+/// outcome is a refusal; discovery records only those as skips.
+pub(crate) fn completed_action(action: &str) -> bool {
+    action == "draw_executed"
+        || colour_block::COMPLETED.contains(&action)
+        || depth_block::COMPLETED.contains(&action)
+}
+
 /// Whether a discovery skip reason carries the message left in
 /// `DrawEngine::discovery_shader_fault`.
 pub(crate) fn discovery_skip_has_detail(reason: &str) -> bool {
