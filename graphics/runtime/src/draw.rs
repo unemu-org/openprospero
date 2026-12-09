@@ -3424,7 +3424,7 @@ impl DrawEngine {
                         {
                             self.report_class(
                                 format!("exec ctx={ctx} {:?} {code_va:#x} {offset} {reason}", shader.stage),
-                                format!("shader EXEC refusal ctx={ctx} stage={:?} code_va={code_va:#x} offset_dw={offset} opcode={} reason={reason}; buffer-only graphics requires lane-invariant EXEC",shader.stage,instruction.name()),
+                                format!("shader EXEC refusal ctx={ctx} stage={:?} code_va={code_va:#x} offset_dw={offset} opcode={} reason={reason}; first EXEC site; the EXEC mask refusal line names the unproved instruction",shader.stage,instruction.name()),
                             );
                         }
                     }
@@ -3434,11 +3434,22 @@ impl DrawEngine {
             // An image program's call contract has a callee side
             // (`textures::coverage_callee_refusal`); image-free callers keep
             // the buffer-only gate alone.
-            if p.images {
+            // A buffer-only program admitted by the EXEC proof has the same
+            // caller side, so its callees take the same callee side; a
+            // violation keeps the program's buffer-only reason.
+            if p.images || p.buffer_exec_proved.is_some() {
                 for (&code_va, sub) in &subs {
                     if let Some(refusal) = &sub.callee_coverage_refusal {
+                        let reason = p.buffer_exec_proved.unwrap_or(refusal.0.reason);
+                        let refusal = &(
+                            crate::textures::MaskRefusal {
+                                reason,
+                                ..refusal.0.clone()
+                            },
+                            refusal.1.clone(),
+                        );
                         self.report_mask_refusal(ctx, shader.stage, code_va, sub, refusal);
-                        return skip(refusal.0.reason);
+                        return skip(reason);
                     }
                 }
             }
@@ -5871,12 +5882,54 @@ fn validate_program(p: &Program) -> Result<(), DrawError> {
             return skip("skipped_graphics_loop");
         }
     }
+    let mut proved = None;
     for (_, i) in &p.insts {
         if let Some(reason) = instruction_refusal(i, images) {
+            if BUFFER_EXEC_PROVABLE.contains(&reason)
+                && *proved.get_or_insert_with(|| buffer_exec_proof(p).is_ok())
+            {
+                continue;
+            }
             return skip(reason);
         }
     }
     Ok(())
+}
+
+/// Buffer-only EXEC refusals that the image programs' coverage allow-list
+/// (`textures::validate_masks`) can discharge for a main program. CMPX and
+/// WQM stay refused by name: the buffer-only ABI has no quad or helper model.
+pub(crate) const BUFFER_EXEC_PROVABLE: [&str; 4] = [
+    "skipped_graphics_exec_read",
+    "skipped_graphics_exec_write",
+    "skipped_graphics_exec_read_write",
+    "skipped_graphics_exec_saveexec",
+];
+
+/// The EXEC proof of a buffer-only main program (S35 exec reads, op-1y2.22).
+/// The host starts every graphics stage with EXEC all ones; the guest EXEC
+/// holds the live lanes, never none, and a buffer-only host invocation is
+/// always a live guest lane. `validate_masks` admits exactly the mask algebra,
+/// saves, restores and branches for which that difference is unobservable, as
+/// for image programs, and here no EXEC write may enable a lane outside the
+/// launch EXEC: such a lane has no host invocation. A subroutine keeps the
+/// categorical refusal: its entry EXEC is the caller's, not the launch value
+/// the proof starts from. The callee side of the call contract
+/// (`textures::coverage_callee_refusal`) is checked per draw, as for image
+/// programs.
+pub(crate) fn buffer_exec_proof(p: &Program) -> Result<(), crate::textures::MaskRefusal> {
+    if p.kind != Kind::Shader {
+        return Err(crate::textures::MaskRefusal {
+            reason: "skipped_graphics_exec_subroutine",
+            instruction: p
+                .insts
+                .iter()
+                .find(|(_, i)| buffer_exec_refusal(i).is_some())
+                .map_or(0, |(o, _)| *o),
+            rule: "subroutine EXEC starts as the caller's, not the launch value",
+        });
+    }
+    crate::textures::validate_live_lane_masks(p)
 }
 
 fn refusal_class(
@@ -8337,8 +8390,10 @@ mod tests {
     #[test]
     fn buffer_exec_refusals_distinguish_each_predicate_operation() {
         // Authored LLVM gfx701 instructions, one operation plus s_endpgm.
+        // The read is a population count of EXEC: no coverage proof admits a
+        // numeric observation (`buffer_exec_proof`).
         for (word, name) in [
-            (0xbe80047e, "read"),
+            (0xbe8a107e, "read"),
             (0xbefe0400, "write"),
             (0x87fe007e, "read_write"),
             (0xbe80246a, "saveexec"),
@@ -8350,6 +8405,111 @@ mod tests {
             assert_eq!(DrawEngine::program_refusal(&p), Some(expected.as_str()));
         }
     }
+    /// Authored LLVM gfx701 words (llvm-mc -mcpu=gfx701). The LN26 vertex
+    /// shapes (docs/research/s35-exec-reads.md): a uniform condition widened
+    /// to a lane mask with `s_cselect_b64 s, exec, 0`, a per-lane if/else with
+    /// saveexec, ANDN2 else and restore, and a save/restore around a VCC branch.
+    const FETCH: [u32; 3] = [0xe00c2000, 0x80000400, 0xbf8c0f70];
+    const EXP_END: [u32; 3] = [0xf80008cf, 0x07060504, 0xbf810000];
+    fn vertex(body: &[u32]) -> Program {
+        let words = [&FETCH[..], body, &EXP_END].concat();
+        Program::build(&words, Kind::Shader).unwrap()
+    }
+    const UNIFORM_SELECT: [u32; 9] = [
+        0xbf078008, // s_cmp_lg_u32 s8, 0
+        0x858a807e, // s_cselect_b64 s[10:11], exec, 0
+        0xbeea040a, // s_mov_b64 vcc, s[10:11]
+        0xbf860001, // s_cbranch_vccz +1
+        0x100808f0, // v_mul_f32 v4, 0.5, v4
+        0x87ea0a7e, // s_and_b64 vcc, exec, s[10:11]
+        0xbf860001, // s_cbranch_vccz +1
+        0x100a0af0, // v_mul_f32 v5, 0.5, v5
+        0xbf800000, // s_nop
+    ];
+    const IF_ELSE: [u32; 6] = [
+        0x7c080880, // v_cmp_gt_f32 vcc, 0, v4
+        0xbeea246a, // s_and_saveexec_b64 vcc, vcc
+        0x100a0af0, // v_mul_f32 v5, 0.5, v5
+        0x8afe7e6a, // s_andn2_b64 exec, vcc, exec
+        0x100808f0, // v_mul_f32 v4, 0.5, v4
+        0xbefe046a, // s_mov_b64 exec, vcc
+    ];
+    const SKIP_IF: [u32; 5] = [
+        0x7c0808f5, // v_cmp_gt_f32 vcc, -2.0, v4
+        0xbe8c246a, // s_and_saveexec_b64 s[12:13], vcc
+        0xbf880001, // s_cbranch_execz +1
+        0x100a0af0, // v_mul_f32 v5, 0.5, v5
+        0xbefe040c, // s_mov_b64 exec, s[12:13]
+    ];
+    const SAVE_RESTORE: [u32; 6] = [
+        0xbe98047e, // s_mov_b64 s[24:25], exec
+        0xd00c006a, 0x00010008, // v_cmp_ge_f32_e64 vcc, s8, 0
+        0xbf860001, // s_cbranch_vccz +1
+        0x100808f0, // v_mul_f32 v4, 0.5, v4
+        0xbefe0418, // s_mov_b64 exec, s[24:25]
+    ];
+
+    #[test]
+    fn buffer_exec_proof_admits_the_exact_vertex_shapes() {
+        for body in [&UNIFORM_SELECT[..], &IF_ELSE, &SKIP_IF, &SAVE_RESTORE] {
+            let p = vertex(body);
+            assert!(p
+                .insts
+                .iter()
+                .any(|(_, i)| buffer_exec_refusal(i).is_some()));
+            assert_eq!(DrawEngine::program_refusal(&p), None, "{body:x?}");
+            assert_eq!(buffer_exec_proof(&p), Ok(()));
+        }
+    }
+
+    #[test]
+    fn buffer_exec_proof_keeps_unproved_shapes_refused_by_name() {
+        for (body, reason) in [
+            // Dead lanes are observable: !EXEC is zero on the host only.
+            (
+                &[0x898ac17e, 0xbf850001, 0x100808f0][..],
+                "skipped_graphics_exec_read",
+            ),
+            // SCC from EXEC itself selects: the host and guest choices may differ.
+            (
+                &[0x878cc17e, 0x858a807e, 0x87ea0a7e, 0xbf860001, 0x100808f0],
+                "skipped_graphics_exec_read",
+            ),
+            // A mask from user data is not a coverage pattern.
+            (&[0xbefe0408], "skipped_graphics_exec_write"),
+            // Lanes outside the launch EXEC have no host invocation.
+            (&[0x88fec17e], "skipped_graphics_exec_read_write"),
+            (&[0xbefe04c1], "skipped_graphics_exec_write"),
+            // ANDN2-saveexec of all ones: !old_EXEC, the op-pm5 reviewer case.
+            (&[0xbe8c27c1, 0xbefe040c], "skipped_graphics_exec_saveexec"),
+            // CMPX and WQM keep their categorical refusals.
+            (&[0x7c220300], "skipped_graphics_exec_cmpx"),
+            (&[0xbefe0a7e], "skipped_graphics_exec_wqm"),
+            // After a provable save, WQM of EXEC leaves the launch EXEC: the
+            // proof refuses, so the first reason (the read) is counted.
+            (
+                &[0xbe98047e, 0xbefe0a7e, 0xbefe0418],
+                "skipped_graphics_exec_read",
+            ),
+        ] {
+            assert_eq!(
+                DrawEngine::program_refusal(&vertex(body)),
+                Some(reason),
+                "{body:x?}"
+            );
+        }
+        // A subroutine's entry EXEC is the caller's: categorical refusal.
+        let sub = Program::build(&[0xbe98047e, 0xbefe0418, 0xbe802006], Kind::Subroutine).unwrap();
+        assert_eq!(
+            DrawEngine::program_refusal(&sub),
+            Some("skipped_graphics_exec_read")
+        );
+        assert_eq!(
+            buffer_exec_proof(&sub).unwrap_err().reason,
+            "skipped_graphics_exec_subroutine"
+        );
+    }
+
     #[test]
     fn explicit_exec_reads_and_writes_are_outside_virtual_lane_slice() {
         assert_eq!(

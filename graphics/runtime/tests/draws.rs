@@ -12524,3 +12524,173 @@ fn vertex_image_with_offset_fetch_matches_vertex_colours() {
         }
     }
 }
+
+/// S35 exec reads (op-1y2.22, docs/research/s35-exec-reads.md): buffer-only
+/// vertex shaders of the LN26 shapes. The fixture's fetch, `s_mov_b32 s8, k`,
+/// `body`, then the fixture's position export. Authored LLVM gfx701 words.
+fn buffer_exec_vertex(k: u32, body: &[u32]) -> opgpu_runtime::dump::Dump {
+    let vs = [
+        &[0xe00c2000, 0x80000400, 0xbf8c0f70, 0xbe8803ff, k][..],
+        body,
+        &[0xf80008cf, 0x07060504, 0xbf810000],
+    ]
+    .concat();
+    let mut dump = with_shaders(Some(&vs), None);
+    // 32 SGPRs (s[24:25] is the highest used), 8 VGPRs.
+    edit_register(
+        &mut dump,
+        opgpu_drawstate::regs::reg::SPI_SHADER_PGM_RSRC1_VS,
+        0x002c00c1,
+    );
+    dump
+}
+const EXEC_UNIFORM_SELECT: [u32; 8] = [
+    0xbf078008, // s_cmp_lg_u32 s8, 0
+    0x858a807e, // s_cselect_b64 s[10:11], exec, 0
+    0xbeea040a, // s_mov_b64 vcc, s[10:11]
+    0xbf860001, // s_cbranch_vccz +1
+    0x100808f0, // v_mul_f32 v4, 0.5, v4
+    0x87ea0a7e, // s_and_b64 vcc, exec, s[10:11]
+    0xbf860001, // s_cbranch_vccz +1
+    0x100a0af0, // v_mul_f32 v5, 0.5, v5
+];
+const EXEC_IF_ELSE: [u32; 6] = [
+    0x7c080880, // v_cmp_gt_f32 vcc, 0, v4 (vertices 0 and 2)
+    0xbeea246a, // s_and_saveexec_b64 vcc, vcc
+    0x100a0af0, // v_mul_f32 v5, 0.5, v5
+    0x8afe7e6a, // s_andn2_b64 exec, vcc, exec
+    0x100808f0, // v_mul_f32 v4, 0.5, v4
+    0xbefe046a, // s_mov_b64 exec, vcc
+];
+/// `threshold`: inline -2.0 (no vertex: the EXECZ branch is taken) or 0.
+fn exec_skip_if(threshold: u32) -> [u32; 5] {
+    [
+        0x7c080800 | threshold, // v_cmp_gt_f32 vcc, threshold, v4
+        0xbe8c246a,             // s_and_saveexec_b64 s[12:13], vcc
+        0xbf880001,             // s_cbranch_execz +1
+        0x100a0af0,             // v_mul_f32 v5, 0.5, v5
+        0xbefe040c,             // s_mov_b64 exec, s[12:13]
+    ]
+}
+const EXEC_SAVE_RESTORE: [u32; 6] = [
+    0xbe98047e, // s_mov_b64 s[24:25], exec
+    0xd00c006a, 0x00010008, // v_cmp_ge_f32_e64 vcc, s8, 0
+    0xbf860001, // s_cbranch_vccz +1
+    0x100808f0, // v_mul_f32 v4, 0.5, v4
+    0xbefe0418, // s_mov_b64 exec, s[24:25]
+];
+fn buffer_exec_cases() -> Vec<(&'static str, opgpu_runtime::dump::Dump)> {
+    vec![
+        ("select k=1", buffer_exec_vertex(1, &EXEC_UNIFORM_SELECT)),
+        ("select k=0", buffer_exec_vertex(0, &EXEC_UNIFORM_SELECT)),
+        ("if/else", buffer_exec_vertex(0, &EXEC_IF_ELSE)),
+        ("skip some", buffer_exec_vertex(0, &exec_skip_if(0x80))),
+        ("skip none", buffer_exec_vertex(0, &exec_skip_if(0xf5))),
+        (
+            "save k=1.0",
+            buffer_exec_vertex(1f32.to_bits(), &EXEC_SAVE_RESTORE),
+        ),
+        (
+            "save k=-1.0",
+            buffer_exec_vertex((-1f32).to_bits(), &EXEC_SAVE_RESTORE),
+        ),
+    ]
+}
+
+/// The exact shapes pass the program gate, compile and validate (native and
+/// spill), and gcn::interp with the partial wave (EXEC = 0b111) moves the
+/// vertices the way each case intends.
+#[test]
+fn buffer_exec_vertex_shapes_are_admitted_and_validate() {
+    let f = |p: [f32; 2]| [p[0], p[1], 0., 1.].map(f32::to_bits);
+    let expected = [
+        [f([-0.5, -0.5]), f([0.5, -0.5]), f([-0.5, 0.5])],
+        [f([-1., -1.]), f([1., -1.]), f([-1., 1.])],
+        [f([-1., -0.5]), f([0.5, -1.]), f([-1., 0.5])],
+        [f([-1., -0.5]), f([1., -1.]), f([-1., 0.5])],
+        [f([-1., -1.]), f([1., -1.]), f([-1., 1.])],
+        [f([-0.5, -1.]), f([0.5, -1.]), f([-0.5, 1.])],
+        [f([-1., -1.]), f([1., -1.]), f([-1., 1.])],
+    ];
+    for ((name, dump), expected) in buffer_exec_cases().into_iter().zip(expected) {
+        assert_eq!(
+            interpret_vertices(dump.clone(), true),
+            expected.to_vec(),
+            "{name}"
+        );
+        compile_frame(dump);
+    }
+}
+
+/// GPU differential: each shape renders the pixels of the plain fixture
+/// whose vertex buffer holds the positions gcn::interp computed for the
+/// partial wave and its live-lane masks.
+#[test]
+#[ignore = "requires headless Vulkan; buffer-only EXEC shapes against gcn::interp"]
+fn buffer_exec_vertex_shapes_match_the_interpreter_on_the_gpu() {
+    for (name, dump) in buffer_exec_cases() {
+        let positions = interpret_vertices(dump.clone(), true);
+        let mut reference = fixture::fixture();
+        let bytes = opgpu_pm4::words::to_bytes(&positions.concat());
+        page_mut(&mut reference, 0)[512..512 + bytes.len()].copy_from_slice(&bytes);
+        let expected = execute_synthetic_pixels(reference);
+        assert!(expected.as_chunks::<4>().0.contains(&[0, 255, 128, 255]));
+        assert_eq!(execute_synthetic_pixels(dump), expected, "{name}");
+    }
+}
+
+/// Shapes without a proof keep their buffer-only names, preserve pixels and
+/// complete the EOP.
+#[test]
+fn buffer_exec_unproved_vertex_shapes_keep_their_names() {
+    for (body, reason) in [
+        // !EXEC as a branch condition: zero on the host, the dead lanes on hardware.
+        (
+            &[0x898ac17e, 0xbf850001, 0x100808f0][..],
+            "skipped_graphics_exec_read",
+        ),
+        // Population count of EXEC.
+        (&[0xbe8a107e], "skipped_graphics_exec_read"),
+        // ANDN2-saveexec of all ones and restore.
+        (&[0xbe8c27c1, 0xbefe040c], "skipped_graphics_exec_saveexec"),
+    ] {
+        assert_refusal_preserves_pixels_and_eop(buffer_exec_vertex(0, body), reason);
+    }
+}
+
+/// The call contract of image programs applies to a buffer-only VS that the
+/// EXEC proof admits: a fetch shader that leaves a per-lane mask in scalar
+/// state refuses it, by its buffer-only name. Without EXEC use the same
+/// fetch shader stays admitted.
+#[test]
+fn buffer_exec_vertex_callee_contract() {
+    use opgpu_drawstate::regs::reg;
+    let fixture = |save: bool, lane_mask: bool| {
+        let mut vs = vec![0xbe862104]; // s_swappc_b64 s[6:7], s[4:5]
+        if save {
+            vs.extend([0xbe98047e, 0xbefe0418]); // save, restore EXEC
+        }
+        vs.extend([0xf80008cf, 0x07060504, 0xbf810000]);
+        let mut fetch = vec![0xe00c2000, 0x80000400, 0xbf8c0f70];
+        if lane_mask {
+            fetch.push(0x7d840080); // v_cmp_eq_u32 vcc, 0, v0
+        }
+        fetch.push(0xbe802006); // s_setpc_b64 s[6:7]
+        let mut dump = fixture::fixture_with(
+            16384,
+            &[
+                (reg::SPI_SHADER_PGM_RSRC1_VS, 0x002c00c1),
+                (reg::SPI_SHADER_PGM_RSRC2_VS, 12),
+                (reg::SPI_SHADER_USER_DATA_VS_0 + 4, 0x4080),
+                (reg::SPI_SHADER_USER_DATA_VS_0 + 5, 1),
+            ],
+        );
+        let page = page_mut(&mut dump, 0);
+        page[..vs.len() * 4].copy_from_slice(&opgpu_pm4::words::to_bytes(&vs));
+        page[128..128 + fetch.len() * 4].copy_from_slice(&opgpu_pm4::words::to_bytes(&fetch));
+        dump
+    };
+    assert_refusal_preserves_pixels_and_eop(fixture(true, true), "skipped_graphics_exec_read");
+    compile_frame(fixture(true, false));
+    compile_frame(fixture(false, true));
+}

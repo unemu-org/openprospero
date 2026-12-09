@@ -1502,9 +1502,11 @@ impl HostAbi for GraphicsAbi {
             _ => Err(AbiError::Undefined(r)),
         }
     }
-    // Buffer-only draws retain the lane-invariant slice. Image draws use native
-    // per-invocation predicate bits; the mask gate forbids lane-selection values
-    // and whole-wave observations. Neither path assumes a wave64 subgroup.
+    // Image PSs use native per-invocation predicate bits. Every other stage and
+    // buffer-only PSs use bit 0 for every invocation: the mask gate (images, or
+    // `draw::buffer_exec_proof` for buffer-only EXEC use) forbids lane-selection
+    // values and whole-wave observations, so only each invocation's own bit is
+    // read. Neither path assumes a wave64 subgroup.
     fn lane(&mut self, s: &mut Spv) -> R<Word> {
         if self.subgroup_lane != 0 {
             return Ok(s.load(s.t.u32, self.subgroup_lane)?);

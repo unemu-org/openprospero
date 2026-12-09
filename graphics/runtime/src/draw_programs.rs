@@ -38,6 +38,11 @@ pub(super) struct Analyzed {
     /// (`opgpu_gcn_spirv::scc_scalar_load_sites`).
     pub scc_loads: std::collections::BTreeSet<usize>,
     pub exec_mask_refusal: Option<(crate::textures::MaskRefusal, Vec<u32>)>,
+    /// A buffer-only main program admitted by the EXEC proof
+    /// (`draw::buffer_exec_proof`): its first discharged reason. Its callees
+    /// must meet the image programs' callee contract; a violation keeps this
+    /// reason. None when no proof was needed, and for image programs.
+    pub buffer_exec_proved: Option<&'static str>,
     /// A subroutine's refusal as the callee of an image program
     /// (`textures::coverage_callee_refusal`), with its words like
     /// `exec_mask_refusal`. Always None for a main program.
@@ -56,6 +61,7 @@ impl Analyzed {
             Err(DrawError::Skip(reason)) => Err(reason),
             Err(DrawError::Fault(_)) => unreachable!("program validation is byte-only"),
         };
+        let images = program.insts.iter().any(|(_, i)| i.format == Format::Mimg);
         let mut parameter_exports = BTreeMap::new();
         let mut output_exports = [0; 9];
         for (_, instruction) in &program.insts {
@@ -95,17 +101,33 @@ impl Analyzed {
                     _ => None,
                 })
                 .collect(),
-            images: program.insts.iter().any(|(_, i)| i.format == Format::Mimg),
+            images,
             call_clobbers: OnceLock::new(),
             lds: program.insts.iter().any(|(_, i)| {
                 i.format == Format::Ds || matches!(i.body, Body::Buffer { lds: true, .. })
             }),
-            exec_mask_refusal: if validation
-                .is_err_and(|reason| reason.starts_with("skipped_image_exec_"))
-            {
-                crate::textures::validate_masks_detail(&program)
-                    .err()
-                    .map(|why| (why, Vec::new()))
+            exec_mask_refusal: match validation {
+                Err(reason) if reason.starts_with("skipped_image_exec_") => {
+                    crate::textures::validate_masks_detail(&program)
+                        .err()
+                        .map(|why| (why, Vec::new()))
+                }
+                // A buffer-only refusal by an EXEC reason the proof could
+                // discharge: the proof failed. Report where, under the
+                // counted reason.
+                Err(reason) if super::BUFFER_EXEC_PROVABLE.contains(&reason) => {
+                    super::buffer_exec_proof(&program)
+                        .err()
+                        .map(|why| (crate::textures::MaskRefusal { reason, ..why }, Vec::new()))
+                }
+                _ => None,
+            },
+            buffer_exec_proved: if validation.is_ok() && !images {
+                program
+                    .insts
+                    .iter()
+                    .filter_map(|(_, i)| super::instruction_refusal(i, false))
+                    .find(|reason| super::BUFFER_EXEC_PROVABLE.contains(reason))
             } else {
                 None
             },
@@ -585,6 +607,37 @@ mod tests {
                 .0
                 .instruction,
             2
+        );
+    }
+
+    #[test]
+    fn buffer_exec_refusal_names_the_unproved_instruction_and_proof_records_its_reason() {
+        // s_mov_b64 s[24:25],exec; s_xor_b64 s[10:11],exec,-1; s_cbranch_scc1 +1;
+        // v_mul_f32 v4,0.5,v4; s_mov_b64 exec,s[24:25]; s_endpgm. Buffer-only.
+        let code = [
+            0xbe98047e, 0x898ac17e, 0xbf850001, 0x100808f0, 0xbefe0418, 0xbf810000,
+        ];
+        let (maps, mut mem) = memory(&code);
+        let cache = Programs::default();
+        let refused = read(&cache, &maps, &mem, 0x4000, Kind::Shader);
+        assert_eq!(refused.validation, Err("skipped_graphics_exec_read"));
+        assert_eq!(refused.buffer_exec_proved, None);
+        let (why, words) = refused.exec_mask_refusal.as_ref().unwrap();
+        assert_eq!(
+            (why.reason, why.instruction, &words[..]),
+            ("skipped_graphics_exec_read", 1, &code[1..2])
+        );
+        let mut engine = super::super::DrawEngine::default();
+        engine.report_exec_mask(7, opgpu_drawstate::state::Stage::Vs, 0x4000, &refused);
+        assert_eq!(engine.reported.len(), 1);
+        // XOR with 0 instead: an exact copy of EXEC, admitted by the proof.
+        mem.write(1, 4, &0x898a807eu32.to_le_bytes()).unwrap();
+        let admitted = read(&cache, &maps, &mem, 0x4000, Kind::Shader);
+        assert_eq!(admitted.validation, Ok(()));
+        assert!(admitted.exec_mask_refusal.is_none());
+        assert_eq!(
+            admitted.buffer_exec_proved,
+            Some("skipped_graphics_exec_read")
         );
     }
 

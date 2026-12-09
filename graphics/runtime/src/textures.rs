@@ -705,6 +705,15 @@ impl CoverageFact {
     fn unsupported(self) -> bool {
         self.value == Some(CoverageValue::Unknown)
     }
+    /// A subset of the launch EXEC: the launch EXEC, none, or a per-lane
+    /// predicate bounded by either.
+    fn within_launch(self) -> bool {
+        use CoverageValue::*;
+        matches!(
+            self.value.unwrap_or(self.predicate_coverage),
+            Exec0 | Const(0)
+        )
+    }
     fn coverage(self) -> CoverageValue {
         self.value.unwrap_or(self.predicate_coverage)
     }
@@ -936,6 +945,10 @@ struct MaskPatterns {
     pairs: [CoverageSet; 128],
     derived_halves: u128,
     scc: CoverageSet,
+    /// Buffer-only programs (`draw::buffer_exec_proof`): every EXEC write must
+    /// stay within the launch EXEC. Their host invocations are exactly the
+    /// live guest lanes, so lanes outside it have no host counterpart.
+    live_lanes_only: bool,
 }
 impl MaskPatterns {
     fn initial() -> Self {
@@ -943,6 +956,7 @@ impl MaskPatterns {
             pairs: [CoverageSet::UNKNOWN; 128],
             derived_halves: 3 << 126,
             scc: CoverageSet::UNKNOWN,
+            live_lanes_only: false,
         };
         state.pairs[125] = CoverageSet::unknown(true);
         state.pairs[126] = CoverageSet::known(CoverageValue::Exec0);
@@ -1327,6 +1341,15 @@ impl MaskPatterns {
                     }
                     dest = Some((sdst, out));
                     scc = Some(out);
+                } else if name == "s_cselect_b64" && !self.scc.exec_derived() {
+                    // SCC is independent of EXEC, so host and guest select the
+                    // same operand: the result is one of the two whole masks,
+                    // exactly as if an SCC branch had copied either of them
+                    // and the paths joined. SCC itself is not written.
+                    let mut out = a;
+                    out.join(b);
+                    admitted = !out.unsupported();
+                    dest = Some((sdst, out));
                 }
             }
             Body::Vopc { .. } => {
@@ -1363,6 +1386,12 @@ impl MaskPatterns {
             && (writes.regs & exec_bits != exec_bits || exec.is_none_or(|f| f.unsupported()))
         {
             return Err("EXEC write has no admitted coverage pattern");
+        }
+        if self.live_lanes_only
+            && writes.regs & exec_bits != 0
+            && exec.is_some_and(|f| !f.members().iter().all(|m| m.within_launch()))
+        {
+            return Err("EXEC write may hold lanes outside the launch EXEC");
         }
         // Coverage masks may only live in ordinary SGPR pairs, VCC, or
         // EXEC. Do not let a copy configure M0, scratch/aperture or trap state
@@ -1467,8 +1496,24 @@ impl MaskPatterns {
 }
 
 pub(crate) fn validate_masks_detail(p: &Program) -> Result<(), MaskRefusal> {
+    validate_masks_from(p, MaskPatterns::initial())
+}
+
+/// `validate_masks_detail` for a buffer-only main program: additionally, no
+/// EXEC write may hold a lane outside the launch EXEC (`within_launch`).
+pub(crate) fn validate_live_lane_masks(p: &Program) -> Result<(), MaskRefusal> {
+    validate_masks_from(
+        p,
+        MaskPatterns {
+            live_lanes_only: true,
+            ..MaskPatterns::initial()
+        },
+    )
+}
+
+fn validate_masks_from(p: &Program, initial: MaskPatterns) -> Result<(), MaskRefusal> {
     let mut incoming = vec![None; p.blocks.len()];
-    incoming[0] = Some(([false; 108], MaskPatterns::initial()));
+    incoming[0] = Some(([false; 108], initial));
     for (index, block) in p.blocks.iter().enumerate() {
         let Some((mut masks, mut coverage)) = incoming[index] else {
             continue;
@@ -1519,11 +1564,18 @@ pub(crate) fn validate_masks_detail(p: &Program) -> Result<(), MaskRefusal> {
                 }
                 Body::Sop2 { sdst, ssrc0, ssrc1 } => {
                     dest = Some((sdst, if i.name().ends_with("b64") { 2 } else { 1 }));
+                    // CSELECT picks one whole mask; its SCC is checked by
+                    // `MaskPatterns::admit` (independent of EXEC).
                     tag = is_mask(ssrc0)
                         && is_mask(ssrc1)
                         && matches!(
                             i.name(),
-                            "s_and_b64" | "s_andn2_b64" | "s_or_b64" | "s_orn2_b64" | "s_xor_b64"
+                            "s_and_b64"
+                                | "s_andn2_b64"
+                                | "s_or_b64"
+                                | "s_orn2_b64"
+                                | "s_xor_b64"
+                                | "s_cselect_b64"
                         );
                     if [sdst, ssrc0, ssrc1]
                         .into_iter()
@@ -1700,6 +1752,7 @@ pub(crate) fn coverage_callee_refusal(p: &Program) -> Option<MaskRefusal> {
                     pairs: [CoverageSet::UNKNOWN; 128],
                     derived_halves: carry,
                     scc: CoverageSet::UNKNOWN,
+                    live_lanes_only: false,
                 };
                 if !state.independent_reads(i) {
                     return refusal(offset, "subroutine of an image program reads its VCC carry");
@@ -2564,6 +2617,77 @@ mod tests {
         }
     }
 
+    /// `s_cselect_b64 d, a, b` under an EXEC-independent SCC is the join of
+    /// two copies (S35 exec reads): the LN26 uniform-condition lane mask.
+    #[test]
+    fn coverage_cselect_joins_whole_masks_under_independent_scc() {
+        let cmp = 0xbf078008; // s_cmp_lg_u32 s8, 0
+        let select = 0x858a807e; // s_cselect_b64 s[10:11], exec, 0
+        let and = 0x87ea0a7e; // s_and_b64 vcc, exec, s[10:11]
+        let vccz = 0xbf860001; // s_cbranch_vccz +1
+        let mul = 0x100808f0; // v_mul_f32 v4, 0.5, v4
+        let restore = 0xbefe040a; // s_mov_b64 exec, s[10:11]
+        for words in [
+            &[cmp, select, and, vccz, mul][..],
+            &[cmp, select, 0xbeea040a, vccz, mul],
+            // {EXEC, 0} as EXEC: the selected arm runs, or none does.
+            &[cmp, select, restore, 0xbf880001, mul],
+        ] {
+            assert_eq!(validate_masks(&mask_program(words)), Ok(()), "{words:x?}");
+        }
+        for (words, at, rule) in [
+            // SCC computed from EXEC: host and guest may select differently.
+            (
+                &[0x878cc17e, select, and, vccz, mul][..],
+                1,
+                "instruction is not an admitted use of EXEC-derived state",
+            ),
+            // A user SGPR pair is not a mask.
+            (&[cmp, 0x85ea087e], 1, "unsupported EXEC mask operand"),
+            // A numeric use of the selected mask.
+            (
+                &[cmp, select, 0xbe8a100a],
+                2,
+                "instruction is not an admitted use of EXEC-derived state",
+            ),
+            // Per-lane reads keep the image programs' predicate rule.
+            (
+                &[cmp, select, 0xd2000004, 0x002a0b04],
+                2,
+                "instruction is not an admitted use of EXEC-derived state",
+            ),
+        ] {
+            let why = validate_masks_detail(&mask_program(words)).unwrap_err();
+            assert_eq!((why.instruction, why.rule), (at, rule), "{words:x?}");
+        }
+    }
+
+    /// Buffer-only programs: EXEC may only shrink within the launch EXEC.
+    #[test]
+    fn live_lane_masks_keep_exec_within_the_launch_exec() {
+        let restore_if_else = [
+            0xbe98047e, // s_mov_b64 s[24:25], exec
+            0x7c080880, // v_cmp_gt_f32 vcc, 0, v4
+            0xbeea246a, // s_and_saveexec_b64 vcc, vcc
+            0x8afe7e6a, // s_andn2_b64 exec, vcc, exec
+            0xbefe0480, // s_mov_b64 exec, 0
+            0xbefe0418, // s_mov_b64 exec, s[24:25]
+        ];
+        assert_eq!(
+            validate_live_lane_masks(&mask_program(&restore_if_else)),
+            Ok(())
+        );
+        for words in [&[0x88fec17e][..], &[0xbefe04c1], &[0xbe8c25c1]] {
+            // s_or_b64 exec,exec,-1; s_mov_b64 exec,-1; s_or_saveexec_b64 s[12:13],-1
+            let why = validate_live_lane_masks(&mask_program(words)).unwrap_err();
+            assert_eq!(
+                (why.instruction, why.rule),
+                (0, "EXEC write may hold lanes outside the launch EXEC"),
+                "{words:x?}"
+            );
+        }
+    }
+
     #[test]
     fn coverage_review3_scc_copy_refuses() {
         let unsafe_code = mask_program(&[
@@ -2655,6 +2779,7 @@ mod tests {
                             pairs: [CoverageSet::UNKNOWN; 128],
                             derived_halves: 0,
                             scc: CoverageSet::UNKNOWN,
+                            live_lanes_only: false,
                         };
                         match alias {
                             Operand::Scc => state.scc = CoverageSet::unknown(true),
