@@ -3618,6 +3618,14 @@ impl DrawEngine {
                 Vec::new()
             };
             let texture_prep = self.prep_mark();
+            // New native image operations need actual format/MinLod capabilities
+            // before route planning, including on the device's first draw.
+            if self.gpu.is_none() && p.insts.iter().any(|(_, i)| {
+                i.name().starts_with("image_gather4") || (i.name().starts_with("image_sample")
+                    && i.name().split('_').any(|p| matches!(p, "d" | "cd" | "cl")))
+            }) {
+                self.gpu = Some(self.create_gpu()?);
+            }
             let float_validation = image_bindings
                 .values()
                 .any(|b| b.resources.iter().any(|r| r.descriptor().num_format() == 7));
@@ -3738,7 +3746,12 @@ impl DrawEngine {
             let mut abi = shader_abi(shader.clone(), launch, d)
                 .with_images(image_bindings)
                 .with_native_images(native_routes)
-                .with_native_reasons(native_reasons);
+                .with_native_reasons(native_reasons)
+                .with_shader_resource_min_lod(
+                    self.gpu
+                        .as_ref()
+                        .is_some_and(|gpu| gpu.supports_shader_resource_min_lod()),
+                );
             // Small draws retain the direct wrapper: its extra guest executions
             // cost less than allocating and dispatching an export buffer. Bound
             // exports and indices to the per-draw geometry budget. Its maximum

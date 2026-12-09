@@ -116,6 +116,7 @@ pub struct StateAbi {
     /// Opt-in test launch premise: subgroup quads coincide with consecutive local
     /// invocation quads. The ignored image differential checks this premise too.
     pub image_quads: bool,
+    pub image_min_lod: bool,
     /// The wave's SGPR allocation ([`HostAbi::sgpr_allocation`]).
     pub sgprs: u32,
     /// The wave's VGPR allocation ([`HostAbi::vgpr_allocation`]).
@@ -149,6 +150,7 @@ impl Default for StateAbi {
             fetch_tables: true,
             images: None,
             image_quads: false,
+            image_min_lod: false,
             sgprs: 104,
             vgprs: 256,
             mode: 0,
@@ -337,6 +339,9 @@ impl StateAbi {
 }
 
 impl HostAbi for StateAbi {
+    fn shader_resource_min_lod(&self) -> bool {
+        self.image_min_lod
+    }
     fn buffer_fetch_tables(&self) -> bool {
         self.fetch_tables
     }

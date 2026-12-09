@@ -307,6 +307,11 @@ pub trait State {
 /// the block the recompiler has selected in [`Spv::b`]; `begin` and `entry` run outside
 /// any function.
 pub trait HostAbi {
+    /// Whether the device enabled Vulkan shaderResourceMinLod.
+    fn shader_resource_min_lod(&self) -> bool {
+        false
+    }
+
     /// Allow ordered fetch tables for compatible buffer reads with stable inputs.
     /// Faults must be reported independently of their static instruction offset:
     /// one dynamic table row shares the call site's offset. Architectural register
@@ -348,6 +353,10 @@ pub trait HostAbi {
     /// The image stores unsigned guest component bits, converted by the same
     /// GCN helper as software texel reads (including normalized/float formats).
     fn native_image_raw(&self, _site: usize, _resource: usize, _sampler: usize) -> bool {
+        false
+    }
+    /// This native image is a depth view with a comparison sampler.
+    fn native_image_dref(&self, _site: usize, _resource: usize, _sampler: usize) -> bool {
         false
     }
     /// Hardware-sampling admission, independent of the backing image's width.

@@ -142,6 +142,7 @@ pub struct Device {
     pub name: String,
     pub fragment_quads: bool,
     sampler_anisotropy: bool,
+    shader_resource_min_lod: bool,
     image_cube_array: bool,
 }
 
@@ -276,6 +277,11 @@ impl Vk {
     pub fn preparation_profile(&self) -> &PreparationProfile {
         &self.lane.preparation_profile
     }
+    /// Vulkan feature enabled for the SPIR-V MinLod operand.
+    pub fn supports_shader_resource_min_lod(&self) -> bool {
+        self.shader_resource_min_lod
+    }
+
     pub fn supports_anisotropy(&self, ratio: u32) -> bool {
         ratio == 0
             || (self.sampler_anisotropy && ratio as f32 <= self.limits.max_sampler_anisotropy)
@@ -760,6 +766,7 @@ impl Vk {
                 .queue_priorities(&prio)];
             let enabled = vk::PhysicalDeviceFeatures::default()
                 .sampler_anisotropy(feats.sampler_anisotropy != 0)
+                .shader_resource_min_lod(feats.shader_resource_min_lod != 0)
                 // Host-decoded BCn textures (S35); without it they refuse by name.
                 .texture_compression_bc(feats.texture_compression_bc != 0)
                 // Cube-array views (S35); without it they refuse by name.
@@ -913,6 +920,7 @@ impl Vk {
                     name,
                     fragment_quads,
                     sampler_anisotropy: feats.sampler_anisotropy != 0,
+                    shader_resource_min_lod: feats.shader_resource_min_lod != 0,
                     image_cube_array: feats.image_cube_array != 0,
                 }),
                 lane: Lane::default(),
@@ -3624,6 +3632,7 @@ mod tests {
                     name: String::new(),
                     fragment_quads: false,
                     sampler_anisotropy: false,
+                    shader_resource_min_lod: false,
                     image_cube_array: false,
                 }),
                 lane: Lane::default(),

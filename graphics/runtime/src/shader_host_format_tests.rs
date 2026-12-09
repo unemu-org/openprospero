@@ -9,6 +9,9 @@ use opgpu_gcn_spirv::image::{AdmissionError, HostFormat, SampleType};
 use crate::Backing as _;
 use opgpu_surface::resolve::Refusal;
 
+#[path = "shader_gradient_tests.rs"]
+mod gradients;
+
 const LINEAR: u32 = 8;
 const THIN_1D: u32 = 13;
 
@@ -101,7 +104,7 @@ fn host_case(
     }
     let site = code.len();
     let op = opcodes::MIMG.iter().find(|(_, n)| *n == name).unwrap().0 as u32;
-    let mask = if name.contains("_c") {
+    let mask = if name.starts_with("image_gather4") || name.contains("_c") {
         1
     } else if name == "image_get_lod" {
         3
@@ -950,5 +953,166 @@ fn packed_float_and_srgb_gpu_samples_decode_channels_and_alpha() {
             1. / 255.,
             "RGBA8 sRGB with linear alpha",
         );
+    }
+}
+
+fn advanced_compile(c: &Case, min_lod: bool) -> (Compilation, Vec<opgpu_vulkan::TextureBinding>) {
+    let (routes, textures, reasons) = plan(c, false);
+    let mut a = abi()
+        .with_images(BTreeMap::from([(c.sites[0], c.bindings.clone())]))
+        .with_native_images(routes)
+        .with_native_reasons(reasons)
+        .with_shader_resource_min_lod(min_lod);
+    (build(&c.code, &mut a), textures)
+}
+
+fn image_ops(words: &[u32], op: opgpu_gcn_spirv::rspirv::spirv::Op) -> usize {
+    let m = opgpu_gcn_spirv::rspirv::dr::load_words(words).unwrap();
+    m.all_inst_iter().filter(|i| i.class.opcode == op).count()
+}
+
+#[test]
+fn native_gather_gradients_use_real_image_instructions_and_named_bc_refusals() {
+    use opgpu_gcn_spirv::rspirv::{
+        dr::Operand,
+        spirv::{ImageOperands, Op},
+    };
+    for (dfmt, nfmt, block) in [
+        (35, 0, checker_bc1 as fn(u32, u32, u32) -> Vec<u8>),
+        (37, 9, checker_bc3 as fn(u32, u32, u32) -> Vec<u8>),
+    ] {
+        let t = tsharp(dfmt, nfmt, 64, 64, 1, THIN_1D);
+        for name in [
+            "image_gather4",
+            "image_gather4_l",
+            "image_gather4_b",
+            "image_gather4_c_o",
+            "image_gather4_lz_o",
+        ] {
+            let mut addr = Vec::new();
+            if name.ends_with("_o") {
+                addr.push(0x003f);
+            }
+            if name.split('_').any(|p| p == "b") {
+                addr.push(0);
+            }
+            if name.split('_').any(|p| p == "c") {
+                addr.push(0.5f32.to_bits());
+            }
+            addr.extend([0.3f32, 0.6].map(f32::to_bits));
+            if name.split('_').any(|p| p == "l") {
+                addr.push(0);
+            }
+            let c = host_case(name, t, sampler(false, 0, 6, 1), &addr, &block);
+            let (compiled, textures) = advanced_compile(&c, false);
+            assert_eq!(image_ops(&compiled.words, Op::ImageGather), 1, "{name}");
+            assert_eq!(textures[0].sampler.compare, None);
+            assert_eq!(compiled.shape.lowering.software_taps, 0);
+        }
+        let multi = tsharp(dfmt, nfmt, 64, 64, 4, THIN_1D);
+        let addr = [1. / 64., 0., 0., 1. / 64., 0.3, 0.6, 1.].map(f32::to_bits);
+        for name in [
+            "image_sample_d",
+            "image_sample_cd",
+            "image_sample_d_cl",
+            "image_sample_cd_cl",
+            "image_sample_cl",
+        ] {
+            let c = host_case(name, multi, sampler(true, 2, 2, 0), &addr, &block);
+            let (compiled, textures) = advanced_compile(&c, true);
+            let m = opgpu_gcn_spirv::rspirv::dr::load_words(&compiled.words).unwrap();
+            let inst = m
+                .all_inst_iter()
+                .find(|i| i.class.opcode == Op::ImageSampleExplicitLod)
+                .unwrap();
+            let expected = ImageOperands::GRAD
+                | if name.ends_with("_cl") {
+                    ImageOperands::MIN_LOD
+                } else {
+                    ImageOperands::NONE
+                };
+            assert!(
+                inst.operands.contains(&Operand::ImageOperands(expected)),
+                "{name}: {inst:?}"
+            );
+            assert_eq!(textures[0].sampler.max_level, 3);
+            assert!(textures[0].sampler.mip_linear);
+        }
+        for name in ["image_gather4_l", "image_sample_d_o", "image_sample_c_d"] {
+            let c = host_case(name, multi, sampler(true, 2, 2, 0), &addr, &block);
+            let (routes, _, reasons) = plan(&c, false);
+            assert!(routes.is_empty());
+            assert_eq!(reasons[&(c.sites[0], 0, 0)], NativeReason::GradientFeature);
+        }
+    }
+}
+
+fn depth_sampling_case(name: &'static str) -> Case {
+    // Exact 32-bit scalar FLOAT, a real D32 image (colour formats use shader comparison).
+    let raw = tsharp(4, 7, 64, 64, 1, THIN_1D);
+    let r = Resource::new(&raw).unwrap();
+    let mut c = case(name, 8, 0, 6, false, 0, [0.25, 0.5]);
+    c.bindings.resources[0] = r;
+    c.raw = vec![0; c.bindings.resources[0].surface().bytes as usize];
+    for y in 0..64 {
+        for x in 0..64 {
+            let at = c.bindings.resources[0].surface().levels[0]
+                .layout
+                .offset(x, y, 0) as usize;
+            c.raw[at..at + 4].copy_from_slice(&((x + y) as f32 / 128.).to_bits().to_le_bytes());
+        }
+    }
+    c
+}
+
+#[test]
+fn comparison_gather_uses_dref_only_with_a_depth_view_and_comparison_sampler() {
+    use opgpu_gcn_spirv::rspirv::spirv::Op;
+    let c = depth_sampling_case("image_gather4_c_lz");
+    let (compiled, textures) = advanced_compile(&c, false);
+    assert_eq!(image_ops(&compiled.words, Op::ImageDrefGather), 1);
+    assert_eq!(image_ops(&compiled.words, Op::ImageGather), 0);
+    assert_eq!(textures[0].data.format, 126); // D32_SFLOAT
+    assert_eq!(textures[0].sampler.compare, Some(3));
+    assert!(textures[0].data.tiled.is_none());
+    assert_eq!(textures[0].data.pixels.len(), 64 * 64 * 4);
+    for name in [
+        "image_sample_c_d",
+        "image_sample_c_cd",
+        "image_sample_c_d_cl",
+        "image_sample_c_cd_cl",
+        "image_sample_c_cl",
+    ] {
+        let mut sample = case(name, 8, 0, 6, false, 0, [0.25, 0.5]);
+        sample.bindings = c.bindings.clone();
+        let mut s = sample.bindings.samplers[0].words();
+        s[2] &= !((3 << 20) | (3 << 22)); // Native Dref Grad requires point XY.
+        sample.bindings.samplers[0] = Sampler::new(s).unwrap();
+        sample.raw = c.raw.clone();
+        let (compiled, textures) = advanced_compile(&sample, true);
+        assert_eq!(
+            image_ops(&compiled.words, Op::ImageSampleDrefExplicitLod),
+            1,
+            "{name}"
+        );
+        assert_eq!(textures[0].sampler.compare, Some(3));
+    }
+    // Device format rejection must not substitute a colour comparison view.
+    let (routes, _, reasons) = super::plan_supported(&c, false, |f, _, _, _| f != 126);
+    assert!(routes.is_empty());
+    assert_eq!(reasons[&(c.sites[0], 0, 0)], NativeReason::DeviceCapability);
+}
+
+#[test]
+#[ignore = "requires Vulkan; real D32 comparison gather/Grad against exact shader comparison"]
+fn native_dref_gather_and_gradients_match_exact_pixels() {
+    let gpu = opgpu_vulkan::Vk::new().expect("Vulkan driver required");
+    for name in ["image_gather4_c_lz", "image_sample_c_d", "image_sample_c_cd"] {
+        let mut c = depth_sampling_case(name);
+        let mut s = c.bindings.samplers[0].words();
+        s[2] &= !((3 << 20) | (3 << 22));
+        c.bindings.samplers[0] = Sampler::new(s).unwrap();
+        pack_result_bits(&mut c);
+        assert_eq!(super::render_pixels(&gpu, &c, true), super::render_pixels(&gpu, &c, false), "{name}");
     }
 }

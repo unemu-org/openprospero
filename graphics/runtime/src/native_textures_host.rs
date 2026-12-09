@@ -50,6 +50,7 @@ impl Cache {
         }
         let (max_level, mip_linear) = host_sampler_levels(r, s);
         let sampler = TextureSampler {
+            compare: None,
             max_anisotropy,
             linear: modes.xy[1] == 1,
             mag_linear: modes.xy[0] == 1,
@@ -64,7 +65,9 @@ impl Cache {
             max_level,
             // Ordinary routes select levels in the shader (explicit LOD, GCN
             // weights); only anisotropic routes let the sampler blend levels.
-            mip_linear: max_anisotropy != 0 && mip_linear,
+            mip_linear: (max_anisotropy != 0
+                || i.name().split('_').any(|p| matches!(p, "d" | "cd" | "cl")))
+                && mip_linear,
         };
         let key = (r.words().to_vec(), format);
         let data = if let Some(result) = snapshots.get(&key) {
@@ -91,6 +94,69 @@ impl Cache {
             bindings.len() - 1
         };
         Ok((slot as u32, SampleType::NativeFloat))
+    }
+
+    /// Scalar float comparison gathers bind a real depth image, never a colour
+    /// image used with a comparison sampler. Snapshot/cache ownership is shared.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn plan_depth_sampling(
+        &mut self,
+        i: &Instruction,
+        r: &Resource,
+        s: &opgpu_gcn_spirv::image::Sampler,
+        (maps, backing, ctx): (&Mappings, &impl Backing, u32),
+        supported: &impl Fn(i32, bool, u32, u32) -> bool,
+        snapshots: &mut Snapshots,
+        bindings: &mut Vec<TextureBinding>,
+    ) -> Result<(u32, SampleType), NativeReason> {
+        // Vulkan's public format number, D32_SFLOAT (vk.xml).
+        const D32: i32 = 126;
+        let t = r.descriptor();
+        let modes = opgpu_gcn::interp::texture::Sampler::decode_native(s.words()).unwrap();
+        let linear = !i.name().starts_with("image_gather4") && modes.xy.contains(&1);
+        if !supported(D32, linear, t.width(), t.height()) {
+            return Err(NativeReason::DeviceCapability);
+        }
+        let sampler = TextureSampler {
+            compare: Some(modes.compare),
+            max_anisotropy: 0,
+            linear: !i.name().starts_with("image_gather4") && modes.xy[1] == 1,
+            mag_linear: !i.name().starts_with("image_gather4") && modes.xy[0] == 1,
+            address: [modes.clamp[0], modes.clamp[1], 2],
+            border: modes.border,
+            integer: false,
+            max_level: 0,
+            mip_linear: false,
+        };
+        let key = (r.words().to_vec(), D32);
+        let data = if let Some(result) = snapshots.get(&key) {
+            result.clone()?
+        } else {
+            let result = self.get_packed(maps, backing, ctx, r, D32);
+            snapshots.insert(key, result.clone());
+            result?
+        };
+        // Preserve the established native float-special refusal rather than
+        // asking a depth texture unit to canonicalize NaNs or denormals.
+        if data.pixels.chunks_exact(4).any(|p| {
+            let v = u32::from_le_bytes(p.try_into().unwrap()) & 0x7fff_ffff;
+            v >= 0x7f80_0000 || (v != 0 && v < 0x0080_0000)
+        }) {
+            return Err(NativeReason::FloatSpecial);
+        }
+        let slot = if let Some(slot) = bindings
+            .iter()
+            .position(|b| b.data.id == data.id && b.sampler == sampler)
+        {
+            slot
+        } else {
+            if bindings.len() >= 16 {
+                return Err(NativeReason::DescriptorLimit);
+            }
+            bindings.push(TextureBinding { data, sampler });
+            bindings.len() - 1
+        };
+        Ok((slot as u32, SampleType::NativeDepth))
     }
 
     /// Shaped T#s (gcn-spirv `Resource::shaped`) of any format: one binding per
@@ -164,6 +230,7 @@ impl Cache {
             });
         }
         let sampler = TextureSampler {
+            compare: None,
             max_anisotropy: 0,
             linear,
             mag_linear: linear,

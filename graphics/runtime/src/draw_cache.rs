@@ -142,6 +142,21 @@ impl Translations {
     ) -> Result<Arc<[u32]>, CompileError> {
         let p = &prepared.main.program;
         let subs = &prepared.subroutines;
+        // Device admission must also run on translation-cache hits. Keep the
+        // established keys for shaders without MinLod unchanged.
+        if prepared.main.images && !opgpu_gcn_spirv::HostAbi::shader_resource_min_lod(abi) {
+            for program in std::iter::once(p).chain(subs.values()) {
+                if let Some((offset, i)) = program.insts.iter().find(|(_, i)| {
+                    i.name().starts_with("image_") && i.name().split('_').any(|p| p == "cl")
+                }) {
+                    return Err(CompileError::Unsupported {
+                        offset: *offset,
+                        name: i.name(),
+                        why: "shaderResourceMinLod is unavailable",
+                    });
+                }
+            }
+        }
         let prep = profile.mark();
         debug_assert_eq!(p.kind, opgpu_gcn::cfg::Kind::Shader);
         debug_assert!(subs
@@ -326,6 +341,35 @@ mod tests {
             true,
         )
     }
+    #[test]
+    fn min_lod_device_refusal_precedes_cached_words() {
+        // Prepopulate an entry to exercise device admission on an actual hit;
+        // translation's descriptor/initialization checks have already happened.
+        let p = Program::build(&[0xf084_0100, 0x0040_0400, 0xbf81_0000], Kind::Shader).unwrap();
+        assert_eq!(p.insts[0].1.name(), "image_sample_cl");
+        let prepared = super::super::program_cache::Prepared::for_test(&p, &BTreeMap::new());
+        let mut a = abi().with_shader_resource_min_lod(true);
+        let mut cache = Translations::default();
+        let options = Options::default();
+        let key = Key {
+            program: prepared.main.code.clone(),
+            subroutines: prepared.subcodes.clone(),
+            abi: a.compilation_key(),
+            float_mode: cache.float_mode,
+            gcn_nan: options.nan == opgpu_gcn_spirv::NanMode::Gcn,
+        };
+        cache
+            .words
+            .insert(key, (Arc::from([123u32]), ShaderShape::default()));
+        assert_eq!(
+            &*cache.compile(&p, &BTreeMap::new(), &mut a).unwrap(),
+            &[123]
+        );
+        let err = cache.compile(&p, &BTreeMap::new(), &mut abi()).unwrap_err();
+        assert_eq!(err.instruction(), Some((0, "image_sample_cl")));
+        assert!(err.reason().contains("shaderResourceMinLod"));
+    }
+
     #[test]
     fn shared_code_hash_collisions_still_compare_instructions() {
         let first = Program::build(&[0x7e0002f0, 0xbf810000], Kind::Shader).unwrap();

@@ -48,6 +48,7 @@ reasons! {
     HostFormatFeature => "native_host_format_feature", "A host-decoded (BCn/2_10_10_10) image uses a feature outside its hardware route.";
     HostFormat => "native_host_format", "The device lacks the native block-compressed/packed format (for BCn: textureCompressionBC).";
     ShapeFeature => "native_shape_feature", "An array, cube or volume view, or a nonzero BASE_LEVEL, uses a feature outside its hardware route.";
+    GradientFeature => "native_gather_gradient_clamp", "The format/view has no matching gather, gradient or clamp route.";
 }
 
 /// Aggregate emitted route counts. No site identifiers or descriptor values.

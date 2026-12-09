@@ -1797,3 +1797,195 @@ fn descriptor_only_image_queries_execute_without_texels_on_gpu() {
         }
     }
 }
+
+fn advanced_image_case(
+    name: &str,
+    mask: u32,
+    last: bool,
+    alias: bool,
+) -> (Program, Bindings, Wave) {
+    let b = bindings(8, false, last, 2, 0);
+    let mut w = wave("image_sample_lz", &b);
+    let parts: Vec<_> = name.split('_').collect();
+    let has = |s| parts.contains(&s);
+    let mut addr = Vec::new();
+    if has("o") {
+        addr.push(0);
+    }
+    if has("b") {
+        addr.push(0f32.to_bits());
+    }
+    if has("c") {
+        addr.push(64f32.to_bits());
+    }
+    if has("d") || has("cd") {
+        addr.extend([1. / 128., 0., 0., 1. / 64.].map(f32::to_bits));
+    }
+    addr.extend([1. / 128., 1. / 64.].map(f32::to_bits));
+    if has("l") {
+        addr.push(0f32.to_bits());
+    }
+    if has("cl") {
+        addr.push(1f32.to_bits());
+    }
+    for (k, value) in addr.iter().enumerate() {
+        w.vgpr[k].fill(*value);
+    }
+    let mut code = mimg(name, mask, false, alias).to_vec();
+    code.push(END);
+    (Program::build(&code, Kind::Shader).unwrap(), b, w)
+}
+
+#[test]
+fn gather_gradient_clamp_matrix_validates_and_feature_refusals_name_the_opcode() {
+    let mut count = 0;
+    for (_, name) in opcodes::MIMG {
+        let parts: Vec<_> = name.split('_').collect();
+        if !(name.starts_with("image_gather4")
+            || parts.iter().any(|p| matches!(*p, "d" | "cd" | "cl")))
+        {
+            continue;
+        }
+        for alias in [false, true] {
+            let masks: &[u32] = if name.starts_with("image_gather4") {
+                &[1, 2, 4, 8]
+            } else if parts.contains(&"c") {
+                &[1]
+            } else {
+                &[9]
+            };
+            for &mask in masks {
+                let (p, b, w) = advanced_image_case(name, mask, true, alias);
+                let mut a = abi(&w, &b);
+                a.image_min_lod = true;
+                let words =
+                    compile(&p, &mut a).unwrap_or_else(|e| panic!("{name} mask={mask}: {e}"));
+                support::spirv_val(name, &words).unwrap();
+                if parts.contains(&"cl") {
+                    let err = compile(&p, &mut abi(&w, &b)).unwrap_err();
+                    assert!(err.reason().contains("shaderResourceMinLod"), "{err}");
+                    assert_eq!(err.instruction().unwrap().1, *name);
+                }
+            }
+        }
+        count += 1;
+    }
+    assert_eq!(count, 48);
+    // Gather always allocates four results, regardless of component mask.
+    let (p, b, w) = advanced_image_case("image_gather4_lz", 4, false, false);
+    let mut a = abi(&w, &b);
+    a.vgprs = 35; // v32..v35; the last destination is out of the allocation.
+    assert!(compile(&p, &mut a).unwrap_err().reason().contains("VGPR"));
+    let mut code = mimg("image_gather4", 3, false, false).to_vec();
+    code.push(END);
+    assert!(compile(
+        &Program::build(&code, Kind::Shader).unwrap(),
+        &mut abi(&w, &b)
+    )
+    .unwrap_err()
+    .reason()
+    .contains("DMASK"));
+}
+
+#[test]
+fn explicit_gradients_allow_per_lane_control_flow_without_implicit_quads() {
+    let (p, b, w) = advanced_image_case("image_sample_d", 1, true, false);
+    let mut a = abi(&w, &b);
+    a.image_quads = false;
+    support::spirv_val("explicit_d_no_quads", &compile(&p, &mut a).unwrap()).unwrap();
+    let mut code = vec![0x7c22_0300, 0xbf88_0002];
+    code.extend(mimg("image_sample_d", 1, false, false));
+    code.push(END);
+    let p = Program::build(&code, Kind::Shader).unwrap();
+    support::spirv_val(
+        "divergent_explicit_gradients",
+        &compile(&p, &mut a).unwrap(),
+    )
+    .unwrap();
+    let (p, b, w) = advanced_image_case("image_sample_cd", 1, true, false);
+    let mut a = abi(&w, &b);
+    a.image_quads = false;
+    assert!(compile(&p, &mut a).unwrap_err().reason().contains("quad"));
+}
+
+#[test]
+#[ignore = "requires Vulkan; hand-computed gather order and gradient LOD differential"]
+fn gather_gradient_clamp_values_on_gpu() {
+    let vk = support::gpu();
+    for (name, mask, want, integer) in [
+        ("image_gather4_lz", 1, [129., 130., 2., 1.], false),
+        ("image_gather4_c_lz", 1, [1., 1., 0., 0.], false),
+        ("image_gather4_lz", 8, [1., 1., 1., 1.], false),
+        ("image_sample_d", 1, [130., 0., 0., 0.], false),
+        ("image_sample_cd", 1, [130., 0., 0., 0.], false),
+        ("image_sample_d_cl", 1, [10001., 0., 0., 0.], false),
+        ("image_gather4_lz", 1, [258., 259., 131., 130.], true),
+    ] {
+        let (p, mut b, mut w) = advanced_image_case(name, mask, true, false);
+        if integer {
+            let mut raw = b.resources[0].words().to_vec();
+            raw[1] = (raw[1] & !(15 << 26)) | 4 << 26;
+            b.resources[0] = Resource::new(&raw).unwrap();
+            w.sgpr[4..12].copy_from_slice(&raw);
+        }
+        let mut a = abi(&w, &b);
+        a.image_min_lod = true;
+        let words = compile(&p, &mut a).unwrap();
+        support::spirv_val(name, &words).unwrap();
+        let run = support::run_mem(&vk, &words, &w, &memory(&b)).unwrap();
+        assert_eq!(run.out[FAULTS as usize], 0, "{name}");
+        let n = if name.starts_with("image_gather4") {
+            4
+        } else {
+            1
+        };
+        let mut expected = w.clone();
+        for k in 0..n {
+            expected.vgpr[32 + k].fill((want[k] as f32).to_bits());
+        }
+        // The end instruction has no exports, messages or faults.
+        let (_, outcome) = support::run_interp(
+            w,
+            Regions::default(),
+            &Program::build(&[END], Kind::Shader).unwrap(),
+        );
+        support::compare(
+            &run.out,
+            &a.spread,
+            &expected,
+            &outcome.unwrap(),
+            opgpu_gcn_spirv::NanMode::Gcn,
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn one_dimensional_gradients_read_two_slopes_and_exactly_one_coordinate() {
+    for (name, count) in [
+        ("image_sample_d", 3),
+        ("image_sample_d_cl", 4),
+        ("image_sample_c_d_o", 5),
+    ] {
+        let mut raw = descriptor(8, 4, 7, 0);
+        raw[2] = 127;
+        raw[3] = (raw[3] & 0x0fff_ffff) | 8 << 28;
+        let b = Bindings {
+            resources: vec![Resource::new(&raw[..4]).unwrap()],
+            samplers: vec![sampler(2, 0, false)],
+        };
+        let w = wave("image_sample_lz", &b);
+        let mut words = mimg(name, 1, true, true).to_vec();
+        words.push(END);
+        let p = Program::build(&words, Kind::Shader).unwrap();
+        let mut a = abi(&w, &b);
+        a.image_min_lod = true;
+        a.vgprs = count;
+        support::spirv_val(name, &compile(&p, &mut a).unwrap()).unwrap();
+        a.vgprs = count - 1;
+        assert!(
+            compile(&p, &mut a).unwrap_err().reason().contains("VGPR"),
+            "{name}"
+        );
+    }
+}

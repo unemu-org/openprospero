@@ -314,6 +314,17 @@ impl Cache {
                                 &mut bindings,
                             );
                         }
+                        if opgpu_gcn_spirv::image::native_depth_sampling(i, r, s) {
+                            return self.plan_depth_sampling(
+                                i,
+                                r,
+                                s.unwrap(),
+                                (maps, backing, ctx),
+                                &supported,
+                                &mut snapshots,
+                                &mut bindings,
+                            );
+                        }
                         let format = native_format_reason(i, r, s)?;
                         let expanded_format = opgpu_vulkan::texture_format(
                             if matches!(format.number, 4 | 5) {
@@ -361,7 +372,9 @@ impl Cache {
                             && semantic_reason.is_none()
                             && guest_format
                                 .is_some_and(|f| supported(f, linear, t.width(), height));
-                        let hardware = compact_native || max_anisotropy != 0;
+                        let gradient = i.name().split('_').any(|p| matches!(p, "d" | "cd" | "cl"))
+                            && opgpu_gcn_spirv::image::native_gradient_reason(i, r, s).is_none();
+                        let hardware = compact_native || max_anisotropy != 0 || gradient;
                         let compact_hybrid = if exact_expanded || hardware {
                             None
                         } else {
@@ -412,6 +425,7 @@ impl Cache {
                             native_format = data.format;
                         }
                         let sampler = TextureSampler {
+                            compare: None,
                             max_anisotropy,
                             linear: hardware && modes.xy[1] == 1,
                             mag_linear: hardware && modes.xy[0] == 1,

@@ -26,6 +26,8 @@ pub enum SampleType {
     Uint,
     /// Signed integer.
     Sint,
+    /// D32_SFLOAT view paired with the GCN comparison function.
+    NativeDepth,
 }
 
 #[derive(Clone, Copy)]
@@ -120,6 +122,7 @@ pub fn native_format_reason(
             if matches!(i.body, Body::Mimg { unorm: true, .. })
                 || r.desc.rsrc_type() != 9
                 || matches!(r.desc.num_format(), 4 | 5)
+                || op.advanced()
                 || op.compare
                 || op.bias
                 || op.lod

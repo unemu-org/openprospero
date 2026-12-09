@@ -168,6 +168,9 @@ pub(super) fn route_reason(
     if op.query {
         return Err(N::Query);
     }
+    if op.advanced() {
+        return Err(N::GradientFeature);
+    }
     let ty = r.desc.rsrc_type();
     if r.host.is_none() && matches!(r.desc.num_format(), 2 | 3 | 6) {
         // Scaled/OGL conversions happen before filtering; no native format has them.

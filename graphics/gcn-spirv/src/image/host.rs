@@ -148,7 +148,16 @@ pub(super) fn route_reason(
     if op.load {
         return Err(N::Load);
     }
-    if op.compare {
+    if op.advanced() {
+        let sampler = sampler.ok_or(N::SamplerFeature)?;
+        if op.gradient || (op.clamp && !op.gather) {
+            if let Some(reason) = advanced::native_grad_reason(op, r, sampler) {
+                return Err(reason);
+            }
+        } else if !op.gather || r.desc.last_level() != 0 {
+            return Err(N::GradientFeature);
+        }
+    } else if op.compare {
         return Err(N::Comparison);
     }
     let sampler = sampler.ok_or(N::SamplerFeature)?;
@@ -179,6 +188,7 @@ pub(super) fn route_reason(
         if matches!(i.body, Body::Mimg { unorm: true, .. })
             || r.desc.rsrc_type() != 9
             || s.unnormalized
+            || op.advanced()
             || op.bias
             || op.lod
             || op.zero

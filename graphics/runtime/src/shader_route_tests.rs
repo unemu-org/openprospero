@@ -658,6 +658,11 @@ fn render_pixels_supported(
         depth_buffer: None,
         textures: [&[], &textures],
     };
+    // finish_batch reads the target back only from a sealed deferred interval.
+    // An immediate draw renders into scratch and finish_batch then returns an
+    // empty result, leaving `pixels` as loaded: every caller would compare
+    // zeros. Deferred mode is the precondition of this readback sequence.
+    gpu.set_deferred(true);
     gpu.begin_submit();
     let mut pixels = vec![0; 64 * 64 * 4];
     gpu.load_target(64, 64, &pixels).unwrap();
@@ -713,4 +718,44 @@ mod shaped;
 /// The same authored atlas used by route and GPU timing regressions.
 pub(super) fn atlas_case() -> Case {
     atlas::sized_case(8, 0, 4, 4096, 4096)
+}
+
+#[test]
+#[ignore = "requires Vulkan; translated native/exact gather and explicit-gradient pixels"]
+fn gather_and_gradient_native_pixels_match_exact_sampling() {
+    let gpu = opgpu_vulkan::Vk::new().expect("Vulkan driver required");
+    for name in [
+        "image_gather4_lz",
+        "image_gather4_c_lz",
+        "image_gather4_c_lz_o",
+        "image_sample_d",
+        "image_sample_c_d_o",
+    ] {
+        for mode in [0, 1, 2, 6] {
+            for k in 0..if name.starts_with("image_gather4") {
+                4
+            } else {
+                1
+            } {
+                let mut c = case(name, 8, 0, mode, false, 0, [-0.0078125, 0.5078125]);
+                // No filtering: Grad coordinates exercise addressing independently
+                // of host interpolation precision.
+                let mut s = c.bindings.samplers[0].words();
+                s[2] &= !((3 << 20) | (3 << 22));
+                c.bindings.samplers[0] = Sampler::new(s).unwrap();
+                if k != 0 {
+                    let at = c.sites[0] + 2;
+                    c.code.splice(at..at, [0x7e08_0304 + k]); // v_mov_b32 v4, v[4+k]
+                }
+                // Gather DMASK selects a channel, it is not an output mask.
+                c.code[c.sites[0]] = (c.code[c.sites[0]] & !(15 << 8)) | 1 << 8;
+                pack_result_bits(&mut c);
+                assert_eq!(
+                    render_pixels(&gpu, &c, true),
+                    render_pixels(&gpu, &c, false),
+                    "{name} address mode={mode} gathered texel={k}"
+                );
+            }
+        }
+    }
 }

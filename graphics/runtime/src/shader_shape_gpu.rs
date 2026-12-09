@@ -149,6 +149,7 @@ fn costs_with_textures(
                 shape: opgpu_vulkan::TextureShape::PLAIN,
             }),
             sampler: opgpu_vulkan::TextureSampler {
+                compare: None,
                 max_anisotropy: 0,
                 linear: false,
                 mag_linear: false,

@@ -88,6 +88,8 @@ pub struct TextureSampler {
     pub max_anisotropy: u32,
     /// Minification filter; false selects nearest.
     pub linear: bool,
+    /// GCN comparison function (0..7), only with D32_SFLOAT storage.
+    pub compare: Option<u32>,
     /// Magnification filter, independent of minification.
     pub mag_linear: bool,
     /// U, V and W address modes (W: CLAMP_Z, used by volumes only).
@@ -107,6 +109,14 @@ pub struct TextureBinding {
 impl TextureBinding {
     fn validate(&self) -> Result<(), String> {
         let d = &self.data;
+        if self
+            .sampler
+            .compare
+            .is_some_and(|f| f > 7 || d.format != vk::Format::D32_SFLOAT.as_raw())
+            || (d.format == vk::Format::D32_SFLOAT.as_raw() && self.sampler.compare.is_none())
+        {
+            return Err("native depth comparison sampler/format mismatch".into());
+        }
         if !d.shape.valid(d.width, d.height) {
             return Err("texture shape".into());
         }
@@ -336,6 +346,9 @@ pub fn host_layout(format: i32) -> Option<(u32, u32)> {
 }
 /// Bytes per element and integer-ness of an unpacked native format.
 fn native_layout(format: i32) -> Option<(u32, bool)> {
+    if format == vk::Format::D32_SFLOAT.as_raw() {
+        return Some((4, false));
+    }
     let mut layout = None;
     for bits in [8, 16, 32] {
         for components in [1, 2, 4] {
@@ -357,6 +370,9 @@ pub fn texture_layout(format: i32) -> Option<(u32, u32)> {
 /// formats, and native formats with several levels or a non-plain shape (S35
 /// batch 5). None keeps the single-level row upload of the other native images.
 pub fn packed_layout(format: i32, shape: TextureShape, levels: u32) -> Option<(u32, u32)> {
+    if format == vk::Format::D32_SFLOAT.as_raw() {
+        return Some((1, 4));
+    }
     host_layout(format).or_else(|| {
         (shape != TextureShape::PLAIN || levels > 1)
             .then(|| texture_layout(format))
@@ -400,9 +416,9 @@ fn packed_regions(data: &TextureData) -> Vec<vk::BufferImageCopy> {
     let mut offset = 0;
     (0..data.levels)
         .map(|level| {
-            let mut r =
-                copy_region((data.width >> level).max(1), (data.height >> level).max(1))[0];
+            let mut r = copy_region((data.width >> level).max(1), (data.height >> level).max(1))[0];
             r.buffer_offset = offset as u64;
+            r.image_subresource.aspect_mask = texture_aspect(data.format);
             r.image_subresource.mip_level = level;
             r.image_subresource.layer_count = data.shape.layers;
             r.image_extent.depth = data.shape.level_depth(level);
@@ -423,6 +439,7 @@ pub(super) fn formats() -> Vec<i32> {
         }
     }
     v.extend(host_formats());
+    v.push(vk::Format::D32_SFLOAT.as_raw());
     v
 }
 #[derive(Default)]
@@ -609,6 +626,14 @@ impl Image {
             .sum()
     }
 }
+fn texture_aspect(format: i32) -> vk::ImageAspectFlags {
+    if format == vk::Format::D32_SFLOAT.as_raw() {
+        vk::ImageAspectFlags::DEPTH
+    } else {
+        vk::ImageAspectFlags::COLOR
+    }
+}
+
 fn upload_barrier(
     image: vk::Image,
     initialized: bool,
@@ -830,13 +855,14 @@ impl Descriptors {
                     &[],
                     &[],
                 );
-                let (stage, barrier) = upload_barrier(
+                let (stage, mut barrier) = upload_barrier(
                     image.objects.image,
                     image.initialized,
                     image.gpu.is_some()
                         || packed_layout(image.format, image.shape, image.levels).is_some(),
                     image.levels,
                 );
+                barrier.subresource_range.aspect_mask = texture_aspect(image.format);
                 d.cmd_pipeline_barrier(
                     cmd,
                     stage,
@@ -859,8 +885,17 @@ impl Descriptors {
                     vk::ImageLayout::GENERAL,
                     &image.regions,
                 );
-                if image.levels > 1 || image.shape != TextureShape::PLAIN {
-                    levels_barrier(d, cmd, image.objects.image, image.levels);
+                if image.levels > 1
+                    || image.shape != TextureShape::PLAIN
+                    || image.format == vk::Format::D32_SFLOAT.as_raw()
+                {
+                    levels_barrier(
+                        d,
+                        cmd,
+                        image.objects.image,
+                        image.levels,
+                        texture_aspect(image.format),
+                    );
                 } else {
                     image_barrier(
                         d,
@@ -881,12 +916,18 @@ impl Descriptors {
     }
 }
 /// image_barrier's transfer-to-shader dependency, for all `levels` of a mip chain.
-unsafe fn levels_barrier(d: &ash::Device, cmd: vk::CommandBuffer, image: vk::Image, levels: u32) {
+unsafe fn levels_barrier(
+    d: &ash::Device,
+    cmd: vk::CommandBuffer,
+    image: vk::Image,
+    levels: u32,
+    aspect: vk::ImageAspectFlags,
+) {
     let barrier = [vk::ImageMemoryBarrier::default()
         .image(image)
         .subresource_range(
             vk::ImageSubresourceRange::default()
-                .aspect_mask(vk::ImageAspectFlags::COLOR)
+                .aspect_mask(aspect)
                 .level_count(levels)
                 .layer_count(vk::REMAINING_ARRAY_LAYERS),
         )
@@ -924,7 +965,7 @@ impl Vk {
                 width,
                 height,
                 format,
-                vk::ImageAspectFlags::COLOR,
+                texture_aspect(format.as_raw()),
                 vk::ImageUsageFlags::SAMPLED,
             );
         }
@@ -993,7 +1034,7 @@ impl Vk {
                         .format(format)
                         .subresource_range(
                             vk::ImageSubresourceRange::default()
-                                .aspect_mask(vk::ImageAspectFlags::COLOR)
+                                .aspect_mask(texture_aspect(format.as_raw()))
                                 .level_count(levels)
                                 .layer_count(shape.layers),
                         ),
@@ -1514,6 +1555,8 @@ impl Vk {
                 let handle = unsafe {
                     self.device.create_sampler(
                         &vk::SamplerCreateInfo::default()
+                            .compare_enable(config.compare.is_some())
+                            .compare_op(vk::CompareOp::from_raw(config.compare.unwrap_or(0) as i32))
                             .anisotropy_enable(config.max_anisotropy != 0)
                             .max_anisotropy(config.max_anisotropy.max(1) as f32)
                             .min_filter(filter(config.linear))
@@ -1673,6 +1716,58 @@ impl Vk {
 pub(super) mod tests {
     use super::*;
     use ash::vk::Handle;
+    #[test]
+    fn comparison_snapshots_use_depth_copies_and_reject_colour_sampler_mismatches() {
+        let data = Arc::new(TextureData {
+            id: 1,
+            allocation: 1,
+            bounded: true,
+            width: 2,
+            height: 2,
+            format: vk::Format::D32_SFLOAT.as_raw(),
+            levels: 1,
+            pixels: Arc::from(vec![0u8; 16]),
+            tiled: None,
+            shape: TextureShape::PLAIN,
+        });
+        let mut b = TextureBinding {
+            data,
+            sampler: TextureSampler {
+                compare: Some(3),
+                address: [2; 3],
+                max_anisotropy: 0,
+                linear: false,
+                mag_linear: false,
+                border: 0,
+                integer: false,
+                max_level: 0,
+                mip_linear: false,
+            },
+        };
+        b.validate().unwrap();
+        let regions = packed_regions(&b.data);
+        assert_eq!(regions.len(), 1);
+        assert_eq!(
+            regions[0].image_subresource.aspect_mask,
+            vk::ImageAspectFlags::DEPTH
+        );
+        assert_eq!(
+            (
+                regions[0].image_extent.width,
+                regions[0].image_extent.height,
+                regions[0].image_extent.depth
+            ),
+            (2, 2, 1)
+        );
+        b.sampler.compare = None;
+        assert!(b.validate().unwrap_err().contains("comparison"));
+        b.sampler.compare = Some(8);
+        assert!(b.validate().unwrap_err().contains("comparison"));
+        b.sampler.compare = Some(3);
+        Arc::make_mut(&mut b.data).format = texture_format(32, 1, 7).unwrap();
+        assert!(b.validate().unwrap_err().contains("comparison"));
+    }
+
     fn image(gpu: &Vk, id: u64, bytes: usize) -> Image {
         Image {
             descriptor_identity: Arc::new(()),
@@ -1811,6 +1906,7 @@ pub(super) mod tests {
                 tiled: None,
             }),
             sampler: TextureSampler {
+                compare: None,
                 max_anisotropy: 0,
                 linear: false,
                 mag_linear: false,
@@ -2708,6 +2804,7 @@ pub(super) mod tests {
                         }),
                     }),
                     sampler: TextureSampler {
+                        compare: None,
                         max_anisotropy: 0,
                         linear: false,
                         mag_linear: false,
@@ -2782,6 +2879,7 @@ pub(super) mod tests {
                 pixels: vec![0; 12].into(),
             }),
             sampler: TextureSampler {
+                compare: None,
                 max_anisotropy: 0,
                 linear: true,
                 mag_linear: true,

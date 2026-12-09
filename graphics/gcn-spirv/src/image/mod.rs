@@ -10,6 +10,7 @@
 //! Precision choices not fixed by published GFX7 sources are explicitly ASSUMED.
 
 mod address;
+mod advanced;
 mod host;
 mod info;
 mod native;
@@ -17,10 +18,10 @@ mod reason;
 mod resource;
 mod sampling;
 mod shaped;
+pub use host::{host_sampler_levels, HostFormat};
 pub use native::{
     hardware_sampling_reason, native_format, native_format_reason, NativeFormat, SampleType,
 };
-pub use host::{host_sampler_levels, HostFormat};
 pub use reason::{NativeReason, ReasonCounts};
 pub use resource::{AdmissionError, Bindings, Resource, Sampler};
 pub use shaped::{view_image_type, view_shape, ViewDim, ViewShape};
@@ -54,6 +55,11 @@ struct Operation {
     bias: bool,
     lod: bool,
     zero: bool,
+    gather: bool,
+    gradient: bool,
+    coarse: bool,
+    clamp: bool,
+    component: usize,
 }
 impl Operation {
     fn parse(name: &str) -> Option<Self> {
@@ -65,6 +71,11 @@ impl Operation {
             bias: false,
             lod: false,
             zero: false,
+            gather: false,
+            gradient: false,
+            coarse: false,
+            clamp: false,
+            component: 0,
         };
         match name {
             "image_load" | "image_load_mip" => {
@@ -73,16 +84,28 @@ impl Operation {
             }
             "image_get_lod" => op.query = true,
             _ => {
-                let suffix = name.strip_prefix("image_sample")?;
+                let suffix = if let Some(s) = name.strip_prefix("image_gather4") {
+                    op.gather = true;
+                    s
+                } else {
+                    name.strip_prefix("image_sample")?
+                };
                 let suffix = if let Some(s) = suffix.strip_suffix("_o") {
                     op.offset = true;
                     s
                 } else {
                     suffix
                 };
-                let suffix = if let Some(s) = suffix.strip_prefix("_c") {
-                    op.compare = true;
+                let suffix = if let Some(s) = suffix.strip_suffix("_cl") {
+                    op.clamp = true;
                     s
+                } else {
+                    suffix
+                };
+                // `_cd` denotes coarse explicit gradients; it is not `_c`.
+                let suffix = if suffix == "_c" || suffix.starts_with("_c_") {
+                    op.compare = true;
+                    &suffix[2..]
                 } else {
                     suffix
                 };
@@ -91,7 +114,14 @@ impl Operation {
                     "_b" => op.bias = true,
                     "_l" => op.lod = true,
                     "_lz" => op.zero = true,
+                    "_d" | "_cd" if !op.gather => {
+                        op.gradient = true;
+                        op.coarse = suffix == "_cd";
+                    }
                     _ => return None,
+                }
+                if op.clamp && (op.lod || op.zero) {
+                    return None;
                 }
             }
         }
@@ -110,12 +140,24 @@ impl Operation {
             _ => 2 + usize::from(da),
         }
     }
+    fn axes(r: &Resource) -> usize {
+        match r.desc.rsrc_type() {
+            8 | 12 => 1,
+            10 => 3,
+            _ => 2,
+        }
+    }
+    fn prefix(self) -> usize {
+        usize::from(self.offset) + usize::from(self.bias) + usize::from(self.compare)
+    }
+    fn body(self, r: &Resource) -> usize {
+        self.prefix() + if self.gradient { 2 * Self::axes(r) } else { 0 }
+    }
+    fn advanced(self) -> bool {
+        self.gather || self.gradient || self.clamp
+    }
     fn addr_count(self, r: &Resource, da: bool) -> usize {
-        Self::body_count(r, da)
-            + usize::from(self.offset)
-            + usize::from(self.compare)
-            + usize::from(self.bias)
-            + usize::from(self.lod)
+        self.body(r) + Self::body_count(r, da) + usize::from(self.lod) + usize::from(self.clamp)
     }
     fn needs_derivatives(self, r: &Resource, s: &Sampler) -> bool {
         let modes = opgpu_gcn::interp::texture::Sampler::decode_native(s.words())
@@ -124,10 +166,11 @@ impl Operation {
             opgpu_gcn::interp::texture::Sampler::anisotropy(s.words()).expect("admitted sampler");
         self.query
             || (!self.load
+                && !self.gradient
                 && !self.lod
                 && !self.zero
                 && (anisotropy != 0
-                    || modes.xy[0] != modes.xy[1]
+                    || (!self.gather && modes.xy[0] != modes.xy[1])
                     || (modes.mip != 0 && r.desc.last_level() != r.desc.base_level())))
     }
 }
@@ -193,22 +236,27 @@ fn emit_site(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
     if i.name() == "image_get_resinfo" {
         return info::emit(c, o, i);
     }
-    let op = Operation::parse(i.name()).ok_or_else(|| {
-        unsupported(
-            o,
-            i,
-            "MIMG opcode (gather, derivatives, clamp, stores and atomics are not admitted)",
-        )
-    })?;
+    let mut op = Operation::parse(i.name())
+        .ok_or_else(|| unsupported(o, i, "MIMG opcode (stores and atomics are not admitted)"))?;
     if tfe || lwe {
         return Err(unsupported(o, i, "MIMG TFE/LWE"));
     }
-    if dmask == 0 || (op.query && dmask & !3 != 0) || (op.compare && dmask != 1) {
+    if op.gather {
+        op.component = dmask.trailing_zeros() as usize;
+    }
+    if dmask == 0
+        || (op.query && dmask & !3 != 0)
+        || (op.gather && !dmask.is_power_of_two())
+        || (op.compare && !op.gather && dmask != 1)
+    {
         return Err(unsupported(
             o,
             i,
-            "MIMG DMASK (query: XY; compare: X; nonzero)",
+            "MIMG DMASK (query: XY; sample compare: X; gather: one component; nonzero)",
         ));
+    }
+    if op.clamp && !c.abi.shader_resource_min_lod() {
+        return Err(unsupported(o, i, "shaderResourceMinLod is unavailable"));
     }
     mem::no_load_after_store(c, o, i)?;
     if c.divergent() != 0 && op.query {
@@ -224,7 +272,11 @@ fn emit_site(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
         return Err(unsupported(o, i, "empty image descriptor catalogue"));
     }
     if !da && bindings.resources.iter().any(|r| r.desc.rsrc_type() == 11) {
-        return Err(unsupported(o, i, "MIMG cube T# without DA (face_id unmeasured)"));
+        return Err(unsupported(
+            o,
+            i,
+            "MIMG cube T# without DA (face_id unmeasured)",
+        ));
     }
     if bindings.resources.len() * bindings.samplers.len().max(1) > 32 {
         return Err(unsupported(
@@ -254,14 +306,18 @@ fn emit_site(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
         addr.push(c.get(StateReg::Vgpr(register(vaddr, k, o, i)?))?);
     }
     // Check the complete destination allocation even when launch EXEC is empty.
-    for k in 0..dmask.count_ones() as usize {
+    for k in 0..if op.gather {
+        4
+    } else {
+        dmask.count_ones() as usize
+    } {
         c.check(StateReg::Vgpr(register(vdata, k, o, i)?))?;
     }
     let live = c.live(o)?;
-    let body = usize::from(op.offset) + usize::from(op.bias) + usize::from(op.compare);
-    let need_deriv = bindings.resources.iter().any(|r| {
-        r.raw.len() == res.len() && bindings.samplers.iter().any(|s| op.needs_derivatives(r, s))
-    });
+    let need_deriv = op.coarse
+        || bindings.resources.iter().any(|r| {
+            r.raw.len() == res.len() && bindings.samplers.iter().any(|s| op.needs_derivatives(r, s))
+        });
     if need_deriv && c.divergent() != 0 {
         return Err(unsupported(
             o,
@@ -274,8 +330,39 @@ fn emit_site(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
     // Snapshot derivative inputs before any descriptor/fault control flow.
     let zero = c.s.u32c(0);
     let mut inputs = Vec::new();
+    let mut addresses = Vec::new();
+    let mut coarse_uniform = Vec::new();
     let mut thirds = Vec::new();
     for r in &bindings.resources {
+        // The gradient span depends on T# TYPE. Keep the coordinate body of a
+        // 1D candidate out of a 2D candidate's coarse-gradient broadcast.
+        let mut candidate = addr[..op.addr_count(r, da)].to_vec();
+        let mut equal = None;
+        if op.coarse {
+            let mut same = c.s.boolc(true);
+            for value in &mut candidate[op.prefix()..op.body(r)] {
+                let first = c
+                    .abi
+                    .quad_broadcast(&mut c.s, *value, 0)
+                    .map_err(abi(Some(o)))?;
+                for member in 1..4 {
+                    let other = c
+                        .abi
+                        .quad_broadcast(&mut c.s, *value, member)
+                        .map_err(abi(Some(o)))?;
+                    let eq = c.s.cmp(Op::IEqual, first, other)?;
+                    same = and(&mut c.s, same, eq)?;
+                }
+                *value = first;
+            }
+            // CD shares one LOD per quad. The public guide does not establish
+            // how conflicting per-lane supplied slopes are chosen: refuse those
+            // values rather than inventing a lane-selection rule.
+            equal = Some(same);
+        }
+        coarse_uniform.push(equal);
+        addresses.push(candidate);
+        let body = op.body(r);
         let xy = [
             addr[body],
             if matches!(r.desc.rsrc_type(), 8 | 12) {
@@ -306,7 +393,7 @@ fn emit_site(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
     let mut found = c.s.boolc(false);
     for (ri, (r, (xy, quad))) in bindings.resources.iter().zip(inputs).enumerate() {
         let third = thirds[ri];
-        let addr = &addr[..op.addr_count(r, da)];
+        let addr = &addresses[ri];
         if r.raw.len() != res.len() {
             continue;
         }
@@ -353,12 +440,19 @@ fn emit_site(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
                 let both = and(&mut c.s, rm, sm)?;
                 found = or(&mut c.s, found, both)?;
                 let go = and(&mut c.s, live, both)?;
-                let q = quad.filter(|_| op.needs_derivatives(r, s));
+                let q = quad.filter(|_| op.coarse || op.needs_derivatives(r, s));
                 let image = c
                     .abi
                     .native_image(&mut c.s, o, ri, si)
                     .map_err(abi(Some(o)))?;
-                let got = if let Some(image) = image {
+                let got = if op.advanced() {
+                    if let Some(equal) = coarse_uniform[ri] {
+                        let different = not(&mut c.s, equal)?;
+                        let bad = and(&mut c.s, go, different)?;
+                        c.fault_stop(Fault::ImageLod, o, bad)?;
+                    }
+                    advanced::evaluate(c, o, op, r, s, image, ri, si, addr, xy, q, unorm, go)?
+                } else if let Some(image) = image {
                     let bounded = c.abi.native_image_bounded(o, ri, si);
                     let raw = c.abi.native_image_raw(o, ri, si);
                     let hardware = c.abi.native_image_hardware(o, ri, si);
@@ -411,7 +505,10 @@ fn emit_site(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
     let missing = not(&mut c.s, found)?;
     let bad = and(&mut c.s, live, missing)?;
     c.fault_stop(Fault::ImageDescriptor, o, bad)?;
-    for (dst, k) in (0..4).filter(|k| dmask >> k & 1 != 0).enumerate() {
+    for (dst, k) in (0..4)
+        .filter(|k| op.gather || dmask >> k & 1 != 0)
+        .enumerate()
+    {
         let r = StateReg::Vgpr(register(vdata, dst, o, i)?);
         let val = if c.proven_active() && !c.vskip_possible {
             result[k]
@@ -502,4 +599,51 @@ fn finite(c: &mut Ctx, o: usize, v: Word, go: Word) -> CResult<Word> {
         .diagnostic(&mut c.s, Diagnostic::ImageCoordinate, o, bad)
         .map_err(abi(Some(o)))?;
     Ok(c.s.op1(Op::Bitcast, c.s.t.f32, value)?)
+}
+
+/// Why a numeric native image cannot use explicit Grad sampling.
+pub fn native_gradient_reason(
+    i: &Instruction,
+    r: &Resource,
+    s: Option<&Sampler>,
+) -> Option<NativeReason> {
+    let Some(op) = Operation::parse(i.name()) else {
+        return Some(NativeReason::Opcode);
+    };
+    let Some(s) = s else {
+        return Some(NativeReason::SamplerFeature);
+    };
+    advanced::native_grad_reason(op, r, s)
+}
+
+/// The comparison gather route uses an exact D32 snapshot of scalar FLOAT.
+/// Colour and compressed formats keep shader comparison; they are not depth views.
+pub fn native_depth_sampling(i: &Instruction, r: &Resource, sampler: Option<&Sampler>) -> bool {
+    let Some(op) = Operation::parse(i.name()) else {
+        return false;
+    };
+    let Body::Mimg { dmask, .. } = i.body else {
+        return false;
+    };
+    let Some(sampler) = sampler else {
+        return false;
+    };
+    let Ok(s) = opgpu_gcn::interp::texture::Sampler::decode_native(sampler.words()) else {
+        return false;
+    };
+    (op.gather
+        || ((op.gradient || op.clamp)
+            && !op.offset
+            && advanced::native_grad_reason(op, r, sampler).is_none()))
+        && op.compare
+        && dmask.is_power_of_two()
+        && r.desc.rsrc_type() == 9
+        && !r.shaped()
+        && r.desc.last_level() == 0
+        && r.bits == 32
+        && r.components == 1
+        && r.desc.num_format() == 7
+        && r.desc.dst_sel()[dmask.trailing_zeros() as usize] == 4
+        && s.clamp[..2].iter().all(|m| matches!(m, 0 | 1 | 2 | 6))
+        && opgpu_gcn::interp::texture::Sampler::anisotropy(sampler.words()) == Ok(0)
 }

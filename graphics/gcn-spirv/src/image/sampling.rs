@@ -242,7 +242,7 @@ fn evaluate_backend(
         })?;
     let integer = matches!(r.desc.num_format(), 4 | 5);
     if let Some(s) = s {
-        if integer && (s.xy.contains(&1) || s.mip == 2 || op.compare) {
+        if integer && ((!op.gather && (s.xy.contains(&1) || s.mip == 2)) || op.compare) {
             return Err(crate::CompileError::Abi {
                 offset: Some(o),
                 error: crate::AbiError::Unsupported(
@@ -262,6 +262,9 @@ fn evaluate_backend(
             c.fault_stop(Fault::ImageQuad, o, bad)?;
             raw = implicit_lod(c, o, r, q.xy, unorm || s.unwrap().unnormalized, go)?;
         }
+        if op.gradient {
+            raw = advanced::gradient_lod(c, o, op, r, addr, unorm || s.unwrap().unnormalized, go)?;
+        }
         if op.bias {
             let b = finite(c, o, addr[usize::from(op.offset)], go)?;
             raw = fop(&mut c.s, Op::FAdd, raw, b)?;
@@ -274,6 +277,10 @@ fn evaluate_backend(
             let b = float(&mut c.s, b)?;
             raw = fop(&mut c.s, Op::FAdd, raw, b)?;
         }
+    }
+    if op.clamp {
+        let min = finite(c, o, *addr.last().unwrap(), go)?;
+        raw = c.s.ext(c.s.t.f32, 40, &[raw, min])?;
     }
     let clamped = if s.is_some() {
         clamp(c, o, r, sampler.unwrap(), raw)?
@@ -289,7 +296,7 @@ fn evaluate_backend(
         ]);
     }
     let single_level = (!op.load && (op.zero || s.unwrap().mip == 0)) || r.desc.last_level() == 0;
-    let interpolate_mips = !op.load && !single_level && s.unwrap().mip == 2;
+    let interpolate_mips = !op.load && !op.gather && !single_level && s.unwrap().mip == 2;
     let (l0, l1, mw) = if op.load {
         let l = if op.lod { *addr.last().unwrap() } else { zero };
         (l, l, zero)
@@ -297,7 +304,7 @@ fn evaluate_backend(
         let s = s.unwrap();
         if op.zero || s.mip == 0 {
             (zero, zero, zero)
-        } else if s.mip == 1 {
+        } else if s.mip == 1 || op.gather {
             let half = fc(&mut c.s, 0.5);
             let round = if s.preclamp {
                 let v = fop(&mut c.s, Op::FAdd, raw, half)?;
@@ -455,6 +462,12 @@ fn counted_loop(
     Ok(())
 }
 
+/// Whether a level reads its 2x2 (or 1x2) footprint: bilinear sampling, and
+/// every gather, which returns the four texels unweighted.
+fn may_linear(op: Operation, s: Option<Modes>) -> bool {
+    op.gather || (!op.load && s.is_some_and(|s| s.xy.contains(&1)))
+}
+
 /// Every tap of every level slot: one body, run in a loop over (slot, tap) in the
 /// order the taps were read before (slot 0 = l0 first, taps 0..3), so the first
 /// memory fault and every reported value are the same. Returns each slot's
@@ -476,7 +489,7 @@ fn sample_levels(
     image: Option<native::FetchImage>,
 ) -> CResult<Vec<[Word; 4]>> {
     let t = c.s.t.u32;
-    let may_linear = !op.load && s.is_some_and(|s| s.xy.contains(&1));
+    let may_linear = may_linear(op, s);
     let dimensions = if r.desc.rsrc_type() == 8 { 1 } else { 2 };
     let taps: u32 = if may_linear { 1 << dimensions } else { 1 };
     let n = levels.len() as u32 * taps;
@@ -566,19 +579,33 @@ fn sample_levels(
             }
         }
         let weights = [load(c, n * 4 + j * 2)?, load(c, n * 4 + j * 2 + 1)?];
-        out.push(filter(c, texels, weights, may_linear, dimensions)?);
+        out.push(filter(c, op, texels, weights, may_linear, dimensions)?);
     }
     Ok(out)
 }
 
 /// The bilinear (or point) combination of a level's taps, as the hardware orders it.
+/// A gather returns its component of the four taps instead.
 fn filter(
     c: &mut Ctx,
+    op: Operation,
     taps: [[Word; 4]; 4],
     weights: [Word; 2],
     may_linear: bool,
     dimensions: usize,
 ) -> CResult<[Word; 4]> {
+    if op.gather {
+        // GFX7 / Vulkan gather order: (x,y+1), (x+1,y+1), (x+1,y), (x,y).
+        // Gathers are admitted only for 2D resources, so all four taps exist.
+        debug_assert_eq!(dimensions, 2, "gather reads a 2D footprint");
+        let component = if op.compare { 0 } else { op.component };
+        return Ok([
+            taps[2][component],
+            taps[3][component],
+            taps[1][component],
+            taps[0][component],
+        ]);
+    }
     if !may_linear {
         return Ok(taps[0]);
     }
@@ -602,7 +629,13 @@ enum Tap {
     Dynamic(Word),
 }
 
-pub(super) fn clamp(c: &mut Ctx, o: usize, r: &Resource, sampler: &Sampler, v: Word) -> CResult<Word> {
+pub(super) fn clamp(
+    c: &mut Ctx,
+    o: usize,
+    r: &Resource,
+    sampler: &Sampler,
+    v: Word,
+) -> CResult<Word> {
     let tmin = r.parameter(c, o, r.raw.len() + 2)?;
     let min = sampler.parameter(c, o, 4)?;
     let max = sampler.parameter(c, o, 5)?;
@@ -669,8 +702,9 @@ fn level_sample(
     go: Word,
     image: Option<native::FetchImage>,
 ) -> CResult<([Word; 4], [Word; 2])> {
+    let linear = if op.gather { c.s.boolc(true) } else { linear };
     let t = c.s.t.u32;
-    let may_linear = !op.load && s.is_some_and(|s| s.xy.contains(&1));
+    let may_linear = may_linear(op, s);
     let size = [
         level_word(c, o, r, level, 0)?,
         level_word(c, o, r, level, 1)?,
@@ -712,7 +746,10 @@ fn level_sample(
             let n = c.s.op1(Op::ConvertUToF, c.s.t.f32, size[k])?;
             v = c.s.ext(c.s.t.f32, crate::spv::glsl::FCLAMP, &[v, z, n])?;
         }
-        if may_linear {
+        // GFX6/7 integer gather forces point coordinate selection. Mesa's
+        // lower_gather4_integer subtracts half a texel when translating API
+        // gathers to GCN; here the GCN input is already the hardware input.
+        if may_linear && !(op.gather && matches!(r.desc.num_format(), 4 | 5)) {
             let half = fc(&mut c.s, 0.5);
             let shifted = fop(&mut c.s, Op::FSub, v, half)?;
             v = c.s.select(c.s.t.f32, linear, shifted, v)?;
@@ -752,7 +789,10 @@ fn level_sample(
             }
         };
         let weight_nonzero = c.s.cmp(Op::INotEqual, weights[k], unwanted)?;
-        active = and(&mut c.s, active, weight_nonzero)?;
+        // A gather returns every tap, whatever its filter weight.
+        if !op.gather {
+            active = and(&mut c.s, active, weight_nonzero)?;
+        }
         let x = c.s.add(c.s.t.i32, base[k], step)?;
         let mode = if k == 1 && r.desc.rsrc_type() == 8 {
             2
@@ -786,7 +826,7 @@ fn level_sample(
             addr[usize::from(op.offset) + usize::from(op.bias)],
             active,
         )?;
-        let depth = float(&mut c.s, got[0])?;
+        let depth = float(&mut c.s, got[if op.gather { op.component } else { 0 }])?;
         let func = s.unwrap().compare;
         let pass = match func {
             0 => c.s.boolc(false),

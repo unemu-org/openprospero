@@ -227,6 +227,7 @@ pub struct GraphicsAbi {
     interface: Vec<Word>,
     images: std::collections::BTreeMap<usize, opgpu_gcn_spirv::image::Bindings>,
     native_images: NativeBindings,
+    shader_resource_min_lod: bool,
     native_reasons: NativeReasons,
     native_variables: std::collections::BTreeMap<u32, (Word, Word)>,
     subroutines: Vec<u64>,
@@ -526,6 +527,7 @@ impl GraphicsAbi {
             v4: 0,
             interface: vec![],
             images: Default::default(),
+            shader_resource_min_lod: false,
             native_images: Default::default(),
             native_reasons: Default::default(),
             native_variables: Default::default(),
@@ -592,6 +594,10 @@ impl GraphicsAbi {
         images: std::collections::BTreeMap<usize, opgpu_gcn_spirv::image::Bindings>,
     ) -> Self {
         self.images = images;
+        self
+    }
+    pub fn with_shader_resource_min_lod(mut self, enabled: bool) -> Self {
+        self.shader_resource_min_lod = enabled;
         self
     }
     pub fn with_native_images(mut self, bindings: NativeBindings) -> Self {
@@ -809,6 +815,9 @@ impl GraphicsAbi {
     }
 }
 impl HostAbi for GraphicsAbi {
+    fn shader_resource_min_lod(&self) -> bool {
+        self.shader_resource_min_lod
+    }
     fn buffer_fetch_tables(&self) -> bool {
         true
     }
@@ -841,6 +850,11 @@ impl HostAbi for GraphicsAbi {
             .get(&(site, resource, sampler))
             .is_some_and(|(_, kind)| *kind == opgpu_gcn_spirv::image::SampleType::Raw)
     }
+    fn native_image_dref(&self, site: usize, resource: usize, sampler: usize) -> bool {
+        self.native_images
+            .get(&(site, resource, sampler))
+            .is_some_and(|(_, kind)| *kind == opgpu_gcn_spirv::image::SampleType::NativeDepth)
+    }
     fn native_image_hardware(&self, site: usize, resource: usize, sampler: usize) -> bool {
         use opgpu_gcn_spirv::image::SampleType;
         self.native_images
@@ -848,7 +862,8 @@ impl HostAbi for GraphicsAbi {
             .is_some_and(|(_, kind)| {
                 matches!(
                     kind,
-                    SampleType::NativeFloat
+                    SampleType::NativeDepth
+                        | SampleType::NativeFloat
                         | SampleType::CompactNativeFloat
                         | SampleType::NativeUint
                         | SampleType::NativeSint
@@ -945,14 +960,28 @@ impl HostAbi for GraphicsAbi {
                 });
             use opgpu_gcn_spirv::image::SampleType;
             let scalar = match kind {
-                SampleType::Float
+                SampleType::NativeDepth
+                | SampleType::Float
                 | SampleType::FloatBounded
                 | SampleType::NativeFloat
                 | SampleType::CompactNativeFloat => s.t.f32,
                 SampleType::Uint | SampleType::Raw | SampleType::NativeUint => s.t.u32,
                 SampleType::Sint | SampleType::NativeSint => s.t.i32,
             };
-            let image = opgpu_gcn_spirv::image::view_image_type(s, scalar, dim);
+            let image = if kind == SampleType::NativeDepth {
+                s.b.type_image(
+                    s.t.f32,
+                    opgpu_gcn_spirv::rspirv::spirv::Dim::Dim2D,
+                    1,
+                    0,
+                    0,
+                    1,
+                    opgpu_gcn_spirv::rspirv::spirv::ImageFormat::Unknown,
+                    None,
+                )
+            } else {
+                opgpu_gcn_spirv::image::view_image_type(s, scalar, dim)
+            };
             let ty = s.b.type_sampled_image(image);
             let var = s.global(ty, StorageClass::UniformConstant);
             s.b.decorate(
