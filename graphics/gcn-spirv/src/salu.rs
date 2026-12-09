@@ -42,6 +42,18 @@ pub(crate) fn emit(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
         op => pair_of(op).is_some_and(|lo| c.flow.active_masks.contains(&lo)),
     };
     let mut active_outputs = Vec::new();
+    // A copy of a mask that is not 0 in every wave with an effect here, and its WQM
+    // (which keeps every set bit), is not 0 either (`Flow::wave_nonzero`). Only outside
+    // per-lane control flow, where the copy is the wave's value.
+    let mut nonzero_output = None;
+    if let opgpu_gcn::decode::Body::Sop1 { sdst, ssrc0 } = i.body {
+        if matches!(i.name(), "s_mov_b64" | "s_wqm_b64")
+            && c.divergent() == 0
+            && pair_of(ssrc0).is_some_and(|lo| c.flow.wave_nonzero.contains(&lo))
+        {
+            nonzero_output = pair_of(sdst);
+        }
+    }
     match i.body {
         opgpu_gcn::decode::Body::Sop1 { sdst, ssrc0 } => {
             if matches!(i.name(), "s_mov_b64" | "s_wqm_b64") && active(ssrc0) {
@@ -87,6 +99,9 @@ pub(crate) fn emit(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
             if lo == StateReg::Exec(Half::Lo) {
                 c.flow.all_active = true;
             }
+        }
+        if let Some(lo) = nonzero_output {
+            c.flow.wave_nonzero.insert(lo);
         }
     }
     mask::salu_end(c);

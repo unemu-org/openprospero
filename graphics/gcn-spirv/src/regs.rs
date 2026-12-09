@@ -164,6 +164,17 @@ pub(crate) struct Flow {
     /// still EXEC (no write of EXEC since): every invocation here is a lane in EXEC, so
     /// EXEC is not 0 in hardware (review C4; [`Ctx::exec_nonzero`]).
     pub exec_kept: Option<u32>,
+    /// 64-bit registers (by their low half) that are not 0 in hardware in every wave
+    /// whose lanes may still have an effect here (research note `s35-vcc-uniform.md`):
+    /// the mask `T` that a W3 branch tested, on its `T != 0` side, and copies of it
+    /// (`s_mov_b64`, `s_wqm_b64`). In hardware a wave with `T` = 0 never runs that side.
+    /// In the module every invocation runs it, but then all its lanes are dead, and
+    /// `scc_mask.rs` proves that a dead lane has no effect on any path from the branch,
+    /// so no decision taken there can be observed. The one accepted exception is the W3
+    /// reads of killed quads (ADR-019 amendment 2026-12-09): a host fault in a dead
+    /// lane's read fails the draw by name. Unlike [`Ctx::exec_nonzero`], this
+    /// says nothing about the invocation's own EXEC bit: lanes outside EXEC run here too.
+    pub wave_nonzero: BTreeSet<StateReg>,
     /// Masks (by low half) that hold only lanes of the current visit of a per-lane
     /// instance (model v2, rules R-a and R-b): the instance's tag. An EXEC write in an
     /// instance that may add lanes is allowed only from such a mask of the innermost one
@@ -279,6 +290,11 @@ impl Flow {
             } else {
                 None
             },
+            wave_nonzero: self
+                .wave_nonzero
+                .intersection(&o.wave_nonzero)
+                .copied()
+                .collect(),
             in_visit: self
                 .in_visit
                 .iter()
@@ -304,6 +320,7 @@ impl Flow {
             && j.within == self.within
             && j.consts == self.consts
             && j.exec_kept == self.exec_kept
+            && j.wave_nonzero == self.wave_nonzero
             && j.in_visit == self.in_visit
             && j.stored == self.stored
             && j.lane_fault == self.lane_fault
@@ -880,6 +897,7 @@ impl<'a> Ctx<'a> {
             self.flow.within.remove(&lo);
             self.flow.within.retain(|_, b| *b != lo);
             self.flow.in_visit.remove(&lo);
+            self.flow.wave_nonzero.remove(&lo);
             if lo == StateReg::Exec(Half::Lo) {
                 self.flow.exec_kept = None;
             }

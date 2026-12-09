@@ -507,10 +507,29 @@ pub(crate) fn emit(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
                     c.set64(el, eh, m)?;
                 }
             } else {
+                // Decision O-3 under a per-lane EXEC that is not 0 in any wave with an
+                // effect here (`Flow::wave_nonzero`, the T != 0 side of a W3 kill): with
+                // uniform sources the mask is EXEC AND U, U = test ? -1 : 0, the same in
+                // every invocation. "Mask != 0" is then "test" in every such wave, the
+                // answer `s_and_b64 d, exec, U` gives (`salu.rs`). Read before the write.
+                // Not under a VSKIP test: the compare may then not run (as `mark_uniform`).
+                let exec_and = uniform
+                    && !cmpx
+                    && !c.vskip_possible
+                    && lo != el
+                    && !c.diverged(el)
+                    && !c.diverged(eh)
+                    && c.flow.wave_nonzero.contains(&el);
                 let bit = c.s.op2(Op::LogicalAnd, bt, live, b)?;
                 mask::write_lane(c, o, lo, hi, bit)?;
                 if cmpx {
                     mask::write_lane(c, o, el, eh, bit)?;
+                }
+                if exec_and {
+                    let set = c.s.bit(b)?;
+                    let var = c.shadow(lo);
+                    c.s.store(var, set)?;
+                    c.flow.exec_and.insert(lo);
                 }
             }
             if let (true, Some(b)) = (cmpx, bound) {

@@ -70,6 +70,8 @@ use opgpu_gcn::decode::{Body, Format, Instruction, SmrdOffset};
 use opgpu_gcn::disasm::widths::mem_data;
 use opgpu_gcn::Operand;
 
+use crate::abi::{Half, StateReg};
+
 /// The refusal when SCC was not written in the branch's block by a 64-bit bitwise
 /// operation (the old W3 refusal).
 pub(crate) const W3: &str = "SCC of a per-lane mask (a whole-wave reduction; design note W3)";
@@ -727,6 +729,30 @@ pub(crate) fn admit(
     mapped: &dyn Fn(usize) -> bool,
 ) -> Result<(), &'static str> {
     check(p, b, mapped, None, None)
+}
+
+/// The 64-bit register `T` (its low half) whose `T != 0` the per-lane SCC at the end of
+/// block `b` tests, when `T` still holds that value at the branch: nothing after the
+/// SCC's writer in the block writes either half. On the `T != 0` side, `T` is then not 0
+/// in every wave the hardware sends there ([`crate::regs::Flow::wave_nonzero`]). `None`:
+/// no such register (the branch keeps its translation; only this fact is missing).
+pub(crate) fn tested_at_branch(p: &Program, b: BlockId) -> Option<StateReg> {
+    let insts = p.instructions(b);
+    let body = &insts[..insts.len().saturating_sub(1)];
+    let at = body.iter().rposition(|(_, i)| scalar_writes(i).scc)?;
+    let t = tested(&body[at].1)?;
+    if body[at + 1..]
+        .iter()
+        .any(|(_, i)| clobbers(i) >> t & 1 == 1)
+    {
+        return None;
+    }
+    match t {
+        EXEC => Some(StateReg::Exec(Half::Lo)),
+        VCC => Some(StateReg::Vcc(Half::Lo)),
+        n if n < 104 => u8::try_from(n).ok().map(StateReg::Sgpr),
+        _ => None,
+    }
 }
 
 /// [`admit`]; with `unproven`, every scalar memory access after the branch without a

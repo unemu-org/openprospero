@@ -1061,8 +1061,30 @@ impl MaskPatterns {
         }
         let widths = opgpu_gcn::disasm::widths::alu(name);
         let independent = |o, width| !self.depends(o, width);
-        let predicate =
-            |o| !self.depends(o, 2) || self.read(o).members().iter().all(|f| f.value.is_none());
+        // The whole mask operand of a per-lane select is read as this lane's bit. A
+        // comparison predicate is exact on both sides. So are the constant masks 0 and
+        // all ones, and the launch EXEC (a saved copy, or one of the whole masks a
+        // `s_cselect_b64` picks) while EXEC stays within the launch EXEC (research
+        // note `s35-vcc-uniform.md`): a lane the guest writes is then a launch lane,
+        // whose launch bit is 1 as in the host's all-ones EXEC. Lanes outside the
+        // launch EXEC are not written by the guest; on the host they behave as live
+        // lanes, as for every other vector instruction. Under a WQM-widened EXEC a
+        // helper lane would read 0 in the guest and 1 on the host: refused.
+        let exec_within_launch = self.read(Operand::ExecLo).members().iter().all(|f| {
+            matches!(
+                f.value.unwrap_or(f.predicate_coverage),
+                CoverageValue::Exec0 | CoverageValue::Const(0)
+            )
+        });
+        let predicate = |o| {
+            !self.depends(o, 2)
+                || self.read(o).members().iter().all(|f| match f.value {
+                    None => true,
+                    Some(CoverageValue::Const(0 | u64::MAX)) => true,
+                    Some(CoverageValue::Exec0) => exec_within_launch,
+                    Some(_) => false,
+                })
+        };
         let mask_input = matches!(
             name,
             "v_cndmask_b32" | "v_addc_u32" | "v_subb_u32" | "v_subbrev_u32"
@@ -2606,7 +2628,8 @@ mod tests {
             (vec![0xbe90047e, 0xe0700000, 16 << 24], 1), // store with derived soffset
             (vec![0xbefc047e], 0),             // saved EXEC cannot configure M0
             (vec![0xbee8047e], 0),             // or flat_scratch
-            (vec![0xbeea047e, 0x00020100], 1), // saved EXEC is not a cndmask predicate
+            // A saved EXEC is not a cndmask predicate once WQM widened EXEC.
+            (vec![0xbeea047e, 0xbefe0a7e, 0x00020100], 2),
         ] {
             let why = validate_masks_detail(&mask_program(&words)).unwrap_err();
             assert_eq!(
@@ -2632,6 +2655,9 @@ mod tests {
             &[cmp, select, 0xbeea040a, vccz, mul],
             // {EXEC, 0} as EXEC: the selected arm runs, or none does.
             &[cmp, select, restore, 0xbf880001, mul],
+            // A per-lane read of {EXEC, 0} while EXEC stays within the launch
+            // EXEC (S35 vcc-uniform launch-EXEC selects).
+            &[cmp, select, 0xd2000004, 0x002a0b04],
         ] {
             assert_eq!(validate_masks(&mask_program(words)), Ok(()), "{words:x?}");
         }
@@ -2647,12 +2673,6 @@ mod tests {
             // A numeric use of the selected mask.
             (
                 &[cmp, select, 0xbe8a100a],
-                2,
-                "instruction is not an admitted use of EXEC-derived state",
-            ),
-            // Per-lane reads keep the image programs' predicate rule.
-            (
-                &[cmp, select, 0xd2000004, 0x002a0b04],
                 2,
                 "instruction is not an admitted use of EXEC-derived state",
             ),
@@ -2683,6 +2703,44 @@ mod tests {
             assert_eq!(
                 (why.instruction, why.rule),
                 (0, "EXEC write may hold lanes outside the launch EXEC"),
+                "{words:x?}"
+            );
+        }
+    }
+
+    /// S35 vcc-uniform: the launch EXEC read as a per-lane select mask is exact
+    /// while EXEC stays within the launch EXEC (LN cube-face selects); once WQM or
+    /// an all-ones write widens EXEC, it is refused at the read.
+    #[test]
+    fn coverage_launch_exec_selects_while_exec_stays_within_the_launch() {
+        let decode = |w: &[u32]| opgpu_gcn::decode::decode(w).unwrap().name();
+        let save = 0xbe90047e; // s_mov_b64 s[16:17], exec
+        let select = [0xd2000001, 0x0042_0500]; // v_cndmask_b32_e64 v1, v0, v2, s[16:17]
+        let select_vcc = 0x00020100; // v_cndmask_b32 v1, v0, v0, vcc
+        let cmp = 0x7d840080; // v_cmp_eq_u32 vcc, 0, v0
+        let narrow = 0xbe92246a; // s_and_saveexec_b64 s[18:19], vcc
+        let restore = 0xbefe0412; // s_mov_b64 exec, s[18:19]
+        assert_eq!(decode(&select), "v_cndmask_b32");
+        assert_eq!(decode(&[narrow]), "s_and_saveexec_b64");
+        for words in [
+            vec![save, select[0], select[1]],
+            vec![0xbeea047e, select_vcc], // s_mov_b64 vcc, exec
+            vec![cmp, save, narrow, select[0], select[1], restore],
+        ] {
+            assert_eq!(validate_masks(&mask_program(&words)), Ok(()), "{words:x?}");
+        }
+        for (words, at) in [
+            (vec![save, 0xbefe0a7e, select[0], select[1]], 2), // s_wqm_b64 exec, exec
+            (vec![save, 0xbefe04c1, select[0], select[1]], 2), // s_mov_b64 exec, -1
+        ] {
+            let why = validate_masks_detail(&mask_program(&words)).unwrap_err();
+            assert_eq!(
+                (why.reason, why.instruction, why.rule),
+                (
+                    "skipped_image_exec_coverage",
+                    at,
+                    "instruction is not an admitted use of EXEC-derived state"
+                ),
                 "{words:x?}"
             );
         }

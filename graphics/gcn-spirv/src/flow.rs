@@ -427,9 +427,14 @@ impl<'p> Emitter<'p> {
         let Way::Exec { inactive_taken } = way else {
             // A decision of the wave (rule R-f1): every invocation running this point
             // takes the hardware's arm; no new instance.
-            for (lbl, arm) in [(t, taken), (f, fall)] {
+            for (lbl, arm, is_taken) in [(t, taken, true), (f, fall, false)] {
                 c.s.b.begin_block(Some(lbl))?;
                 c.restore(s0.clone());
+                if let Way::Kill { live_taken, mask } = way {
+                    if live_taken == is_taken {
+                        c.flow.wave_nonzero.insert(mask);
+                    }
+                }
                 if self.region(c, arm)? {
                     outs.push(c.snapshot());
                     c.s.b.branch(m)?;
@@ -964,6 +969,9 @@ fn join_all(fs: &[Flow]) -> Option<Flow> {
 pub(crate) enum Way {
     /// All alike: the wave's condition.
     Wave,
+    /// All alike, to the `T != 0` side of a W3 branch (`scc_mask.rs`), the taken arm when
+    /// `live_taken`; that arm starts with the tested mask `T` in [`Flow::wave_nonzero`].
+    Kill { live_taken: bool, mask: StateReg },
     /// By this lane's EXEC bit (model v2: the lanes outside EXEC wait at the merge); a
     /// lane outside EXEC takes the taken arm when `inactive_taken`.
     Exec { inactive_taken: bool },
@@ -998,7 +1006,22 @@ pub(crate) fn cond(
                 let abi = &*c.abi;
                 crate::scc_mask::admit(p, b, &|at| main && abi.scalar_load_mapped(at))
                     .map_err(|why| unsupported(o, i, why))?;
-                return Ok((c.s.boolc(cnd == Cond::Scc1), Way::Wave));
+                let live_taken = cnd == Cond::Scc1;
+                // The tested mask is not 0 on the T != 0 side in every wave with an
+                // effect there (`Flow::wave_nonzero`); a diverged one is not a wave value.
+                let way = match crate::scc_mask::tested_at_branch(p, b) {
+                    Some(lo)
+                        if crate::regs::pair_hi(lo)
+                            .is_some_and(|hi| !c.diverged(lo) && !c.diverged(hi)) =>
+                    {
+                        Way::Kill {
+                            live_taken,
+                            mask: lo,
+                        }
+                    }
+                    _ => Way::Wave,
+                };
+                return Ok((c.s.boolc(live_taken), way));
             }
             if outside(c, StateReg::Scc) {
                 return Err(unsupported(

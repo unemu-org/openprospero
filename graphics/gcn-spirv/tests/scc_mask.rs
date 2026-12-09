@@ -1260,3 +1260,190 @@ fn ln_kill_alu_agrees_with_the_interpreter() {
         .unwrap();
     }
 }
+
+/// `v_cmp_neq_f32_e64 vcc, s0, 1.0`: a compare of a wave-wide SGPR (research note
+/// `s35-vcc-uniform.md`, the gamma test of LN PS 0x8853ecc00 and 0x8853e8400).
+const CMP_S0: [u32; 2] = [0xd01a_006a, 0x0001_e400];
+/// `v_cmp_neq_f32_e64 vcc, v0, 1.0`: the same test of a per-lane VGPR.
+const CMP_V0: [u32; 2] = [0xd01a_006a, 0x0001_e500];
+/// `v_cmpx_neq_f32_e64 vcc, s0, 1.0`.
+const CMPX_S0: [u32; 2] = [0xd03a_006a, 0x0001_e400];
+/// `s_cbranch_vccz +1`: over `MOV_V1`.
+const VCCZ_OVER_MOV: u32 = 0xbf86_0001;
+/// `s_and_b64 exec, exec, s[4:5]`.
+const AND_EXEC_S4: u32 = 0x87fe_047e;
+const O3: &str = "s_cbranch_vcc* on a VCC not proven uniform (decision O-3)";
+
+/// Decision O-3 on the `T != 0` side of a kill: after `s_wqm_b64 exec, live` EXEC is per
+/// lane but not 0 in any wave that can still have an effect, so a compare of wave-wide
+/// sources gives a VCC whose `!= 0` is the test itself. Both branch directions, with every
+/// quad live, dead quads, one live lane, a sparse launch EXEC, and an all-dead wave (the
+/// hardware takes the exit; the module runs on and must still agree), for both kill
+/// branch polarities.
+#[test]
+fn uniform_vcc_branch_after_a_kill_agrees_with_the_interpreter() {
+    let sparse = 0x0f0f_f0f0_00ff_ff00u64;
+    let cases: [(&str, u64, Box<dyn Fn(usize) -> bool>); 6] = [
+        ("all live", u64::MAX, Box::new(|_| false)),
+        ("quad 0 dead, quad 1 half", u64::MAX, Box::new(|l| l < 6)),
+        ("odd quads dead", u64::MAX, Box::new(|l| (l / 4) % 2 == 1)),
+        ("one live lane", u64::MAX, Box::new(|l| l != 37)),
+        ("all dead", u64::MAX, Box::new(|_| true)),
+        ("sparse exec", sparse, Box::new(|l| l % 3 == 0)),
+    ];
+    let mut extra = CMP_S0.to_vec();
+    extra.push(VCCZ_OVER_MOV);
+    let vk = support::gpu();
+    let mut n = 0;
+    for scc1 in [false, true] {
+        let code = continuation(&extra, scc1);
+        let p = Program::build(&code, Kind::Shader).unwrap();
+        for (name, exec, dead) in &cases {
+            // s0 = 1.0: the test is false and the branch skips the move; 0.0 and 2.0: taken.
+            for s0 in [1.0f32, 0.0, 2.0] {
+                let name = format!("scc1={scc1} s0={s0} {name}");
+                let w = wave(*exec, s0.to_bits(), dead);
+                let mut abi = StateAbi::for_wave(&w);
+                abi.image_quads = true;
+                let words = compile_with(&p, &mut abi, &support::options())
+                    .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+                support::spirv_val(&name, &words).unwrap();
+                let (mut wf, r) = support::run_interp(w.clone(), Regions::default(), &p);
+                let o = r.unwrap_or_else(|e| panic!("{name}: interpreter {e:?}"));
+                if wf.exec == 0 && *exec == u64::MAX {
+                    // All dead: the hardware took the exit. The module ran on and its
+                    // compare wrote VCC = EXEC AND test = 0, which no export, store or
+                    // message reads (the kill proof); every other register and every
+                    // output must still agree.
+                    assert_eq!(wf.vcc, w.exec & dead_mask(dead), "{name}");
+                    wf.vcc = 0;
+                }
+                let (inp, lds) = support::inputs(&w);
+                let out = vk
+                    .run(&words, &[&inp, &lds], OUT_REC as usize * LANES)
+                    .unwrap();
+                support::compare(&out, &abi.spread, &wf, &o, support::nan_mode())
+                    .unwrap_or_else(|e| panic!("{name}: {e}"));
+                n += 1;
+            }
+        }
+    }
+    assert_eq!(n, 36);
+}
+
+fn dead_mask(dead: &dyn Fn(usize) -> bool) -> u64 {
+    (0..LANES).filter(|&l| dead(l)).fold(0, |m, l| m | 1 << l)
+}
+
+/// What the kill fact does not cover still refuses by name: a per-lane compare, a compare
+/// that also writes EXEC, and a compare after an EXEC write that ends the fact.
+#[test]
+fn vcc_branches_after_a_kill_outside_the_proof_are_named() {
+    let with = |extra: &[u32]| {
+        let mut e = extra.to_vec();
+        e.push(VCCZ_OVER_MOV);
+        continuation(&e, false)
+    };
+    assert_eq!(refusal(&with(&CMP_V0)), O3);
+    assert_eq!(refusal(&with(&CMPX_S0)), O3);
+    let mut after_write = vec![AND_EXEC_S4];
+    after_write.extend(CMP_S0);
+    assert_eq!(refusal(&with(&after_write)), O3);
+    // The same compare is admitted in place (the positive test above).
+    let p = Program::build(&with(&CMP_S0), Kind::Shader).unwrap();
+    let mut abi = StateAbi::default();
+    abi.image_quads = true;
+    compile_with(&p, &mut abi, &support::options()).unwrap();
+}
+
+/// `s_mov_b64 s[6:7], s[2:3]`.
+const COPY_LIVE_S6: u32 = 0xbe86_0402;
+/// `s_mov_b64 exec, s[6:7]`.
+const EXEC_S6: u32 = 0xbefe_0406;
+/// `s_mov_b32 exec_hi, 0`: a write of the high half alone.
+const CLEAR_EXEC_HI: u32 = 0xbeff_0380;
+/// `v_cmp_neq_f32_e64 s[6:7], s0, 1.0`: the uniform compare into an SGPR pair.
+const CMP_S0_TO_S6: [u32; 2] = [0xd01a_0006, 0x0001_e400];
+/// `s_mov_b64 vcc, s[6:7]`.
+const VCC_S6: u32 = 0xbeea_0406;
+
+/// Run `continuation(extra, false)` against the interpreter for the waves with at least
+/// one live quad (the all-dead wave is covered by the test above), with the test false
+/// and true.
+fn agree_live(label: &str, extra: &[u32]) {
+    let code = continuation(extra, false);
+    let cases: [(&str, u64, Box<dyn Fn(usize) -> bool>); 4] = [
+        ("all live", u64::MAX, Box::new(|_| false)),
+        ("quad 0 dead, quad 1 half", u64::MAX, Box::new(|l| l < 6)),
+        ("one live lane", u64::MAX, Box::new(|l| l != 37)),
+        (
+            "sparse exec",
+            0x0f0f_f0f0_00ff_ff00,
+            Box::new(|l| l % 3 == 0),
+        ),
+    ];
+    for (name, exec, dead) in &cases {
+        for s0 in [1.0f32, 2.0] {
+            let w = wave(*exec, s0.to_bits(), dead);
+            agree(&format!("{label} s0={s0} {name}"), &code, &w).unwrap();
+        }
+    }
+}
+
+/// The fact follows `s_mov_b64` copies: the tested mask copied to `s[6:7]` and from there
+/// to EXEC still proves EXEC non-zero, so the compare after it gives a wave-wide VCC.
+#[test]
+fn the_kill_fact_follows_s_mov_b64_copies() {
+    let mut extra = vec![COPY_LIVE_S6, EXEC_S6];
+    extra.extend(CMP_S0);
+    extra.push(VCCZ_OVER_MOV);
+    agree_live("mov copy", &extra);
+}
+
+/// A write of `exec_hi` alone ends the fact: `s_mov_b32 exec_hi, 0` leaves EXEC 0 in a
+/// wave whose live lanes are all in the high half.
+#[test]
+fn a_write_of_exec_hi_alone_ends_the_kill_fact() {
+    let mut extra = vec![CLEAR_EXEC_HI];
+    extra.extend(CMP_S0);
+    extra.push(VCCZ_OVER_MOV);
+    assert_eq!(refusal(&continuation(&extra, false)), O3);
+    // Control: the write itself is admitted; the refusal is the branch's.
+    extra.pop();
+    extra.push(MOV_V1);
+    let p = Program::build(&continuation(&extra, false), Kind::Shader).unwrap();
+    let mut abi = StateAbi::default();
+    abi.image_quads = true;
+    compile_with(&p, &mut abi, &support::options()).unwrap();
+}
+
+/// The fact holds only on paths through the kill: with the kill inside a wave-uniform
+/// arm (`nested_kill`), the merge after it meets the path that skipped the kill, and a
+/// VCC branch after the merge refuses by name.
+#[test]
+fn a_merge_with_a_path_without_the_kill_drops_the_fact() {
+    let c = nested_kill();
+    // c[..9] ends with `s_wqm_b64 exec, s[2:3]` at the merge (the target of the arm's
+    // `s_cbranch_scc0 +4`); the kill's `s_cbranch_scc0` (c[7]) must still reach EXIT.
+    let mut code = c[..9].to_vec();
+    code.extend(CMP_S0);
+    code.push(VCCZ_OVER_MOV);
+    code.extend(&c[9..]);
+    code[7] = 0xbf84_0000 | (code.len() - 4 - 8) as u32;
+    assert_eq!(&code[code.len() - 4..], &EXIT);
+    assert_eq!(refusal(&code), O3);
+}
+
+/// A VOP3 compare with an SGPR-pair destination keeps its exact per-lane mask write
+/// (checked against the interpreter). The shadow it records is not carried by a copy to
+/// VCC, so a branch on that copy still refuses by name.
+#[test]
+fn a_uniform_compare_into_an_sgpr_pair_after_a_kill() {
+    let mut extra = CMP_S0_TO_S6.to_vec();
+    extra.push(MOV_V1);
+    agree_live("sgpr pair", &extra);
+    let mut copied = CMP_S0_TO_S6.to_vec();
+    copied.push(VCC_S6);
+    copied.push(VCCZ_OVER_MOV);
+    assert_eq!(refusal(&continuation(&copied, false)), O3);
+}
