@@ -226,7 +226,8 @@ eager publication:
   does, and the host's float-to-UNORM16 conversion; the stored depth code may differ from GCN by at
   most one UNORM16 code per pixel for finite depths in [0, 1]. The depth comparison against such
   values inherits the same bound. The admitted subset is a single depth export on every path, the
-  `32_R` export format and late Z; other export formats, early-Z with a shader depth, stencil or
+  `32_R` export format and late Z (`Z_ORDER` `LATE_Z`, or `EARLY_Z_THEN_LATE_Z`, which the depth block
+  runs late when the shader exports depth, as Mesa radeonsi programs it); other export formats, early-Z with a shader depth, stencil or
   sample-mask exports and partial depth exports stay refused by name. This is an accepted gap, not
   a faithful result; exports into `Z_32_FLOAT` targets are exact and outside this gap.
 
