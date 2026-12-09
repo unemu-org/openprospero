@@ -752,5 +752,7 @@ fn every_module_returned_is_valid_spirv() {
     );
     let translated = outcome.get("translated").copied().unwrap_or(0);
     // S35 review 1: the W3 kill rule refuses downstream cycles and scalar memory.
-    assert_eq!(translated, 3324);
+    // S35 LN25 (docs/research/s35-w3-quads.md): one more program passes the W3 kill rule
+    // (killed-quad reads, ADR-019 amendment 2026-12-09).
+    assert_eq!(translated, 3325);
 }

@@ -7477,6 +7477,11 @@ fn refused_instruction(
     // its words and where its base and offset registers come from.
     let smem = if e.reason() == opgpu_gcn_spirv::SCC_SCALAR_MEMORY {
         scc_scalar_loads(maps, backing, ctx, va, program, offset, mapped)
+    } else if e.reason() == opgpu_gcn_spirv::SCC_OBSERVED {
+        // S35: the access a lane of an empty quad may reach with EXEC set, and the
+        // instructions outside the proof's closed effect model.
+        opgpu_gcn_spirv::scc_observed_access(program, offset, mapped)
+            .unwrap_or_else(|| " observed_dw=unlisted".into())
     } else {
         String::new()
     };

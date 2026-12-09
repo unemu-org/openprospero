@@ -52,8 +52,8 @@ pub use error::CompileError;
 pub use rspirv;
 /// The per-lane SCC branch's scalar-memory refusal and its diagnostic (`scc_mask.rs`).
 pub use scc_mask::{
-    scalar_load_sites as scc_scalar_load_sites, unproven_scalar_loads,
-    SCALAR_MEMORY as SCC_SCALAR_MEMORY,
+    observed_access as scc_observed_access, scalar_load_sites as scc_scalar_load_sites,
+    unproven_scalar_loads, OBSERVED as SCC_OBSERVED, SCALAR_MEMORY as SCC_SCALAR_MEMORY,
 };
 pub use spv::Spv;
 

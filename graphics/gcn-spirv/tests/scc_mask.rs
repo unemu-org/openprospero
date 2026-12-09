@@ -13,8 +13,9 @@ mod support;
 use opgpu_gcn::cfg::{Kind, Program};
 use opgpu_gcn::decode::Format;
 use opgpu_gcn::interp::{InterpError, Wave, LANES};
+use opgpu_gcn_spirv::abi::Fault;
 use opgpu_gcn_spirv::{compile_with, CompileError};
-use support::state_abi::{StateAbi, OUT_REC};
+use support::state_abi::{StateAbi, FAULTS, OUT_REC};
 use support::Regions;
 
 const END: u32 = 0xbf81_0000;
@@ -908,5 +909,354 @@ fn covered_loads_agree_with_the_interpreter() {
                     .unwrap_or_else(|e| panic!("{name}: {e}"));
             }
         }
+    }
+}
+
+// LN25 (docs/research/s35-w3-quads.md): the vector ALU work of the LN kill shaders
+// between the kill and the final `s_mov_b64 exec, <live>` is outside the old closed
+// effect model, so it ended the live mask's dead-lane fact. Shapes follow the
+// instruction lists of PS 0x8853ecc00 and 0x8853e6000 in the run's requirement records
+// (operands are not recorded; these programs are written by hand).
+
+/// `v_log_f32 v2, v1`.
+const LOG: u32 = 0x7e04_4f01;
+/// `v_exp_f32 v2, v2`.
+const EXP2: u32 = 0x7e04_4b02;
+/// `v_cvt_pkrtz_f16_f32 v3, v2, v1`.
+const PKRTZ: u32 = 0x5e06_0302;
+/// `v_min3_f32 v2, v2, v1, v1`.
+const MIN3: [u32; 2] = [0xd2a2_0002, 0x0406_0302];
+/// `exp mrt0 v3, v3, v3, v3 done vm`.
+const EXP_V3: [u32; 2] = [0xf800_180f, 0x0303_0303];
+/// `buffer_load_dword v2, v3, s[4:7], 0 offen`.
+const BUFFER_LOAD: [u32; 2] = [0xe030_1000, 0x8001_0203];
+
+/// PS 0x8853ecc00's shape: kill, `s_wqm_b64 exec, <live>`, a per-lane
+/// `s_and_saveexec_b64` region of `v_log`/`v_mul`/`v_exp`, its restore, `v_min3`, the
+/// packing conversion, `s_mov_b64 exec, <live>`, the export, and the exit block.
+fn ln_kill_alu() -> Vec<u32> {
+    let mut c = vec![
+        LIVE,
+        WQM_EXEC,
+        KILL_TEST,
+        AND_VCC,
+        ANDN2_LIVE,
+        0xbf84_0010, // s_cbranch_scc0 EXIT
+        WQM_LIVE,
+        // v_cmp_lt_f32_e64 s[12:13], v1, v0 (not VCC: the all-dead differential
+        // compares the final registers, and the interpreter's VCC is the kill's).
+        0xd002_000c,
+        0x0002_0101,
+        0xbe8a_240c, // s_and_saveexec_b64 s[10:11], s[12:13]
+        0xbf88_0003, // s_cbranch_execz +3
+        LOG,
+        0x1004_0302, // v_mul_f32 v2, v2, v1
+        EXP2,
+        0xbefe_040a, // s_mov_b64 exec, s[10:11]
+        MIN3[0],
+        MIN3[1],
+        PKRTZ,
+        EXEC_LIVE,
+    ];
+    c.extend(EXP_V3);
+    c.push(END);
+    assert_eq!(c.len(), 22);
+    c.extend(EXIT);
+    c
+}
+
+#[test]
+fn vgpr_only_alu_after_the_branch_keeps_the_kill_proof() {
+    for scc1 in [false, true] {
+        for extra in [
+            vec![LOG],
+            vec![EXP2],
+            vec![PKRTZ],
+            vec![0xd34e_0002, 0x0002_0301], // v_log_f32_e64 v2, v1
+            MIN3.to_vec(),
+            vec![0xb008_0005, 0x8f08_8108], // s_movk_i32, s_lshl_b32
+            vec![0xb488_0005, 0xbf0d_8308], // s_cmpk_eq_u32 s8, 5; s_bitcmp1_b32 s8, 3
+        ] {
+            admitted(
+                &format!("{extra:x?} scc1={scc1}"),
+                &continuation(&extra, scc1),
+                &[],
+            );
+        }
+        // An operation outside the model still ends the live mask's fact:
+        // `v_div_fmas_f32 v2, v2, v1, v1` (it may fault in the module).
+        let c = continuation(&[0xd2de_0002, 0x0406_0302], scc1);
+        assert_eq!(refusal(&c), opgpu_gcn_spirv::SCC_OBSERVED);
+        let p = Program::build(&c, Kind::Shader).unwrap();
+        let branch = p
+            .insts
+            .iter()
+            .find(|(_, i)| i.name().starts_with("s_cbranch_scc"))
+            .unwrap()
+            .0;
+        let text = opgpu_gcn_spirv::scc_observed_access(&p, branch, &|_| false).unwrap();
+        // The live side's export (for SCC1 the exit block comes first).
+        let export = p
+            .insts
+            .iter()
+            .rfind(|(_, i)| i.format == Format::Exp)
+            .unwrap()
+            .0;
+        let export = if scc1 { export } else { at(&c, EXP_DONE[0]) };
+        let fmas = p
+            .insts
+            .iter()
+            .find(|(_, i)| i.name() == "v_div_fmas_f32")
+            .unwrap()
+            .0;
+        assert_eq!(
+            text,
+            format!(" observed_dw={export} exp unmodelled=1 [{fmas} v_div_fmas_f32]"),
+            "scc1={scc1}"
+        );
+    }
+    admitted("LN 0x8853ecc00 shape", &ln_kill_alu(), &[]);
+    all_dead_exits(&ln_kill_alu());
+}
+
+/// PS 0x8853e6000's shape: the kill does not narrow EXEC, so `extra` runs with the lanes
+/// of fully killed quads still in EXEC (WQM of the launch EXEC) until `s_mov_b64 exec,
+/// s[2:3]` before the export.
+fn no_narrow(extra: &[u32], scc1: bool) -> Vec<u32> {
+    let mut c = continuation(extra, scc1);
+    let w = at(&c, WQM_LIVE);
+    c[w] = 0xbefc_0300; // s_mov_b32 m0, s0 instead of `s_wqm_b64 exec, <live>`
+    c
+}
+
+/// `buffer_load_format_x v2, v3, s[4:7], 0 offen`.
+const BUFFER_LOAD_FORMAT: [u32; 2] = [0xe000_1000, 0x8001_0203];
+/// `tbuffer_load_format_x v4, v3, s[4:7], 0 offen` (DFMT 32, NFMT uint).
+const TBUFFER_LOAD: [u32; 2] = [0xea20_1000, 0x8001_0403];
+
+/// ADR-019 amendment 2026-12-09 (reads of killed quads, W3): buffer and typed-buffer
+/// loads (and `v_div_scale_f32`) with fully killed quads in EXEC are admitted.
+#[test]
+fn reads_of_killed_quads_are_admitted() {
+    for scc1 in [false, true] {
+        for extra in [
+            BUFFER_LOAD.to_vec(),
+            BUFFER_LOAD_FORMAT.to_vec(),
+            TBUFFER_LOAD.to_vec(),
+            [
+                BUFFER_LOAD[0],
+                BUFFER_LOAD[1],
+                TBUFFER_LOAD[0],
+                TBUFFER_LOAD[1],
+            ]
+            .to_vec(),
+            vec![0xd2da_0402, 0x0406_0302], // v_div_scale_f32 v2, s[4:5], v2, v1, v1
+        ] {
+            let c = no_narrow(&extra, scc1);
+            admitted(&format!("{extra:x?} scc1={scc1}"), &c, &[]);
+            let p = Program::build(&c, Kind::Shader).unwrap();
+            assert_eq!(
+                opgpu_gcn_spirv::scc_observed_access(&p, 5, &|_| false),
+                None
+            );
+        }
+    }
+}
+
+/// Every effect other than a read still needs EXEC 0 in a lane of a fully killed quad:
+/// stores, atomics, buffer loads into LDS, LDS, FLAT and the export itself.
+#[test]
+fn effects_of_killed_quads_stay_refused() {
+    let effects: [(&str, [u32; 2]); 7] = [
+        ("buffer_store_dword", [0xe070_1000, 0x8001_0203]),
+        ("buffer_atomic_add", [0xe0c8_1000, 0x8001_0203]),
+        ("buffer_load_dword", [0xe031_1000, 0x8001_0203]), // LDS set
+        ("tbuffer_store_format_x", [0xea24_1000, 0x8001_0203]),
+        ("ds_write_b32", [0xd834_0000, 0x0000_0203]),
+        ("ds_read_b32", [0xd8d8_0000, 0x0200_0003]),
+        ("flat_load_dword", [0xdc30_0000, 0x0200_0003]),
+    ];
+    for scc1 in [false, true] {
+        for (name, words) in effects {
+            // An admitted read first: the refusal names the effect, not the read.
+            let c = no_narrow(&[BUFFER_LOAD[0], BUFFER_LOAD[1], words[0], words[1]], scc1);
+            assert_eq!(
+                refusal(&c),
+                opgpu_gcn_spirv::SCC_OBSERVED,
+                "{name} scc1={scc1}"
+            );
+            let p = Program::build(&c, Kind::Shader).unwrap();
+            let o = at(&c, BUFFER_LOAD[0]) + 2;
+            assert_eq!(
+                opgpu_gcn_spirv::scc_observed_access(&p, 5, &|_| false).unwrap(),
+                format!(" observed_dw={o} {name} unmodelled=0"),
+                "scc1={scc1}"
+            );
+        }
+        // The export, when EXEC is never narrowed to the live mask.
+        let mut c = no_narrow(&BUFFER_LOAD, scc1);
+        let k = at(&c, EXEC_LIVE);
+        c[k] = 0xbf80_0000;
+        assert_eq!(
+            refusal(&c),
+            opgpu_gcn_spirv::SCC_OBSERVED,
+            "export scc1={scc1}"
+        );
+        let p = Program::build(&c, Kind::Shader).unwrap();
+        assert_eq!(
+            opgpu_gcn_spirv::scc_observed_access(&p, 5, &|_| false).unwrap(),
+            format!(" observed_dw={} exp unmodelled=0", k + 1),
+        );
+    }
+}
+
+/// The 0x8853e6000 read path on the GPU: a buffer load and a typed-buffer load after a
+/// kill that keeps fully killed quads in EXEC, their value exported from live lanes.
+fn killed_quad_read_program() -> Vec<u32> {
+    let mut c = vec![
+        LIVE,
+        WQM_EXEC,
+        KILL_TEST,
+        AND_VCC,
+        ANDN2_LIVE,
+        0xbf84_000b, // s_cbranch_scc0 EXIT
+        0xbefc_0300, // s_mov_b32 m0, s0
+        BUFFER_LOAD[0],
+        BUFFER_LOAD[1],
+        TBUFFER_LOAD[0],
+        TBUFFER_LOAD[1],
+        0xbf8c_0000, // s_waitcnt 0
+        0x3802_0902, // v_or_b32 v1, v2, v4
+        EXEC_LIVE,
+    ];
+    c.extend(EXP_DONE);
+    c.push(END);
+    assert_eq!(c.len(), 17);
+    c.extend(EXIT);
+    c
+}
+
+/// A wave with a valid 64-byte V# at s[4:7] (identity DST_SEL, DFMT 32, NFMT uint) and a
+/// per-lane offset in v3.
+fn read_wave(dead: &dyn Fn(usize) -> bool) -> Wave {
+    let mut w = wave(u64::MAX, 0, dead);
+    w.sgpr[4] = 0x10000;
+    w.sgpr[5] = 0;
+    w.sgpr[6] = 64;
+    w.sgpr[7] = 0xfac | 4 << 12 | 4 << 15;
+    for l in 0..LANES {
+        w.vgpr[3][l] = 4 * (l as u32 % 16);
+    }
+    w
+}
+
+/// Per lane, the exports whose EXEC holds it: target and data.
+fn lane_exports(o: &opgpu_gcn::interp::Outcome, l: usize) -> Vec<(String, [u32; 4])> {
+    o.exports
+        .iter()
+        .filter(|e| e.exec >> l & 1 == 1)
+        .map(|e| (format!("{:?}", e.target), e.data[l]))
+        .collect()
+}
+
+/// Killed-quad reads with a valid descriptor (MoltenVK GPU). The module runs the forced
+/// side in every invocation; it must equal `gcn::interp` on that side in every register,
+/// and the hardware's own run (which takes the exit for an all-dead wave) must export the
+/// same data for every lane: the read reaches no output of a killed quad.
+#[test]
+fn killed_quad_reads_agree_with_the_interpreter() {
+    let mut mem = Regions::default();
+    mem.map(0x10000, 64);
+    for (k, b) in mem.0.get_mut(&0x10000).unwrap()[..64]
+        .iter_mut()
+        .enumerate()
+    {
+        *b = (k as u8).wrapping_mul(29) | 0x10;
+    }
+    let code = killed_quad_read_program();
+    let p = Program::build(&code, Kind::Shader).unwrap();
+    let mut forced = code.clone();
+    forced[5] = 0xbf80_0000; // s_nop: the side the module takes
+    let forced = Program::build(&forced, Kind::Shader).unwrap();
+    let vk = support::gpu();
+    let cases: [(&str, Box<dyn Fn(usize) -> bool>); 5] = [
+        ("all live", Box::new(|_| false)),
+        ("quad 0 dead, quad 1 half", Box::new(|l| l < 6)),
+        ("odd quads dead", Box::new(|l| (l / 4) % 2 == 1)),
+        ("one live lane", Box::new(|l| l != 37)),
+        ("all dead", Box::new(|_| true)),
+    ];
+    for (name, dead) in &cases {
+        let w = read_wave(dead);
+        let mut abi = StateAbi::for_wave(&w);
+        abi.image_quads = true;
+        let words = compile_with(&p, &mut abi, &support::options())
+            .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        support::spirv_val(name, &words).unwrap();
+        let (wr, r) = support::run_interp(w.clone(), mem.clone(), &p);
+        let real = r.unwrap_or_else(|e| panic!("{name}: interpreter {e:?}"));
+        let (wf, r) = support::run_interp(w.clone(), mem.clone(), &forced);
+        let side = r.unwrap_or_else(|e| panic!("{name}: forced interpreter {e:?}"));
+        let run = support::run_mem(&vk, &words, &w, &mem).unwrap();
+        support::compare(&run.out, &abi.spread, &wf, &side, support::nan_mode())
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        for l in 0..LANES {
+            assert_eq!(
+                lane_exports(&real, l),
+                lane_exports(&side, l),
+                "{name} lane {l}"
+            );
+        }
+        if *name == "all dead" {
+            assert_eq!(wr.exec, 0);
+            assert!(real.exports.iter().all(|e| e.exec == 0));
+        } else {
+            assert!(real.exports.iter().any(|e| e.exec != 0), "{name}");
+        }
+    }
+}
+
+/// A killed-quad read that faults on the host (its V# range is unmapped) reports the
+/// named fault in every lane that ran it, so the draw fails by name: never silent output.
+/// The hardware skips the read for an all-dead wave (the accepted gap).
+#[test]
+fn a_faulting_killed_quad_read_reports_its_fault() {
+    let code = killed_quad_read_program();
+    let p = Program::build(&code, Kind::Shader).unwrap();
+    let w = read_wave(&|_| true);
+    let mut abi = StateAbi::for_wave(&w);
+    abi.image_quads = true;
+    let words = compile_with(&p, &mut abi, &support::options()).unwrap();
+    support::spirv_val("faulting killed-quad read", &words).unwrap();
+    let mem = Regions::default();
+    let (wr, r) = support::run_interp(w.clone(), mem.clone(), &p);
+    assert!(r.is_ok(), "{r:?}");
+    assert_eq!(wr.exec, 0);
+    let vk = support::gpu();
+    let run = support::run_mem(&vk, &words, &w, &mem).unwrap();
+    for l in 0..LANES {
+        let f = run.out[l * OUT_REC as usize + FAULTS as usize];
+        assert_eq!(f, Fault::Memory.bit(), "lane {l}");
+    }
+}
+
+/// The LN 0x8853ecc00 shape on the GPU against `gcn::interp`: every quad live, dead
+/// quads, one live lane and an all-dead wave (the interpreter takes the exit).
+#[test]
+fn ln_kill_alu_agrees_with_the_interpreter() {
+    let cases: [(&str, Box<dyn Fn(usize) -> bool>); 5] = [
+        ("all live", Box::new(|_| false)),
+        ("quad 0 dead, quad 1 half", Box::new(|l| l < 6)),
+        ("odd quads dead", Box::new(|l| (l / 4) % 2 == 1)),
+        ("one live lane", Box::new(|l| l != 37)),
+        ("all dead", Box::new(|_| true)),
+    ];
+    for (name, dead) in &cases {
+        agree(
+            &format!("ln alu {name}"),
+            &ln_kill_alu(),
+            &wave(u64::MAX, 0, dead),
+        )
+        .unwrap();
     }
 }

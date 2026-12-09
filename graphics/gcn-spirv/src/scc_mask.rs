@@ -16,6 +16,11 @@
 //!   proves that a dead lane has no effect after the branch on any path: at every export,
 //!   vector memory or LDS access reachable from the branch, its EXEC bit is 0. Its outcome
 //!   is then the same on both sides (no data, no valid-mask bit: a killed pixel).
+//!   Exception, an accepted gap (ADR-019 amendment 2026-12-09, "reads of killed quads
+//!   (W3)"): a dead lane may be in EXEC at a vector memory read ([`killed_quad_read`])
+//!   or a fault-checked ALU operation (`v_div_scale_f32`). Its value reaches no output,
+//!   because exports, stores, atomics, LDS and FLAT still need EXEC 0; a host fault
+//!   there fails the draw by name, where the hardware may have skipped the wave.
 //!   All reachable cycles are refused (termination for an all-dead wave has not been
 //!   proven). A scalar load is not masked by EXEC: one after the branch is admitted only
 //!   when it cannot fault in a wave the hardware would have sent to the other side (see
@@ -80,7 +85,9 @@ const REGISTER_SPAN: &str =
 const CALL: &str =
     "SCC of a per-lane mask: a call, return or message after the branch (design note W3)";
 const EXPORTED: &str = "SCC of a per-lane mask: an export before the branch (design note W3)";
-const OBSERVED: &str = "SCC of a per-lane mask: a lane of an empty quad may be in EXEC at an \
+/// The refusal for an effect that a lane of an empty quad may have after the branch
+/// (runtime diagnostics match on it).
+pub const OBSERVED: &str = "SCC of a per-lane mask: a lane of an empty quad may be in EXEC at an \
                         export or memory access after the branch (design note W3)";
 /// The refusal under per-lane control flow (`flow::cond`).
 pub(crate) const IN_REGION: &str =
@@ -155,13 +162,211 @@ fn compare(i: &Instruction) -> Option<(Operand, bool)> {
 /// This deliberately does not trust an empty `scalar_writes` summary as proof that an
 /// unfamiliar opcode preserves scalar state. New opcode forms can only lose proofs.
 fn clobbers(i: &Instruction) -> u128 {
-    let name = i.name();
-    if name == "?" {
+    if i.name() == "?" {
         return EVEN;
     }
-    let known = match i.body {
+    let w = if modelled(i) {
+        scalar_writes(i).regs
+    } else {
+        u128::MAX
+    };
+    // Include every definition we model, independently of the shared summary.
+    let implicit_exec = compare(i).is_some_and(|(_, x)| x) || saveexec(i.name());
+    let w = w | if implicit_exec { 3u128 << EXEC } else { 0 };
+    (w | w >> 1) & EVEN
+}
+
+/// Vector ALU operations whose only destination is the VGPR(s) named by `vdst` (GCN2
+/// VOP1, VOP2 and VOP3-only opcodes; the `_e64` forms decode to the same names). None of
+/// them has a scalar destination, an implicit VCC/EXEC/M0 write (the VOP2 carry
+/// operations, VOP3b, `v_readlane`/`v_readfirstlane` and the compares are modelled
+/// separately), a fault in the module (`v_div_scale_*`/`v_div_fmas_*` are excluded), or
+/// a register indexed by M0 (`v_movrel*`). F64 operations are left out: the translator
+/// refuses them. Closed set, checked against the opcode tables by a unit test.
+pub(crate) const VGPR_ONLY: &[&str] = &[
+    // VOP1
+    "v_cvt_f32_i32",
+    "v_cvt_f32_u32",
+    "v_cvt_u32_f32",
+    "v_cvt_i32_f32",
+    "v_cvt_f16_f32",
+    "v_cvt_f32_f16",
+    "v_cvt_rpi_i32_f32",
+    "v_cvt_flr_i32_f32",
+    "v_cvt_off_f32_i4",
+    "v_cvt_f32_ubyte0",
+    "v_cvt_f32_ubyte1",
+    "v_cvt_f32_ubyte2",
+    "v_cvt_f32_ubyte3",
+    "v_fract_f32",
+    "v_trunc_f32",
+    "v_ceil_f32",
+    "v_rndne_f32",
+    "v_floor_f32",
+    "v_exp_f32",
+    "v_log_clamp_f32",
+    "v_log_f32",
+    "v_rcp_clamp_f32",
+    "v_rcp_legacy_f32",
+    "v_rcp_iflag_f32",
+    "v_rsq_clamp_f32",
+    "v_rsq_legacy_f32",
+    "v_sqrt_f32",
+    "v_sin_f32",
+    "v_cos_f32",
+    "v_bfrev_b32",
+    "v_ffbh_u32",
+    "v_ffbl_b32",
+    "v_ffbh_i32",
+    "v_frexp_exp_i32_f32",
+    "v_frexp_mant_f32",
+    "v_log_legacy_f32",
+    "v_exp_legacy_f32",
+    // VOP2
+    "v_mac_legacy_f32",
+    "v_mul_legacy_f32",
+    "v_mul_i32_i24",
+    "v_mul_hi_i32_i24",
+    "v_mul_u32_u24",
+    "v_mul_hi_u32_u24",
+    "v_min_legacy_f32",
+    "v_max_legacy_f32",
+    "v_min_i32",
+    "v_max_i32",
+    "v_min_u32",
+    "v_max_u32",
+    "v_lshr_b32",
+    "v_lshrrev_b32",
+    "v_ashr_i32",
+    "v_ashrrev_i32",
+    "v_lshl_b32",
+    "v_lshlrev_b32",
+    "v_bfm_b32",
+    "v_bcnt_u32_b32",
+    "v_mbcnt_lo_u32_b32",
+    "v_mbcnt_hi_u32_b32",
+    "v_ldexp_f32",
+    "v_cvt_pkaccum_u8_f32",
+    "v_cvt_pknorm_i16_f32",
+    "v_cvt_pknorm_u16_f32",
+    "v_cvt_pkrtz_f16_f32",
+    "v_cvt_pk_u16_u32",
+    "v_cvt_pk_i16_i32",
+    // VOP3 only
+    "v_mad_legacy_f32",
+    "v_mad_i32_i24",
+    "v_mad_u32_u24",
+    "v_cubeid_f32",
+    "v_cubesc_f32",
+    "v_cubetc_f32",
+    "v_cubema_f32",
+    "v_bfe_u32",
+    "v_bfe_i32",
+    "v_bfi_b32",
+    "v_lerp_u8",
+    "v_alignbit_b32",
+    "v_alignbyte_b32",
+    "v_min3_f32",
+    "v_min3_i32",
+    "v_min3_u32",
+    "v_max3_f32",
+    "v_max3_i32",
+    "v_max3_u32",
+    "v_med3_f32",
+    "v_med3_i32",
+    "v_med3_u32",
+    "v_sad_u8",
+    "v_sad_hi_u8",
+    "v_sad_u16",
+    "v_sad_u32",
+    "v_cvt_pk_u8_f32",
+    "v_div_fixup_f32",
+    "v_mul_lo_u32",
+    "v_mul_hi_u32",
+    "v_mul_lo_i32",
+    "v_mul_hi_i32",
+    "v_msad_u8",
+];
+
+/// 32-bit scalar ALU operations whose only effects are their SGPR destination and SCC,
+/// both given by `scalar_writes` (`widths::alu`). SCC after the branch is not a fact of
+/// this proof. Closed set.
+const SALU32: &[&str] = &[
+    // SOP2
+    "s_add_i32",
+    "s_sub_i32",
+    "s_addc_u32",
+    "s_subb_u32",
+    "s_min_i32",
+    "s_min_u32",
+    "s_max_i32",
+    "s_max_u32",
+    "s_cselect_b32",
+    "s_and_b32",
+    "s_or_b32",
+    "s_xor_b32",
+    "s_andn2_b32",
+    "s_orn2_b32",
+    "s_nand_b32",
+    "s_nor_b32",
+    "s_xnor_b32",
+    "s_lshl_b32",
+    "s_lshr_b32",
+    "s_ashr_i32",
+    "s_bfm_b32",
+    "s_bfe_u32",
+    "s_bfe_i32",
+    "s_absdiff_i32",
+    // SOP1
+    "s_not_b32",
+    "s_brev_b32",
+    "s_bcnt0_i32_b32",
+    "s_bcnt1_i32_b32",
+    "s_ff0_i32_b32",
+    "s_ff1_i32_b32",
+    "s_flbit_i32_b32",
+    "s_flbit_i32",
+    "s_sext_i32_i8",
+    "s_sext_i32_i16",
+    "s_abs_i32",
+    // SOPK
+    "s_movk_i32",
+    "s_cmovk_i32",
+    "s_addk_i32",
+    "s_mulk_i32",
+];
+
+/// Scalar compares whose only effect is SCC (`scalar_writes`: no SGPR for `s_cmpk_*`
+/// and SOPC). SCC after the branch is not a fact of this proof. Closed set.
+const SCC_ONLY: &[&str] = &[
+    "s_cmpk_eq_i32",
+    "s_cmpk_lg_i32",
+    "s_cmpk_gt_i32",
+    "s_cmpk_ge_i32",
+    "s_cmpk_lt_i32",
+    "s_cmpk_le_i32",
+    "s_cmpk_eq_u32",
+    "s_cmpk_lg_u32",
+    "s_cmpk_gt_u32",
+    "s_cmpk_ge_u32",
+    "s_cmpk_lt_u32",
+    "s_cmpk_le_u32",
+    "s_bitcmp0_b32",
+    "s_bitcmp1_b32",
+    "s_bitcmp0_b64",
+    "s_bitcmp1_b64",
+];
+
+/// Whether `i` is inside the closed effect model ([`clobbers`]).
+fn modelled(i: &Instruction) -> bool {
+    let name = i.name();
+    if name == "?" {
+        return false;
+    }
+    match i.body {
         Body::Sop1 { .. } => {
             saveexec(name)
+                || SALU32.contains(&name)
                 || matches!(
                     name,
                     "s_mov_b64"
@@ -174,36 +379,43 @@ fn clobbers(i: &Instruction) -> u128 {
                         | "s_movreld_b64"
                 )
         }
-        Body::Sop2 { .. } => matches!(
-            name,
-            "s_and_b64"
-                | "s_andn2_b64"
-                | "s_or_b64"
-                | "s_xor_b64"
-                | "s_cselect_b64"
-                | "s_orn2_b64"
-                | "s_nand_b64"
-                | "s_nor_b64"
-                | "s_xnor_b64"
-                | "s_add_u32"
-                | "s_sub_u32"
-                | "s_mul_i32"
-        ),
-        Body::Sopc { .. } => matches!(
-            name,
-            "s_cmp_eq_i32"
-                | "s_cmp_lg_i32"
-                | "s_cmp_gt_i32"
-                | "s_cmp_ge_i32"
-                | "s_cmp_lt_i32"
-                | "s_cmp_le_i32"
-                | "s_cmp_eq_u32"
-                | "s_cmp_lg_u32"
-                | "s_cmp_gt_u32"
-                | "s_cmp_ge_u32"
-                | "s_cmp_lt_u32"
-                | "s_cmp_le_u32"
-        ),
+        Body::Sop2 { .. } => {
+            SALU32.contains(&name)
+                || matches!(
+                    name,
+                    "s_and_b64"
+                        | "s_andn2_b64"
+                        | "s_or_b64"
+                        | "s_xor_b64"
+                        | "s_cselect_b64"
+                        | "s_orn2_b64"
+                        | "s_nand_b64"
+                        | "s_nor_b64"
+                        | "s_xnor_b64"
+                        | "s_add_u32"
+                        | "s_sub_u32"
+                        | "s_mul_i32"
+                )
+        }
+        Body::Sopc { .. } => {
+            SCC_ONLY.contains(&name)
+                || matches!(
+                    name,
+                    "s_cmp_eq_i32"
+                        | "s_cmp_lg_i32"
+                        | "s_cmp_gt_i32"
+                        | "s_cmp_ge_i32"
+                        | "s_cmp_lt_i32"
+                        | "s_cmp_le_i32"
+                        | "s_cmp_eq_u32"
+                        | "s_cmp_lg_u32"
+                        | "s_cmp_gt_u32"
+                        | "s_cmp_ge_u32"
+                        | "s_cmp_lt_u32"
+                        | "s_cmp_le_u32"
+                )
+        }
+        Body::Sopk { .. } => SALU32.contains(&name) || SCC_ONLY.contains(&name),
         Body::Sopp { .. } => matches!(
             name,
             "s_nop"
@@ -236,6 +448,7 @@ fn clobbers(i: &Instruction) -> u128 {
         Body::Vopc { .. } => compare(i).is_some(),
         Body::Vop1 { .. } | Body::Vop2 { .. } | Body::Vop3 { .. } => {
             compare(i).is_some()
+                || i.format != Format::Vopc && VGPR_ONLY.contains(&name)
                 || matches!(
                     name,
                     "v_nop"
@@ -278,17 +491,56 @@ fn clobbers(i: &Instruction) -> u128 {
         | Body::Mimg { .. }
         | Body::Exp { .. }
         | Body::Flat { .. } => true,
+    }
+}
+
+/// Vector memory reads that a lane of a fully killed quad may run on the host (ADR-019
+/// amendment 2026-12-09, "reads of killed quads (W3)"): image sample, load and gather,
+/// and buffer and typed-buffer loads. Their only effect is the lane's VGPRs; a host fault
+/// in them fails the draw by name. A buffer load with LDS set writes LDS and stays out.
+/// Stores, atomics, `image_get_resinfo`/`image_get_lod`, LDS, FLAT and exports are not
+/// reads of this kind and keep the EXEC-0 requirement. Closed set.
+pub(crate) fn killed_quad_read(i: &Instruction) -> bool {
+    let name = i.name();
+    match i.body {
+        Body::Mimg { .. } if i.format == Format::Mimg => {
+            matches!(
+                name,
+                "image_load"
+                    | "image_load_mip"
+                    | "image_load_pck"
+                    | "image_load_pck_sgn"
+                    | "image_load_mip_pck"
+                    | "image_load_mip_pck_sgn"
+            ) || name.starts_with("image_sample")
+                || name.starts_with("image_gather4")
+        }
+        Body::Buffer { lds, .. } if i.format == Format::Mubuf => {
+            !lds && matches!(
+                name,
+                "buffer_load_format_x"
+                    | "buffer_load_format_xy"
+                    | "buffer_load_format_xyz"
+                    | "buffer_load_format_xyzw"
+                    | "buffer_load_ubyte"
+                    | "buffer_load_sbyte"
+                    | "buffer_load_ushort"
+                    | "buffer_load_sshort"
+                    | "buffer_load_dword"
+                    | "buffer_load_dwordx2"
+                    | "buffer_load_dwordx3"
+                    | "buffer_load_dwordx4"
+            )
+        }
+        Body::Buffer { .. } if i.format == Format::Mtbuf => matches!(
+            name,
+            "tbuffer_load_format_x"
+                | "tbuffer_load_format_xy"
+                | "tbuffer_load_format_xyz"
+                | "tbuffer_load_format_xyzw"
+        ),
         _ => false,
-    };
-    let w = if known {
-        scalar_writes(i).regs
-    } else {
-        u128::MAX
-    };
-    // Include every definition we model, independently of the shared summary.
-    let implicit_exec = compare(i).is_some_and(|(_, x)| x) || saveexec(name);
-    let w = w | if implicit_exec { 3u128 << EXEC } else { 0 };
-    (w | w >> 1) & EVEN
+    }
 }
 
 /// The operand code of the low half of a 64-bit scalar operand.
@@ -377,13 +629,15 @@ impl Dead {
     fn step(&mut self, i: &Instruction) -> Result<(), &'static str> {
         let name = i.name();
         match i.format {
+            // A read of a fully killed quad's lane is an accepted gap (ADR-019
+            // amendment 2026-12-09); every other access needs EXEC 0 in that lane.
             Format::Exp
             | Format::Mubuf
             | Format::Mtbuf
             | Format::Mimg
             | Format::Ds
             | Format::Flat
-                if !self.exec() =>
+                if !self.exec() && !killed_quad_read(i) =>
             {
                 return Err(OBSERVED)
             }
@@ -472,7 +726,7 @@ pub(crate) fn admit(
     b: BlockId,
     mapped: &dyn Fn(usize) -> bool,
 ) -> Result<(), &'static str> {
-    check(p, b, mapped, None)
+    check(p, b, mapped, None, None)
 }
 
 /// [`admit`]; with `unproven`, every scalar memory access after the branch without a
@@ -482,6 +736,7 @@ fn check(
     b: BlockId,
     mapped: &dyn Fn(usize) -> bool,
     mut unproven: Option<&mut Vec<usize>>,
+    mut refused_at: Option<&mut Option<usize>>,
 ) -> Result<(), &'static str> {
     let insts = p.instructions(b);
     let body = &insts[..insts.len().saturating_sub(1)];
@@ -552,8 +807,13 @@ fn check(
             }
         }
     }
-    for (_, i) in &body[at + 1..] {
-        z.step(i)?;
+    for &(o, ref i) in &body[at + 1..] {
+        if let Err(e) = z.step(i) {
+            if let Some(r) = refused_at.as_deref_mut() {
+                *r = Some(o);
+            }
+            return Err(e);
+        }
     }
     // Loads every invocation has run at the branch (the whole block `b`).
     let ran = loads(p, &g, b);
@@ -592,7 +852,12 @@ fn check(
                     }
                 }
             }
-            f.step(i)?;
+            if let Err(e) = f.step(i) {
+                if let Some(r) = refused_at.as_deref_mut() {
+                    *r = Some(o);
+                }
+                return Err(e);
+            }
             load_step(&mut l, i);
         }
         for &s in &g.succs[x] {
@@ -627,7 +892,7 @@ pub fn unproven_scalar_loads(
     })?;
     let mut v = Vec::new();
     // A refusal for another reason after the loads keeps those listed before it.
-    let _ = check(p, b, mapped, Some(&mut v));
+    let _ = check(p, b, mapped, Some(&mut v), None);
     let defs = reaching(p);
     Some(
         v.into_iter()
@@ -681,6 +946,63 @@ pub fn unproven_scalar_loads(
     )
 }
 
+/// For a per-lane SCC branch at dword `branch` refused with [`OBSERVED`]: the access at
+/// which a lane of an empty quad may be in EXEC (`observed_dw=<dword> <name>`), and the
+/// instructions after the SCC producer outside the closed effect model, which end every
+/// dead-lane fact (`unmodelled=N [<dword> <name>]...`, at most eight). None when
+/// `branch` does not end a block or the check does not end with this refusal.
+/// Diagnostics only; no instruction bytes.
+pub fn observed_access(
+    p: &Program,
+    branch: usize,
+    mapped: &dyn Fn(usize) -> bool,
+) -> Option<String> {
+    let b = (0..p.blocks.len()).find(|&b| {
+        p.instructions(b)
+            .last()
+            .is_some_and(|(o, i)| *o == branch && i.format == Format::Sopp)
+    })?;
+    let mut at = None;
+    let mut loads = Vec::new();
+    if check(p, b, mapped, Some(&mut loads), Some(&mut at)) != Err(OBSERVED) {
+        return None;
+    }
+    let o = at?;
+    let k = p.insts.binary_search_by_key(&o, |(x, _)| *x).ok()?;
+    let mut text = format!(" observed_dw={o} {}", p.insts[k].1.name());
+    // The branch's own block from the SCC producer on, then every block after it.
+    let g = Graph::of(p);
+    let mut seen = vec![false; p.blocks.len()];
+    let mut stack = g.succs[b].clone();
+    while let Some(x) = stack.pop() {
+        if !std::mem::replace(&mut seen[x], true) {
+            stack.extend(g.succs[x].iter().copied());
+        }
+    }
+    let insts = p.instructions(b);
+    let from = insts
+        .iter()
+        .rposition(|(_, i)| scalar_writes(i).scc)
+        .unwrap_or(0);
+    let mut unmodelled: Vec<(usize, &str)> = insts[from..]
+        .iter()
+        .chain(
+            (0..p.blocks.len())
+                .filter(|&x| seen[x])
+                .flat_map(|x| p.instructions(x)),
+        )
+        .filter(|(_, i)| !modelled(i))
+        .map(|(o, i)| (*o, i.name()))
+        .collect();
+    unmodelled.sort_unstable();
+    unmodelled.dedup();
+    text.push_str(&format!(" unmodelled={}", unmodelled.len()));
+    for (o, name) in unmodelled.iter().take(8) {
+        text.push_str(&format!(" [{o} {name}]"));
+    }
+    Some(text)
+}
+
 /// Scalar loads after a candidate per-lane SCC branch that lack a static cover.
 /// Computed with immutable program analysis, so draws with no such loads need no
 /// proof collection. An ABI keys only these draw-time proofs.
@@ -697,7 +1019,7 @@ pub fn scalar_load_sites(p: &Program) -> std::collections::BTreeSet<usize> {
         let writer = body.iter().rev().find(|(_, i)| scalar_writes(i).scc);
         if writer.is_some_and(|(_, i)| tested(i).is_some()) {
             let mut unproven = Vec::new();
-            let _ = check(p, b, &|_| false, Some(&mut unproven));
+            let _ = check(p, b, &|_| false, Some(&mut unproven), None);
             sites.extend(unproven.into_iter().filter(|o| {
                 let k = p.insts.binary_search_by_key(o, |(x, _)| *x).unwrap();
                 load_op(p.insts[k].1.name())
@@ -1013,6 +1335,106 @@ fn subset_step(f: &mut Vec<(u32, u32)>, i: &Instruction) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The closed lists name real GCN2 opcodes of the right encodings, and none of the
+    /// forms with a scalar write, a fault or an M0-indexed register.
+    #[test]
+    fn closed_effect_lists_are_table_opcodes_without_scalar_writes() {
+        use opgpu_gcn::opcodes::{SOP1, SOP2, SOPK, VOP1, VOP2, VOP3, VOP3B};
+        let has = |t: &[(u16, &str)], n: &str| t.iter().any(|&(_, x)| x == n);
+        let scalar = [
+            "v_readlane_b32",
+            "v_readfirstlane_b32",
+            "v_writelane_b32",
+            "v_add_i32",
+            "v_sub_i32",
+            "v_subrev_i32",
+            "v_addc_u32",
+            "v_subb_u32",
+            "v_subbrev_u32",
+            "v_div_scale_f32",
+            "v_div_fmas_f32",
+            "v_movreld_b32",
+            "v_movrels_b32",
+            "v_movrelsd_b32",
+        ];
+        for &n in VGPR_ONLY {
+            assert!(has(VOP1, n) || has(VOP2, n) || has(VOP3, n), "{n}");
+            assert!(!scalar.contains(&n) && !n.contains("f64") && !n.starts_with("v_cmp"));
+            let ops: Vec<u16> = VOP3.iter().filter(|e| e.1 == n).map(|e| e.0).collect();
+            assert!(ops.iter().all(|o| !VOP3B.contains(o)), "{n}");
+        }
+        use opgpu_gcn::opcodes::SOPC;
+        for &n in SCC_ONLY {
+            assert!(has(SOPK, n) || has(SOPC, n), "{n}");
+            assert!(n.starts_with("s_cmpk_") || n.starts_with("s_bitcmp"));
+        }
+        for &n in SALU32 {
+            assert!(has(SOP1, n) || has(SOP2, n) || has(SOPK, n), "{n}");
+            assert!(!n.contains("64") && !n.contains("exec") && !n.contains("reg"));
+            assert!(!n.starts_with("s_movre") && !n.contains("fork") && !n.contains("pc"));
+        }
+    }
+
+    /// The accepted killed-quad reads are exactly the image sample/load/gather and the
+    /// buffer and typed-buffer loads without LDS; every store, atomic, query, LDS, FLAT
+    /// and export opcode keeps the EXEC-0 requirement.
+    #[test]
+    fn killed_quad_reads_are_exactly_the_accepted_reads() {
+        let templates = [
+            (Format::Mimg, 0xf080_0f00u32, 0x0000_0302u32), // image_sample
+            (Format::Mubuf, 0xe030_1000, 0x8001_0203),      // buffer_load_dword offen
+            (Format::Mtbuf, 0xea20_1000, 0x8001_0203),      // tbuffer_load_format_x
+            (Format::Ds, 0xd834_0000, 0x0000_0203),         // ds_write_b32
+            (Format::Flat, 0xdc30_0000, 0x0200_0003),       // flat_load_dword
+            (Format::Exp, 0xf800_180f, 0x0101_0101),        // exp
+        ];
+        let mut admitted = 0;
+        for (format, w0, w1) in templates {
+            let base = opgpu_gcn::decode::decode(&[w0, w1]).unwrap();
+            assert_eq!(base.format, format);
+            for &(op, name) in format.table() {
+                let mut i = base;
+                i.op = op;
+                assert_eq!(i.name(), name);
+                let read = name.starts_with("image_sample")
+                    || name.starts_with("image_gather4")
+                    || name.starts_with("image_load")
+                    || name.starts_with("buffer_load_")
+                    || name.starts_with("tbuffer_load_");
+                assert_eq!(killed_quad_read(&i), read, "{name}");
+                admitted += usize::from(read);
+                if let Body::Buffer { ref mut lds, .. } = i.body {
+                    if format == Format::Mubuf {
+                        *lds = true;
+                        assert!(!killed_quad_read(&i), "{name} lds");
+                    }
+                }
+            }
+        }
+        // 6 image loads, 40 samples, 24 gathers (Sea Islands), 12 buffer, 4 typed loads.
+        assert_eq!(admitted, 6 + 40 + 24 + 12 + 4);
+    }
+
+    /// Decoded VGPR-only operations (both encodings) have no scalar write and keep facts.
+    #[test]
+    fn vgpr_only_operations_keep_every_fact() {
+        for words in [
+            &[0x7e00_4f00u32][..],           // v_log_f32 v0, v0
+            &[0x7e00_4b00][..],              // v_exp_f32 v0, v0
+            &[0x5e00_0300][..],              // v_cvt_pkrtz_f16_f32 v0, v0, v1
+            &[0xd34e_0000, 0x0002_0300][..], // v_log_f32_e64 v0, v0
+            &[0xd2a2_0000, 0x0406_0300][..], // v_min3_f32 v0, v0, v1, v1
+        ] {
+            let i = opgpu_gcn::decode::decode(words).unwrap();
+            assert!(modelled(&i), "{}", i.name());
+            assert_eq!(clobbers(&i), 0, "{}", i.name());
+        }
+        // An unfamiliar or excluded operation still ends every fact.
+        let fmas = opgpu_gcn::decode::decode(&[0xd2de_0000, 0x0406_0300]).unwrap();
+        assert_eq!(fmas.name(), "v_div_fmas_f32");
+        assert_eq!(clobbers(&fmas), EVEN);
+    }
 
     #[test]
     fn load_facts_bound_every_base_span_before_clobber_shifts() {
