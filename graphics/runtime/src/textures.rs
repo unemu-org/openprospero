@@ -91,12 +91,37 @@ pub fn discover_with_loads(
         ctx,
         shader,
         &crate::shader_analysis::Plan::new(p),
+        None,
         dirty_aliases,
         false,
         &mut |_, _, _| {},
         Some(&mut loads),
     )?;
     Ok((bindings, loads))
+}
+
+/// [`discover`] for a program that calls `subroutines` (a VS and its fetch
+/// shader): discovery continues across each call with what the callees write
+/// unknown ([`call_clobbers`]).
+pub fn discover_across_calls<'a>(
+    maps: &Mappings,
+    backing: &impl Backing,
+    ctx: u32,
+    shader: &Shader,
+    p: &Program,
+    subroutines: impl IntoIterator<Item = &'a Program>,
+) -> Result<BTreeMap<usize, Bindings>, Error> {
+    discover_resident_plan(
+        maps,
+        backing,
+        ctx,
+        shader,
+        &crate::shader_analysis::Plan::new(p),
+        call_clobbers(subroutines),
+        &[],
+        false,
+        &mut |_, _, _| {},
+    )
 }
 
 /// Diagnostic catalogue of actual T# values, including a descriptor whose
@@ -153,18 +178,23 @@ pub(crate) fn discover_resident(
         ctx,
         shader,
         &crate::shader_analysis::Plan::new(p),
+        None,
         dirty_aliases,
         allow_surface_aliases,
         inspect,
     )
 }
 
+/// `calls`: the SGPRs the program's subroutines may write ([`call_clobbers`]);
+/// None refuses a program with a call (`skipped_image_descriptor_call`).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn discover_resident_plan(
     maps: &Mappings,
     backing: &impl Backing,
     ctx: u32,
     shader: &Shader,
     p: &crate::shader_analysis::Plan,
+    calls: Option<u128>,
     dirty_aliases: &[(u64, u64)],
     allow_surface_aliases: bool,
     inspect: &mut impl FnMut(usize, &[u32], Option<[u32; 4]>),
@@ -175,6 +205,7 @@ pub(crate) fn discover_resident_plan(
         ctx,
         shader,
         p,
+        calls,
         dirty_aliases,
         allow_surface_aliases,
         inspect,
@@ -185,6 +216,8 @@ pub(crate) fn discover_resident_plan(
 /// [`discover_resident_plan`], also giving the dword offsets of the scalar loads whose
 /// address it resolved from the draw's inputs and whose every word it read
 /// (`HostAbi::scalar_load_mapped`; research note `docs/research/s35-scc-smem.md`).
+/// Proofs stop at a call: its scalar clobber summary does not prove memory effects.
+/// Descriptor discovery still continues with the callee-written SGPRs unknown.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn discover_resident_plan_loads(
     maps: &Mappings,
@@ -192,14 +225,16 @@ pub(crate) fn discover_resident_plan_loads(
     ctx: u32,
     shader: &Shader,
     p: &crate::shader_analysis::Plan,
+    calls: Option<u128>,
     dirty_aliases: &[(u64, u64)],
     allow_surface_aliases: bool,
     inspect: &mut impl FnMut(usize, &[u32], Option<[u32; 4]>),
     loads: Option<&mut std::collections::BTreeSet<usize>>,
 ) -> Result<BTreeMap<usize, Bindings>, Error> {
-    discover_with_read::<false>(
+    discover_with_calls::<false>(
         shader,
         p,
+        calls,
         dirty_aliases,
         allow_surface_aliases,
         inspect,
@@ -207,6 +242,28 @@ pub(crate) fn discover_resident_plan_loads(
         None,
         loads,
     )
+}
+
+/// The SGPRs (bit n: `s[n]`) any of `subroutines` writes, for discovery across
+/// their calls. A call runs one of them in place (cfg `check_call`: it returns to
+/// the block after the call and keeps the return pair), so every scalar register
+/// it does not write keeps its value; a written one becomes unknown. Discovery
+/// tracks scalar values only and never guesses which subroutine ran. None when a
+/// subroutine itself has an image instruction: its descriptor sites belong to no
+/// discovered program and stay refused.
+pub(crate) fn call_clobbers<'a>(
+    subroutines: impl IntoIterator<Item = &'a Program>,
+) -> Option<u128> {
+    let mut written = 0u128;
+    for p in subroutines {
+        for (_, i) in &p.insts {
+            if matches!(i.body, Body::Mimg { .. }) {
+                return None;
+            }
+            written |= opgpu_gcn::cfg::exec::scalar_writes(i).regs;
+        }
+    }
+    Some(written)
 }
 
 /// Probe the same scalar loads used by descriptor discovery, without reading
@@ -226,6 +283,7 @@ pub(crate) fn needs_host_read(
         ctx,
         shader,
         &crate::shader_analysis::Plan::new(p),
+        None,
         pending,
     )
 }
@@ -235,12 +293,14 @@ pub(crate) fn needs_host_read_plan(
     ctx: u32,
     shader: &Shader,
     p: &crate::shader_analysis::Plan,
+    calls: Option<u128>,
     pending: &mut impl FnMut(u64, u64) -> bool,
 ) -> bool {
     let mut blocked = false;
-    let _ = discover_with_read::<false>(
+    let _ = discover_with_calls::<false>(
         shader,
         p,
+        calls,
         &[],
         false,
         &mut |_, _, _| {},
@@ -267,6 +327,31 @@ fn discover_with_read<const AUDIT: bool>(
     allow_surface_aliases: bool,
     inspect: &mut impl FnMut(usize, &[u32], Option<[u32; 4]>),
     read: &mut impl FnMut(u64, &mut [u8]) -> Result<(), Fault>,
+    audit: Option<&mut dyn FnMut(usize, &opgpu_gcn::Instruction, &[Option<u32>; 104])>,
+    loads: Option<&mut std::collections::BTreeSet<usize>>,
+) -> Result<BTreeMap<usize, Bindings>, Error> {
+    discover_with_calls::<AUDIT>(
+        shader,
+        p,
+        None,
+        dirty_aliases,
+        allow_surface_aliases,
+        inspect,
+        read,
+        audit,
+        loads,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn discover_with_calls<const AUDIT: bool>(
+    shader: &Shader,
+    p: &crate::shader_analysis::Plan,
+    calls: Option<u128>,
+    dirty_aliases: &[(u64, u64)],
+    allow_surface_aliases: bool,
+    inspect: &mut impl FnMut(usize, &[u32], Option<[u32; 4]>),
+    read: &mut impl FnMut(u64, &mut [u8]) -> Result<(), Fault>,
     mut audit: Option<&mut dyn FnMut(usize, &opgpu_gcn::Instruction, &[Option<u32>; 104])>,
     mut loads: Option<&mut std::collections::BTreeSet<usize>>,
 ) -> Result<BTreeMap<usize, Bindings>, Error> {
@@ -279,7 +364,7 @@ fn discover_with_read<const AUDIT: bool>(
     if shader.user_sgprs() > 16 {
         return Err(Error::Unresolved("skipped_image_descriptor_launch"));
     }
-    if p.calls {
+    if p.calls && calls.is_none() {
         return Err(Error::Unresolved("skipped_image_descriptor_call"));
     }
     for (dst, word) in initial
@@ -294,6 +379,9 @@ fn discover_with_read<const AUDIT: bool>(
     let mut bindings = BTreeMap::new();
     let mut unconditional = vec![false; p.blocks.len()];
     unconditional[0] = true;
+    // A callee may change memory even when its SGPR clobber mask is empty.
+    // Keep descriptor discovery, but never export a no-fault proof after a call.
+    let mut after_calls = (loads.is_some() && p.calls).then(|| vec![false; p.blocks.len()]);
     for (block_index, block) in p.blocks.iter().enumerate() {
         let Some(mut r) = incoming[block_index] else {
             continue;
@@ -439,7 +527,10 @@ fn discover_with_read<const AUDIT: bool>(
                         // Every word this load makes was read through MAP at the
                         // address every wave computes (a failed read ended the
                         // draw above): HostAbi::scalar_load_mapped.
-                        if !AUDIT && matches!(sdst, Operand::Sgpr(_)) {
+                        if !AUDIT
+                            && !after_calls.as_ref().is_some_and(|calls| calls[block_index])
+                            && matches!(sdst, Operand::Sgpr(_))
+                        {
                             if let Some(loads) = loads.as_deref_mut() {
                                 loads.insert(offset_dw);
                             }
@@ -518,7 +609,21 @@ fn discover_with_read<const AUDIT: bool>(
                 _ => (),
             }
         }
+        if let opgpu_gcn::cfg::Terminator::Call { ret, .. } = block.term {
+            // The callee ran in place: what it may write is unknown after it,
+            // and so is the return pair the call instruction saved.
+            let clobbered = calls.unwrap_or(u128::MAX) | (3u128 << ret);
+            for (n, value) in r.iter_mut().enumerate() {
+                if clobbered & (1u128 << n) != 0 {
+                    *value = None;
+                }
+            }
+        }
         for next in block.term.successors() {
+            if let Some(after_calls) = &mut after_calls {
+                after_calls[next] |= after_calls[block_index]
+                    || matches!(block.term, opgpu_gcn::cfg::Terminator::Call { .. });
+            }
             unconditional[next] |= unconditional[block_index] && block.term.successors().len() == 1;
             if p.blocks[next].start <= block.start {
                 return Err(Error::Unresolved("skipped_image_descriptor_loop"));
@@ -728,6 +833,7 @@ mod tests {
                 1,
                 &shader,
                 &plan,
+                None,
                 &[],
                 false,
                 &mut |_, _, _| {},
@@ -743,6 +849,7 @@ mod tests {
                     1,
                     &shader,
                     &plan,
+                    None,
                     &[(range.start, range.end)],
                     false,
                     &mut |_, _, _| {}
@@ -755,6 +862,7 @@ mod tests {
                 1,
                 &shader,
                 &plan,
+                None,
                 &[(range.start, range.end)],
                 true,
                 &mut |_, _, _| {}
@@ -767,6 +875,7 @@ mod tests {
                 1,
                 &shader,
                 &plan,
+                None,
                 &mut |va, len| {
                     probes.push((va, len));
                     true
@@ -779,6 +888,7 @@ mod tests {
                 1,
                 &shader,
                 &plan,
+                None,
                 &mut |_, _| false
             ));
         }
@@ -790,12 +900,214 @@ mod tests {
                 1,
                 &shader,
                 &plan,
+                None,
                 &[],
                 false,
                 &mut |_, _, _| {}
             ),
             Err(Error::Memory(_))
         ));
+    }
+
+    #[test]
+    fn discovery_crosses_a_fetch_call_and_forgets_only_what_the_callee_writes() {
+        use opgpu_drawstate::state::Stage;
+        // s_swappc_b64 s[6:7], s[4:5]; image_load v[0:3], v[0:1], s[8:15] dmask 0xf;
+        // s_endpgm (an Orbis VS calling its fetch shader, S35 ln21).
+        let main = Program::build(
+            &[0xbe862104, 0xf0000f00, 0x0002_0000, 0xbf810000],
+            Kind::Shader,
+        )
+        .unwrap();
+        let plan = crate::shader_analysis::Plan::new(&main);
+        assert!(plan.calls);
+        let t = [
+            0x1000,
+            10 << 20,
+            63 | 63 << 14,
+            0xfac | 8 << 20 | 9 << 28,
+            63 << 13,
+            0,
+            0,
+            0,
+        ];
+        let mut user_data = vec![0; 16];
+        user_data[4] = 0x2000;
+        user_data[8..16].copy_from_slice(&t);
+        let shader = Shader {
+            stage: Stage::Vs,
+            addr: 0,
+            rsrc1: 0,
+            rsrc2: 16 << 1,
+            user_data,
+        };
+        // buffer_load_format_xyzw v[4:7], v0, s[0:3] idxen; s_setpc_b64 s[6:7]
+        let fetch =
+            Program::build(&[0xe00c2000, 0x80000400, 0xbe802006], Kind::Subroutine).unwrap();
+        // s_mov_b32 s8, 0; s_setpc_b64 s[6:7]: overwrites T# word 0.
+        let clobbering = Program::build(&[0xbe880380, 0xbe802006], Kind::Subroutine).unwrap();
+        // image_load in the callee: its site belongs to no discovered program.
+        let imaging =
+            Program::build(&[0xf0000f00, 0x0002_0000, 0xbe802006], Kind::Subroutine).unwrap();
+        assert_eq!(call_clobbers([&fetch]), Some(0));
+        assert_eq!(call_clobbers([&clobbering]), Some(1 << 8));
+        assert_eq!(call_clobbers([&fetch, &imaging]), None);
+        let run = |calls| {
+            discover_with_calls::<false>(
+                &shader,
+                &plan,
+                calls,
+                &[],
+                false,
+                &mut |_, _, _| {},
+                &mut |_, _| Err(Fault::BadMessage("no memory read".into())),
+                None,
+                None,
+            )
+        };
+        let bindings = run(call_clobbers([&fetch])).unwrap();
+        assert_eq!(bindings[&1].resources[0].words(), &t[..]);
+        assert!(matches!(
+            run(call_clobbers([&clobbering])),
+            Err(Error::Unresolved("skipped_image_resource_unresolved"))
+        ));
+        assert!(matches!(
+            run(None),
+            Err(Error::Unresolved("skipped_image_descriptor_call"))
+        ));
+        // A T# in the saved return pair is never trusted after the call.
+        let mut shader = shader;
+        shader.user_data[6..8].copy_from_slice(&t[..2]);
+        let main = Program::build(
+            &[0xbe862104, 0xf0000f00, 0x0001_0000, 0xbf810000],
+            Kind::Shader,
+        )
+        .unwrap();
+        let plan = crate::shader_analysis::Plan::new(&main);
+        assert!(matches!(
+            discover_with_calls::<false>(
+                &shader,
+                &plan,
+                call_clobbers([&fetch]),
+                &[],
+                false,
+                &mut |_, _, _| {},
+                &mut |_, _| Err(Fault::BadMessage("no memory read".into())),
+                None,
+                None,
+            ),
+            Err(Error::Unresolved("skipped_image_resource_unresolved"))
+        ));
+    }
+
+    #[test]
+    fn scalar_load_proofs_stop_at_calls_and_at_joins_with_a_call_path() {
+        use crate::{Map, PageImages, GPU_READ};
+        use opgpu_drawstate::state::Stage;
+        let mut maps = Mappings::default();
+        maps.create(1).unwrap();
+        maps.map(
+            1,
+            Map {
+                va: 0x10000,
+                size: 4096,
+                attr: GPU_READ,
+                backing: 1,
+                backing_offset: 0,
+            },
+        )
+        .unwrap();
+        let mut pages = PageImages::default();
+        pages.insert(1, 0, vec![0; 4096]).unwrap();
+        let t = [
+            0x1000,
+            10 << 20,
+            63 | 63 << 14,
+            0xfac | 8 << 20 | 9 << 28,
+            63 << 13,
+            0,
+            0,
+            0,
+        ];
+        let mut user_data = vec![0; 16];
+        user_data[0] = 0x10000;
+        user_data[4] = 0x2000;
+        user_data[8..16].copy_from_slice(&t);
+        let shader = Shader {
+            stage: Stage::Vs,
+            addr: 0,
+            rsrc1: 0,
+            rsrc2: 16 << 1,
+            user_data,
+        };
+        let fetch =
+            Program::build(&[0xe00c2000, 0x80000400, 0xbe802006], Kind::Subroutine).unwrap();
+        // s_load_dword s20, s[0:1], 0, either side of a fetch call. A
+        // conditional bypass of the call must not restore proofs at the join.
+        for (code, image, expected) in [
+            (
+                vec![0xc00a0100, 0xc00a0100, 0xf0000f00, 0x00020000, 0xbf810000],
+                2,
+                vec![0, 1],
+            ),
+            (
+                vec![
+                    0xc00a0100, 0xbe862104, 0xc00a0100, 0xf0000f00, 0x00020000, 0xbf810000,
+                ],
+                3,
+                vec![0],
+            ),
+            (
+                vec![0xbe862104, 0xc00a0100, 0xf0000f00, 0x00020000, 0xbf810000],
+                2,
+                vec![],
+            ),
+            (
+                vec![
+                    0xc00a0100, 0xbf840002, 0xbe862104, 0xbf820000, 0xc00a0100, 0xf0000f00,
+                    0x00020000, 0xbf810000,
+                ],
+                5,
+                vec![0],
+            ),
+        ] {
+            let program = Program::build(&code, Kind::Shader).unwrap();
+            let plan = crate::shader_analysis::Plan::new(&program);
+            let mut loads = std::collections::BTreeSet::new();
+            let bindings = discover_resident_plan_loads(
+                &maps,
+                &pages,
+                1,
+                &shader,
+                &plan,
+                call_clobbers([&fetch]),
+                &[],
+                false,
+                &mut |_, _, _| {},
+                Some(&mut loads),
+            )
+            .unwrap();
+            assert_eq!(bindings[&image].resources[0].words(), &t[..]);
+            assert_eq!(loads, expected.into_iter().collect());
+            // Combining the APIs must retain W3's pending-memory refusal.
+            let mut loads = std::collections::BTreeSet::new();
+            assert!(matches!(
+                discover_resident_plan_loads(
+                    &maps,
+                    &pages,
+                    1,
+                    &shader,
+                    &plan,
+                    call_clobbers([&fetch]),
+                    &[(0x10000, 0x10004)],
+                    false,
+                    &mut |_, _, _| {},
+                    Some(&mut loads),
+                ),
+                Err(Error::Resident)
+            ));
+            assert!(loads.is_empty());
+        }
     }
 
     #[test]

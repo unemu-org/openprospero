@@ -1387,6 +1387,7 @@ fn vertex_owner_returns_scratch_only_when_last_recorded_owner_is_released() {
         pipeline: pipeline::PipelineRef::Ready(vk::Pipeline::null()),
         layout: vk::PipelineLayout::null(),
         groups: 1,
+        instances: 1,
     };
     let vertex = finish_submission(vertex, |_| gpu.submit_and_wait(&[], vk::Fence::null()));
     let vertex = finish_submission(vertex, |_| gpu.submit_and_wait(&[], vk::Fence::null()));
@@ -1786,6 +1787,7 @@ fn recovery_ownership(context_eviction: bool) {
                     pipeline: pipeline::PipelineRef::Ready(vk::Pipeline::null()),
                     layout: vk::PipelineLayout::null(),
                     groups: 1,
+                    instances: 1,
                 }),
                 launch: None,
             },

@@ -648,7 +648,9 @@ impl PipelineStore {
                         .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                         .descriptor_count(1)
                         .stage_flags(if stage == 0 {
-                            vk::ShaderStageFlags::VERTEX
+                            // The VS set is also read by the VS export
+                            // prepass (a compute pipeline on this layout).
+                            vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::COMPUTE
                         } else {
                             vk::ShaderStageFlags::FRAGMENT
                         })

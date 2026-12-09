@@ -241,6 +241,12 @@ pub struct GraphicsAbi {
     /// Flat u32 varying of the stored-corner route: the record index of the
     /// host triangle's first corner.
     triangle: Word,
+    /// VS of a draw with more than one instance: `VGT_INSTANCE_STEP_RATE_0/1`
+    /// for the `v1`/`v2` step-rate inputs (1 where the launch does not load
+    /// that VGPR). None: one effective instance, every instance input is 0.
+    instancing: Option<[u32; 2]>,
+    /// The `InstanceIndex` input of an instanced vertex module (0 otherwise).
+    instance: Word,
     rectlist: bool,
     rect_last: bool,
     io: Option<ShaderIo>,
@@ -305,6 +311,7 @@ pub(crate) struct AbiKey {
     no_params: bool,
     vertex_mode: VertexMode,
     stored_corners: StoredCorners,
+    instancing: Instancing,
     rectlist: bool,
     rect_last: bool,
     io: Option<Vec<u32>>,
@@ -324,6 +331,18 @@ impl std::hash::Hash for ScalarLoadProofs {
     fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
         if !self.0.is_empty() {
             self.0.hash(h);
+        }
+    }
+}
+/// The instancing specialization of an [`AbiKey`]. A single-instance key
+/// hashes nothing for it, so single-instance fingerprints (diagnostic hashes
+/// of the key) keep their pre-instancing values; equality still compares it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Instancing(pub Option<[u32; 2]>);
+impl std::hash::Hash for Instancing {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        if let Some(rates) = self.0 {
+            rates.hash(state);
         }
     }
 }
@@ -347,6 +366,11 @@ impl GraphicsAbi {
             stored_corners: StoredCorners(
                 self.stored_corners && self.vertex_mode != VertexMode::Precompute,
             ),
+            instancing: Instancing(if self.shader.stage == Stage::Vs {
+                self.instancing
+            } else {
+                None
+            }),
             rectlist: self.rectlist,
             rect_last: self.rect_last,
             dx_clip: self.shader.stage == Stage::Vs && self.dx_clip,
@@ -495,6 +519,10 @@ impl GraphicsAbi {
             ),
         );
         fields.insert("user_sgprs", key_fingerprint(&self.shader.user_data));
+        if let Some(rates) = self.instancing {
+            // Only instanced draws carry this field: single-instance maps are unchanged.
+            fields.insert("instancing", key_fingerprint(&rates));
+        }
         fields.insert("structural_abi", key_fingerprint(&structural));
         fields.insert(
             "legacy_abi",
@@ -569,6 +597,8 @@ impl GraphicsAbi {
             vertex_mode: VertexMode::Direct,
             stored_corners: false,
             triangle: 0,
+            instancing: None,
+            instance: 0,
             rectlist: false,
             rect_last: false,
             io: None,
@@ -793,6 +823,9 @@ impl GraphicsAbi {
             // reads all three records' parameters itself.
             self.load_cached_position(s, vi)?;
             self.corner_barycentrics(s, corner)?;
+            // The PS has no instance index: pass the flat record index of
+            // this instance's corner 0 (instance * count + first).
+            let first = self.instance_record(s, first)?;
             s.store(self.triangle, first)?;
             s.b.ret()?;
             s.b.end_function()?;
@@ -1177,6 +1210,16 @@ impl HostAbi for GraphicsAbi {
                 );
             }
             self.interface.push(self.vertex);
+            self.instance = 0;
+            if self.instancing.is_some() && !compute {
+                self.instance = s.global(s.t.i32, StorageClass::Input);
+                s.b.decorate(
+                    self.instance,
+                    Decoration::BuiltIn,
+                    [Operand::BuiltIn(BuiltIn::InstanceIndex)],
+                );
+                self.interface.push(self.instance);
+            }
         } else {
             if self.depth_clear.is_some() {
                 self.fragdepth = s.global(s.t.f32, StorageClass::Output);
@@ -1362,13 +1405,17 @@ impl HostAbi for GraphicsAbi {
                         s.b.composite_extract(s.t.f32, None, v, [u32::from(*component)])?;
                     Ok(s.op1(Op::Bitcast, s.t.u32, v)?)
                 }
-                // This slice admits one effective instance (NUM_INSTANCES 0 or
-                // 1); direct and precomputed vertex fetch use instance index 0.
+                // One effective instance (NUM_INSTANCES 0 or 1): every
+                // instance input is 0, in direct and precomputed vertex fetch.
+                // Instanced draws read the host instance (shader_vertex.rs).
                 Some(
-                    VgprInput::InstanceId
+                    input @ (VgprInput::InstanceId
                     | VgprInput::InstanceIdStepRate0
-                    | VgprInput::InstanceIdStepRate1,
-                ) => Ok(s.u32c(0)),
+                    | VgprInput::InstanceIdStepRate1),
+                ) => match self.instancing {
+                    None => Ok(s.u32c(0)),
+                    Some(rates) => self.instance_input(s, *input, rates),
+                },
                 _ => Err(AbiError::Undefined(r)),
             },
             _ => Err(AbiError::Undefined(r)),

@@ -10,7 +10,7 @@ use std::{
     cell::RefCell,
     collections::{BTreeMap, HashMap},
     hash::{Hash, Hasher},
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 // Bound both caches independently. Eviction loses only host preparation work;
@@ -23,6 +23,9 @@ pub(super) struct Analyzed {
     pub code: Arc<Code>,
     pub calls: Vec<u8>,
     pub images: bool,
+    /// Lazily scanned only when a caller needs image descriptor discovery.
+    /// Byte changes replace this Analyzed, including this cached result.
+    call_clobbers: OnceLock<Option<u128>>,
     pub lds: bool,
     pub conditional: bool,
     pub parameter_exports: BTreeMap<u32, usize>,
@@ -88,12 +91,19 @@ impl Analyzed {
                 })
                 .collect(),
             images: program.insts.iter().any(|(_, i)| i.format == Format::Mimg),
+            call_clobbers: OnceLock::new(),
             lds: program.insts.iter().any(|(_, i)| {
                 i.format == Format::Ds || matches!(i.body, Body::Buffer { lds: true, .. })
             }),
             program,
             validation,
         }
+    }
+
+    pub(super) fn call_clobbers(&self) -> Option<u128> {
+        *self
+            .call_clobbers
+            .get_or_init(|| crate::textures::call_clobbers([&self.program]))
     }
 }
 impl std::ops::Deref for Analyzed {
@@ -132,12 +142,14 @@ pub(super) struct Prepared {
     pub subcodes: Vec<Arc<Code>>,
     pub subanalyses: BTreeMap<u64, Arc<crate::shader_analysis::Plan>>,
     pub export_checks: crate::shader::exports::ExportChecks,
+    pub image_call_clobbers: Option<u128>,
 }
 impl Prepared {
     #[cfg(test)]
     pub fn for_test(main: &Program, subs: &BTreeMap<u64, Program>) -> Self {
         Self {
             export_checks: crate::shader::exports::ExportChecks::new(main, subs),
+            image_call_clobbers: crate::textures::call_clobbers(subs.values()),
             main: Arc::new(Analyzed::new(main.clone())),
             subroutines: subs.clone(),
             subanalyses: subs
@@ -219,6 +231,12 @@ impl Programs {
             .collect();
         let result = Arc::new(Prepared {
             export_checks: crate::shader::exports::ExportChecks::new(&main, &subroutines),
+            image_call_clobbers: if main.images {
+                subs.values()
+                    .try_fold(0, |mask, sub| Some(mask | sub.call_clobbers()?))
+            } else {
+                Some(0)
+            },
             subanalyses: subs
                 .iter()
                 .map(|(&va, p)| (va, p.analysis.clone()))
@@ -349,6 +367,89 @@ mod tests {
             &execution,
             &read(&engine.programs, &maps, &mem, shader.addr, Kind::Shader)
         ));
+    }
+
+    #[test]
+    fn image_free_probe_and_preparation_never_scan_callee_writes() {
+        use opgpu_drawstate::state::{Shader, Stage};
+        for code in [&[0xbf810000][..], &[0xbe862104, 0xbf810000][..]] {
+            let (maps, mut mem) = memory(code);
+            mem.write(
+                1,
+                256,
+                &opgpu_pm4::words::to_bytes(&[0xbe880380, 0xbe802006]),
+            )
+            .unwrap();
+            let engine = super::super::DrawEngine::default();
+            let shader = Shader {
+                stage: Stage::Vs,
+                addr: 0x4000,
+                rsrc1: 0,
+                rsrc2: 6 << 1,
+                user_data: vec![0, 0, 0, 0, 0x4100, 0],
+            };
+            let main = read(&engine.programs, &maps, &mem, shader.addr, Kind::Shader);
+            let sub = read(&engine.programs, &maps, &mem, 0x4100, Kind::Subroutine);
+            for _ in 0..2 {
+                mem.reads.borrow_mut().clear();
+                assert!(!engine.needs_shader_host_read(&maps, &mem, 7, &shader));
+                let expected = if main.calls.is_empty() {
+                    vec![(0, code.len() * 4)]
+                } else {
+                    vec![(0, code.len() * 4), (256, 8)]
+                };
+                assert_eq!(*mem.reads.borrow(), expected);
+                let prepared = engine
+                    .programs
+                    .prepare(main.clone(), BTreeMap::from([(0x4100, sub.clone())]));
+                assert_eq!(prepared.image_call_clobbers, Some(0));
+                assert_eq!(main.call_clobbers.get(), None);
+                assert_eq!(sub.call_clobbers.get(), None);
+            }
+        }
+    }
+
+    #[test]
+    fn image_probe_and_preparation_share_byte_checked_callee_clobbers() {
+        use opgpu_drawstate::state::{Shader, Stage};
+        let (maps, mut mem) = memory(&[0xbe862104, 0xf0000f00, 0x0002_0000, 0xbf810000]);
+        let engine = super::super::DrawEngine::default();
+        let shader = Shader {
+            stage: Stage::Vs,
+            addr: 0x4000,
+            rsrc1: 0,
+            rsrc2: 6 << 1,
+            user_data: vec![0, 0, 0, 0, 0x4100, 0],
+        };
+        let main = read(&engine.programs, &maps, &mem, shader.addr, Kind::Shader);
+        let mut previous = None;
+        for (code, mask) in [
+            (vec![0xe00c2000, 0x80000400, 0xbe802006], Some(0)),
+            (vec![0xbe880380, 0xbe802006], Some(1 << 8)),
+            (vec![0xbe890380, 0xbe802006], Some(1 << 9)),
+            (vec![0xf0000f00, 0x0002_0000, 0xbe802006], None),
+        ] {
+            mem.write(1, 256, &opgpu_pm4::words::to_bytes(&code))
+                .unwrap();
+            let sub = read(&engine.programs, &maps, &mem, 0x4100, Kind::Subroutine);
+            if let Some(old) = previous {
+                assert!(!Arc::ptr_eq(&old, &sub));
+            }
+            assert_eq!(sub.call_clobbers.get(), None);
+            for _ in 0..2 {
+                assert!(!engine.needs_shader_host_read(&maps, &mem, 7, &shader));
+                assert_eq!(sub.call_clobbers.get(), Some(&mask));
+                let prepared = engine
+                    .programs
+                    .prepare(main.clone(), BTreeMap::from([(0x4100, sub.clone())]));
+                assert_eq!(prepared.image_call_clobbers, mask);
+                assert!(Arc::ptr_eq(
+                    &sub,
+                    &read(&engine.programs, &maps, &mem, 0x4100, Kind::Subroutine)
+                ));
+            }
+            previous = Some(sub);
+        }
     }
 
     #[test]

@@ -1085,6 +1085,7 @@ impl DrawEngine {
             // further. Preserve the normal fault/refusal path without a cut.
             Err(_) => return false,
         };
+        let mut calls = Some(0);
         for &target in &p.calls {
             if let Some(va) = shader.user_pointer(target as usize) {
                 match self.programs.read(
@@ -1096,11 +1097,19 @@ impl DrawEngine {
                     self.shader_read_words(maps, ctx, va),
                 ) {
                     Ok(None) => return true,
-                    Ok(Some(_)) => (),
-                    Err(_) => (),
+                    Ok(Some(sub)) if p.images => {
+                        calls = calls.and_then(|mask| Some(mask | sub.call_clobbers()?));
+                    }
+                    Ok(Some(_)) => {}
+                    Err(_) => calls = None,
                 }
+            } else {
+                calls = None;
             }
         }
+        // Callee code still needs current bytes even without images. Only image
+        // discovery needs its cached scalar writes; no subroutine vector or
+        // instruction scan is needed here, including on the image-free VS path.
         // Buffer-range hints skip pending scalar words and leave unknown facts
         // for the GPU feedback guard. Descriptor discovery needs current scalar
         // data for CPU admission, so guard its exact loads. Image sampling ranges
@@ -1112,6 +1121,7 @@ impl DrawEngine {
                 ctx,
                 shader,
                 &p.analysis,
+                calls,
                 &mut |va, len| {
                     if self.mode == GpuMode::Resident {
                         self.needs_memory_read(maps, ctx, va, len)
@@ -3267,12 +3277,14 @@ impl DrawEngine {
                 d.draw.kind,
                 DrawKind::IndexOffset2 { .. } | DrawKind::Index2 { .. }
             ) && d.draw.initiator == 0)
-            && d.draw.instances == 1
             && matches!(d.primitive_type, 4 | 6 | 17)
             && !d.draw.predicate;
         if !draw_class {
             return skip("skipped_draw_class");
         }
+        // NUM_INSTANCES > 1 (S35 ln21): the host draws the same instance count
+        // and the VS reads its instance VGPRs from the host instance index.
+        let instance_step_rates = instance_step_rates(regs, d)?;
         if draw_vertex_count(d)? == 0 {
             // Incomplete primitive groups emit no raster work. In particular,
             // RECTLIST count=1/2 must never dispatch a zero-size export prepass.
@@ -3545,6 +3557,13 @@ impl DrawEngine {
                 }
             };
         }
+        // Stored corners live in the prepass records, and the prepass has one
+        // dispatch row per instance (Vulkan's guaranteed
+        // maxComputeWorkGroupCount[1] is 65535). Beyond it there is no record
+        // source for the PS.
+        if stored_corners && d.draw.instances > 65535 {
+            return skip("skipped_stored_corner_instances");
+        }
         let mut native_bindings = [Vec::new(), Vec::new()];
         let mut vertex_prepass = None;
         let mut vertex_prepass_shape = None;
@@ -3566,9 +3585,13 @@ impl DrawEngine {
             let mut scalar_loads = p.scalar_load_proofs();
             let image_bindings = if p.images {
                 has_images = true;
-                if shader.stage != Stage::Ps {
-                    return skip("skipped_images_vertex_stage");
-                }
+                // VS images (S35 ln21) take the PS route: the VS has its own
+                // descriptor set (set 0, also visible to the export prepass).
+                // Forms whose result depends on implicit derivatives need a
+                // fragment quad and stay refused by the translator ("graphics
+                // quads require fragment stage"). Discovery runs across the
+                // fetch-shader call with the callee's scalar writes unknown.
+                let calls = prepared[shaders.len()].image_call_clobbers;
                 let aliases = backing.aliases(maps, ctx)?;
                 let mut descriptor = None;
                 crate::textures::discover_resident_plan_loads(
@@ -3577,6 +3600,7 @@ impl DrawEngine {
                     ctx,
                     shader,
                     &p.analysis,
+                    calls,
                     &aliases,
                     self.mode == GpuMode::Resident
                         || (!self.separate_dependency_intervals && backing.gpu_publication()),
@@ -3798,7 +3822,11 @@ impl DrawEngine {
             self.prep_finish(texture_prep, PrepPhase::TextureLookup);
             let translation_prep = self.prep_mark();
             native_bindings[shaders.len()] = textures;
-            let mut abi = shader_abi(shader.clone(), launch, d)
+            let mut abi = shader_abi(shader.clone(), launch, d);
+            if let (Stage::Vs, Some(rates)) = (shader.stage, instance_step_rates) {
+                abi = abi.with_instancing(rates);
+            }
+            let mut abi = abi
                 .with_stored_corners(stored_corners)
                 .with_images(image_bindings)
                 .with_native_images(native_routes)
@@ -3817,12 +3845,16 @@ impl DrawEngine {
             // cost less than allocating and dispatching an export buffer. Bound
             // exports and indices to the per-draw geometry budget. Its maximum
             // count also fits Vulkan's minimum compute dispatch limits.
+            // The prepass dispatches one row per instance: stay within Vulkan's
+            // guaranteed maxComputeWorkGroupCount[1] (65535); beyond it the
+            // direct wrapper runs the same instances.
             let cache_vertex = shader.stage == Stage::Vs
                 && (d.io.ps_inputs() != 0 || d.primitive_type == 17)
-                && (d.draw.count >= 4096
+                && (u64::from(d.draw.count) * u64::from(d.draw.instances) >= 4096
                     || self.force_vertex_prepass
                     || d.primitive_type == 17
-                    || stored_corners);
+                    || stored_corners)
+                && d.draw.instances <= 65535;
             if cache_vertex {
                 abi = abi.with_vertex_mode(crate::shader::VertexMode::Cached);
             }
@@ -5091,7 +5123,7 @@ impl DrawEngine {
                 t.map_or(0, |t| u32::from(t.write_mask) & d.blend.shader_mask & 15)
             },
             count: vertices.len() as u32,
-            instances: 1,
+            instances: d.draw.instances,
             blend: t
                 .map(|t| opgpu_vulkan::BlendState::decode(t.blend, !t.blend_enabled()))
                 .transpose()
@@ -5496,10 +5528,21 @@ fn read_set_impl(
     Ok((reads, bases, attachment_bytes))
 }
 
-// A private index stream plus worst-case 80-byte exports share a 64 MiB
+// A private index stream plus baseline 80-byte exports share a 64 MiB
 // per-draw geometry budget. The old 65536 admission cap was unrelated to IB
 // widths or shader arithmetic. Bound allocations before reading an indexed IB.
 const GEOMETRY_BUDGET: u64 = 64 * 1024 * 1024;
+
+/// Instance-major export records plus private record indices and the shared
+/// input index stream. Check the entire product before comparing the budget.
+fn geometry_bytes(vertices: u64, instances: u32, stride: usize, input: u32) -> Option<u64> {
+    vertices
+        .checked_mul(u64::from(instances.max(1)))?
+        .checked_mul(u64::try_from(stride).ok()?.checked_add(4)?)?
+        .checked_add(u64::from(input) * 4)
+}
+// Instanced draws count every instance's exports (the prepass writes one
+// record block per instance); the index stream is shared by all instances.
 fn draw_vertex_count(d: &DrawState) -> Result<u32, DrawError> {
     let n = u64::from(d.draw.count);
     let output = match d.primitive_type {
@@ -5508,10 +5551,52 @@ fn draw_vertex_count(d: &DrawState) -> Result<u32, DrawError> {
         17 => n / 3 * 6,
         _ => return skip("skipped_draw_class"),
     };
-    if output * 84 + n * 4 > GEOMETRY_BUDGET || output > u64::from(u32::MAX) {
+    if geometry_bytes(output, d.draw.instances, 80, d.draw.count)
+        .is_none_or(|bytes| bytes > GEOMETRY_BUDGET)
+    {
         return skip("skipped_geometry_resource_budget");
     }
+    // The byte budget also bounds every instance's u32 record index, and the
+    // expanded per-instance vertex count returned to Vulkan.
     Ok(output as u32)
+}
+
+const VGT_INSTANCE_STEP_RATE_0: u32 = 0xa2a8;
+const VGT_INSTANCE_STEP_RATE_1: u32 = 0xa2a9;
+
+/// The step rates of an instanced VS/PS draw (`NUM_INSTANCES` > 1; None for one
+/// instance). Only the step-rate VGPRs the VS launch loads read a register
+/// (`v1`: `VGT_INSTANCE_STEP_RATE_0`; `v2` when `VGT_PRIMITIVEID_EN` is clear:
+/// `_1`); the other rate is 1 and unused. A loaded rate that is unwritten or
+/// zero is refused: the quotient by zero is not documented (shadPS4 supplies 0
+/// there, an emulator choice, not a hardware fact). The ES path checks the same
+/// registers (gs.rs `skipped_gs_step_rate`).
+fn instance_step_rates(
+    regs: &opgpu_pm4::ShadowRegs,
+    d: &DrawState,
+) -> Result<Option<[u32; 2]>, DrawError> {
+    if d.draw.instances <= 1 {
+        return Ok(None);
+    }
+    // A launch refusal is reported later with its detail.
+    use opgpu_drawstate::launch;
+    let Ok(vs) = d.launch(Stage::Vs) else {
+        return Ok(Some([1, 1]));
+    };
+    let mut rates = [1, 1];
+    for (k, input, register) in [
+        (0, launch::VgprInput::InstanceIdStepRate0, VGT_INSTANCE_STEP_RATE_0),
+        (1, launch::VgprInput::InstanceIdStepRate1, VGT_INSTANCE_STEP_RATE_1),
+    ] {
+        if vs.vgprs.iter().any(|(_, i)| *i == input) {
+            rates[k] = match regs.get(register) {
+                None => return skip("skipped_instance_step_rate_missing"),
+                Some(0) => return skip("skipped_instance_step_rate_zero"),
+                Some(rate) => rate,
+            };
+        }
+    }
+    Ok(Some(rates))
 }
 
 // READ: CIK PA_SU_SC_MODE_CNTL.CULL_FRONT/BACK explicitly select triangle
@@ -5788,12 +5873,15 @@ fn varying_route(d: &DrawState, vs: u32, ps: u32, force: bool) -> Result<bool, D
 /// parameters). Larger records (more parameters through a prepass) are
 /// checked here with their real size.
 fn prepass_budget(d: &DrawState, stride: usize, stored: bool) -> Result<(), DrawError> {
+    let output = u64::from(draw_vertex_count(d)?);
     if stride <= 80 {
         return Ok(());
     }
-    let output = u64::from(draw_vertex_count(d)?);
-    let bytes = output * (stride as u64 + 4) + u64::from(d.draw.count) * 4;
-    if stride > MAX_VERTEX_RECORD_BYTES || bytes > GEOMETRY_BUDGET {
+    // Records of every instance (instance-major); the index stream is shared.
+    if stride > MAX_VERTEX_RECORD_BYTES
+        || geometry_bytes(output, d.draw.instances, stride, d.draw.count)
+            .is_none_or(|bytes| bytes > GEOMETRY_BUDGET)
+    {
         return skip(if stored {
             "skipped_varying_storage_budget"
         } else {

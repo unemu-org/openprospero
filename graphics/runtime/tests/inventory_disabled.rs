@@ -122,7 +122,10 @@ fn live_descriptor_paths_keep_cached_plans_and_compile_out_audit_work() {
         ),
     ] {
         let live = between(TEXTURES, start, end);
-        assert_eq!(live.matches("discover_with_read::<false>(").count(), 1);
+        // Live paths enter discovery once, with the callees' clobbers
+        // (discover_with_calls is discover_with_read across fetch calls).
+        assert_eq!(live.matches("discover_with_calls::<false>(").count(), 1);
+        assert!(!live.contains("discover_with_read::<"));
         assert!(compact(live).contains(",None,)"));
         assert!(!live.contains("Plan::new"));
         assert!(!live.contains("inspect_descriptors"));

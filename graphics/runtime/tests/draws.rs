@@ -716,13 +716,30 @@ fn compile_frame(dump: opgpu_runtime::dump::Dump) {
             opgpu_runtime::draw::DrawEngine::program_refusal(&program),
             None
         );
+        let mut subs = std::collections::BTreeMap::new();
+        for block in &program.blocks {
+            if let opgpu_gcn::cfg::Terminator::Call { target, .. } = block.term {
+                let va = shader.user_pointer(target as usize).unwrap();
+                subs.insert(
+                    va,
+                    opgpu_runtime::draw::read_subroutine(&r.device.mappings, &p, 2, va).unwrap(),
+                );
+            }
+        }
         let images = if program
             .insts
             .iter()
             .any(|(_, i)| i.format == opgpu_gcn::decode::Format::Mimg)
         {
-            opgpu_runtime::textures::discover(&r.device.mappings, &p, 2, shader, &program, &[])
-                .unwrap()
+            opgpu_runtime::textures::discover_across_calls(
+                &r.device.mappings,
+                &p,
+                2,
+                shader,
+                &program,
+                subs.values(),
+            )
+            .unwrap()
         } else {
             Default::default()
         };
@@ -737,16 +754,6 @@ fn compile_frame(dump: opgpu_runtime::dump::Dump) {
         .with_depth_before_shader(d.depth.shader_control & (1 << 12) != 0)
         .with_depth_clear((d.depth.render_control & 1 != 0).then_some(d.depth.depth_clear))
         .with_images(images);
-        let mut subs = std::collections::BTreeMap::new();
-        for block in &program.blocks {
-            if let opgpu_gcn::cfg::Terminator::Call { target, .. } = block.term {
-                let va = shader.user_pointer(target as usize).unwrap();
-                subs.insert(
-                    va,
-                    opgpu_runtime::draw::read_subroutine(&r.device.mappings, &p, 2, va).unwrap(),
-                );
-            }
-        }
         let words = opgpu_gcn_spirv::compile_full(&program, &subs, &mut abi, &Default::default())
             .unwrap_or_else(|e| panic!("stage={:?}: {e}", shader.stage));
         validate(&words, &format!("{:?}-native", shader.stage));
@@ -11848,5 +11855,364 @@ fn compute_image_store_is_sampled_by_the_following_draw() {
             let actual = &pixels[(y * 64 + x) * 4..(y * 64 + x + 1) * 4];
             assert_eq!(actual, rgba, "mode={mode:?} pixel=({x},{y})");
         }
+    }
+}
+
+/// Pixels of a one-draw dump, with or without the VS export prepass.
+fn synthetic_pixels_with_prepass(
+    dump: opgpu_runtime::dump::Dump,
+    prepass: bool,
+) -> (Vec<u8>, opgpu_vulkan::PhaseStats) {
+    let (pixels, stats, _) = synthetic_pixels_with(dump, |e| e.force_vertex_prepass = prepass);
+    (pixels, stats)
+}
+
+/// Pixels, phase statistics and stored-corner draw count of a one-draw dump.
+fn synthetic_pixels_with(
+    dump: opgpu_runtime::dump::Dump,
+    configure: impl Fn(&mut opgpu_runtime::draw::DrawEngine),
+) -> (Vec<u8>, opgpu_vulkan::PhaseStats, u64) {
+    let mut runtime = Runtime::default();
+    let mut engine = opgpu_runtime::draw::DrawEngine::default();
+    configure(&mut engine);
+    runtime.lane.draws = Some(engine);
+    let mut pages = PageImages::default();
+    let mut out = Output::default();
+    let summaries = dump
+        .replay(&mut runtime, &mut pages, &mut Time, &mut out)
+        .unwrap();
+    let engine = runtime.lane.draws.as_ref().unwrap();
+    assert_eq!(
+        (summaries[0].executed_draws, summaries[0].skipped_draws),
+        (1, 0),
+        "{:?} {:?}",
+        engine.refusals,
+        engine.shader_refusals
+    );
+    assert_label_and_interrupt(&out);
+    let d = captured_state(&runtime);
+    let surface = opgpu_surface::resolve::color_target(
+        &opgpu_tiling::Tables::liverpool(opgpu_tiling::RowSize::Kib2),
+        &d.targets[0],
+    )
+    .unwrap();
+    let mut tiled = vec![0; surface.bytes as usize];
+    runtime
+        .device
+        .mappings
+        .read(&pages, 2, fixture::TARGET, &mut tiled)
+        .unwrap();
+    let mut pixels = vec![0; 64 * 64 * 4];
+    surface.levels[0]
+        .layout
+        .detile(&tiled, 64, 64, 1, &mut pixels)
+        .unwrap();
+    let engine = runtime.lane.draws.as_ref().unwrap();
+    (pixels, engine.phase_stats(), engine.stored_corner_draws)
+}
+
+/// The rectangle strip drawn `instances` times with additive blending. The
+/// fetch shader reads the position with v0 and the colour with `colour_vgpr`
+/// (v1 = InstanceID / VGT_INSTANCE_STEP_RATE_0, v3 = InstanceID). Record k's
+/// colour is R = 17 * (k + 1) / 255 (exact in FP16 and UNORM8), so every pixel
+/// gains the sum over the instances of 17 * (record + 1) in R.
+fn instanced_fixture(colour_vgpr: u32, instances: u32, step_rate0: u32) -> opgpu_runtime::dump::Dump {
+    use opgpu_drawstate::regs::reg;
+    use opgpu_pm4::{header::pkt3, opcode, words::to_bytes};
+    let mut dump = rectangle_fixture(false, false, false, false);
+    let fetch = [
+        0xe00c2000,
+        0x80000400,
+        0xe00c2010,
+        0x80000800 | colour_vgpr,
+        0xbf8c0f70,
+        0xbe802006,
+    ];
+    let page = page_mut(&mut dump, 0);
+    page[128..128 + fetch.len() * 4].copy_from_slice(&to_bytes(&fetch));
+    for k in 0..4 {
+        let colour: Vec<_> = [17. * (k as f32 + 1.) / 255., 0., 0., 1.]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        page[512 + k * 32 + 16..512 + k * 32 + 32].copy_from_slice(&colour);
+    }
+    edit_register(&mut dump, reg::SPI_SHADER_PGM_RSRC1_VS, 0x002c0002 | colour_vgpr << 24);
+    // Enabled, colour and alpha ONE + ONE (CB_BLEND0_CONTROL).
+    edit_register(&mut dump, reg::CB_BLEND0_CONTROL, 0x40000101);
+    edit_fixture_ib(&mut dump, |words| {
+        let at = words
+            .iter()
+            .position(|&w| w == pkt3(opcode::DRAW_INDEX_AUTO, 1, false))
+            .unwrap();
+        words.splice(
+            at..at,
+            [
+                pkt3(opcode::NUM_INSTANCES, 0, false),
+                instances,
+                pkt3(opcode::SET_CONTEXT_REG, 1, false),
+                0xa2a8 - 0xa000,
+                step_rate0,
+                // VGT_INSTANCE_STEP_RATE_1: v2 is InstanceID / it with
+                // PRIMITIVEID_EN clear, so a v3 launch needs it written.
+                pkt3(opcode::SET_CONTEXT_REG, 1, false),
+                0xa2a9 - 0xa000,
+                1,
+                pkt3(opcode::SET_CONTEXT_REG, 1, false),
+                reg::VGT_PRIMITIVEID_EN - 0xa000,
+                0,
+            ],
+        );
+    });
+    dump
+}
+
+#[test]
+fn instanced_fixture_modules_validate() {
+    for vgpr in [1, 3] {
+        compile_frame(instanced_fixture(vgpr, 4, 2));
+    }
+}
+
+#[test]
+#[ignore = "requires Vulkan; NUM_INSTANCES > 1 draws every instance with the GCN instance VGPRs, direct and through the export prepass"]
+fn instanced_draws_run_every_instance_with_step_rates() {
+    for prepass in [false, true] {
+        let (single, _) = synthetic_pixels_with_prepass(instanced_fixture(3, 1, 1), prepass);
+        // One instance: background B,G,R,A = 17 plus record 0 (R + 17, A saturates).
+        assert!(single
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|p| *p == [17, 17, 34, 255]));
+        // (VGPR, NUM_INSTANCES, VGT_INSTANCE_STEP_RATE_0, records read)
+        for (vgpr, instances, rate, records) in [
+            (3, 4, 1, vec![0, 1, 2, 3]),
+            (3, 4, 9, vec![0, 1, 2, 3]),
+            (1, 4, 1, vec![0, 1, 2, 3]),
+            (1, 4, 2, vec![0, 0, 1, 1]),
+            (1, 4, 4, vec![0, 0, 0, 0]),
+            (1, 3, 3, vec![0, 0, 0]),
+        ] {
+            let (pixels, stats) =
+                synthetic_pixels_with_prepass(instanced_fixture(vgpr, instances, rate), prepass);
+            assert_eq!(stats.vertex_prepasses > 0, prepass);
+            let red = 17 + records.iter().map(|k| 17 * (k + 1)).sum::<u8>();
+            let bad = pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|p| **p != [17, 17, red, 255])
+                .count();
+            assert_eq!(
+                bad, 0,
+                "prepass={prepass} v{vgpr} instances={instances} rate={rate}: {:?}",
+                &pixels[..4]
+            );
+        }
+    }
+}
+
+/// `instanced_fixture` whose VS also exports param2..param10, listed in
+/// NUM_INTERP but never read: 11 parameters exceed the device's corner
+/// interface (RADV 128, MoltenVK 124 components), so the draw takes stored
+/// corners on its own. The pixels must equal the two-parameter draw's.
+fn instanced_over_limit_fixture(
+    colour_vgpr: u32,
+    instances: u32,
+    step_rate0: u32,
+) -> opgpu_runtime::dump::Dump {
+    use opgpu_drawstate::regs::reg;
+    use opgpu_pm4::words::to_bytes;
+    let mut dump = instanced_fixture(colour_vgpr, instances, step_rate0);
+    let mut vs = vec![
+        0xbe862104, 0xf80008cf, 0x07060504, 0xf800020f, 0x0b0a0908, 0xf800021f, 0x07060504,
+    ];
+    for n in 2..11u32 {
+        vs.extend([0xf800000f | ((32 + n) << 4), 0x0b0a0908]);
+    }
+    vs.push(0xbf810000);
+    assert!(vs.len() <= 32);
+    page_mut(&mut dump, 0)[..vs.len() * 4].copy_from_slice(&to_bytes(&vs));
+    let mut values = vec![(reg::SPI_VS_OUT_CONFIG, 10 << 1), (reg::SPI_PS_IN_CONTROL, 11)];
+    values.extend((2..11).map(|n| (reg::SPI_PS_INPUT_CNTL_0 + n, n)));
+    inject_setup_context(&mut dump, &values);
+    dump
+}
+
+#[test]
+#[ignore = "requires Vulkan; stored corners of an instanced draw (forced, and over the varying limit) read the records of their own instance"]
+fn instanced_stored_corners_read_their_own_instance_records() {
+    // (VGPR, NUM_INSTANCES, VGT_INSTANCE_STEP_RATE_0, records read)
+    for (vgpr, instances, rate, records) in [
+        (3, 4, 1, vec![0u8, 1, 2, 3]),
+        (1, 4, 2, vec![0, 0, 1, 1]),
+        (1, 3, 3, vec![0, 0, 0]),
+    ] {
+        let red = 17 + records.iter().map(|k| 17 * (k + 1)).sum::<u8>();
+        let (direct, _, _) =
+            synthetic_pixels_with(instanced_fixture(vgpr, instances, rate), |_| {});
+        let (forced, stats, stored) =
+            synthetic_pixels_with(instanced_fixture(vgpr, instances, rate), |e| {
+                e.force_stored_corners = true
+            });
+        assert!(
+            stored > 0 && stats.vertex_prepasses > 0,
+            "forced route not taken"
+        );
+        let (wide, stats, stored) =
+            synthetic_pixels_with(instanced_over_limit_fixture(vgpr, instances, rate), |_| {});
+        assert!(
+            stored > 0 && stats.vertex_prepasses > 0,
+            "over-limit route not taken"
+        );
+        for (route, pixels) in [("direct", &direct), ("forced", &forced), ("wide", &wide)] {
+            assert!(
+                pixels
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|p| *p == [17, 17, red, 255]),
+                "{route} v{vgpr} instances={instances} rate={rate}: {:?}",
+                &pixels[..4]
+            );
+        }
+    }
+    // Stored corners need the prepass records, one dispatch row per instance:
+    // beyond Vulkan's guaranteed 65535 rows the draw is refused by name.
+    let mut runtime = Runtime::default();
+    runtime.lane.draws = Some(opgpu_runtime::draw::DrawEngine::default());
+    let mut pages = PageImages::default();
+    let mut out = Output::default();
+    let summaries = instanced_over_limit_fixture(3, 65536, 1)
+        .replay(&mut runtime, &mut pages, &mut Time, &mut out)
+        .unwrap();
+    assert_eq!(summaries[0].executed_draws, 0);
+    let engine = runtime.lane.draws.as_ref().unwrap();
+    assert_eq!(
+        engine.refusals.get("skipped_stored_corner_instances"),
+        Some(&1),
+        "{:?}",
+        engine.refusals
+    );
+    assert_label_and_interrupt(&out);
+}
+
+#[test]
+fn instanced_step_rate_zero_is_refused_before_shaders() {
+    use opgpu_runtime::draw::DrawEngine;
+    let mut runtime = Runtime::default();
+    runtime.lane.draws = Some(DrawEngine::default());
+    let mut pages = PageImages::default();
+    let mut out = Output::default();
+    let summaries = instanced_fixture(1, 4, 0)
+        .replay(&mut runtime, &mut pages, &mut Time, &mut out)
+        .unwrap();
+    assert_eq!(summaries[0].executed_draws, 0);
+    let engine = runtime.lane.draws.as_ref().unwrap();
+    assert_eq!(engine.refusals.get("skipped_instance_step_rate_zero"), Some(&1));
+    assert_label_and_interrupt(&out);
+}
+
+/// The rectangle with its colour parameter loaded by the VS from an image
+/// (`image_load` of texel (0,0) through a T# in VS user SGPRs 8..15, after the
+/// fetch-shader call), or, for the reference, from the vertex records.
+fn vertex_image_fixture(image: bool) -> opgpu_runtime::dump::Dump {
+    use opgpu_drawstate::regs::reg;
+    use opgpu_pm4::words::to_bytes;
+    use opgpu_runtime::{
+        dump::{self, Record},
+        Map, GPU_READ,
+    };
+    let mut dump = rectangle_fixture(false, false, false, false);
+    let page = page_mut(&mut dump, 0);
+    for k in 0..4 {
+        let colour: Vec<_> = [1f32, 0., 1., 1.]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        page[512 + k * 32 + 16..512 + k * 32 + 32].copy_from_slice(&colour);
+    }
+    if !image {
+        return dump;
+    }
+    let tex_va = 0x1_0003_0000u64;
+    let vs = [
+        0xbe862104, // s_swappc_b64 s[6:7], s[4:5]
+        0x7e180280, // v_mov_b32 v12, 0
+        0x7e1a0280, // v_mov_b32 v13, 0
+        0xf0000f00, 0x0002080c, // image_load v[8:11], v[12:13], s[8:15] dmask 0xf
+        0xbf8c0f70, // s_waitcnt vmcnt(0)
+        0xf80008cf, 0x07060504, 0xf800020f, 0x0b0a0908, 0xf800021f, 0x07060504, 0xbf810000,
+    ];
+    page[..128].fill(0);
+    page[..vs.len() * 4].copy_from_slice(&to_bytes(&vs));
+    let t = [
+        (tex_va >> 8) as u32,
+        10 << 20,
+        63 | 63 << 14,
+        0xfac | 8 << 20 | 9 << 28,
+        63 << 13,
+        0,
+        0,
+        0,
+    ];
+    let resource = opgpu_gcn_spirv::image::Resource::new(&t).unwrap();
+    let mut texture = vec![0; resource.surface().bytes as usize];
+    let at = resource.surface().levels[0].layout.offset(0, 0, 0) as usize;
+    texture[at..at + 4].copy_from_slice(&[255, 0, 255, 255]);
+    // 16 VGPRs, 24 SGPRs (the T# is s[8:15]).
+    edit_register(&mut dump, reg::SPI_SHADER_PGM_RSRC1_VS, 0x002c0083);
+    edit_register(&mut dump, reg::SPI_SHADER_PGM_RSRC2_VS, 16 << 1);
+    edit_fixture_ib(&mut dump, |words| {
+        let at = words
+            .iter()
+            .position(|&w| w == opgpu_pm4::header::pkt3(opgpu_pm4::opcode::DRAW_INDEX_AUTO, 1, false))
+            .unwrap();
+        // User SGPRs 6..7 (the return pair) and the T# in 8..15.
+        let mut user = vec![
+            opgpu_pm4::header::pkt3(opgpu_pm4::opcode::SET_SH_REG, 10, false),
+            reg::SPI_SHADER_USER_DATA_VS_0 + 6 - 0x2c00,
+            0,
+            0,
+        ];
+        user.extend(t);
+        words.splice(at..at, user);
+    });
+    let submit = dump.records.pop().unwrap();
+    dump.records.push(Record::Message(dump::map_message(
+        2,
+        &Map {
+            va: tex_va,
+            size: texture.len() as u64,
+            attr: GPU_READ,
+            backing: 3,
+            backing_offset: 0,
+        },
+        2,
+    )));
+    dump.records.push(Record::Page {
+        id: 3,
+        offset: 0,
+        bytes: texture,
+    });
+    dump.records.push(submit);
+    dump
+}
+
+#[test]
+fn vertex_image_modules_validate() {
+    compile_frame(vertex_image_fixture(true));
+}
+
+#[test]
+#[ignore = "requires Vulkan; a VS image_load after the fetch call gives the vertex-record result, direct and through the export prepass"]
+fn vertex_stage_image_load_matches_vertex_colours() {
+    for prepass in [false, true] {
+        let (reference, _) = synthetic_pixels_with_prepass(vertex_image_fixture(false), prepass);
+        let (pixels, stats) = synthetic_pixels_with_prepass(vertex_image_fixture(true), prepass);
+        assert_eq!(stats.vertex_prepasses > 0, prepass);
+        assert_eq!(pixels, reference, "prepass={prepass}");
+        assert!(reference.as_chunks::<4>().0.iter().any(|p| *p == [255, 0, 255, 255]));
     }
 }

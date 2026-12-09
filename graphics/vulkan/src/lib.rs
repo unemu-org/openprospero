@@ -1040,10 +1040,13 @@ impl Vk {
             prep = self.lane.preparation_profile.mark();
             let compile_before = pipelines.stats.compile_us;
             let vertex_prepass = if let Some((words, stride)) = prepass {
+                // One dispatch row per instance (GlobalInvocationId.y); the
+                // records are instance-major, `count` per instance.
                 let groups = info.count.div_ceil(64);
                 if groups == 0
                     || groups > self.limits.max_compute_work_group_count[0]
-                    || info.instances != 1
+                    || info.instances == 0
+                    || info.instances > self.limits.max_compute_work_group_count[1]
                     || !info.count.is_multiple_of(3)
                     // Position and up to 32 parameters per record (the
                     // runtime budgets records above 80 bytes per draw).
@@ -1053,7 +1056,8 @@ impl Vk {
                     return Err("vertex prepass extent".into());
                 }
                 let size = (info.count as usize)
-                    .checked_mul(stride)
+                    .checked_mul(info.instances as usize)
+                    .and_then(|n| n.checked_mul(stride))
                     .ok_or("vertex output extent")?;
                 let mut output = Buffer::scratch_preparation_site(
                     self,
@@ -1080,6 +1084,7 @@ impl Vk {
                     pipeline,
                     layout,
                     groups,
+                    instances: info.instances,
                 })
             } else {
                 None

@@ -809,10 +809,19 @@ impl Descriptors {
             .sum()
     }
     pub unsafe fn bind(&self, d: &ash::Device, cmd: vk::CommandBuffer, layout: vk::PipelineLayout) {
+        unsafe { self.bind_at(d, cmd, layout, vk::PipelineBindPoint::GRAPHICS) }
+    }
+    pub unsafe fn bind_at(
+        &self,
+        d: &ash::Device,
+        cmd: vk::CommandBuffer,
+        layout: vk::PipelineLayout,
+        point: vk::PipelineBindPoint,
+    ) {
         unsafe {
             d.cmd_bind_descriptor_sets(
                 cmd,
-                vk::PipelineBindPoint::GRAPHICS,
+                point,
                 layout,
                 0,
                 &self.allocation.sets,

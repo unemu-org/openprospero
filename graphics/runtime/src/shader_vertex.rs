@@ -10,6 +10,51 @@ impl GraphicsAbi {
         self.vertex_mode = mode;
         self
     }
+    /// Instanced VS (`NUM_INSTANCES` > 1). `rates` are the admitted
+    /// `VGT_INSTANCE_STEP_RATE_0/1` values for the step-rate VGPRs the launch
+    /// loads (1 for an input it does not load); the draw refuses a zero or
+    /// unwritten rate before this.
+    pub(crate) fn with_instancing(mut self, rates: [u32; 2]) -> Self {
+        debug_assert_eq!(self.shader.stage, Stage::Vs);
+        debug_assert!(rates.iter().all(|&r| r != 0));
+        self.instancing = Some(rates);
+        self
+    }
+    /// The host instance index of this invocation: Vulkan `InstanceIndex`
+    /// (the draw records `firstInstance` 0, so it starts at 0 like the GCN
+    /// instance id of a direct draw), or the export prepass's
+    /// `GlobalInvocationId.y` (one dispatch row per instance).
+    fn instance_id(&self, s: &mut Spv) -> R<Word> {
+        if self.vertex_mode == VertexMode::Precompute {
+            let v3 = s.b.type_vector(s.t.u32, 3);
+            let invocation = s.load(v3, self.vertex)?;
+            return Ok(s.b.composite_extract(s.t.u32, None, invocation, [1])?);
+        }
+        let i = s.load(s.t.i32, self.instance)?;
+        Ok(s.op1(Op::Bitcast, s.t.u32, i)?)
+    }
+    // READ: GCN VS input VGPRs (GFX6-9 ES,VS): v0 VertexID, v1 InstanceID /
+    // StepRate0, v2 VSPrimID (InstanceID / StepRate1 when PRIMITIVEID_EN is
+    // clear), v3 InstanceID; radeonsi si_get_vs_vgpr_comp_cnt and
+    // declare_vs_input_vgprs. The divisions are integer quotients of the
+    // instance id by VGT_INSTANCE_STEP_RATE_0/1 (shadPS4 translate.cpp: IDiv).
+    // https://github.com/chaotic-cx/mesa-mirror/blob/65315b54f0d58875e756846ba6a3fca8816b77b0/src/gallium/drivers/radeonsi/gfx/si_state_shaders.cpp
+    // https://github.com/chaotic-cx/mesa-mirror/blob/65315b54f0d58875e756846ba6a3fca8816b77b0/src/gallium/drivers/radeonsi/gfx/si_shader_args.c
+    // https://github.com/shadps4-emu/shadPS4/blob/6e1902d9fd6176739b22c131e49d5584014f6fac/src/shader_recompiler/frontend/translate/translate.cpp
+    pub(super) fn instance_input(&self, s: &mut Spv, input: VgprInput, rates: [u32; 2]) -> R<Word> {
+        let instance = self.instance_id(s)?;
+        let rate = match input {
+            VgprInput::InstanceId => 1,
+            VgprInput::InstanceIdStepRate0 => rates[0],
+            VgprInput::InstanceIdStepRate1 => rates[1],
+            _ => unreachable!("instance inputs only"),
+        };
+        if rate == 1 {
+            return Ok(instance);
+        }
+        let rate = s.u32c(rate);
+        Ok(s.op2(Op::UDiv, s.t.u32, instance, rate)?)
+    }
     pub(crate) fn cached_vertex(&self) -> bool {
         self.vertex_mode == VertexMode::Cached
     }
@@ -153,11 +198,26 @@ impl GraphicsAbi {
         // Reserved words in the existing 96-byte push ABI: count at 36,
         // private vertex-output address at 56. No guest VA is stored here.
         let base = self.address(s, 56)?;
+        let index = self.instance_record(s, index)?;
         let wide = s.u64();
         let index = s.op1(Op::UConvert, wide, index)?;
         let stride = s.u64c(self.vertex_record_bytes() as u64);
         let offset = s.op2(Op::IMul, wide, index, stride)?;
         Ok(s.add(wide, base, offset)?)
+    }
+    /// The flat record index of this invocation's vertex `index`. Records are
+    /// instance-major: one block of `count` (push word 36) vertex records per
+    /// instance, written by the prepass row GlobalInvocationId.y and read back
+    /// with InstanceIndex. A module without instancing (every PS: the
+    /// stored-corner PS reads the flat index its VS passed) uses `index` as is.
+    pub(super) fn instance_record(&self, s: &mut Spv, index: Word) -> R<Word> {
+        if self.instancing.is_none() {
+            return Ok(index);
+        }
+        let instance = self.instance_id(s)?;
+        let count = self.word(s, 36)?;
+        let first = s.op2(Op::IMul, s.t.u32, instance, count)?;
+        Ok(s.add(s.t.u32, first, index)?)
     }
     /// Only the position of a record: the stored-corner VS.
     pub(super) fn load_cached_position(&mut self, s: &mut Spv, index: Word) -> R<()> {

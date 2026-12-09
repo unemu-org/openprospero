@@ -962,6 +962,7 @@ fn cold_eager_prefix_and_later_graphics_and_prepass_join_one_compile_phase() {
                 pipeline: prepass,
                 layout: vk::PipelineLayout::from_raw(1),
                 groups: 1,
+                instances: 1,
             }),
         ),
         command(pending(recipe(3), None), None),

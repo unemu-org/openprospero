@@ -979,11 +979,11 @@ fn refused_immediate_draws_do_not_count_before_index_admission() {
 }
 
 #[test]
-fn zero_instances_reaches_index_admission_like_one_but_zero_count_stays_empty() {
+fn every_instance_count_reaches_index_admission_but_zero_count_stays_empty() {
     let (runtime, mut pages, states) =
         crate::capture_states::rectangle_capture_states(&fixture::fixture());
     let regs = &runtime.state(fixture::CTX).unwrap().regs;
-    for instances in [0, 1, 2] {
+    for instances in [0, 1, 2, 64] {
         let d = state::derive(
             regs,
             &PacketState {
@@ -1004,11 +1004,8 @@ fn zero_instances_reaches_index_admission_like_one_but_zero_count_stays_empty() 
         let mut fixture_draw = states[0].clone();
         fixture_draw.draw = d.draw;
         let mut engine = DrawEngine::default();
-        let expected = if instances <= 1 {
-            "skipped_index_extent"
-        } else {
-            "skipped_draw_class"
-        };
+        // NUM_INSTANCES > 1 is a draw class since S35 ln21 (instanced VS/PS).
+        let expected = "skipped_index_extent";
         assert!(matches!(
             engine.run(&runtime.device.mappings, &mut pages, fixture::CTX, regs, &fixture_draw),
             Err(DrawError::Skip(reason)) if reason == expected
@@ -1026,6 +1023,272 @@ fn zero_instances_reaches_index_admission_like_one_but_zero_count_stays_empty() 
         ));
         assert!(engine.gpu.is_none());
     }
+}
+
+#[test]
+fn instanced_draws_read_only_the_step_rates_their_vs_loads() {
+    use opgpu_drawstate::regs::reg;
+    let (runtime, mut pages, states) =
+        crate::capture_states::rectangle_capture_states(&fixture::fixture());
+    let base = runtime.state(fixture::CTX).unwrap().regs.clone();
+    let vs = states[0]
+        .shaders
+        .iter()
+        .position(|s| s.stage == Stage::Vs)
+        .unwrap();
+    let index_draw = |d: &mut DrawState, instances| {
+        d.draw.instances = instances;
+        d.draw.kind = DrawKind::Index2 {
+            index_addr: 0xdead0000,
+            max_size: 2,
+        };
+        d.draw.initiator = 0;
+    };
+    // VGPR_COMP_CNT 0 (v0 only): no step rate register is read.
+    let mut d = states[0].clone();
+    index_draw(&mut d, 8);
+    assert_eq!(instance_step_rates(&base, &d).unwrap(), Some([1, 1]));
+    index_draw(&mut d, 1);
+    assert_eq!(instance_step_rates(&base, &d).unwrap(), None);
+    // VGPR_COMP_CNT 1 (v1 = InstanceID / VGT_INSTANCE_STEP_RATE_0).
+    let mut d = states[0].clone();
+    d.shaders[vs].rsrc1 |= 1 << 24;
+    index_draw(&mut d, 8);
+    let mut regs = base.clone();
+    for (rate, expected) in [
+        (None, Err("skipped_instance_step_rate_missing")),
+        (Some(0), Err("skipped_instance_step_rate_zero")),
+        (Some(3), Ok(Some([3, 1]))),
+    ] {
+        if let Some(rate) = rate {
+            regs.write(VGT_INSTANCE_STEP_RATE_0, [rate]).unwrap();
+        }
+        assert_eq!(
+            instance_step_rates(&regs, &d).map_err(|e| match e {
+                DrawError::Skip(r) => r,
+                e => panic!("{e:?}"),
+            }),
+            expected
+        );
+        // The refusal comes before any shader read or device creation.
+        let mut engine = DrawEngine::default();
+        let result = engine.run(&runtime.device.mappings, &mut pages, fixture::CTX, &regs, &d);
+        match expected {
+            Err(reason) => assert!(matches!(result, Err(DrawError::Skip(r)) if r == reason)),
+            Ok(_) => assert!(matches!(
+                result,
+                Err(DrawError::Skip("skipped_index_extent"))
+            )),
+        }
+        assert!(engine.gpu.is_none());
+    }
+    // v2 is InstanceID / VGT_INSTANCE_STEP_RATE_1 only while PRIMITIVEID_EN is
+    // clear; with primitive ids enabled the second rate is not read.
+    let mut d = states[0].clone();
+    d.shaders[vs].rsrc1 |= 3 << 24;
+    index_draw(&mut d, 8);
+    d.missing.retain(|m| *m != Missing::Reg(reg::VGT_PRIMITIVEID_EN));
+    d.io.primitive_id_en = 0;
+    let mut regs = base.clone();
+    regs.write(VGT_INSTANCE_STEP_RATE_0, [2]).unwrap();
+    assert!(matches!(
+        instance_step_rates(&regs, &d),
+        Err(DrawError::Skip("skipped_instance_step_rate_missing"))
+    ));
+    regs.write(VGT_INSTANCE_STEP_RATE_1, [5]).unwrap();
+    assert_eq!(instance_step_rates(&regs, &d).unwrap(), Some([2, 5]));
+    d.io.primitive_id_en = 1;
+    let mut regs = base.clone();
+    regs.write(VGT_INSTANCE_STEP_RATE_0, [2]).unwrap();
+    assert_eq!(instance_step_rates(&regs, &d).unwrap(), Some([2, 1]));
+}
+
+#[test]
+fn instanced_draws_bound_every_instances_exports() {
+    let (_, _, states) = crate::capture_states::rectangle_capture_states(&fixture::fixture());
+    let mut d = states[0].clone();
+    d.primitive_type = 4;
+    d.draw.count = 6;
+    d.draw.instances = 32400;
+    assert_eq!(draw_vertex_count(&d).unwrap(), 6);
+    // 64 MiB / 84 bytes per export: 798915 exports over all instances.
+    d.draw.instances = 798915 / 6;
+    assert_eq!(draw_vertex_count(&d).unwrap(), 6);
+    d.draw.instances = 798915 / 6 + 1;
+    assert!(matches!(
+        draw_vertex_count(&d),
+        Err(DrawError::Skip("skipped_geometry_resource_budget"))
+    ));
+    d.draw.instances = u32::MAX;
+    assert!(matches!(
+        draw_vertex_count(&d),
+        Err(DrawError::Skip("skipped_geometry_resource_budget"))
+    ));
+}
+
+#[test]
+fn huge_instanced_geometry_is_refused_before_any_guest_read_or_device() {
+    let (runtime, mut pages, states) =
+        crate::capture_states::rectangle_capture_states(&fixture::fixture());
+    let regs = &runtime.state(fixture::CTX).unwrap().regs;
+    for primitive in [4, 6, 17] {
+        for count in [u32::MAX - 2, u32::MAX - 1, u32::MAX] {
+            for instances in [1, 2, u32::MAX - 1, u32::MAX] {
+                let mut d = states[0].clone();
+                d.primitive_type = primitive;
+                d.draw.count = count;
+                d.draw.instances = instances;
+                for stride in [16, 80, 288, MAX_VERTEX_RECORD_BYTES, usize::MAX] {
+                    assert!(matches!(
+                        prepass_budget(&d, stride, true),
+                        Err(DrawError::Skip("skipped_geometry_resource_budget"))
+                    ));
+                }
+                // No readable MAPs: even index/shader reads would fail here.
+                let mut engine = DrawEngine::default();
+                assert!(matches!(
+                    engine.run(&Mappings::default(), &mut pages, fixture::CTX, regs, &d),
+                    Err(DrawError::Skip("skipped_geometry_resource_budget"))
+                ));
+                assert!(engine.gpu.is_none());
+                assert_eq!(engine.native_attempts, 0);
+                assert_eq!(engine.immediate_draws, 0);
+            }
+        }
+    }
+}
+
+#[test]
+fn geometry_and_prepass_budgets_include_expansion_instances_and_record_size() {
+    let (_, _, states) = crate::capture_states::rectangle_capture_states(&fixture::fixture());
+    for (primitive, input, output) in [(4, 6, 6u32), (6, 4, 6), (17, 3, 6)] {
+        let mut d = states[0].clone();
+        d.primitive_type = primitive;
+        d.draw.count = input;
+        for stride in [80, 96, 288, MAX_VERTEX_RECORD_BYTES] {
+            let limit = (GEOMETRY_BUDGET - u64::from(input) * 4)
+                / (u64::from(output) * (stride as u64 + 4));
+            for (instances, accepted) in [(limit, true), (limit + 1, false)] {
+                d.draw.instances = instances as u32;
+                assert_eq!(prepass_budget(&d, stride, true).is_ok(), accepted);
+                if stride == 80 {
+                    assert_eq!(draw_vertex_count(&d).is_ok(), accepted);
+                } else if !accepted {
+                    assert!(matches!(
+                        prepass_budget(&d, stride, true),
+                        Err(DrawError::Skip("skipped_varying_storage_budget"))
+                    ));
+                    assert!(matches!(
+                        prepass_budget(&d, stride, false),
+                        Err(DrawError::Skip("skipped_geometry_resource_budget"))
+                    ));
+                }
+            }
+        }
+        d.draw.instances = 2;
+        // Reject the stride before adding record-index bytes to it.
+        for stride in [MAX_VERTEX_RECORD_BYTES + 1, usize::MAX - 3, usize::MAX] {
+            assert!(matches!(
+                prepass_budget(&d, stride, true),
+                Err(DrawError::Skip("skipped_varying_storage_budget"))
+            ));
+            assert!(matches!(
+                prepass_budget(&d, stride, false),
+                Err(DrawError::Skip("skipped_geometry_resource_budget"))
+            ));
+        }
+    }
+}
+
+#[test]
+fn instanced_vertex_modules_validate_and_single_instance_modules_do_not_change() {
+    use crate::shader::{GraphicsAbi, Instancing, VertexMode};
+    let (_, _, states) = crate::capture_states::rectangle_capture_states(&fixture::fixture());
+    let d = &states[0];
+    // buffer_load_format_xyzw v[4:7], v1, s[0:3] idxen; the same into v[8:11]
+    // with v3; s_waitcnt; exp pos0 v[4:7] done; exp param0 v[8:11]; s_endpgm.
+    let program = Program::build(
+        &[
+            0xe00c2000, 0x80000401, 0xe00c2000, 0x80000803, 0xbf8c0f70, 0xf80008cf, 0x07060504,
+            0xf800020f, 0x0b0a0908, 0xbf810000,
+        ],
+        Kind::Shader,
+    )
+    .unwrap();
+    let mut shader = d.shader(Stage::Vs).unwrap().clone();
+    // VGPR_COMP_CNT 3 (v0..v3), 12 VGPRs.
+    shader.rsrc1 = (shader.rsrc1 & !(3 << 24 | 0x3f)) | 3 << 24 | 2;
+    let launch = opgpu_drawstate::launch::vertex(shader.rsrc1, shader.rsrc2, Some(0)).unwrap();
+    // One PS parameter: the corner interface, which the export cache needs.
+    let mut io = d.io;
+    io.ps_in_control = 1;
+    io.ps_input_cntl[0] = 0;
+    let abi = |mode, rates: Option<[u32; 2]>| {
+        let mut abi = GraphicsAbi::new(shader.clone(), launch.clone(), io.col_format, true)
+            .with_io(io)
+            .with_vertex_mode(mode);
+        if let Some(rates) = rates {
+            abi = abi.with_instancing(rates);
+        }
+        abi
+    };
+    let compile = |mode, rates| {
+        let mut a = abi(mode, rates);
+        if mode == VertexMode::Cached {
+            a.cached_vertex_module().unwrap()
+        } else {
+            opgpu_gcn_spirv::compile(&program, &mut a).unwrap()
+        }
+    };
+    for mode in [
+        VertexMode::Direct,
+        VertexMode::Precompute,
+        VertexMode::Cached,
+    ] {
+        let single = compile(mode, None);
+        for rates in [[1, 1], [4, 1]] {
+            let words = compile(mode, Some(rates));
+            assert_ne!(words, single, "{mode:?} {rates:?}");
+            let path = std::env::temp_dir().join(format!(
+                "instanced-{mode:?}-{}-{}.spv",
+                rates[0],
+                std::process::id()
+            ));
+            std::fs::write(
+                &path,
+                words
+                    .iter()
+                    .flat_map(|w| w.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+            let out = std::process::Command::new("spirv-val")
+                .args(["--target-env", "vulkan1.1"])
+                .arg(&path)
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_file(path);
+            assert!(
+                out.status.success(),
+                "mode={mode:?} rates={rates:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        // Instancing is a structural input of instanced keys only.
+        let key = abi(mode, None).compilation_key();
+        assert_ne!(key, abi(mode, Some([1, 1])).compilation_key());
+        assert_ne!(
+            abi(mode, Some([1, 1])).compilation_key(),
+            abi(mode, Some([4, 1])).compilation_key()
+        );
+        assert!(!abi(mode, None).specialization_fields().contains_key("instancing"));
+        assert!(abi(mode, Some([2, 1])).specialization_fields().contains_key("instancing"));
+    }
+    // A single-instance key hashes exactly as before the field existed.
+    assert_eq!(
+        crate::shader::key_fingerprint(&Instancing(None)),
+        crate::shader::key_fingerprint(&())
+    );
 }
 
 #[test]
@@ -4419,6 +4682,16 @@ fn stored_corners_route_and_modules_for_seventeen_parameters() {
             .unwrap();
         validate(&words, &format!("vs-{label}"));
         assert_eq!(locations(&words), 2, "{label}: VS interface");
+        // Instanced: the VS passes instance * count + first (S35 ln21); the
+        // PS module has no instance input and is unchanged.
+        let instanced = vs(VertexMode::Cached)
+            .with_instancing([1, 1])
+            .with_stored_corners(true)
+            .cached_vertex_module()
+            .unwrap();
+        assert_ne!(instanced, words, "{label}: instanced VS");
+        validate(&instanced, &format!("vs-instanced-{label}"));
+        assert_eq!(locations(&instanced), 2, "{label}: instanced VS interface");
         // The prepass is the same module and key for both routes.
         let mut plain = vs(VertexMode::Precompute);
         let mut stored = vs(VertexMode::Precompute).with_stored_corners(true);

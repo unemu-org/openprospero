@@ -675,6 +675,8 @@ pub(super) struct VertexPrepass {
     pub pipeline: pipeline::PipelineRef,
     pub layout: vk::PipelineLayout,
     pub groups: u32,
+    /// Dispatch rows: one per draw instance.
+    pub instances: u32,
 }
 impl Drop for VertexPrepass {
     fn drop(&mut self) {
@@ -712,6 +714,11 @@ impl Prepared {
                     &[],
                 );
                 d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, p.pipeline.handle());
+                // VS images (S35 ln21): the prepass runs the VS, so it reads
+                // the VS set; its layout lists the COMPUTE stage too.
+                if let Some(textures) = &self.textures {
+                    textures.bind_at(d, cmd, p.layout, vk::PipelineBindPoint::COMPUTE);
+                }
                 d.cmd_push_constants(
                     cmd,
                     p.layout,
@@ -721,7 +728,7 @@ impl Prepared {
                     0,
                     push,
                 );
-                d.cmd_dispatch(cmd, p.groups, 1, 1);
+                d.cmd_dispatch(cmd, p.groups, p.instances, 1);
                 let after = [vk::MemoryBarrier::default()
                     .src_access_mask(vk::AccessFlags::SHADER_WRITE)
                     .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)];
