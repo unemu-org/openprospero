@@ -70,6 +70,39 @@ pub(crate) fn varying_components(io: &ShaderIo, rectlist: bool) -> (u32, u32) {
     (locations * 4, locations * 4 + 1)
 }
 
+/// Components required by the stored-corner interface (`with_stored_corners`):
+/// the two barycentric Locations and one flat Location for the host
+/// triangle's first record index, whatever the parameter count.
+pub(crate) fn stored_varying_components(io: &ShaderIo) -> (u32, u32) {
+    if io.ps_inputs() == 0 {
+        return (4, 5);
+    }
+    (3 * 4, 3 * 4 + 1)
+}
+
+/// Bytes of one vertex-prepass record: the position and every parameter up
+/// to the highest one the PS reads, 16 bytes each.
+pub(crate) fn vertex_record_bytes(io: &ShaderIo) -> usize {
+    let used = io.ps_input_cntl[..io.ps_inputs() as usize]
+        .iter()
+        .map(|v| (v & 31) + 1)
+        .max()
+        .unwrap_or(0);
+    (used as usize + 1) * 16
+}
+
+/// Compilation-key flag for the stored-corner route. It hashes nothing when
+/// off, so every key without the route keeps its previous hash.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct StoredCorners(pub(crate) bool);
+impl std::hash::Hash for StoredCorners {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        if self.0 {
+            state.write_u8(1);
+        }
+    }
+}
+
 // Executor refusal bits, separate from the recompiler's program-fault bits.
 pub(crate) const LANE_DESCRIPTOR: u32 = 1 << 30;
 pub(crate) const NONFINITE_POSITION: u32 = 1 << 31;
@@ -202,6 +235,12 @@ pub struct GraphicsAbi {
     pub col_format: u32,
     pub no_params: bool,
     vertex_mode: VertexMode,
+    /// Corner parameters come from the vertex-prepass records, not from the
+    /// varying interface (`with_stored_corners`).
+    stored_corners: bool,
+    /// Flat u32 varying of the stored-corner route: the record index of the
+    /// host triangle's first corner.
+    triangle: Word,
     rectlist: bool,
     rect_last: bool,
     io: Option<ShaderIo>,
@@ -262,6 +301,7 @@ pub(crate) struct AbiKey {
     col_format: u32,
     no_params: bool,
     vertex_mode: VertexMode,
+    stored_corners: StoredCorners,
     rectlist: bool,
     rect_last: bool,
     io: Option<Vec<u32>>,
@@ -287,6 +327,10 @@ impl GraphicsAbi {
             },
             no_params: self.no_params,
             vertex_mode: self.vertex_mode,
+            // The prepass module is the same for both routes.
+            stored_corners: StoredCorners(
+                self.stored_corners && self.vertex_mode != VertexMode::Precompute,
+            ),
             rectlist: self.rectlist,
             rect_last: self.rect_last,
             dx_clip: self.shader.stage == Stage::Vs && self.dx_clip,
@@ -506,6 +550,8 @@ impl GraphicsAbi {
             col_format,
             no_params,
             vertex_mode: VertexMode::Direct,
+            stored_corners: false,
+            triangle: 0,
             rectlist: false,
             rect_last: false,
             io: None,
@@ -551,6 +597,15 @@ impl GraphicsAbi {
     pub fn with_io(mut self, io: ShaderIo) -> Self {
         self.no_params = io.ps_inputs() == 0;
         self.io = Some(io);
+        self
+    }
+    /// Exact interpolation without the per-corner varyings: the VS runs on
+    /// the vertex prepass (`VertexMode::Cached`) and passes only the
+    /// barycentrics and its triangle's first record index; the PS reads the
+    /// three corner records the cached VS would have passed. For draws whose
+    /// corner interface exceeds the device's varying limits.
+    pub fn with_stored_corners(mut self, enabled: bool) -> Self {
+        self.stored_corners = enabled;
         self
     }
     pub fn with_rectlist(mut self, enabled: bool, last: bool) -> Self {
@@ -709,6 +764,16 @@ impl GraphicsAbi {
         let three = s.u32c(3);
         let corner = s.op2(Op::UMod, s.t.u32, vi, three)?;
         let first = s.sub(s.t.u32, vi, corner)?;
+        if self.stored_corners {
+            // The corner loop below selects this corner's own record; the PS
+            // reads all three records' parameters itself.
+            self.load_cached_position(s, vi)?;
+            self.corner_barycentrics(s, corner)?;
+            s.store(self.triangle, first)?;
+            s.b.ret()?;
+            s.b.end_function()?;
+            return Ok(outer);
+        }
         if self.rectlist && !self.rect_flat.is_empty() {
             let six = s.u32c(6);
             let local = s.op2(Op::UMod, s.t.u32, vi, six)?;
@@ -794,6 +859,13 @@ impl GraphicsAbi {
             position = s.select(self.v4, yes, *other, position)?;
         }
         s.store(self.output, position)?;
+        self.corner_barycentrics(s, corner)?;
+        s.b.ret()?;
+        s.b.end_function()?;
+        Ok(outer)
+    }
+    /// Corner 0, 1, 2 of the host triangle gets barycentrics (0,0), (1,0), (0,1).
+    fn corner_barycentrics(&self, s: &mut Spv, corner: Word) -> R<()> {
         let v2 = s.b.type_vector(s.t.f32, 2);
         let zero = s.b.constant_bit32(s.t.f32, 0);
         let one = s.b.constant_bit32(s.t.f32, 1f32.to_bits());
@@ -809,9 +881,7 @@ impl GraphicsAbi {
                 s.store(var, bary)?;
             }
         }
-        s.b.ret()?;
-        s.b.end_function()?;
-        Ok(outer)
+        Ok(())
     }
 }
 impl HostAbi for GraphicsAbi {
@@ -925,6 +995,15 @@ impl HostAbi for GraphicsAbi {
                 "vertex export cache requires VS parameters",
             ));
         }
+        if self.stored_corners
+            && (self.no_params
+                || (self.shader.stage == Stage::Vs && self.vertex_mode == VertexMode::Direct))
+        {
+            return Err(AbiError::Unsupported(
+                "stored corners require parameters and the vertex prepass",
+            ));
+        }
+        self.triangle = 0;
         self.interface.clear();
         self.buffer_spans.clear();
         let zero = s.u32c(0);
@@ -1130,7 +1209,8 @@ impl HostAbi for GraphicsAbi {
         if self.io.is_some_and(|io| io.ps_inputs() > 32) {
             return Err(AbiError::Unsupported("graphics parameter allocation"));
         }
-        if self.rectlist && !compute {
+        // Stored corners read RECTLIST flat parameters from the provoking record.
+        if self.rectlist && !compute && !self.stored_corners {
             let io = self.io.unwrap();
             for ctl in &io.ps_input_cntl[..io.ps_inputs() as usize] {
                 let param = ctl & 31;
@@ -1162,7 +1242,7 @@ impl HostAbi for GraphicsAbi {
                 let mut vars = [0; 3];
                 if mask & (1 << n) != 0 {
                     for (k, var) in vars.iter_mut().enumerate() {
-                        if !compute {
+                        if !compute && !self.stored_corners {
                             *var = self.varying(s, self.v4, location * 3 + k as u32, true, false);
                         }
                     }
@@ -1170,7 +1250,13 @@ impl HostAbi for GraphicsAbi {
                 }
                 self.corners.push(vars);
             }
-            if !compute {
+            if !compute && self.stored_corners {
+                // All three host vertices of a triangle write the same index,
+                // so the provoking-vertex convention cannot change it.
+                self.bary[0] = self.varying(s, v2, 0, false, false);
+                self.bary[1] = self.varying(s, v2, 1, false, true);
+                self.triangle = self.varying(s, s.t.u32, 2, true, false);
+            } else if !compute {
                 self.bary[0] = self.varying(s, v2, used * 3, false, false);
                 self.bary[1] = self.varying(s, v2, used * 3 + 1, false, true);
             }
@@ -1651,13 +1737,36 @@ impl HostAbi for GraphicsAbi {
             .get((ctl & 63) as usize)
             .ok_or(AbiError::Unsupported("VINTRP parameter offset"))?;
         let mut p = [0; 3];
-        for (value, var) in p.iter_mut().zip(vars) {
-            let v = s.load(self.v4, var)?;
-            let v =
-                s.b.composite_extract(s.t.f32, None, v, [u32::from(i.chan)])?;
-            *value = s.op1(Op::Bitcast, s.t.u32, v)?;
+        if self.stored_corners {
+            // The same prepass records the cached VS passes as corner varyings:
+            // first + k for the triangle, the provoking record for RECTLIST flat.
+            let (param, chan) = (ctl & 63, u32::from(i.chan));
+            let first = s.load(s.t.u32, self.triangle)?;
+            let flat = ctl & (1 << 10) != 0;
+            if self.rectlist && flat {
+                let six = s.u32c(6);
+                let local = s.op2(Op::UMod, s.t.u32, first, six)?;
+                let base = s.sub(s.t.u32, first, local)?;
+                let provoking = s.u32c(if self.rect_last { 2 } else { 0 });
+                let index = s.add(s.t.u32, base, provoking)?;
+                p[0] = self.stored_corner(s, index, param, chan)?;
+            } else {
+                // FLAT_SHADE reads only P0 below.
+                for (k, value) in p.iter_mut().enumerate().take(if flat { 1 } else { 3 }) {
+                    let k = s.u32c(k as u32);
+                    let index = s.add(s.t.u32, first, k)?;
+                    *value = self.stored_corner(s, index, param, chan)?;
+                }
+            }
+        } else {
+            for (value, var) in p.iter_mut().zip(vars) {
+                let v = s.load(self.v4, var)?;
+                let v =
+                    s.b.composite_extract(s.t.f32, None, v, [u32::from(i.chan)])?;
+                *value = s.op1(Op::Bitcast, s.t.u32, v)?;
+            }
         }
-        if self.rectlist && ctl & (1 << 10) != 0 {
+        if self.rectlist && ctl & (1 << 10) != 0 && !self.stored_corners {
             let var = self.rect_flat[&(ctl & 31)];
             let value = s.load(self.v4, var)?;
             let value =

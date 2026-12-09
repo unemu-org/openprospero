@@ -2128,52 +2128,58 @@ fn vintrp_p1_and_p2_have_distinct_results_and_perspective_weights() {
     }
 }
 
-#[test]
-#[ignore = "requires Vulkan; vertex prepass is bit-identical for P1/P2, perspective, linear, provoking corners and fault recovery"]
-fn vertex_prepass_matches_direct_interpolation_and_fault_prefix_bits() {
+type RouteRun = (
+    Option<opgpu_runtime::Fault>,
+    Vec<Vec<u8>>,
+    Vec<Event>,
+    opgpu_vulkan::PhaseStats,
+    u64,
+);
+
+/// Replays `dump` with an engine configured by `configure`; returns the
+/// fault, every page's bytes, the events, the phase stats and the number of
+/// stored-corner draws.
+fn run_route(
+    dump: &opgpu_runtime::dump::Dump,
+    configure: impl Fn(&mut opgpu_runtime::draw::DrawEngine),
+) -> RouteRun {
+    use opgpu_runtime::{dump::Record, Backing};
+    let mut runtime = Runtime::default();
+    let mut engine = opgpu_runtime::draw::DrawEngine::default();
+    configure(&mut engine);
+    runtime.lane.draws = Some(engine);
+    let mut pages = PageImages::default();
+    let mut output = Output::default();
+    let error = dump
+        .replay(&mut runtime, &mut pages, &mut Time, &mut output)
+        .err();
+    let memory = dump
+        .records
+        .iter()
+        .filter_map(|r| match r {
+            Record::Page { id, offset, bytes } => {
+                let mut out = vec![0; bytes.len()];
+                pages.read(*id, *offset, &mut out).unwrap();
+                Some(out)
+            }
+            _ => None,
+        })
+        .collect();
+    let draws = runtime.lane.draws.as_ref().unwrap();
+    (
+        error,
+        memory,
+        output.events,
+        draws.phase_stats(),
+        draws.stored_corner_draws,
+    )
+}
+
+/// P1/P2, perspective, linear, flat with either provoking corner, indexed
+/// strips and fault-prefix draws, all with two parameters.
+fn interpolation_route_fixtures() -> Vec<opgpu_runtime::dump::Dump> {
     use opgpu_drawstate::regs::reg;
     use opgpu_pm4::{header::pkt3, opcode};
-    use opgpu_runtime::{
-        dump::{Dump, Record},
-        Backing,
-    };
-    fn run(
-        dump: &Dump,
-        cached: bool,
-    ) -> (
-        Option<opgpu_runtime::Fault>,
-        Vec<Vec<u8>>,
-        Vec<Event>,
-        opgpu_vulkan::PhaseStats,
-    ) {
-        let mut runtime = Runtime::default();
-        let mut engine = opgpu_runtime::draw::DrawEngine::default();
-        engine.force_vertex_prepass = cached;
-        runtime.lane.draws = Some(engine);
-        let mut pages = PageImages::default();
-        let mut output = Output::default();
-        let error = dump
-            .replay(&mut runtime, &mut pages, &mut Time, &mut output)
-            .err();
-        let memory = dump
-            .records
-            .iter()
-            .filter_map(|r| match r {
-                Record::Page { id, offset, bytes } => {
-                    let mut out = vec![0; bytes.len()];
-                    pages.read(*id, *offset, &mut out).unwrap();
-                    Some(out)
-                }
-                _ => None,
-            })
-            .collect();
-        (
-            error,
-            memory,
-            output.events,
-            runtime.lane.draws.as_ref().unwrap().phase_stats(),
-        )
-    }
     let mut fixtures = vec![
         rectangle_fixture(false, false, false, false),
         rectangle_fixture(true, false, true, false),
@@ -2208,9 +2214,15 @@ fn vertex_prepass_matches_direct_interpolation_and_fault_prefix_bits() {
         });
         fixtures.push(failed);
     }
-    for (index, fixture) in fixtures.iter().enumerate() {
-        let direct = run(fixture, false);
-        let cached = run(fixture, true);
+    fixtures
+}
+
+#[test]
+#[ignore = "requires Vulkan; vertex prepass is bit-identical for P1/P2, perspective, linear, provoking corners and fault recovery"]
+fn vertex_prepass_matches_direct_interpolation_and_fault_prefix_bits() {
+    for (index, fixture) in interpolation_route_fixtures().iter().enumerate() {
+        let direct = run_route(fixture, |_| {});
+        let cached = run_route(fixture, |e| e.force_vertex_prepass = true);
         assert!(
             cached.3.vertex_prepasses > 0,
             "fixture {index}: new path not exercised: {:?}",
@@ -2227,6 +2239,80 @@ fn vertex_prepass_matches_direct_interpolation_and_fault_prefix_bits() {
             cached.3.fence_waits, direct.3.fence_waits,
             "fixture {index}: extra submission"
         );
+    }
+}
+
+#[test]
+#[ignore = "requires Vulkan; stored corners give the corner interface's bits for P1/P2, perspective, linear, flat, RECTLIST provoking corners and fault recovery"]
+fn stored_corners_match_corner_interpolation_and_fault_prefix_bits() {
+    let mut fixtures = interpolation_route_fixtures();
+    // RECTLIST with one interpolated and one flat parameter, either provoking corner.
+    for last in [false, true] {
+        fixtures.push(draw_coverage::rect_fixture(true, last));
+    }
+    for (index, fixture) in fixtures.iter().enumerate() {
+        let corners = run_route(fixture, |_| {});
+        let stored = run_route(fixture, |e| e.force_stored_corners = true);
+        assert_eq!(corners.4, 0, "fixture {index}: corner run took the route");
+        assert!(
+            stored.4 > 0 && stored.3.vertex_prepasses > 0,
+            "fixture {index}: stored route not exercised: {:?}",
+            stored.0
+        );
+        assert_eq!(stored.0, corners.0, "fixture {index}: fault");
+        assert_eq!(stored.1, corners.1, "fixture {index}: guest bytes");
+        assert_eq!(stored.2, corners.2, "fixture {index}: completion/labels");
+        assert_eq!(
+            stored.3.recovery_waits, corners.3.recovery_waits,
+            "fixture {index}: recovery"
+        );
+        assert_eq!(
+            stored.3.fence_waits, corners.3.fence_waits,
+            "fixture {index}: extra submission"
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires Vulkan; 11 read parameters exceed the device's corner interface and take stored corners"]
+fn over_limit_parameters_take_stored_corners_with_the_corner_pixels() {
+    use opgpu_drawstate::regs::reg;
+    use opgpu_pm4::words::to_bytes;
+    // The ln20 VS 0x8853d6800 / PS 0x884fcb800 class: 11 parameters, 140
+    // corner-interface components (RADV 128, MoltenVK 124). Parameters 2..10
+    // are exported by the VS and listed in NUM_INTERP but no v_interp reads
+    // them: the pixels must equal the two-parameter draw's.
+    let fixtures = || {
+        [
+            p1_p2_fixture(true),
+            rectangle_fixture(false, true, false, false),
+        ]
+    };
+    for (index, (base, mut wide)) in fixtures().into_iter().zip(fixtures()).enumerate() {
+        // rectangle_fixture's VS with param2..param10 exports before s_endpgm.
+        let mut vs = vec![
+            0xbe862104, 0xf80008cf, 0x07060504, 0xf800020f, 0x0b0a0908, 0xf800021f, 0x07060504,
+        ];
+        for n in 2..11u32 {
+            vs.extend([0xf800000f | ((32 + n) << 4), 0x0b0a0908]);
+        }
+        vs.push(0xbf810000);
+        assert!(vs.len() <= 32);
+        page_mut(&mut wide, 0)[..vs.len() * 4].copy_from_slice(&to_bytes(&vs));
+        let mut values = vec![
+            (reg::SPI_VS_OUT_CONFIG, 10 << 1),
+            (reg::SPI_PS_IN_CONTROL, 11),
+        ];
+        values.extend((2..11).map(|n| (reg::SPI_PS_INPUT_CNTL_0 + n, n)));
+        inject_setup_context(&mut wide, &values);
+        let (expected, corners) = execute_synthetic_pixels_with_stats(base);
+        let (pixels, stored) = execute_synthetic_pixels_with_stats(wide);
+        assert_eq!(corners.vertex_prepasses, 0, "fixture {index}: corner run");
+        assert!(
+            stored.vertex_prepasses > 0,
+            "fixture {index}: stored route not taken"
+        );
+        assert!(pixels == expected, "fixture {index}: pixels differ");
     }
 }
 

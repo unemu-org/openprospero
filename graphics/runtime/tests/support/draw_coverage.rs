@@ -2403,7 +2403,7 @@ fn gpu_invalid_depth_and_stencil_pass_all_fragments() {
     }
 }
 
-fn rect_fixture(flat: bool, last: bool) -> Dump {
+pub(super) fn rect_fixture(flat: bool, last: bool) -> Dump {
     let mut dump = if flat {
         rectangle_fixture(false, true, false, false)
     } else {

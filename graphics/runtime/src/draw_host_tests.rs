@@ -4060,3 +4060,181 @@ fn varying_state_accepts_hardware_counts_and_checks_actual_host_limits() {
     let (vs, ps) = crate::shader::varying_components(&d.io, true);
     assert_eq!((vs, ps), (36, 37));
 }
+
+#[test]
+fn stored_corners_route_and_modules_for_seventeen_parameters() {
+    use crate::shader::{key_fingerprint, GraphicsAbi, StoredCorners, VertexMode};
+    use opgpu_gcn_spirv::rspirv::{dr::Operand, spirv};
+    use std::hash::{Hash, Hasher};
+    fn validate(words: &[u32], label: &str) {
+        let path =
+            std::env::temp_dir().join(format!("stored-corners-{label}-{}.spv", std::process::id()));
+        std::fs::write(
+            &path,
+            words
+                .iter()
+                .flat_map(|w| w.to_le_bytes())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let out = std::process::Command::new("spirv-val")
+            .args(["--target-env", "vulkan1.1"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_file(path);
+        assert!(
+            out.status.success(),
+            "{label}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    // Highest Location of the stage interface.
+    fn locations(words: &[u32]) -> u32 {
+        let module = opgpu_gcn_spirv::rspirv::dr::load_words(words).unwrap();
+        module
+            .annotations
+            .iter()
+            .filter(|i| {
+                i.operands.get(1) == Some(&Operand::Decoration(spirv::Decoration::Location))
+            })
+            .map(|i| match i.operands[2] {
+                Operand::LiteralBit32(n) => n,
+                _ => unreachable!(),
+            })
+            .max()
+            .unwrap()
+    }
+    let (_, _, mut states) = crate::capture_states::rectangle_capture_states(&fixture::fixture());
+    let mut d = states.remove(0);
+    // The ln20 VS 0x8853d9400 / PS 0x884fdc000 shape: 17 exported parameters,
+    // all read; attribute 1 reads the highest record (parameter 16).
+    d.io.vs_out_config = 16 << 1;
+    d.io.ps_in_control = 17;
+    d.io.ps_input_ena = 2;
+    d.io.ps_input_addr = 2;
+    d.io.col_format = 4;
+    for (n, ctl) in d.io.ps_input_cntl.iter_mut().enumerate().take(17) {
+        *ctl = n as u32;
+    }
+    d.io.ps_input_cntl[1] = 16;
+    d.io.ps_input_cntl[16] = 1;
+    let mut small = d.clone();
+    small.io.ps_in_control = 2;
+    assert_eq!(crate::shader::varying_components(&d.io, false), (212, 213));
+    assert_eq!(crate::shader::stored_varying_components(&d.io), (12, 13));
+    assert_eq!(crate::shader::vertex_record_bytes(&d.io), 18 * 16);
+    // Route: only when the corner interface does not fit, or when forced.
+    assert!(matches!(varying_route(&d, 128, 128, false), Ok(true)));
+    assert!(matches!(varying_route(&d, 124, 124, false), Ok(true)));
+    assert!(matches!(varying_route(&d, 212, 213, false), Ok(false)));
+    assert!(matches!(varying_route(&small, 128, 128, false), Ok(false)));
+    assert!(matches!(varying_route(&small, 128, 128, true), Ok(true)));
+    let mut none = small.clone();
+    none.io.ps_in_control = 0;
+    assert!(matches!(varying_route(&none, 128, 128, true), Ok(false)));
+    assert!(matches!(
+        varying_route(&d, 8, 8, false),
+        Err(DrawError::Skip("skipped_maxVertexOutputComponents"))
+    ));
+    // Records above 80 bytes are budgeted with their real size.
+    assert_eq!(d.primitive_type, 4);
+    let mut big = d.clone();
+    big.draw.count = 300_000;
+    assert!(draw_vertex_count(&big).is_ok());
+    assert!(prepass_budget(&big, 80, true).is_ok());
+    assert!(matches!(
+        prepass_budget(&big, 288, true),
+        Err(DrawError::Skip("skipped_varying_storage_budget"))
+    ));
+    assert!(matches!(
+        prepass_budget(&big, 288, false),
+        Err(DrawError::Skip("skipped_geometry_resource_budget"))
+    ));
+    assert!(prepass_budget(&d, 288, true).is_ok());
+    // The flag hashes nothing when off: keys without the route keep their hash.
+    let mut off = std::collections::hash_map::DefaultHasher::new();
+    7u32.hash(&mut off);
+    let mut with = off.clone();
+    StoredCorners(false).hash(&mut with);
+    assert_eq!(off.finish(), with.finish());
+    let vs_program = Program::build(
+        &[
+            0xe00c2000, 0x80000400, 0xbf8c0f70, 0xf80008cf, 0x07060504, 0xf800020f, 0x07060504,
+            0xbf810000,
+        ],
+        Kind::Shader,
+    )
+    .unwrap();
+    // v_interp_p1/p2 of attribute 1, m0 from the PrimMask SGPR (p1_p2 fixture).
+    let ps_program = Program::build(
+        &[
+            0xbefc0304, 0xc8100400, 0x7e0a0304, 0xc8150401, 0x7e0c0280, 0x7e0e02f2, 0x5e080b04,
+            0x5e0c0f06, 0xf8000c0f, 0x00000604, 0xbf810000,
+        ],
+        Kind::Shader,
+    )
+    .unwrap();
+    let mut ps_shader = d.shader(Stage::Ps).unwrap().clone();
+    ps_shader.rsrc1 = 0x002c0001;
+    ps_shader.rsrc2 = 8;
+    let ps_launch = opgpu_drawstate::launch::pixel(0x002c0001, 8, 2, 2).unwrap();
+    for (rectlist, last, flat) in [
+        (false, false, false),
+        (false, false, true),
+        (true, false, false),
+        (true, false, true),
+        (true, true, true),
+    ] {
+        let mut io = d.io;
+        if flat {
+            io.ps_input_cntl[1] |= 1 << 10;
+        }
+        let label = format!("rect{rectlist}-last{last}-flat{flat}");
+        let vs = |mode| {
+            GraphicsAbi::new(
+                d.shader(Stage::Vs).unwrap().clone(),
+                d.launch(Stage::Vs).unwrap(),
+                io.col_format,
+                true,
+            )
+            .with_io(io)
+            .with_rectlist(rectlist, last)
+            .with_vertex_mode(mode)
+        };
+        let words = vs(VertexMode::Cached)
+            .with_stored_corners(true)
+            .cached_vertex_module()
+            .unwrap();
+        validate(&words, &format!("vs-{label}"));
+        assert_eq!(locations(&words), 2, "{label}: VS interface");
+        // The prepass is the same module and key for both routes.
+        let mut plain = vs(VertexMode::Precompute);
+        let mut stored = vs(VertexMode::Precompute).with_stored_corners(true);
+        assert_eq!(plain.compilation_key(), stored.compilation_key());
+        assert_eq!(
+            opgpu_gcn_spirv::compile(&vs_program, &mut plain).unwrap(),
+            opgpu_gcn_spirv::compile(&vs_program, &mut stored).unwrap()
+        );
+        // The stored route requires the prepass records.
+        assert!(opgpu_gcn_spirv::compile(
+            &vs_program,
+            &mut vs(VertexMode::Direct).with_stored_corners(true)
+        )
+        .is_err());
+        let ps = |stored| {
+            GraphicsAbi::new(ps_shader.clone(), ps_launch.clone(), io.col_format, true)
+                .with_io(io)
+                .with_rectlist(rectlist, last)
+                .with_stored_corners(stored)
+        };
+        let mut abi = ps(true);
+        assert_ne!(
+            key_fingerprint(&abi.compilation_key()),
+            key_fingerprint(&ps(false).compilation_key())
+        );
+        let words = opgpu_gcn_spirv::compile(&ps_program, &mut abi).unwrap();
+        validate(&words, &format!("ps-{label}"));
+        assert_eq!(locations(&words), 2, "{label}: PS interface");
+    }
+}

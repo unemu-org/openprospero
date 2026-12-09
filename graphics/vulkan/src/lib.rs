@@ -1005,7 +1005,9 @@ impl Vk {
                     || groups > self.limits.max_compute_work_group_count[0]
                     || info.instances != 1
                     || !info.count.is_multiple_of(3)
-                    || !(16..=80).contains(&stride)
+                    // Position and up to 32 parameters per record (the
+                    // runtime budgets records above 80 bytes per draw).
+                    || !(16..=528).contains(&stride)
                     || !stride.is_multiple_of(16)
                 {
                     return Err("vertex prepass extent".into());

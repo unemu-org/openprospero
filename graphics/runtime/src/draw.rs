@@ -158,6 +158,11 @@ pub struct DrawEngine {
     pub disable_host_import: bool,
     /// Differential control: exercise the vertex pre-pass on small public draws.
     pub force_vertex_prepass: bool,
+    /// Differential control: take the stored-corner route
+    /// (`GraphicsAbi::with_stored_corners`) for every draw with parameters.
+    pub force_stored_corners: bool,
+    /// Draws prepared with the stored-corner route.
+    pub stored_corner_draws: u64,
     /// Differential benchmark control: use one pre-C1 heap within this lane.
     pub single_device_heap: bool,
     pub heap_stats: HeapStats,
@@ -3513,12 +3518,13 @@ impl DrawEngine {
         }
         // Up to four parameters fit Vulkan's guaranteed minimum interface.
         // Keep small triangle draws on their existing preparation path.
-        if d.io.ps_inputs() > 4 || d.primitive_type == 17 {
+        let mut stored_corners = false;
+        if d.io.ps_inputs() > 4 || d.primitive_type == 17 || self.force_stored_corners {
             if self.gpu.is_none() {
                 self.gpu = Some(self.create_gpu()?);
             }
             let (vs, ps) = self.gpu.as_ref().unwrap().graphics_interface_limits();
-            validate_varying_limits(&d.io, d.primitive_type == 17, vs, ps)?;
+            stored_corners = varying_route(d, vs, ps, self.force_stored_corners)?;
         }
         let mut native_bindings = [Vec::new(), Vec::new()];
         let mut vertex_prepass = None;
@@ -3772,6 +3778,7 @@ impl DrawEngine {
             let translation_prep = self.prep_mark();
             native_bindings[shaders.len()] = textures;
             let mut abi = shader_abi(shader.clone(), launch, d)
+                .with_stored_corners(stored_corners)
                 .with_images(image_bindings)
                 .with_native_images(native_routes)
                 .with_native_reasons(native_reasons)
@@ -3786,7 +3793,10 @@ impl DrawEngine {
             // count also fits Vulkan's minimum compute dispatch limits.
             let cache_vertex = shader.stage == Stage::Vs
                 && (d.io.ps_inputs() != 0 || d.primitive_type == 17)
-                && (d.draw.count >= 4096 || self.force_vertex_prepass || d.primitive_type == 17);
+                && (d.draw.count >= 4096
+                    || self.force_vertex_prepass
+                    || d.primitive_type == 17
+                    || stored_corners);
             if cache_vertex {
                 abi = abi.with_vertex_mode(crate::shader::VertexMode::Cached);
             }
@@ -3828,6 +3838,7 @@ impl DrawEngine {
                 })?;
             if cache_vertex {
                 let stride = abi.vertex_record_bytes();
+                prepass_budget(d, stride, stored_corners)?;
                 shader_shapes.push(abi.shape);
                 abi = abi.with_vertex_mode(crate::shader::VertexMode::Precompute);
                 let compute = self
@@ -3847,6 +3858,7 @@ impl DrawEngine {
                     })?;
                 vertex_prepass_shape = Some(abi.shape);
                 vertex_prepass = Some((compute, stride));
+                self.stored_corner_draws += u64::from(stored_corners);
             } else {
                 shader_shapes.push(abi.shape);
             }
@@ -5717,6 +5729,47 @@ fn map_detail(m: &crate::Map) -> String {
         " MAP va={:#x} size={:#x} attr={:#x} backing={} backing_offset={:#x}",
         m.va, m.size, m.attr, m.backing, m.backing_offset
     )
+}
+
+/// Largest vertex-prepass record: the position and 32 parameters.
+pub(crate) const MAX_VERTEX_RECORD_BYTES: usize = 33 * 16;
+
+/// Chooses the varying route of a draw with device limits `vs`/`ps`: `false`
+/// for the per-corner interface, `true` for stored corners when the corner
+/// interface does not fit (or `force`). Both are exact; the stored route
+/// replaces 3 Locations per parameter with one flat record index.
+fn varying_route(d: &DrawState, vs: u32, ps: u32, force: bool) -> Result<bool, DrawError> {
+    let corners = validate_varying_limits(&d.io, d.primitive_type == 17, vs, ps);
+    if corners.is_ok() && !force || d.io.ps_inputs() == 0 {
+        return corners.map(|()| false);
+    }
+    let (vertex, fragment) = crate::shader::stored_varying_components(&d.io);
+    if vertex > vs || fragment > ps {
+        return corners.and(skip("skipped_varying_storage_interface"));
+    }
+    if crate::shader::vertex_record_bytes(&d.io) > MAX_VERTEX_RECORD_BYTES {
+        return skip("skipped_varying_storage_record");
+    }
+    Ok(true)
+}
+
+/// `draw_vertex_count` budgets 80-byte records (position and four
+/// parameters). Larger records (more parameters through a prepass) are
+/// checked here with their real size.
+fn prepass_budget(d: &DrawState, stride: usize, stored: bool) -> Result<(), DrawError> {
+    if stride <= 80 {
+        return Ok(());
+    }
+    let output = u64::from(draw_vertex_count(d)?);
+    let bytes = output * (stride as u64 + 4) + u64::from(d.draw.count) * 4;
+    if stride > MAX_VERTEX_RECORD_BYTES || bytes > GEOMETRY_BUDGET {
+        return skip(if stored {
+            "skipped_varying_storage_budget"
+        } else {
+            "skipped_geometry_resource_budget"
+        });
+    }
+    Ok(())
 }
 
 fn validate_varying_limits(

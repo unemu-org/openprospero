@@ -14,13 +14,7 @@ impl GraphicsAbi {
         self.vertex_mode == VertexMode::Cached
     }
     pub(crate) fn vertex_record_bytes(&self) -> usize {
-        let io = self.io.unwrap();
-        let used = io.ps_input_cntl[..io.ps_inputs() as usize]
-            .iter()
-            .map(|v| (v & 31) + 1)
-            .max()
-            .unwrap_or(0);
-        (used as usize + 1) * 16
+        super::vertex_record_bytes(&self.io.unwrap())
     }
     pub(crate) fn cached_vertex_module(&mut self) -> R<Vec<u32>> {
         // This module only loads exports validated by the guest prepass.
@@ -164,6 +158,29 @@ impl GraphicsAbi {
         let stride = s.u64c(self.vertex_record_bytes() as u64);
         let offset = s.op2(Op::IMul, wide, index, stride)?;
         Ok(s.add(wide, base, offset)?)
+    }
+    /// Only the position of a record: the stored-corner VS.
+    pub(super) fn load_cached_position(&mut self, s: &mut Spv, index: Word) -> R<()> {
+        let record = self.vertex_record(s, index)?;
+        let wide = s.u64();
+        let mut values = [0; 4];
+        for (k, value) in values.iter_mut().enumerate() {
+            let offset = s.u64c((k * 4) as u64);
+            let address = s.add(wide, record, offset)?;
+            let bits = s.load_u32_at(address)?;
+            *value = s.op1(Op::Bitcast, s.t.f32, bits)?;
+        }
+        let value = s.b.composite_construct(self.v4, None, values)?;
+        s.store(self.output, value)?;
+        Ok(())
+    }
+    /// Bits of one parameter channel of a record: the stored-corner PS.
+    pub(super) fn stored_corner(&self, s: &mut Spv, index: Word, param: u32, chan: u32) -> R<Word> {
+        let record = self.vertex_record(s, index)?;
+        let wide = s.u64();
+        let offset = s.u64c(u64::from((param + 1) * 16 + chan * 4));
+        let address = s.add(wide, record, offset)?;
+        Ok(s.load_u32_at(address)?)
     }
     pub(super) fn load_cached_corner(&mut self, s: &mut Spv, index: Word) -> R<()> {
         let record = self.vertex_record(s, index)?;
