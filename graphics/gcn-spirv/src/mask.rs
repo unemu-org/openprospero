@@ -11,7 +11,9 @@
 //! bit `L` of the sources. The SCC such an operation writes ("result != 0") is an OR over
 //! the lanes; each invocation keeps its own bit of the result and SCC is marked
 //! [`Spread::Any`]. Any other read of such a register needs the whole wave and is a named
-//! error in `Ctx::get` (classes W2, W3), until the wave-64 emulation of the design note.
+//! error in `Ctx::get` (classes W2, W3), until the wave-64 emulation of the design note. A
+//! branch on such an SCC is translated when `scc_mask.rs` proves that one side can stand
+//! for both (`flow::cond`).
 
 use rspirv::spirv::Word;
 

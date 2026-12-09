@@ -287,7 +287,8 @@ fn llvm_programs_agree() {
     assert!(t.boundary.is_empty(), "{:?}", t.boundary);
     assert!(t.refused_later.is_empty(), "{:?}", t.refused_later);
     assert_eq!(t.programs, 159);
-    assert_eq!(t.validated, 60);
+    // 60 before op-3yj.3; the W3 kill rule admits 9 more (`tests/scc_mask.rs`).
+    assert_eq!(t.validated, 69);
     assert_eq!(t.validated, t.agree + t.not_run);
     // Reviews T5 and round 3: the runs not made at the step limit, by name (a loop bound
     // from random input; the waves of a program depend on its name only).
@@ -298,7 +299,9 @@ fn llvm_programs_agree() {
 
 /// MEASURED: the LLVM runs not made at the step limit, by program and MODE.
 fn llvm_step_limit() -> Vec<(String, u32)> {
-    let l = [("random_106", 0xc0)];
+    // random_003 is translated since op-3yj.3 (W3 kill rule); its MODE 0 run reaches the
+    // limit in the interpreter.
+    let l = [("random_003", 0), ("random_106", 0xc0)];
     l.iter().map(|(n, m)| (n.to_string(), *m)).collect()
 }
 

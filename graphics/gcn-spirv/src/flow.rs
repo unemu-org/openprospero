@@ -33,8 +33,10 @@
 //!   exit test is such a test is an instance too (R-e). Scalar values written in an
 //!   instance are diverged ([`Spread::Diverged`]); a vector instruction, a branch or a
 //!   message that reads one outside it is a named error (R-f).
-//! * `s_cbranch_scc*` on a per-lane SCC ([`Spread::Any`], "mask != 0" of a per-lane mask):
-//!   a named error (W3). `s_cbranch_vcc*` on a VCC that is not proven uniform: a named error
+//! * `s_cbranch_scc*` on a per-lane SCC ([`Spread::Any`], "T != 0" of a per-lane mask T,
+//!   W3): every invocation takes the `T != 0` side when `scc_mask.rs` proves that lanes of
+//!   quads with `T` = 0 have no effect after the branch on any path (LLVM's `kill`); else a
+//!   named error. `s_cbranch_vcc*` on a VCC that is not proven uniform: a named error
 //!   (decision O-3); the uniformity analysis is in `valu/mod.rs` (a compare whose sources
 //!   are all uniform writes a wave-wide VCC).
 //!
@@ -416,7 +418,7 @@ impl<'p> Emitter<'p> {
         let (o, i) = self.last(header)?;
         c.at(o, &i);
         let exit_test = std::mem::take(&mut self.exit_test);
-        let (v, way) = cond(c, o, &i, cnd)?;
+        let (v, way) = cond(c, o, &i, cnd, Some((self.p, header)))?;
         let s0 = c.snapshot();
         let (t, f, m) = (c.s.b.id(), c.s.b.id(), c.s.b.id());
         c.s.b.selection_merge(m, SelectionControl::NONE)?;
@@ -697,7 +699,7 @@ impl<'p> Emitter<'p> {
                         taken,
                         fall,
                     } => {
-                        let (v, way) = cond(c, o, &i, cnd)?;
+                        let (v, way) = cond(c, o, &i, cnd, Some((self.p, cb)))?;
                         // Review B4: a lane outside EXEC whose own EXEC test sends it back to
                         // the header goes round for ever. Reachable: a latch block that the
                         // body reaches on two paths (`tests/flow_regress.rs`, F2).
@@ -974,6 +976,7 @@ pub(crate) fn cond(
     o: usize,
     i: &opgpu_gcn::decode::Instruction,
     cnd: Cond,
+    at: Option<(&Program, BlockId)>,
 ) -> CResult<(Word, Way)> {
     // A branch reads its condition like a vector instruction: a diverged value only
     // inside the region instance that wrote it.
@@ -983,11 +986,16 @@ pub(crate) fn cond(
     let (lo, hi) = match cnd {
         Cond::Scc0 | Cond::Scc1 => {
             if c.spread(StateReg::Scc) == Spread::Any {
-                return Err(unsupported(
-                    o,
-                    i,
-                    "SCC of a per-lane mask (a whole-wave reduction; design note W3)",
-                ));
+                // "T != 0" for a per-lane mask T (W3): every invocation takes the T != 0
+                // side when lanes of quads with T = 0 have no effect after the branch on
+                // either side (`scc_mask.rs`). Under per-lane control flow the lanes
+                // waiting outside the region would end with the wave as well.
+                if c.divergent() != 0 {
+                    return Err(unsupported(o, i, crate::scc_mask::IN_REGION));
+                }
+                let (p, b) = at.ok_or_else(|| unsupported(o, i, crate::scc_mask::W3))?;
+                crate::scc_mask::admit(p, b).map_err(|why| unsupported(o, i, why))?;
+                return Ok((c.s.boolc(cnd == Cond::Scc1), Way::Wave));
             }
             if outside(c, StateReg::Scc) {
                 return Err(unsupported(
@@ -1175,7 +1183,7 @@ mod tests {
         c.mark(lo, Spread::Lane);
         c.mark(hi, Spread::Lane);
         let i = opgpu_gcn::decode(&[0xbf87_0001]).unwrap(); // s_cbranch_vccnz +1
-        let refused = |c: &mut Ctx| match cond(c, 0, &i, Cond::Vccnz) {
+        let refused = |c: &mut Ctx| match cond(c, 0, &i, Cond::Vccnz, None) {
             Err(CompileError::Unsupported { why, .. }) => why,
             r => panic!("{:?}", r.map(|(w, _)| w)),
         };

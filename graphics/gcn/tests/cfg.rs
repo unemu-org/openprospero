@@ -303,3 +303,31 @@ fn scalar_writes_follow_the_guide() {
         assert_eq!(got, want, "@{o} {}", opgpu_gcn::disasm(i));
     }
 }
+
+/// Both signalling and quiet CMPX forms write EXEC, with either scalar destination
+/// encoding. Scalar-write summaries must cover every member of these families.
+#[test]
+fn every_cmpx_form_writes_exec_and_its_destination() {
+    for format in [
+        opgpu_gcn::decode::Format::Vopc,
+        opgpu_gcn::decode::Format::Vop3,
+    ] {
+        for &(op, name) in format.table() {
+            if !name.starts_with("v_cmpx_") && !name.starts_with("v_cmpsx_") {
+                continue;
+            }
+            let (words, dest) = if format == opgpu_gcn::decode::Format::Vopc {
+                (vec![0x7c00_0300 | (u32::from(op) << 17)], 106)
+            } else {
+                (vec![0xd000_0004 | (u32::from(op) << 17), 0x0002_0300], 4)
+            };
+            let i = opgpu_gcn::decode::decode(&words).unwrap();
+            assert_eq!(i.name(), name);
+            assert_eq!(
+                exec::scalar_writes(&i).regs,
+                (3u128 << 126) | (3u128 << dest),
+                "{name}"
+            );
+        }
+    }
+}

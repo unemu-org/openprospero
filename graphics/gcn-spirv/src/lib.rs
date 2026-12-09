@@ -42,6 +42,7 @@ mod mask;
 pub mod mem;
 mod regs;
 mod salu;
+mod scc_mask;
 pub mod shape;
 pub mod spv;
 mod valu;

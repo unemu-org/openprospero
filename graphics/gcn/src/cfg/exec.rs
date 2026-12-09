@@ -190,7 +190,7 @@ pub fn scalar_writes(i: &Instruction) -> Writes {
         }
         Body::Vopc { .. } => {
             w.regs |= VCC;
-            if name.starts_with("v_cmpx_") {
+            if name.starts_with("v_cmpx_") || name.starts_with("v_cmpsx_") {
                 w.regs |= EXEC;
             }
         }
@@ -198,7 +198,7 @@ pub fn scalar_writes(i: &Instruction) -> Writes {
             if i.format == Format::Vop3 && i.op < 256 {
                 // A compare: the destination is a scalar pair.
                 mark(&mut w.regs, vdst, 2);
-                if name.starts_with("v_cmpx_") {
+                if name.starts_with("v_cmpx_") || name.starts_with("v_cmpsx_") {
                     w.regs |= EXEC;
                 }
             } else {

@@ -1429,6 +1429,59 @@ fn exports_on_disjoint_branches_render_the_executed_branch() {
     assert!(pixels.as_chunks::<4>().0.contains(&[0, 255, 128, 255]));
 }
 
+/// LLVM's `kill` (W3, op-3yj.3; `docs/research/s35-scc-mask.md`), the LN17 loading-screen
+/// shape, after the textured fixture's sample (v[4:7]; buffer-only draws refuse EXEC
+/// reads): s_mov_b64 s[2:3], exec; v_cmp_{gt,lt}_f32 vcc, -1.0, v4 (none or every pixel
+/// killed); s_and_b64 vcc, exec, vcc; s_andn2_b64 s[2:3], s[2:3], vcc; s_cbranch_scc0
+/// EXIT; s_wqm_b64 exec, s[2:3]; s_mov_b64 exec, s[2:3]; exp mrt0 v4..v7 done vm;
+/// s_endpgm; EXIT: s_mov_b64 exec, 0; exp mrt0 off done vm; s_endpgm.
+fn kill_fixture(kill_all: bool) -> opgpu_runtime::dump::Dump {
+    textured_tail(&[
+        0xbe82047e,
+        if kill_all { 0x7c0208f3 } else { 0x7c0808f3 },
+        0x87ea6a7e,
+        0x8a826a02,
+        0xbf840005,
+        0xbefe0a02,
+        0xbefe0402,
+        0xf800180f,
+        0x07060504,
+        0xbf810000,
+        0xbefe0480,
+        0xf8001800,
+        0x00000000,
+        0xbf810000,
+    ])
+}
+fn textured_tail(tail: &[u32]) -> opgpu_runtime::dump::Dump {
+    let mut dump = textured_fixture(false, 13);
+    page_mut(&mut dump, 0)[512..512 + tail.len() * 4]
+        .copy_from_slice(&opgpu_pm4::words::to_bytes(tail));
+    dump
+}
+
+#[test]
+fn kill_on_the_scc_of_the_live_mask_is_admitted_and_validates() {
+    for kill_all in [false, true] {
+        compile_frame(kill_fixture(kill_all));
+    }
+}
+
+#[test]
+#[ignore = "requires headless Vulkan; kill keeps live pixels and leaves killed ones"]
+fn kill_on_the_scc_of_the_live_mask_renders() {
+    let live = execute_synthetic_pixels(kill_fixture(false));
+    let exported = execute_synthetic_pixels(textured_tail(&[0xf800180f, 0x07060504, 0xbf810000]));
+    assert_eq!(live, exported);
+    // Every pixel killed: as an export with EXEC 0.
+    let killed = execute_synthetic_pixels(kill_fixture(true));
+    let none = execute_synthetic_pixels(textured_tail(&[
+        0xbefe0480, 0xf800180f, 0x07060504, 0xbf810000,
+    ]));
+    assert_eq!(killed, none);
+    assert_ne!(killed, live);
+}
+
 fn lane_descriptor_fixture(dynamic: bool, add_tid: bool) -> opgpu_runtime::dump::Dump {
     use opgpu_drawstate::regs::reg;
     use opgpu_pm4::words::to_bytes;

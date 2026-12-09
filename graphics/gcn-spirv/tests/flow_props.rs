@@ -751,5 +751,6 @@ fn every_module_returned_is_valid_spirv() {
         modules.len()
     );
     let translated = outcome.get("translated").copied().unwrap_or(0);
-    assert_eq!(translated, 3320);
+    // S35 review 1: the W3 kill rule refuses downstream cycles and scalar memory.
+    assert_eq!(translated, 3324);
 }

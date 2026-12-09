@@ -282,11 +282,24 @@ fn per_lane_scc_consumers_are_named() {
         c.extend_from_slice(code);
         assert_eq!(refusal(&c, d), w3, "{what}");
     }
-    // A branch on it is refused too (8c): s_cbranch_scc0/scc1 +1; s_nop.
+    // A branch on it is refused when a lane of an empty quad could export after it
+    // (op-3yj.3, `tests/scc_mask.rs`): s_cbranch_scc0/scc1 +1; s_nop; exp mrt0 v0 done vm.
     for br in [0xbf84_0001u32, 0xbf85_0001] {
         assert_eq!(
-            refusal(&[V_CMP_LT_F32, 0xbe82_086a, br, 0xbf80_0000], d),
-            w3
+            refusal(
+                &[
+                    V_CMP_LT_F32,
+                    0xbe82_086a,
+                    br,
+                    0xbf80_0000,
+                    0xf800_180f,
+                    0,
+                    END
+                ],
+                d
+            ),
+            "SCC of a per-lane mask: a lane of an empty quad may be in EXEC at an export or \
+             memory access after the branch (design note W3)"
         );
     }
     // s_cmp writes a wave-wide SCC again: s_cselect then reads it.
