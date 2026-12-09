@@ -305,6 +305,8 @@ fn shared_early_exit_tail_is_duplicated() {
 mod gpu_cost;
 #[path = "shader_route_tests.rs"]
 mod routes;
+#[path = "shader_pos_zw_tests.rs"]
+mod pos_zw;
 
 #[test]
 fn register_array_fallback_adds_memory_and_logs_actual_retry_shape() {

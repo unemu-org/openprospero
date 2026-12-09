@@ -1438,22 +1438,41 @@ impl HostAbi for GraphicsAbi {
                         let value = s.b.composite_extract(s.t.f32, None, v, [component])?;
                         return Ok(s.op1(Op::Bitcast, s.t.u32, value)?);
                     }
+                    // POS_Z_FLOAT is the window depth interpolated linearly in
+                    // screen space, Vulkan's FragCoord.z. POS_W_FLOAT is the
+                    // perspective-interpolated clip W itself, not 1/W: Mesa loads
+                    // that VGPR as load_frag_coord_w_rcp and takes rcp for
+                    // gl_FragCoord.w, while Vulkan's FragCoord.w is 1/W.
+                    // validate_state admits only the exact subset (pixel centre,
+                    // no depth bias, host viewport depth scale equal to the
+                    // guest's); docs/research/s35-ps-pos-zw.md.
+                    if matches!(input, PsInput::PosZFloat | PsInput::PosWFloat) {
+                        let v = s.load(self.v4, self.fragcoord)?;
+                        let w = *input == PsInput::PosWFloat;
+                        let value =
+                            s.b.composite_extract(s.t.f32, None, v, [if w { 3 } else { 2 }])?;
+                        let value = if w {
+                            let one = s.b.constant_bit32(s.t.f32, 1f32.to_bits());
+                            s.op2(Op::FDiv, s.t.f32, one, value)?
+                        } else {
+                            value
+                        };
+                        return Ok(s.op1(Op::Bitcast, s.t.u32, value)?);
+                    }
                     if self.no_params {
                         return Err(AbiError::Undefined(r));
                     }
                     let slot = match input {
                         PsInput::PerspCenter | PsInput::PerspCentroid => 0,
                         PsInput::LinearCenter | PsInput::LinearCentroid => 1,
-                        // Named per SPI_PS_INPUT_ENA group (S35 ln25: the bare
-                        // message did not say which input a title reads).
+                        // Named per SPI_PS_INPUT_ENA group: the bare message did
+                        // not say which input a title reads (S35 ln25).
                         other => {
                             return Err(AbiError::Unsupported(match other {
                                 PsInput::PerspSample => "PS system input (PERSP_SAMPLE)",
                                 PsInput::PerspPullModel => "PS system input (PERSP_PULL_MODEL)",
                                 PsInput::LinearSample => "PS system input (LINEAR_SAMPLE)",
                                 PsInput::LineStippleTex => "PS system input (LINE_STIPPLE_TEX)",
-                                PsInput::PosZFloat => "PS system input (POS_Z_FLOAT)",
-                                PsInput::PosWFloat => "PS system input (POS_W_FLOAT)",
                                 PsInput::Ancillary => "PS system input (ANCILLARY)",
                                 PsInput::SampleCoverage => "PS system input (SAMPLE_COVERAGE)",
                                 PsInput::PosFixedPt => "PS system input (POS_FIXED_PT)",

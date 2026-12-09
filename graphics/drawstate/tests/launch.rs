@@ -528,3 +528,33 @@ fn export_and_geometry_launch_layouts() {
         Err(LaunchError::UserSgprs { count: 17 })
     );
 }
+
+#[test]
+fn pixel_position_groups_pack_in_addr_bit_order() {
+    // PERSP_CENTER, POS_X..POS_W, FRONT_FACE, ANCILLARY, POS_FIXED_PT; POS_Z is
+    // allocated but not written. Mesa ac_shader_util.c counts VGPRs in this order.
+    let addr = (1 << 1) | (0xf << 8) | (1 << 12) | (1 << 13) | (1 << 15);
+    let ena = addr & !(1 << 10);
+    let l = launch::pixel(0, 0, ena, addr).unwrap();
+    let ps = |input, component| VgprInput::Ps { input, component };
+    assert_eq!(
+        l.vgprs,
+        vec![
+            (0, ps(PsInput::PerspCenter, 0)),
+            (1, ps(PsInput::PerspCenter, 1)),
+            (2, ps(PsInput::PosXFloat, 0)),
+            (3, ps(PsInput::PosYFloat, 0)),
+            (
+                4,
+                VgprInput::PsUnwritten {
+                    input: PsInput::PosZFloat,
+                    component: 0
+                }
+            ),
+            (5, ps(PsInput::PosWFloat, 0)),
+            (6, ps(PsInput::FrontFace, 0)),
+            (7, ps(PsInput::Ancillary, 0)),
+            (8, ps(PsInput::PosFixedPt, 0)),
+        ]
+    );
+}

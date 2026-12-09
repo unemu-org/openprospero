@@ -6368,6 +6368,7 @@ pub(super) fn validate_state_route(
     {
         return skip("skipped_viewport_range");
     }
+    pixel_depth_inputs(d)?;
     // Window-relative scissors require raw TL flags, retained in the shadow.
     for r in [reg::PA_SC_WINDOW_SCISSOR_TL, reg::PA_SC_GENERIC_SCISSOR_TL] {
         if regs.get(r).unwrap() & 0x80000000 == 0 && d.scissors.window_offset != (0, 0) {
@@ -6377,6 +6378,66 @@ pub(super) fn validate_state_route(
     Ok(())
 }
 
+/// The exact subset of `POS_Z_FLOAT` / `POS_W_FLOAT` (`SPI_PS_INPUT_ENA` bits 10/11),
+/// which the PS reads as Vulkan `FragCoord.z` and `1 / FragCoord.w` (`shader.rs`).
+/// Runs after the pixel-centre location (`SPI_BARYC_CNTL`), single-sample and
+/// `PA_CL_VTE_CNTL == 0x43f` checks of `validate_state`. Sources and the residual
+/// host interpolation precision: `docs/research/s35-ps-pos-zw.md`.
+pub(crate) fn pixel_depth_inputs(d: &DrawState) -> Result<(), DrawError> {
+    use fields::pa_su_sc_mode_cntl as su;
+    use fields::spi_ps_input_ena as e;
+    let ena = d.io.ps_input_ena;
+    if e::POS_Z_FLOAT_ENA.is_set(ena) {
+        // Vulkan leaves open whether FragCoord.z includes the depth bias, and no
+        // public GCN source says whether POS_Z does.
+        let offset = su::POLY_OFFSET_FRONT_ENABLE.mask()
+            | su::POLY_OFFSET_BACK_ENABLE.mask()
+            | su::POLY_OFFSET_PARA_ENABLE.mask();
+        if d.raster.su_sc_mode_cntl & offset != 0 {
+            return skip("skipped_pos_z_polygon_offset");
+        }
+        // GL clip space reaches the host as z' = (z + w) / 2 with a doubled depth
+        // scale: the same depth, rounded differently.
+        if !fields::pa_cl_clip_cntl::DX_CLIP_SPACE_DEF.is_set(d.viewport.clip_cntl) {
+            return skip("skipped_pos_z_clip_space");
+        }
+        // The host scale is maxDepth - minDepth = (zoffset + zscale) - zoffset;
+        // admit only when that difference is the guest's zscale exactly.
+        let (near, far) = d.viewport.depth_range();
+        if f64::from(far) - f64::from(near) != f64::from(d.viewport.zscale)
+            || near != d.viewport.zoffset
+        {
+            return skip("skipped_pos_z_viewport_scale");
+        }
+        // PA_SC_VPORT_ZMIN/ZMAX clamp the depth; whether POS_Z sees the clamp is not
+        // documented, so admit only ranges the clamp cannot change.
+        let (lo, hi) = (near.min(far), near.max(far));
+        if !(d.viewport.zmin <= lo && hi <= d.viewport.zmax) {
+            return skip("skipped_pos_z_viewport_clamp");
+        }
+    }
+    if e::POS_W_FLOAT_ENA.is_set(ena) {
+        // radeonsi si_state_shaders.cpp and radv_shader.c: POS_W_FLOAT requires
+        // a perspective barycentric group; without one the value is undefined.
+        let persp = e::PERSP_SAMPLE_ENA.mask()
+            | e::PERSP_CENTER_ENA.mask()
+            | e::PERSP_CENTROID_ENA.mask()
+            | e::PERSP_PULL_MODEL_ENA.mask();
+        if ena & persp == 0 {
+            return skip("skipped_pos_w_without_perspective");
+        }
+        // Without perspective correction the hardware W is not documented.
+        if su::PERSP_CORR_DIS.is_set(d.raster.su_sc_mode_cntl) {
+            return skip("skipped_pos_w_perspective_disabled");
+        }
+        // The backend builds a rectangle's fourth corner as v1 + v2 - v0 in clip
+        // space; how GCN fills that corner's W is not documented.
+        if d.primitive_type == 17 {
+            return skip("skipped_pos_w_rectlist");
+        }
+    }
+    Ok(())
+}
 /// Triangle-list, no-interpolant, single-sample raster contract. Field definitions
 /// are from the MIT Mesa gfx7 catalogue used by drawstate; no per-title policy.
 fn validate_raster(r: &state::Raster) -> Result<(), DrawError> {

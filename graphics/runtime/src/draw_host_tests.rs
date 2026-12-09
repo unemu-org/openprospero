@@ -4880,3 +4880,83 @@ fn z16_htile_layout_and_clear_word() {
     let layout = htile::Layout::resolve(&regs, &d32).ok().flatten().unwrap();
     assert_eq!(layout.clear_bits().ok(), Some(0.5f32.to_bits()));
 }
+
+#[test]
+fn pos_z_and_pos_w_admit_only_the_exact_subset() {
+    let (_, _, mut snapshots) =
+        crate::capture_states::rectangle_capture_snapshots(&fixture::fixture());
+    let (regs, packets, packet) = snapshots.remove(0);
+    let mut base = state::derive(&regs, &packets, packet);
+    base.raster.su_sc_mode_cntl = 0x240;
+    base.viewport.vte_cntl = 0x43f;
+    base.viewport.clip_cntl = 1 << 19;
+    base.viewport.zscale = 1.0;
+    base.viewport.zoffset = 0.0;
+    base.viewport.zmin = 0.0;
+    base.viewport.zmax = 1.0;
+    let check = |d: &DrawState| pixel_depth_inputs(d);
+    let refused = |d: &DrawState, name: &str| {
+        assert!(
+            matches!(check(d), Err(DrawError::Skip(n)) if n == name),
+            "{name}: {:?}",
+            check(d).err()
+        );
+    };
+    // Neither input enabled: nothing to check, whatever the state.
+    let mut d = base.clone();
+    d.io.ps_input_ena = 0x2;
+    d.viewport.clip_cntl = 0;
+    d.raster.su_sc_mode_cntl |= 0x800 | 1 << 20;
+    assert!(check(&d).is_ok());
+    // POS_Z.
+    let mut z = base.clone();
+    z.io.ps_input_ena = 0x2 | 1 << 10;
+    assert!(check(&z).is_ok());
+    // Reversed and partial ranges with an exact host scale.
+    for (scale, offset) in [(-1.0, 1.0), (0.5, 0.5), (0.25, 0.5)] {
+        let mut d = z.clone();
+        d.viewport.zscale = scale;
+        d.viewport.zoffset = offset;
+        assert!(check(&d).is_ok(), "{scale} {offset}");
+    }
+    for bit in [0x800, 0x1000, 0x2000] {
+        let mut d = z.clone();
+        d.raster.su_sc_mode_cntl |= bit;
+        refused(&d, "skipped_pos_z_polygon_offset");
+    }
+    let mut d = z.clone();
+    d.viewport.clip_cntl = 0;
+    refused(&d, "skipped_pos_z_clip_space");
+    // (0.3 + 0.4) - 0.3 is not 0.4 in f32: the host depth scale would differ.
+    let mut d = z.clone();
+    d.viewport.zscale = 0.4;
+    d.viewport.zoffset = 0.3;
+    assert_ne!(
+        f64::from(0.3f32 + 0.4f32) - f64::from(0.3f32),
+        f64::from(0.4f32)
+    );
+    refused(&d, "skipped_pos_z_viewport_scale");
+    for (zmin, zmax) in [(0.0, 0.5), (0.25, 1.0), (f32::NAN, 1.0)] {
+        let mut d = z.clone();
+        d.viewport.zmin = zmin;
+        d.viewport.zmax = zmax;
+        refused(&d, "skipped_pos_z_viewport_clamp");
+    }
+    // POS_W.
+    let mut w = base.clone();
+    for persp in [1, 2, 4, 8] {
+        w.io.ps_input_ena = persp | 1 << 11;
+        assert!(check(&w).is_ok(), "{persp}");
+    }
+    let mut d = w.clone();
+    d.io.ps_input_ena = 1 << 5 | 1 << 11;
+    refused(&d, "skipped_pos_w_without_perspective");
+    let mut d = w.clone();
+    d.raster.su_sc_mode_cntl |= 1 << 20;
+    refused(&d, "skipped_pos_w_perspective_disabled");
+    // POS_W alone does not care about the depth state.
+    let mut d = w.clone();
+    d.viewport.clip_cntl = 0;
+    d.raster.su_sc_mode_cntl |= 0x800;
+    assert!(check(&d).is_ok());
+}
