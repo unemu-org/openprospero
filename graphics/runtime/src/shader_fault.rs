@@ -106,6 +106,8 @@ pub(crate) fn fault_message(flags: u32, detail: &[u8; 12]) -> String {
         if kind & VALUE != 0 && matches!(fault, Fault::MissingExport | Fault::DuplicateExport) {
             let target = if bits == 0 {
                 "pos0".into()
+            } else if bits >= super::exports::PARAM_FAULT_TARGET {
+                format!("param{}", bits - super::exports::PARAM_FAULT_TARGET)
             } else {
                 format!("mrt{}", bits - 1)
             };

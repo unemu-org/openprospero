@@ -6,6 +6,10 @@ use opgpu_gcn::{
     decode::Body,
 };
 
+/// MissingExport fault value of parameter `n` is this plus `n`; 0 is pos0 and
+/// `1 + k` is mrtK (`shader_fault::fault_message`).
+pub(crate) const PARAM_FAULT_TARGET: u32 = 32;
+
 pub(crate) fn output_slot(target: ExportTarget) -> Option<usize> {
     match target {
         ExportTarget::Pos(0) => Some(0),
@@ -34,6 +38,64 @@ pub(crate) struct ExportChecks {
     counted: u16,
     /// Targets with at least one static data export.
     exported: u16,
+    /// The program or a callee writes EXEC, so a VS parameter export may run
+    /// with its lane out of EXEC (S35 exports): check it per lane.
+    exec_writes: bool,
+}
+
+/// Exits (`s_endpgm` blocks) of `program`, the input of [`once_on_every_path`].
+pub(crate) fn exits(program: &Program) -> Vec<usize> {
+    program
+        .blocks
+        .iter()
+        .enumerate()
+        .filter_map(|(b, block)| matches!(block.term, Terminator::End).then_some(b))
+        .collect()
+}
+
+/// Block `b` runs exactly once on every entry-to-`s_endpgm` path: it
+/// dominates every exit and lies on no cycle. A sole export in the entry's
+/// sequential flow (including a common tail after selections) cannot be
+/// skipped by any exit. No SCC/VCC/EXEC values are inferred.
+pub(crate) fn once_on_every_path(graph: &Graph, exits: &[usize], b: usize) -> bool {
+    if exits.is_empty() || !exits.iter().all(|&end| graph.dominates(b, end)) {
+        return false;
+    }
+    // A back edge elsewhere does not matter; only a cycle through
+    // this block can repeat it. This also handles backward layout.
+    let mut seen = vec![false; graph.succs.len()];
+    let mut pending = graph.succs[b].clone();
+    while let Some(next) = pending.pop() {
+        if next == b {
+            return false;
+        }
+        if !seen[next] {
+            seen[next] = true;
+            pending.extend_from_slice(&graph.succs[next]);
+        }
+    }
+    true
+}
+
+/// Every parameter export of a VS with branches runs exactly once on every
+/// path (S35 exports). UE4 VS on the PS4 compiler export all parameters in
+/// the final block after whole-wave or EXEC-skip selections; the PA then
+/// reads each lane's single write. Whether the lane is in EXEC at that
+/// export is checked per lane by the compiled shader when EXEC can change.
+pub(crate) fn parameter_exports_once(program: &Program) -> bool {
+    let graph = Graph::of(program);
+    let exits = exits(program);
+    program.blocks.iter().enumerate().all(|(b, block)| {
+        !program.insts[block.insts.clone()].iter().any(|(_, i)| {
+            matches!(
+                i.body,
+                Body::Exp {
+                    target: ExportTarget::Param(_),
+                    ..
+                }
+            )
+        }) || once_on_every_path(&graph, &exits, b)
+    })
 }
 impl ExportChecks {
     pub(crate) fn new(program: &Program, subs: &std::collections::BTreeMap<u64, Program>) -> Self {
@@ -50,12 +112,7 @@ impl ExportChecks {
             }
         }
         let graph = Graph::of(program);
-        let exits: Vec<_> = program
-            .blocks
-            .iter()
-            .enumerate()
-            .filter_map(|(b, block)| matches!(block.term, Terminator::End).then_some(b))
-            .collect();
+        let exits = exits(program);
         let writes_exec =
             |i: &opgpu_gcn::decode::Instruction| scalar_writes(i).regs & (3 << 126) != 0;
         let callees_keep_exec = subs
@@ -71,6 +128,7 @@ impl ExportChecks {
             ps: 0x1ff,
             counted: 0,
             exported: (0..9).fold(0u16, |m, k| m | (u16::from(counts[k] != 0) << k)),
+            exec_writes: !callees_keep_exec || program.insts.iter().any(|(_, i)| writes_exec(i)),
         };
         for (k, count) in counts.into_iter().enumerate() {
             if count == 0 {
@@ -88,26 +146,7 @@ impl ExportChecks {
                     .iter()
                     .position(|block| block.insts.contains(&at))
                     .unwrap();
-                // A sole export in the entry's sequential flow (including a
-                // common tail after selections) cannot be skipped by any exit.
-                // No SCC/VCC/EXEC values are inferred.
-                if exits.is_empty() || !exits.iter().all(|&end| graph.dominates(b, end)) {
-                    return false;
-                }
-                // A back edge elsewhere does not matter; only a cycle through
-                // this export can repeat it. This also handles backward layout.
-                let mut seen = vec![false; program.blocks.len()];
-                let mut pending = graph.succs[b].clone();
-                while let Some(next) = pending.pop() {
-                    if next == b {
-                        return false;
-                    }
-                    if !seen[next] {
-                        seen[next] = true;
-                        pending.extend_from_slice(&graph.succs[next]);
-                    }
-                }
-                true
+                once_on_every_path(&graph, &exits, b)
             });
             if count > 1 || !unconditional {
                 result.counted |= 1 << k;
@@ -155,6 +194,7 @@ impl GraphicsAbi {
             plan.ps & mrt_slots(self.col_format)
         };
         self.counted_exports = plan.counted & self.checked_exports;
+        self.parameter_lanes = self.shader.stage == Stage::Vs && plan.exec_writes;
     }
 
     pub(super) fn count_export(&self, s: &mut Spv, target: ExportTarget, live: Word) -> R<()> {

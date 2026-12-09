@@ -306,6 +306,9 @@ pub struct GraphicsAbi {
     checked_exports: u16,
     pub(crate) export_checks: Option<exports::ExportChecks>,
     counted_exports: u16,
+    /// A VS whose program writes EXEC: every parameter export checks per
+    /// lane that the lane is in EXEC (S35 exports). Set from `export_checks`.
+    parameter_lanes: bool,
     export_counts: [Word; 9],
     export_seen: [Word; 9],
     buffer_spans: std::collections::BTreeMap<u8, [Word; 3]>,
@@ -598,6 +601,19 @@ impl GraphicsAbi {
         )
     }
 
+    /// MRT targets a zero-enable PS completion export may name: mrt0, and in
+    /// an MRT shader every compacted slot with an export format. An export
+    /// past them keeps the "export target" refusal.
+    fn completion_target(&self, target: ExportTarget) -> bool {
+        match target {
+            ExportTarget::Mrt(0) => true,
+            ExportTarget::Mrt(k) => {
+                self.is_mrt() && mrt_slot(self.col_format, usize::from(k)).is_some()
+            }
+            _ => false,
+        }
+    }
+
     /// A pixel shader whose SPI_SHADER_COL_FORMAT gives any slot above 0 an
     /// export format. Single-slot shaders keep their exact module.
     fn is_mrt(&self) -> bool {
@@ -654,6 +670,7 @@ impl GraphicsAbi {
             checked_exports: 0,
             export_checks: None,
             counted_exports: 0,
+            parameter_lanes: false,
             export_counts: [0; 9],
             export_seen: [0; 9],
             buffer_spans: Default::default(),
@@ -1669,11 +1686,15 @@ impl HostAbi for GraphicsAbi {
     }
     fn export(&mut self, s: &mut Spv, e: &ExportSite, data: [Word; 4], live: Word) -> R<()> {
         if self.shader.stage == Stage::Ps
-            && (e.target == ExportTarget::Null || (e.target == ExportTarget::Mrt(0) && e.en == 0))
+            && (e.target == ExportTarget::Null || (e.en == 0 && self.completion_target(e.target)))
         {
             // A NULL/zero-enable completion sends no color. VM updates the final
             // valid mask, including the all-dead kill/discard completion. DONE
             // marks the final export; scalar instructions continue to endpgm.
+            // The PS4 compiler's kill exit (`s_mov_b64 exec, 0; exp mrtK off,
+            // off, off, off compr done vm; s_endpgm`) names the first-exported
+            // formatted slot K, not mrt0 (S35 exports); GCN3 ISA 11.1: EN=0
+            // exports no VSRC, so K receives no data either way.
             if e.vm {
                 let exported = s.load(s.t.bool, self.exported)?;
                 let valid = s.op2(Op::LogicalAnd, s.t.bool, exported, live)?;
@@ -1691,6 +1712,15 @@ impl HostAbi for GraphicsAbi {
                 .ok_or(AbiError::Unsupported("PARAM allocation"))?;
             if e.en != 15 || e.compr {
                 return Err(AbiError::Unsupported("partial PARAM export"));
+            }
+            if self.parameter_lanes {
+                // Draw admission proves this export runs once on every path
+                // (`exports::parameter_exports_once`); EXEC may still have
+                // dropped the lane, and the PA would then read a parameter
+                // this vertex never wrote. Fail the draw by name instead.
+                let dead = s.op1(Op::LogicalNot, s.t.bool, live)?;
+                let target = s.u32c(exports::PARAM_FAULT_TARGET + u32::from(n));
+                self.fault_value(s, Fault::MissingExport, e.offset, dead, target)?;
             }
             let mut values = [0; 4];
             for (v, bits) in values.iter_mut().zip(data) {

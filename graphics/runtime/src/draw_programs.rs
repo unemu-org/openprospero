@@ -28,6 +28,10 @@ pub(super) struct Analyzed {
     call_clobbers: OnceLock<Option<u128>>,
     pub lds: bool,
     pub conditional: bool,
+    /// For a program with branches: every parameter export runs exactly once
+    /// on every path (`shader::exports::parameter_exports_once`). True
+    /// without branches, where the static count already decides.
+    pub parameters_once: bool,
     pub parameter_exports: BTreeMap<u32, usize>,
     /// Static `exp` instructions to `pos0` (index 0) and to `mrt0..7` (1..=8),
     /// Count only data-bearing exports; the decoder visits only reachable code.
@@ -83,13 +87,16 @@ impl Analyzed {
                 }
             }
         }
+        let conditional = program
+            .blocks
+            .iter()
+            .any(|b| matches!(b.term, Terminator::Branch { .. }));
         Self {
+            parameters_once: !conditional
+                || crate::shader::exports::parameter_exports_once(&program),
             scc_loads: opgpu_gcn_spirv::scc_scalar_load_sites(&program),
             analysis: Arc::new(crate::shader_analysis::Plan::new(&program)),
-            conditional: program
-                .blocks
-                .iter()
-                .any(|b| matches!(b.term, Terminator::Branch { .. })),
+            conditional,
             parameter_exports,
             output_exports,
             code: Arc::new(Code::new(&program)),
@@ -860,5 +867,32 @@ mod tests {
             END,
         ]);
         assert_eq!(either.output_exports[1], 2);
+    }
+
+    /// S35 exports: the two VS of `tests/draws.rs`
+    /// (`VS_PARAMETERS_AFTER_SELECTION`, `VS_PARAMETER_IN_ARM`), authored with
+    /// LLVM `llvm-mc -mcpu=gfx701`: fetch call, s_cmp_eq_u32 0,1,
+    /// s_cbranch_scc0, then the exports in the common tail or param0 in the arm.
+    #[test]
+    fn parameters_once_is_cached_for_branched_programs() {
+        let analyzed = |code: &[u32]| {
+            Analyzed::new(Program::build(code, opgpu_gcn::cfg::Kind::Shader).unwrap())
+        };
+        let tail = analyzed(&[
+            0xbe862104, 0xbf068180, 0xbf840001, 0x7e100280, 0xf80008cf, 0x07060504, 0xf800020f,
+            0x0b0a0908, 0xf800021f, 0x07060504, 0xbf810000,
+        ]);
+        assert!(tail.conditional && tail.parameters_once);
+        let arm = analyzed(&[
+            0xbe862104, 0xbf068180, 0xbf840002, 0xf800020f, 0x0b0a0908, 0xf80008cf, 0x07060504,
+            0xf800021f, 0x07060504, 0xbf810000,
+        ]);
+        assert!(arm.conditional && !arm.parameters_once);
+        // Without branches the static count decides alone.
+        let straight = analyzed(&[
+            0xbe862104, 0xf80008cf, 0x07060504, 0xf800020f, 0x0b0a0908, 0xf800021f, 0x07060504,
+            0xbf810000,
+        ]);
+        assert!(!straight.conditional && straight.parameters_once);
     }
 }

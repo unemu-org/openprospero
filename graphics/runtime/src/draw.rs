@@ -3475,7 +3475,11 @@ impl DrawEngine {
         }
         for (shader, p) in d.shaders.iter().zip(&programs) {
             if shader.stage == Stage::Vs && d.io.ps_inputs() != 0 {
-                if p.conditional {
+                // Branches are admitted when each parameter export runs
+                // once on every path; the compiled VS checks per lane that
+                // the lane is in EXEC there whenever the program writes EXEC
+                // (S35 exports). Exports inside a selection still refuse.
+                if p.conditional && !p.parameters_once {
                     return skip("skipped_conditional_parameter_exports");
                 }
                 for param in 0..d.io.vs_exports() {

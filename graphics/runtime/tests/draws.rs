@@ -1861,6 +1861,65 @@ fn add_tid_real_lanes_differ_from_virtual_zero_on_interpreter() {
     }
 }
 
+/// `rectangle_fixture(false, false, false, false)` with its VS replaced (S35
+/// exports). Authored with LLVM `llvm-mc -mcpu=gfx701 -show-encoding`.
+fn rectangle_with_vs(vs: &[u32]) -> opgpu_runtime::dump::Dump {
+    let mut dump = rectangle_fixture(false, false, false, false);
+    let page = page_mut(&mut dump, 0);
+    page[..128].fill(0);
+    page[..vs.len() * 4].copy_from_slice(&opgpu_pm4::words::to_bytes(vs));
+    dump
+}
+/// The fixture's fetch call; s_cmp_eq_u32 0,1 (SCC = 0); s_cbranch_scc0 +1
+/// (taken) over v_mov_b32 v8, 0; then the fixture's exports in the common
+/// tail: pos0 v4..v7 done, param0 v8..v11, param1 v4..v7.
+const VS_PARAMETERS_AFTER_SELECTION: [u32; 11] = [
+    0xbe862104, 0xbf068180, 0xbf840001, 0x7e100280, 0xf80008cf, 0x07060504, 0xf800020f, 0x0b0a0908,
+    0xf800021f, 0x07060504, 0xbf810000,
+];
+/// The same selection with param0 inside the skipped arm.
+const VS_PARAMETER_IN_ARM: [u32; 10] = [
+    0xbe862104, 0xbf068180, 0xbf840002, 0xf800020f, 0x0b0a0908, 0xf80008cf, 0x07060504, 0xf800021f,
+    0x07060504, 0xbf810000,
+];
+
+#[test]
+fn parameter_exports_after_a_selection_compile_and_an_arm_export_refuses() {
+    compile_frame(rectangle_with_vs(&VS_PARAMETERS_AFTER_SELECTION));
+    assert_refusal_preserves_pixels_and_eop(
+        rectangle_with_vs(&VS_PARAMETER_IN_ARM),
+        "skipped_conditional_parameter_exports",
+    );
+}
+
+/// The live draw gate (`draw.rs`, `p.conditional && !p.parameters_once`):
+/// the common-tail VS passes every refusal. Admission runs before the device
+/// is created, so a host without Vulkan ends in a GPU fault after the gate;
+/// the replay result is therefore not asserted, only the refusal record.
+#[test]
+fn parameter_exports_after_a_selection_pass_the_live_draw_gate() {
+    let mut r = Runtime::default();
+    r.lane.draws = Some(Default::default());
+    let mut pages = PageImages::default();
+    let _ = rectangle_with_vs(&VS_PARAMETERS_AFTER_SELECTION).replay(
+        &mut r,
+        &mut pages,
+        &mut Time,
+        &mut Output::default(),
+    );
+    let refusals = &r.lane.draws.as_ref().unwrap().refusals;
+    assert!(refusals.is_empty(), "{refusals:?}");
+}
+
+#[test]
+#[ignore = "requires Vulkan; parameters exported after a whole-wave selection render like the straight-line VS"]
+fn parameter_exports_after_a_selection_render_like_the_straight_line_vs() {
+    assert_eq!(
+        execute_synthetic_pixels(rectangle_with_vs(&VS_PARAMETERS_AFTER_SELECTION)),
+        execute_synthetic_pixels(rectangle_fixture(false, false, false, false))
+    );
+}
+
 /// Authored LLVM gfx701 code: VS calls a MAP-backed fetch subroutine; PS
 /// executes scalar buffer reads, separate VINTRP P1/P2, a uniform VCC branch
 /// and packed FP16 export. Parameters deliberately differ at every corner.
