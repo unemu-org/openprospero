@@ -309,7 +309,8 @@ impl DrawEngine {
     /// Before a CB_NORMAL draw: a target with CMASK fast clear gets every
     /// cleared tile expanded, so the draw renders into, blends with and
     /// publishes an ordinary surface. Targets without FAST_CLEAR (Celeste)
-    /// cost one flag test.
+    /// cost one flag test. An MRT draw expands every attached slot with
+    /// FAST_CLEAR (`expand_mrt_before_draw`).
     pub(super) fn expand_before_draw(
         &mut self,
         maps: &Mappings,
@@ -326,11 +327,65 @@ impl DrawEngine {
             return Ok(());
         };
         // run() refuses these before any target access; leave memory alone.
-        if d.targets.len() != 1 || d.draw.count == 0 || d.draw.instances == 0 || d.draw.predicate {
+        if d.draw.count == 0 || d.draw.instances == 0 || d.draw.predicate {
+            return Ok(());
+        }
+        if colour::is_mrt(d) {
+            return self.expand_mrt_before_draw(maps, backing, ctx, regs, d);
+        }
+        if d.targets.len() != 1 {
             return Ok(());
         }
         let plan = Plan::resolve(regs, t)?;
         self.expand_cmask(maps, backing, ctx, &plan, EXPAND_REASON)?;
+        Ok(())
+    }
+
+    /// The MRT form of `expand_before_draw`. Memory is touched only for a
+    /// draw whose static MRT gate passes (`colour::validate_mrt`, the same
+    /// call run() makes), so a refused MRT draw leaves CMASK and pixels
+    /// alone. Every FAST_CLEAR plan is resolved before the first write, so a
+    /// refused plan expands nothing. A CMASK that shares physical bytes with
+    /// any attached plane is refused: the other target's pixels would change
+    /// under the expansion, an order GCN does not define. Bound slots with an
+    /// empty write mask get no attachment and are not expanded. Each target is
+    /// expanded exactly as a single target is (`expand_cmask`).
+    fn expand_mrt_before_draw(
+        &mut self,
+        maps: &Mappings,
+        backing: &mut impl Backing,
+        ctx: u32,
+        regs: &opgpu_pm4::ShadowRegs,
+        d: &DrawState,
+    ) -> Result<(), DrawError> {
+        if colour::validate_mrt(d, regs.get(0xa2dc), false).is_err() {
+            return Ok(());
+        }
+        let tables = Tables::liverpool(RowSize::Kib2);
+        let mut planes = Vec::new();
+        let mut plans = Vec::new();
+        for t in colour::mrt_attachments(d) {
+            // run() refuses an unresolvable target before any access.
+            let Ok(surface) = opgpu_surface::resolve::color_target(&tables, t) else {
+                return Ok(());
+            };
+            planes.extend(maps.read_aliases(ctx, surface.base, surface.bytes as usize)?);
+            if fields::cb_color0_info::FAST_CLEAR.is_set(t.info) {
+                plans.push(Plan::resolve(regs, t)?);
+            }
+        }
+        for plan in &plans {
+            let metadata = maps.read_aliases(ctx, plan.cmask_base, plan.cmask.bytes())?;
+            if metadata
+                .iter()
+                .any(|&(a, b)| planes.iter().any(|&(lo, hi)| a < hi && lo < b))
+            {
+                return skip("skipped_cmask_plane_alias");
+            }
+        }
+        for plan in &plans {
+            self.expand_cmask(maps, backing, ctx, plan, EXPAND_REASON)?;
+        }
         Ok(())
     }
 

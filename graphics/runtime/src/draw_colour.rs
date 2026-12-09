@@ -52,8 +52,64 @@ pub(crate) fn storage(format: u32, number: u32, swap: u32) -> Option<ColourForma
         (c::COLOR_2_10_10_10, n::NUMBER_UNORM, s::SWAP_STD) => ColourFormat::A2B10G10R10Unorm,
         (c::COLOR_32_32, n::NUMBER_FLOAT, s::SWAP_STD) => ColourFormat::Rg32Float,
         (c::COLOR_32_32_32_32, n::NUMBER_FLOAT, s::SWAP_STD) => ColourFormat::Rgba32Float,
+        // Accepted gap (ADR-019 amendment 2026-12-09, chapter 09 "sRGB render
+        // targets"): the host encodes linear exports; R, G, B within one code
+        // of GCN, alpha exact. Both swaps store raw bytes (Little Nightmares'
+        // GBuffer slot 3 is SWAP_ALT). Blending stays refused in `validate`.
+        (c::COLOR_8_8_8_8, n::NUMBER_SRGB, s::SWAP_STD) => ColourFormat::Rgba8Srgb,
+        (c::COLOR_8_8_8_8, n::NUMBER_SRGB, s::SWAP_ALT) => ColourFormat::Bgra8Srgb,
         _ => return None,
     })
+}
+
+/// The coarse refusal `skipped_target_format_or_blend` is split into the
+/// sub-reasons of `storage_refusal`, `color_control_refusal` and
+/// `draw::target_format_refusal`. Each keeps that key as a prefix, so
+/// consumers that match the prefix still see them (S35 MRT targets,
+/// `docs/research/s35-mrt-targets.md`).
+///
+/// Named sub-reason of a CB `FORMAT`/`NUMBER_TYPE`/`COMP_SWAP` that
+/// `storage` refuses. Only refused draws pay for it.
+/// - `_comp_swap`: a format/number pair that is admitted with another swap
+///   (also `COLOR_8_8_8_8` SRGB with a reversed swap).
+/// - `_srgb`: `NUMBER_SRGB` on a format other than `COLOR_8_8_8_8`; the
+///   accepted sRGB gap covers only that format.
+/// - `_number_type`: a format that is admitted with another number type.
+/// - `_format`: a format without any admitted host storage.
+pub(crate) fn storage_refusal(format: u32, number: u32) -> &'static str {
+    if (0..4).any(|s| storage(format, number, s).is_some()) {
+        "skipped_target_format_or_blend_comp_swap"
+    } else if number == enums::surface_number::NUMBER_SRGB {
+        "skipped_target_format_or_blend_srgb"
+    } else if (0..8).any(|n| (0..4).any(|s| storage(format, n, s).is_some())) {
+        "skipped_target_format_or_blend_number_type"
+    } else {
+        "skipped_target_format_or_blend_format"
+    }
+}
+
+/// `CB_COLOR_CONTROL` that ordinary colour draws admit: no degamma,
+/// `MODE=CB_NORMAL`, `ROP3=COPY` (0xcc). Colour-block modes are dispatched
+/// before this gate (`colour_block::operation`).
+pub(crate) const COLOR_CONTROL_NORMAL_COPY: u32 = 0x00cc_0010;
+
+/// Named sub-reason of any other `CB_COLOR_CONTROL`: `_degamma`
+/// (DEGAMMA_ENABLE), `_rop3` (a ROP other than COPY: Vulkan logic ops are not
+/// part of the host contract), `_cb_mode` (MODE other than CB_NORMAL, e.g.
+/// CB_DISABLE with a bound target) and `_color_control` (reserved bits).
+pub(crate) fn color_control_refusal(color_control: u32) -> Option<&'static str> {
+    use fields::cb_color_control as f;
+    if color_control == COLOR_CONTROL_NORMAL_COPY {
+        None
+    } else if f::DEGAMMA_ENABLE.is_set(color_control) {
+        Some("skipped_target_format_or_blend_degamma")
+    } else if f::ROP3.get(color_control) != enums::rop3::ROP3_COPY {
+        Some("skipped_target_format_or_blend_rop3")
+    } else if f::MODE.get(color_control) != enums::cbmode::CB_NORMAL {
+        Some("skipped_target_format_or_blend_cb_mode")
+    } else {
+        Some("skipped_target_format_or_blend_color_control")
+    }
 }
 
 /// Slice view of a colour target (`CB_COLOR*_VIEW`). One slice is admitted: the target
@@ -169,6 +225,11 @@ pub(crate) fn export_formats(format: ColourFormat) -> &'static [u32] {
         // COLOR_32_32 SWAP_STD: 32_GR normal/blend, 32_ABGR with alpha.
         ColourFormat::Rg32Float => &[e::SPI_SHADER_32_GR, e::SPI_SHADER_32_ABGR],
         ColourFormat::Rgba32Float => &[e::SPI_SHADER_32_ABGR],
+        // As RGBA8: the export carries every component as a linear value
+        // (FP16 or 32-bit); the host attachment encodes R, G and B.
+        ColourFormat::Rgba8Srgb | ColourFormat::Bgra8Srgb => {
+            &[e::SPI_SHADER_FP16_ABGR, e::SPI_SHADER_32_ABGR]
+        }
     }
 }
 
@@ -248,6 +309,12 @@ pub(crate) fn validate(
     use enums::blend_op as b;
     if !export_formats(format).contains(&col_format) {
         return skip("skipped_target_export_format");
+    }
+    // The accepted sRGB gap covers unblended draws only: a blend reads the
+    // destination through the host's sRGB decode and re-encodes the result,
+    // which the gap does not bound (ADR-019 amendment 2026-12-09).
+    if format.is_srgb() && t.blend_enabled() {
+        return skip("skipped_target_format_or_blend_srgb_blend");
     }
     // GraphicsRecipe disables alpha-to-coverage, so effective alpha-to-mask
     // (also with an alpha-bearing export) is refused; see `alpha_to_mask`.
@@ -378,8 +445,8 @@ pub(crate) fn validate_mrt(
 ) -> Result<(), DrawError> {
     let alpha_to_mask = effective_alpha_to_mask(d, alpha_to_mask);
     use enums::spi_shader_ex_format as e;
-    if d.blend.color_control != 0xcc0010 {
-        return skip("skipped_target_format_or_blend");
+    if let Some(reason) = color_control_refusal(d.blend.color_control) {
+        return skip(reason);
     }
     let mut attached = 0;
     for t in mrt_attachments(d) {
@@ -392,7 +459,7 @@ pub(crate) fn validate_mrt(
             return skip("skipped_CB_COLOR0_INFO_ENDIAN");
         }
         let Some(format) = target_storage(t) else {
-            return skip("skipped_target_format_or_blend");
+            return skip(storage_refusal(t.format(), t.number_type()));
         };
         if t.info & (1 << 18) != 0 && !format.is_float() {
             return skip("skipped_CB_COLOR0_INFO_ROUND_MODE");
@@ -498,6 +565,8 @@ mod tests {
                     let got = storage(format, number, swap);
                     let want = if format == c::COLOR_8_8_8_8 && number == 0 && swap < 2 {
                         Some(ColourFormat::Bgra8)
+                    } else if format == c::COLOR_8_8_8_8 && number == n::NUMBER_SRGB && swap < 2 {
+                        Some([ColourFormat::Rgba8Srgb, ColourFormat::Bgra8Srgb][swap as usize])
                     } else {
                         admitted
                             .iter()
@@ -535,6 +604,81 @@ mod tests {
             (c::COLOR_32_32_32_32, n::NUMBER_SINT),
         ] {
             assert_eq!(storage(format, number, 0), None);
+        }
+    }
+
+    #[test]
+    fn storage_refusals_name_their_cause_under_the_coarse_prefix() {
+        use enums::surface_swap as s;
+        for format in 0..32 {
+            for number in 0..8 {
+                for swap in 0..4 {
+                    if storage(format, number, swap).is_some() {
+                        continue;
+                    }
+                    let reason = storage_refusal(format, number);
+                    assert!(reason.starts_with("skipped_target_format_or_blend_"));
+                    let want = if (0..4).any(|w| storage(format, number, w).is_some()) {
+                        "skipped_target_format_or_blend_comp_swap"
+                    } else if number == n::NUMBER_SRGB {
+                        "skipped_target_format_or_blend_srgb"
+                    } else if (0..8).any(|m| (0..4).any(|w| storage(format, m, w).is_some())) {
+                        "skipped_target_format_or_blend_number_type"
+                    } else {
+                        "skipped_target_format_or_blend_format"
+                    };
+                    assert_eq!(reason, want, "{format} {number} {swap}");
+                }
+            }
+        }
+        // Little Nightmares' GBuffer slot 3: COLOR_8_8_8_8 SRGB SWAP_ALT is
+        // admitted (accepted gap); reversed swaps and other formats are not.
+        assert_eq!(
+            storage(c::COLOR_8_8_8_8, n::NUMBER_SRGB, s::SWAP_ALT),
+            Some(ColourFormat::Bgra8Srgb)
+        );
+        assert_eq!(
+            storage(c::COLOR_8_8_8_8, n::NUMBER_SRGB, s::SWAP_STD),
+            Some(ColourFormat::Rgba8Srgb)
+        );
+        assert_eq!(
+            storage(c::COLOR_8_8_8_8, n::NUMBER_SRGB, s::SWAP_STD_REV),
+            None
+        );
+        assert_eq!(
+            storage_refusal(c::COLOR_8_8_8_8, n::NUMBER_SRGB),
+            "skipped_target_format_or_blend_comp_swap"
+        );
+        assert_eq!(
+            storage_refusal(c::COLOR_8, n::NUMBER_SRGB),
+            "skipped_target_format_or_blend_srgb"
+        );
+        assert_eq!(
+            storage_refusal(c::COLOR_2_10_10_10, n::NUMBER_UNORM),
+            "skipped_target_format_or_blend_comp_swap"
+        );
+        assert_eq!(
+            storage_refusal(c::COLOR_16_16_16_16, n::NUMBER_UNORM),
+            "skipped_target_format_or_blend_number_type"
+        );
+        assert_eq!(
+            storage_refusal(c::COLOR_10_10_10_2, n::NUMBER_UNORM),
+            "skipped_target_format_or_blend_format"
+        );
+    }
+
+    #[test]
+    fn color_control_refusals_are_named() {
+        assert_eq!(color_control_refusal(COLOR_CONTROL_NORMAL_COPY), None);
+        for (control, reason) in [
+            (0x00cc_0018, "skipped_target_format_or_blend_degamma"),
+            (0x0088_0010, "skipped_target_format_or_blend_rop3"),
+            (0x00cc_0000, "skipped_target_format_or_blend_cb_mode"),
+            (0x00cc_0020, "skipped_target_format_or_blend_cb_mode"),
+            (0x01cc_0010, "skipped_target_format_or_blend_color_control"),
+            (0x00cc_0011, "skipped_target_format_or_blend_color_control"),
+        ] {
+            assert_eq!(color_control_refusal(control), Some(reason), "{control:#x}");
         }
     }
 

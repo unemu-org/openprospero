@@ -2036,7 +2036,9 @@ fn native_texture_plan_compatible(
     let mut surface = plan.layout.surface();
     surface.height = source.layout.surface().height;
     // Only the BGRA8 attachment has a proven raw RGBA8_UINT copy (and swap
-    // view). Other colour formats publish and sample through guest memory.
+    // view). Other colour formats publish and sample through guest memory,
+    // sRGB attachments included, so a texture of their memory reads the
+    // stored (encoded) bytes once, never a decoded copy.
     depth.is_none()
         && source.colour == ColourFormat::Bgra8
         && format == vk::Format::R8G8B8A8_UINT.as_raw()
@@ -2140,6 +2142,13 @@ mod native_sample_contract_tests {
                 &view,
                 raw
             ));
+            // An sRGB attachment is never sampled from its image: textures of
+            // its memory (UNORM or sRGB T#) read the published raw bytes.
+            for colour in [ColourFormat::Rgba8Srgb, ColourFormat::Bgra8Srgb] {
+                let mut source = source.clone();
+                source.colour = colour;
+                assert!(!native_texture_plan_compatible(&source, None, &view, raw));
+            }
         }
     }
     #[test]

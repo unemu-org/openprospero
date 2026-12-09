@@ -1087,3 +1087,690 @@ fn run_with_depth(d: &Dump, path: (GpuMode, bool)) -> (Vec<(Vec<u8>, usize)>, Ve
         .unwrap();
     (out, depth)
 }
+
+// --- S35 MRT targets: Little Nightmares' GBuffer (docs/research/s35-mrt-targets.md) ---
+
+const FAST_CLEAR: u32 = 1 << 13;
+const ROUND_MODE: u32 = 1 << 18;
+const BLEND_CLAMP: u32 = 1 << 15;
+/// CMASK of slot `n` (2 KiB, 64x64 tile index 13, 8 pipes) inside the
+/// unbound slot 7's bytes, aligned to `Cmask::base_align` (2 KiB).
+fn cmask_va(n: usize) -> u64 {
+    fixture::TARGET + (7 * SLOT_BYTES + n * 2048) as u64
+}
+const CMASK_BYTES: usize = 2048;
+/// The fixture's shader page is at 0x1_0000_4000 (draw_fixture.rs); six FP16
+/// exports (292+ bytes) do not fit between its PS at +256 and its vertex
+/// positions at +512, so LN programs live at +1024.
+const LN_PS_VA: u64 = 0x1_0000_4000 + 1024;
+
+/// Little Nightmares' GBuffer pass (ln24 `draw refusal state`): six slots,
+/// `SPI_SHADER_COL_FORMAT=0x444444` (FP16_ABGR everywhere), blend off,
+/// `CB_TARGET_MASK=CB_SHADER_MASK=0xffffff`. Slot 0 COLOR_16_16_16_16 FLOAT
+/// (ROUND_MODE), slot 1 COLOR_2_10_10_10 UNORM, slots 2..5 COLOR_8_8_8_8
+/// SWAP_ALT; LN's slot 3 is NUMBER_SRGB, `srgb=false` makes it UNORM.
+fn ln_gbuffer(srgb: bool) -> Vec<Slot> {
+    use enums::{color_format as c, spi_shader_ex_format as e, surface_number as s};
+    let bgra8 = |n| Slot {
+        col_format: e::SPI_SHADER_FP16_ABGR,
+        ..rgba8(n)
+    };
+    vec![
+        rgba16f(0),
+        slot(
+            1,
+            c::COLOR_2_10_10_10,
+            s::NUMBER_UNORM,
+            e::SPI_SHADER_FP16_ABGR,
+        ),
+        bgra8(2),
+        Slot {
+            number: if srgb {
+                s::NUMBER_SRGB
+            } else {
+                s::NUMBER_UNORM
+            },
+            ..bgra8(3)
+        },
+        bgra8(4),
+        bgra8(5),
+    ]
+}
+
+/// LN's CB_COLORn_INFO words: `info` plus BLEND_CLAMP on every slot that LN
+/// sets it on (normalized and sRGB), ROUND_MODE on slot 0 and, optionally,
+/// FAST_CLEAR. Equal to ln24's 0x42730/0xa024/0xa828/0xae28 when `fast_clear`.
+fn ln_infos(slots: &[Slot], fast_clear: bool) -> Vec<(u32, u32)> {
+    slots
+        .iter()
+        .map(|s| {
+            let mut word = info(s) | u32::from(fast_clear) * FAST_CLEAR;
+            if s.number == enums::surface_number::NUMBER_FLOAT {
+                word |= ROUND_MODE;
+            } else {
+                word |= BLEND_CLAMP;
+            }
+            (cb_color(reg::CB_COLOR0_INFO, s.slot), word)
+        })
+        .collect()
+}
+
+#[test]
+fn ln_gbuffer_infos_equal_the_ln24_registers() {
+    let words: Vec<_> = ln_infos(&ln_gbuffer(true), true)
+        .into_iter()
+        .map(|(_, w)| w)
+        .collect();
+    assert_eq!(
+        words,
+        [0x42730, 0xa024, 0xa828, 0xae28, 0xa828, 0xa828],
+        "ln24 opgpu-backend.log refusal state"
+    );
+}
+
+/// The ln24 GBuffer state, sRGB slot 3 included, is admitted under the
+/// accepted sRGB gap (ADR-019 amendment 2026-12-09), also with LN's ATTRIB,
+/// FAST_CLEAR and partial write masks. Blending into an sRGB slot, sRGB on a
+/// format other than 8_8_8_8 and a reversed swap keep named refusals, as do
+/// the other split sub-reasons of `skipped_target_format_or_blend`.
+#[test]
+fn ln_gbuffer_routes_and_named_refusals() {
+    use enums::surface_number as s;
+    let fp16 = [Export::Fp16; 6];
+    let named = |slots: &[Slot], extra: &[(u32, u32)]| {
+        let mut regs = ln_infos(slots, true);
+        regs.extend_from_slice(extra);
+        refusal(&dump(slots, &fp16, &regs))
+    };
+    let ln = ln_gbuffer(true);
+    assert_eq!(named(&ln, &[]), None);
+    assert_eq!(named(&ln_gbuffer(false), &[]), None);
+    // LN's ATTRIB (tile index 14) on every slot.
+    let attrib: Vec<_> = (0..6)
+        .map(|n| (cb_color(reg::CB_COLOR0_ATTRIB, n), 0x1ce))
+        .collect();
+    assert_eq!(named(&ln, &attrib), None);
+    // Partial write masks (CB_TARGET_MASK) on the packed, the sRGB and an
+    // RGBA8 slot.
+    let mut partial = ln.clone();
+    partial[1].target_mask = 5;
+    partial[3].target_mask = 0xa;
+    partial[4].target_mask = 7;
+    assert_eq!(named(&partial, &[]), None);
+    // sRGB on every 8_8_8_8 slot, SWAP_STD or SWAP_ALT, is admitted.
+    for n in 2..6 {
+        for swap in [0, 1] {
+            let mut slots = ln.clone();
+            slots[n].number = s::NUMBER_SRGB;
+            slots[n].swap = swap;
+            assert_eq!(named(&slots, &[]), None, "slot {n} swap {swap}");
+        }
+    }
+    // Blending into an sRGB slot stays refused (one-code gap is unblended).
+    for blend in [BLEND_ONE_ONE, 1 << 30 | 1 << 8] {
+        let mut slots = ln.clone();
+        slots[3].blend = blend;
+        assert_eq!(
+            named(&slots, &[]),
+            Some("skipped_target_format_or_blend_srgb_blend"),
+            "{blend:#x}"
+        );
+    }
+    // A blending UNORM slot beside the unblended sRGB slot is fine.
+    let mut slots = ln.clone();
+    slots[2].blend = BLEND_ONE_ONE;
+    assert_eq!(named(&slots, &[]), None);
+    // sRGB on a format the gap does not cover.
+    for n in [0, 1] {
+        let mut slots = ln.clone();
+        slots[n].number = s::NUMBER_SRGB;
+        assert_eq!(
+            named(&slots, &[]),
+            Some("skipped_target_format_or_blend_srgb"),
+            "slot {n}"
+        );
+    }
+    // sRGB 8_8_8_8 with a reversed swap.
+    let mut slots = ln.clone();
+    slots[3].swap = 2;
+    assert_eq!(
+        named(&slots, &[]),
+        Some("skipped_target_format_or_blend_comp_swap")
+    );
+    // ROUND_MODE=1 (truncate) on the sRGB slot: no host rounding control.
+    assert_eq!(
+        named(
+            &ln,
+            &[(cb_color(reg::CB_COLOR0_INFO, 3), 0xae28 | ROUND_MODE)]
+        ),
+        Some("skipped_CB_COLOR0_INFO_ROUND_MODE")
+    );
+    // A swap the format is not admitted with (COLOR_2_10_10_10 SWAP_ALT).
+    let mut slots = ln.clone();
+    slots[1].swap = 1;
+    assert_eq!(
+        named(&slots, &[]),
+        Some("skipped_target_format_or_blend_comp_swap")
+    );
+    // A number type the format is not admitted with.
+    let mut slots = ln.clone();
+    slots[0].number = s::NUMBER_UNORM;
+    assert_eq!(
+        named(&slots, &[]),
+        Some("skipped_target_format_or_blend_number_type")
+    );
+    // A format without host storage (COLOR_10_10_10_2, the reversed layout).
+    let mut slots = ln.clone();
+    slots[1].format = enums::color_format::COLOR_10_10_10_2;
+    assert_eq!(
+        named(&slots, &[]),
+        Some("skipped_target_format_or_blend_format")
+    );
+    // CB_COLOR_CONTROL other than CB_NORMAL + ROP3 COPY.
+    for (control, reason) in [
+        (0x00cc_0018, "skipped_target_format_or_blend_degamma"),
+        (0x0088_0010, "skipped_target_format_or_blend_rop3"),
+        (0x01cc_0010, "skipped_target_format_or_blend_color_control"),
+    ] {
+        assert_eq!(
+            named(&ln, &[(reg::CB_COLOR_CONTROL, control)]),
+            Some(reason),
+            "{control:#x}"
+        );
+    }
+}
+
+fn unorm(v: f32, bits: u32) -> u32 {
+    let scaled = v.clamp(0.0, 1.0) * ((1u32 << bits) - 1) as f32;
+    assert_ne!(
+        scaled.fract(),
+        0.5,
+        "rounding tie in the authored value {v}"
+    );
+    scaled.round() as u32
+}
+
+/// IEC 61966-2-1 linear-to-sRGB encode in f64 (the Khronos Data Format
+/// "sRGB EOTF^-1"), clamped to [0,1], as an unrounded 8-bit code.
+fn srgb_code_exact(linear: f64) -> f64 {
+    let l = linear.clamp(0.0, 1.0);
+    let e = if l <= 0.003_130_8 {
+        12.92 * l
+    } else {
+        1.055 * l.powf(1.0 / 2.4) - 0.055
+    };
+    e * 255.0
+}
+/// The reference 8-bit sRGB code (round to nearest).
+fn srgb_code(linear: f64) -> u8 {
+    srgb_code_exact(linear).round() as u8
+}
+
+/// binary16 bits to f64 (finite inputs only).
+fn half_value(bits: u16) -> f64 {
+    let exp = i32::from(bits >> 10 & 0x1f);
+    let man = f64::from(bits & 0x3ff);
+    let sign = if bits & 0x8000 != 0 { -1.0 } else { 1.0 };
+    assert!(exp < 31);
+    sign * if exp == 0 {
+        man * 2f64.powi(-24)
+    } else {
+        (1.0 + man / 1024.0) * 2f64.powi(exp - 15)
+    }
+}
+
+/// `v_cvt_pkrtz_f16_f32` of a linear value in [0, 1]: binary16, rounded
+/// toward zero (also the GCN export; both sides convert identically).
+fn rtz_half(v: f32) -> f64 {
+    if v < 2f32.powi(-14) {
+        (f64::from(v) * 2f64.powi(24)).floor() / 2f64.powi(24)
+    } else {
+        f64::from(f32::from_bits(v.to_bits() & !0x1fff))
+    }
+}
+
+/// The FP16 export itself (GCN and host alike) moves the reference sRGB
+/// code of a 32-bit linear value in [0, 1] by at most one, over 2^22 + 1
+/// evenly spaced values (107,651 move by one); combined with the
+/// host encode (`srgb_slot_encodes_every_fp16_value_within_one_code`) the
+/// gap is measured against the binary16 value GCN's CB receives.
+#[test]
+fn fp16_export_rounding_moves_the_reference_srgb_code_by_at_most_one() {
+    let mut moved = 0;
+    for i in 0..=(1u32 << 22) {
+        let v = i as f32 / (1u32 << 22) as f32;
+        let d = srgb_code(rtz_half(v)).abs_diff(srgb_code(f64::from(v)));
+        assert!(d <= 1, "{v}");
+        moved += usize::from(d == 1);
+    }
+    assert_eq!(moved, 107_651);
+}
+
+/// Authored FP16-exact values, no 8/10/2-bit rounding ties, clamping on
+/// both sides.
+const LN_VALUES: [[f32; 4]; 6] = [
+    [3.25, -1.5, 1000.0, 0.625],
+    [1.5, -0.25, 0.0625, 0.375],
+    [0.25, 0.75, 0.125, 1.0],
+    [0.375, 0.625, 0.0625, 0.875],
+    [2.0, -1.0, 0.3125, 0.1875],
+    [0.9375, 0.03125, 0.6875, 0.4375],
+];
+
+/// The GCN CB model of one LN slot: an FP16_ABGR export (already binary16,
+/// exact for LN_VALUES) stored as binary16 bits (16F: no conversion), or
+/// clamped to [0,1] and rounded to nearest into UNORM (ROUND_MODE=0, i.e.
+/// round-by-half; Vulkan "should round to nearest" and keeps exact
+/// integers). For an sRGB slot R, G and B hold the reference sRGB code
+/// (`srgb_code`; the accepted gap allows one code either way, checked by
+/// `within_gap`) and alpha the exact linear UNORM value. `old` is the texel
+/// before the draw; `mask` the effective CB_TARGET_MASK & CB_SHADER_MASK
+/// nibble (bit 0 = R).
+fn ln_model(n: usize, srgb: bool, old: &[u8], mask: u32) -> Vec<u8> {
+    let v = LN_VALUES[n];
+    match n {
+        0 => (0..4)
+            .flat_map(|i| {
+                if mask >> i & 1 != 0 {
+                    half(v[i]).to_le_bytes()
+                } else {
+                    [old[2 * i], old[2 * i + 1]]
+                }
+            })
+            .collect(),
+        1 => {
+            let fields = [(0, 10), (10, 10), (20, 10), (30, 2)];
+            let mut word = u32::from_le_bytes(old.try_into().unwrap());
+            for (i, (shift, bits)) in fields.into_iter().enumerate() {
+                if mask >> i & 1 != 0 {
+                    let m = ((1u32 << bits) - 1) << shift;
+                    word = word & !m | unorm(v[i], bits) << shift;
+                }
+            }
+            word.to_le_bytes().to_vec()
+        }
+        _ => {
+            // SWAP_ALT: B, G, R, A in memory.
+            let mut out = old.to_vec();
+            for (byte, i) in [(0, 2), (1, 1), (2, 0), (3, 3)] {
+                if mask >> i & 1 != 0 {
+                    out[byte] = if srgb && n == 3 && i < 3 {
+                        srgb_code(f64::from(v[i]))
+                    } else {
+                        unorm(v[i], 8) as u8
+                    };
+                }
+            }
+            out
+        }
+    }
+}
+
+/// BGRA bytes `got` against the model `want` for an sRGB slot: B, G, R
+/// within one code (accepted gap), A exact.
+fn within_gap(got: &[u8], want: &[u8]) -> bool {
+    got.len() == 4 && (0..3).all(|b| got[b].abs_diff(want[b]) <= 1) && got[3] == want[3]
+}
+
+/// A dump of the LN-like GBuffer. With `fast_clear` every slot uses tile
+/// index 13 and a CMASK in which every tile is CLEARED, with per-slot clear
+/// words `clear(n)`. `code` replaces the pixel shader (at `LN_PS_VA`);
+/// `extra` adds registers.
+fn ln_dump_with(slots: &[Slot], fast_clear: bool, code: &[u32], extra: &[(u32, u32)]) -> Dump {
+    use opgpu_drawstate::catalog::index;
+    let mut regs = ln_infos(slots, fast_clear);
+    if fast_clear {
+        let slice = index("CB_COLOR0_CMASK_SLICE").unwrap();
+        for s in slots {
+            let n = s.slot;
+            let (lo, hi) = clear(n);
+            regs.extend([
+                (cb_color(reg::CB_COLOR0_ATTRIB, n), 13),
+                (cb_color(reg::CB_COLOR0_CMASK, n), (cmask_va(n) >> 8) as u32),
+                (cb_color(slice, n), 7),
+                (cb_color(reg::CB_COLOR0_CLEAR_WORD0, n), lo),
+                (cb_color(reg::CB_COLOR0_CLEAR_WORD1, n), hi),
+            ]);
+        }
+    }
+    regs.push((reg::SPI_SHADER_PGM_LO_PS, (LN_PS_VA >> 8) as u32));
+    regs.extend_from_slice(extra);
+    let mut d = dump(slots, &[Export::Fp16], &regs);
+    let code: Vec<u8> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
+    page_mut(&mut d, 0)[1024..1024 + code.len()].copy_from_slice(&code);
+    if fast_clear {
+        let start = 7 * SLOT_BYTES;
+        page_mut(&mut d, 2)[start..start + 6 * CMASK_BYTES].fill(0);
+    }
+    d
+}
+
+fn ln_dump(slots: &[Slot], fast_clear: bool) -> Dump {
+    let values: Vec<_> = LN_VALUES.to_vec();
+    ln_dump_with(
+        slots,
+        fast_clear,
+        &ps_values(&[Export::Fp16; 6], &values),
+        &[],
+    )
+}
+
+/// Clear words: the bytes the CB writes into a cleared tile. On GCN they are
+/// the element's memory bits, for sRGB already encoded (radeonsi
+/// si_set_clear_color packs with util_pack_color in the surface format).
+fn clear(n: usize) -> (u32, u32) {
+    (0x8040_2010 + n as u32, 0x3c00_3800 + n as u32)
+}
+fn clear_texel(n: usize, bytes: usize) -> Vec<u8> {
+    let (lo, hi) = clear(n);
+    (u64::from(lo) | u64::from(hi) << 32).to_le_bytes()[..bytes].to_vec()
+}
+
+/// Guest bytes at `va` after replaying `d` on `path` (published).
+fn guest_bytes(d: &Dump, path: (GpuMode, bool), va: u64, len: usize) -> (u64, Vec<u8>) {
+    let mut runtime = Runtime::default();
+    let mut engine = DrawEngine::default();
+    engine.mode = path.0;
+    engine.cpu_tiling = path.1;
+    runtime.lane.draws = Some(engine);
+    let mut pages = PageImages::default();
+    let summaries = d
+        .replay(&mut runtime, &mut pages, &mut Time, &mut Output::default())
+        .unwrap();
+    runtime
+        .lane
+        .draws
+        .as_mut()
+        .unwrap()
+        .flush_for("byte_capture", &runtime.device.mappings, &mut pages)
+        .unwrap();
+    let mut bytes = vec![0; len];
+    runtime
+        .device
+        .mappings
+        .read(&pages, fixture::CTX, va, &mut bytes)
+        .unwrap();
+    (summaries[0].executed_draws, bytes)
+}
+
+/// Little Nightmares' GBuffer configuration: six attachments of four formats,
+/// FP16 exports into 16F, 10:10:10:2 UNORM, BGRA8 UNORM and (LN's slot 3)
+/// BGRA8 sRGB, blend off, full and partial write masks, with and without
+/// CMASK fast clear. Every covered texel equals the GCN CB model bit for bit,
+/// except the sRGB slot's R, G, B, which are within one code of the f64
+/// reference (accepted gap; alpha exact). Uncovered texels keep the old bytes
+/// or, when fast-cleared, the clear words unchanged (also on the sRGB slot:
+/// the expansion writes the guest's encoded words, never through the host
+/// encode).
+#[test]
+#[ignore = "requires headless Vulkan; LN six-target GBuffer against the CB model"]
+fn ln_gbuffer_six_targets_match_the_cb_model() {
+    for srgb in [false, true] {
+        let full = ln_gbuffer(srgb);
+        let mut partial = full.clone();
+        partial[0].target_mask = 0xb;
+        partial[1].target_mask = 5;
+        partial[3].target_mask = 0xa;
+        partial[4].target_mask = 7;
+        for path in PATHS {
+            for (slots, fast_clear) in [
+                (&full, false),
+                (&partial, false),
+                (&full, true),
+                (&partial, true),
+            ] {
+                let d = ln_dump(slots, fast_clear);
+                let out = run(&d, path)
+                    .unwrap_or_else(|e| panic!("{path:?} srgb={srgb} {fast_clear}: {e}"));
+                for s in slots.iter() {
+                    let n = s.slot;
+                    let bytes = out[n].1;
+                    let old = if fast_clear {
+                        clear_texel(n, bytes)
+                    } else {
+                        vec![17; bytes]
+                    };
+                    let mask = s.target_mask & s.shader_mask;
+                    let want = ln_model(n, srgb, &old, mask);
+                    let ok = |p: &[u8]| {
+                        if srgb && n == 3 {
+                            within_gap(p, &want)
+                        } else {
+                            p == want
+                        }
+                    };
+                    let got = texel(&out[n], COVERED);
+                    assert!(
+                        ok(got),
+                        "{path:?} srgb={srgb} fast_clear={fast_clear} slot {n} mask {mask:#x}: {got:?} vs {want:?}"
+                    );
+                    assert_eq!(
+                        texel(&out[n], UNCOVERED),
+                        old,
+                        "{path:?} srgb={srgb} fast_clear={fast_clear} slot {n} outside"
+                    );
+                    // Every pixel is either drawn (one value) or old/clear.
+                    let pixels = &out[n].0;
+                    assert!(pixels.chunks_exact(bytes).all(|p| p == old || p == got));
+                }
+                if fast_clear {
+                    let (_, tags) = guest_bytes(&d, path, cmask_va(0), 6 * CMASK_BYTES);
+                    assert!(tags.iter().all(|&b| b == 0xff), "{path:?} CMASK expanded");
+                }
+            }
+        }
+    }
+}
+
+/// Pixel shader for the sRGB sweep (assembled with LLVM `llvm-mc
+/// -mcpu=gfx701`): from the pixel position (v2, v3; SPI_PS_INPUT_ENA 0x302)
+/// it forms `idx = y * 64 + x + base` and exports, to `mrt3`, the binary16
+/// values `min(idx + c * 4096, 0x3c00)` for R, G, B (c = 0, 1, 2) and R's
+/// value again as alpha. Every other slot gets its LN_VALUES constant.
+fn srgb_sweep_ps(base: u32) -> Vec<u32> {
+    let mut words = vec![
+        0x7e08_0f02, // v_cvt_u32_f32 v4, v2
+        0x7e0a_0f03, // v_cvt_u32_f32 v5, v3
+        0x340a_0a86, // v_lshlrev_b32 v5, 6, v5
+        0x4a08_0b04, // v_add_i32 v4, vcc, v4, v5
+        0x4a08_08ff,
+        base, // v_add_i32 v4, vcc, base, v4
+        0x4a0a_08ff,
+        0x1000, // v_add_i32 v5, vcc, 0x1000, v4
+        0x4a0c_08ff,
+        0x2000, // v_add_i32 v6, vcc, 0x2000, v4
+        0x2608_08ff,
+        0x3c00, // v_min_u32 v4, 0x3c00, v4
+        0x260a_0aff,
+        0x3c00, // v_min_u32 v5, 0x3c00, v5
+        0x260c_0cff,
+        0x3c00,      // v_min_u32 v6, 0x3c00, v6
+        0x7e08_1704, // v_cvt_f32_f16 v4, v4
+        0x7e0a_1705, // v_cvt_f32_f16 v5, v5
+        0x7e0c_1706, // v_cvt_f32_f16 v6, v6
+    ];
+    for (k, v) in LN_VALUES.iter().enumerate() {
+        let done = u32::from(k == 5) << 11;
+        let target = (k as u32) << 4;
+        if k == 3 {
+            // v_cvt_pkrtz_f16_f32 v0, v4, v5 and v1, v6, v4.
+            words.extend([0x5e00_0b04, 0x5e02_0906]);
+        } else {
+            for (i, x) in v.iter().enumerate() {
+                words.extend([0x7e0002ff | (i as u32) << 17, x.to_bits()]);
+            }
+            words.extend([
+                47 << 25 | 1 << 9 | 0x100,
+                47 << 25 | 1 << 17 | 3 << 9 | 0x102,
+            ]);
+        }
+        words.extend([0xf8001400 | done | target | 15, 0x00000100]);
+    }
+    words.push(0xbf810000); // s_endpgm
+    words
+}
+
+/// Every binary16 value in [0,1] (bits 0..=0x3c00), exported as FP16 into
+/// the sRGB slot 3 of Little Nightmares' six-target configuration (two
+/// full-screen RECTLIST draws of 64x64 pixels x 3 channels): the host's sRGB
+/// encode stays within one code of the f64 IEC 61966-2-1 reference applied to
+/// the exported binary16 value, which is also what GCN's CB receives, and
+/// alpha (linear) is exact. The values on both sides of each of the 255 code
+/// boundaries are among them and are checked by name.
+#[test]
+#[ignore = "requires headless Vulkan; sRGB encode of every FP16 value in [0,1] in the LN GBuffer"]
+fn srgb_slot_encodes_every_fp16_value_within_one_code() {
+    let slots = ln_gbuffer(true);
+    let mut codes = vec![None; 0x3c01];
+    for path in PATHS {
+        codes.iter_mut().for_each(|c| *c = None);
+        for base in [0, 12288] {
+            let d = ln_dump_with(
+                &slots,
+                false,
+                &srgb_sweep_ps(base),
+                &[
+                    (reg::SPI_PS_INPUT_ENA, 0x302),
+                    (reg::SPI_PS_INPUT_ADDR, 0x302),
+                    (reg::SPI_SHADER_PGM_RSRC1_PS, 0x002c_0001),
+                    (reg::VGT_PRIMITIVE_TYPE, 17),
+                ],
+            );
+            let out = run(&d, path).unwrap_or_else(|e| panic!("{path:?} base={base}: {e}"));
+            for idx in 0..4096u32 {
+                // SWAP_ALT: B, G, R, A.
+                let p = texel(&out[3], ((idx % 64) as usize, (idx / 64) as usize));
+                for (c, byte) in [(0, 2), (1, 1), (2, 0)] {
+                    let bits = (idx + c * 4096 + base).min(0x3c00) as usize;
+                    let code = p[byte];
+                    if let Some(prev) = codes[bits] {
+                        assert_eq!(prev, code, "{path:?} bits {bits:#x} differs between pixels");
+                    }
+                    codes[bits] = Some(code);
+                }
+                let alpha = half_value((idx + base).min(0x3c00) as u16);
+                // 0.5 * 255 = 127.5 is the only rounding tie among binary16
+                // values (2k+1)/510; its tie rule is outside this check.
+                if alpha == 0.5 {
+                    assert!(matches!(p[3], 127 | 128), "{path:?} alpha tie");
+                    continue;
+                }
+                assert_eq!(
+                    u32::from(p[3]),
+                    unorm(alpha as f32, 8),
+                    "{path:?} alpha of {alpha}"
+                );
+            }
+            // The other slots still receive their constants exactly.
+            for n in [0, 1, 2, 4, 5] {
+                let bytes = out[n].1;
+                assert!(out[n]
+                    .0
+                    .chunks_exact(bytes)
+                    .all(|p| p == ln_model(n, true, &vec![17; bytes], 15)));
+            }
+        }
+        let mut off_by_one = 0;
+        for (bits, code) in codes.iter().enumerate() {
+            let code = code.unwrap_or_else(|| panic!("{path:?} bits {bits:#x} not covered"));
+            let reference = srgb_code(half_value(bits as u16));
+            let diff = code.abs_diff(reference);
+            assert!(
+                diff <= 1,
+                "{path:?} {bits:#x} ({}) -> {code}, reference {reference}",
+                half_value(bits as u16)
+            );
+            off_by_one += usize::from(diff == 1);
+        }
+        // Both neighbours of every code boundary, by name.
+        let mut straddling = 0;
+        for k in 0..255u32 {
+            let boundary = f64::from(k) + 0.5;
+            let below = (0..=0x3c00u16)
+                .rev()
+                .find(|&b| srgb_code_exact(half_value(b)) < boundary)
+                .unwrap();
+            for bits in [below, below + 1] {
+                let code = codes[usize::from(bits)].unwrap();
+                assert!(
+                    code.abs_diff(srgb_code(half_value(bits))) <= 1,
+                    "{path:?} boundary {k}: {bits:#x} -> {code}"
+                );
+                straddling += 1;
+            }
+        }
+        assert_eq!(straddling, 510);
+        eprintln!(
+            "{path:?}: {} binary16 values, {off_by_one} one code from the reference, 0 further",
+            codes.len()
+        );
+    }
+}
+
+/// The ln24 GBuffer with blending on its sRGB slot and FAST_CLEAR with
+/// cleared CMASKs is refused by name before any target or CMASK access: no
+/// slot is expanded, no pixel or tag changes.
+#[test]
+#[ignore = "requires headless Vulkan; blended sRGB slot is refused without expanding"]
+fn blended_srgb_slot_is_refused_without_expanding() {
+    let mut slots = ln_gbuffer(true);
+    slots[3].blend = BLEND_ONE_ONE;
+    let d = ln_dump(&slots, true);
+    for path in PATHS {
+        let err = run(&d, path).unwrap_err();
+        assert!(
+            err.contains("skipped_target_format_or_blend_srgb_blend"),
+            "{path:?} {err}"
+        );
+        assert!(page_bytes_untouched(&d, path, 0..6), "{path:?}");
+        let (executed, tags) = guest_bytes(&d, path, cmask_va(0), 6 * CMASK_BYTES);
+        assert_eq!(executed, 0);
+        assert!(tags.iter().all(|&b| b == 0), "{path:?}");
+    }
+}
+
+/// A CMASK that shares bytes with another attached target is refused before
+/// any expansion.
+#[test]
+#[ignore = "requires headless Vulkan; MRT CMASK aliasing another target"]
+fn mrt_cmask_aliasing_another_target_is_refused() {
+    use enums::spi_shader_ex_format as e;
+    let slots = [
+        Slot {
+            col_format: e::SPI_SHADER_FP16_ABGR,
+            ..rgba8(0)
+        },
+        Slot {
+            col_format: e::SPI_SHADER_FP16_ABGR,
+            ..rgba8(1)
+        },
+    ];
+    let mut regs = ln_infos(&slots, false);
+    regs.extend([
+        (
+            cb_color(reg::CB_COLOR0_INFO, 0),
+            info(&slots[0]) | BLEND_CLAMP | FAST_CLEAR,
+        ),
+        (cb_color(reg::CB_COLOR0_ATTRIB, 0), 13),
+        // Slot 0's CMASK inside slot 1's pixels.
+        (
+            cb_color(reg::CB_COLOR0_CMASK, 0),
+            ((fixture::TARGET + SLOT_BYTES as u64) >> 8) as u32,
+        ),
+        (
+            cb_color(
+                opgpu_drawstate::catalog::index("CB_COLOR0_CMASK_SLICE").unwrap(),
+                0,
+            ),
+            7,
+        ),
+        (cb_color(reg::CB_COLOR0_CLEAR_WORD0, 0), 0),
+        (cb_color(reg::CB_COLOR0_CLEAR_WORD1, 0), 0),
+    ]);
+    let d = dump(&slots, &[Export::Fp16; 2], &regs);
+    for path in PATHS {
+        let err = run(&d, path).unwrap_err();
+        assert!(err.contains("skipped_cmask_plane_alias"), "{path:?} {err}");
+        assert!(page_bytes_untouched(&d, path, 0..2), "{path:?}");
+    }
+}

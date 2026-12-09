@@ -220,6 +220,13 @@ impl StencilState {
 /// `PIPE_FORMAT_R10G10B10A2_UNORM` (R in bits 0..9, A in 30..31) to
 /// `COLOR_2_10_10_10`, both with `SWAP_STD`; these are the bit layouts of
 /// Vulkan `B10G11R11_UFLOAT_PACK32` and `A2B10G10R10_UNORM_PACK32`.
+///
+/// sRGB `COLOR_8_8_8_8` (accepted gap, ADR-019 amendment 2026-12-09): both
+/// admitted swaps store raw bytes too. `SWAP_STD` puts R, G, B, A in memory
+/// (`R8G8B8A8_SRGB`), `SWAP_ALT` B, G, R, A (`B8G8R8A8_SRGB`, the byte order of
+/// the historical `Bgra8` image). Uploads, readbacks and tiling are buffer/image
+/// copies, which never convert, so the guest's encoded bytes move unchanged;
+/// only the attachment write encodes a linear shader output.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ColourFormat {
     /// `COLOR_8_8_8_8` UNORM, `SWAP_STD` or `SWAP_ALT`.
@@ -245,9 +252,13 @@ pub enum ColourFormat {
     Rg32Float,
     /// `COLOR_32_32_32_32` FLOAT, `SWAP_STD`.
     Rgba32Float,
+    /// `COLOR_8_8_8_8` SRGB, `SWAP_STD` (R, G, B, A in memory).
+    Rgba8Srgb,
+    /// `COLOR_8_8_8_8` SRGB, `SWAP_ALT` (B, G, R, A in memory).
+    Bgra8Srgb,
 }
 impl ColourFormat {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 13] = [
         Self::Bgra8,
         Self::R8Unorm,
         Self::R16Float,
@@ -259,6 +270,8 @@ impl ColourFormat {
         Self::A2B10G10R10Unorm,
         Self::Rg32Float,
         Self::Rgba32Float,
+        Self::Rgba8Srgb,
+        Self::Bgra8Srgb,
     ];
     /// Bytes per texel; equal to the GFX7 CB element size of the source format.
     pub fn bytes(self) -> usize {
@@ -270,7 +283,9 @@ impl ColourFormat {
             | Self::R32Float
             | Self::Rg16Float
             | Self::B10G11R11Float
-            | Self::A2B10G10R10Unorm => 4,
+            | Self::A2B10G10R10Unorm
+            | Self::Rgba8Srgb
+            | Self::Bgra8Srgb => 4,
             Self::Rgba16Float | Self::Rg32Float => 8,
             Self::Rgba32Float => 16,
         }
@@ -288,14 +303,25 @@ impl ColourFormat {
             Self::A2B10G10R10Unorm => vk::Format::A2B10G10R10_UNORM_PACK32,
             Self::Rg32Float => vk::Format::R32G32_SFLOAT,
             Self::Rgba32Float => vk::Format::R32G32B32A32_SFLOAT,
+            Self::Rgba8Srgb => vk::Format::R8G8B8A8_SRGB,
+            Self::Bgra8Srgb => vk::Format::B8G8R8A8_SRGB,
         }
     }
     /// Whether the attachment stores an alpha component.
     pub fn has_alpha(self) -> bool {
         matches!(
             self,
-            Self::Bgra8 | Self::Rgba16Float | Self::A2B10G10R10Unorm | Self::Rgba32Float
+            Self::Bgra8
+                | Self::Rgba16Float
+                | Self::A2B10G10R10Unorm
+                | Self::Rgba32Float
+                | Self::Rgba8Srgb
+                | Self::Bgra8Srgb
         )
+    }
+    /// sRGB-encoded storage: the attachment write encodes R, G and B.
+    pub fn is_srgb(self) -> bool {
+        matches!(self, Self::Rgba8Srgb | Self::Bgra8Srgb)
     }
     /// Floating-point (no clamping when blending) rather than fixed-point.
     pub fn is_float(self) -> bool {
@@ -376,6 +402,8 @@ mod tests {
             (F::A2B10G10R10Unorm, vk::Format::A2B10G10R10_UNORM_PACK32, 4, true, false),
             (F::Rg32Float, vk::Format::R32G32_SFLOAT, 8, false, true),
             (F::Rgba32Float, vk::Format::R32G32B32A32_SFLOAT, 16, true, true),
+            (F::Rgba8Srgb, vk::Format::R8G8B8A8_SRGB, 4, true, false),
+            (F::Bgra8Srgb, vk::Format::B8G8R8A8_SRGB, 4, true, false),
         ];
         assert_eq!(F::ALL.len(), expected.len());
         for (i, (f, vk, bytes, alpha, float)) in expected.into_iter().enumerate() {
@@ -385,6 +413,8 @@ mod tests {
         }
         let distinct: std::collections::BTreeSet<_> = F::ALL.iter().map(|f| f.vk()).collect();
         assert_eq!(distinct.len(), F::ALL.len());
+        let srgb: Vec<_> = F::ALL.into_iter().filter(|f| f.is_srgb()).collect();
+        assert_eq!(srgb, [F::Rgba8Srgb, F::Bgra8Srgb]);
     }
     #[test]
     fn combined_depth_stencil_copies_use_distinct_aspects_and_planar_offsets() {

@@ -1078,6 +1078,9 @@ mod depth_tests {
             (ColourFormat::A2B10G10R10Unorm, 4),
             (ColourFormat::Rg32Float, 8),
             (ColourFormat::Rgba32Float, 16),
+            // sRGB storage is raw in both swaps (no permutation).
+            (ColourFormat::Rgba8Srgb, 4),
+            (ColourFormat::Bgra8Srgb, 4),
         ] {
             let mut p = TransferPlan::new(layout(RowSize::Kib2, 13, bytes, 13, 9, 0), 13, 9, 1).unwrap();
             assert_eq!(p.colour, ColourFormat::Bgra8);

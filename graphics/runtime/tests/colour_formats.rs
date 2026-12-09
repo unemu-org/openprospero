@@ -971,11 +971,16 @@ fn colour_target_refusals_are_named() {
             number,
             ..r8_full
         };
-        assert_eq!(
-            refusal(case, &[]),
-            Some("skipped_target_format_or_blend"),
-            "{case:?}"
-        );
+        // The coarse key is split into named sub-reasons that keep it as a
+        // prefix (S35 MRT targets).
+        let want = if number == n::NUMBER_SRGB {
+            "skipped_target_format_or_blend_srgb"
+        } else if matches!(format, c::COLOR_11_11_10 | c::COLOR_10_10_10_2) {
+            "skipped_target_format_or_blend_format"
+        } else {
+            "skipped_target_format_or_blend_number_type"
+        };
+        assert_eq!(refusal(case, &[]), Some(want), "{case:?}");
     }
     // A non-STD swap on a new format.
     assert_eq!(
@@ -983,8 +988,27 @@ fn colour_target_refusals_are_named() {
             r8_full,
             &[(reg::CB_COLOR0_INFO, info(c::COLOR_8, 0, false) | 1 << 11)]
         ),
-        Some("skipped_target_format_or_blend")
+        Some("skipped_target_format_or_blend_comp_swap")
     );
+    // sRGB on a format other than 8_8_8_8 (accepted gap covers only RGBA8).
+    assert_eq!(
+        refusal(
+            r8_full,
+            &[(reg::CB_COLOR0_INFO, info(c::COLOR_8, 6, false))]
+        ),
+        Some("skipped_target_format_or_blend_srgb")
+    );
+    // CB_COLOR_CONTROL other than CB_NORMAL + ROP3 COPY on a single target.
+    for (control, reason) in [
+        (0x00cc_0018, "skipped_target_format_or_blend_degamma"),
+        (0x0066_0010, "skipped_target_format_or_blend_rop3"),
+    ] {
+        assert_eq!(
+            refusal(r8_full, &[(reg::CB_COLOR_CONTROL, control)]),
+            Some(reason),
+            "{control:#x}"
+        );
+    }
     // Export formats the target cannot take.
     for (case, col) in [
         (r8_full, e::SPI_SHADER_UNORM16_ABGR),
@@ -1498,5 +1522,160 @@ fn rgb_write_mask_keeps_loaded_alpha() {
         want[6..8].copy_from_slice(&[17, 17]);
         assert_eq!(texel(&pixels, bytes, COVERED), want, "{path:?}");
         assert_eq!(texel(&pixels, bytes, UNCOVERED), [17; 8], "{path:?}");
+    }
+}
+
+/// sRGB RGBA8 single target, Mesa's programming: FP16_ABGR exports.
+fn srgb8(swap: u32) -> (Case, [(u32, u32); 1]) {
+    use enums::{color_format as c, spi_shader_ex_format as e, surface_number as n};
+    (
+        Case {
+            format: c::COLOR_8_8_8_8,
+            number: n::NUMBER_SRGB,
+            col_format: e::SPI_SHADER_FP16_ABGR,
+            export: Export::Fp16,
+            round_mode: false,
+        },
+        [(
+            reg::CB_COLOR0_INFO,
+            info(c::COLOR_8_8_8_8, n::NUMBER_SRGB, false) | swap << 11,
+        )],
+    )
+}
+
+/// Accepted gap (ADR-019 amendment 2026-12-09): unblended sRGB RGBA8 single
+/// targets are admitted with either swap, also with 32-bit exports; blending
+/// stays a named refusal, and so do ROUND_MODE=1 and the reversed swaps.
+#[test]
+fn srgb_single_targets_are_admitted_unblended() {
+    use enums::spi_shader_ex_format as e;
+    for swap in [0, 1] {
+        let (case, info) = srgb8(swap);
+        assert_eq!(refusal(case, &info), None, "swap {swap}");
+        let full = Case {
+            col_format: e::SPI_SHADER_32_ABGR,
+            export: Export::Full(15),
+            ..case
+        };
+        assert_eq!(refusal(full, &info), None, "swap {swap} 32_ABGR");
+        let mut blended = info.to_vec();
+        blended.push((reg::CB_BLEND0_CONTROL, 1 << 30 | 1 | 1 << 8));
+        assert_eq!(
+            refusal(case, &blended),
+            Some("skipped_target_format_or_blend_srgb_blend"),
+            "swap {swap}"
+        );
+        assert_eq!(
+            refusal(case, &[(reg::CB_COLOR0_INFO, info[0].1 | 1 << 18)]),
+            Some("skipped_CB_COLOR0_INFO_ROUND_MODE")
+        );
+    }
+    for swap in [2, 3] {
+        let (case, info) = srgb8(swap);
+        assert_eq!(
+            refusal(case, &info),
+            Some("skipped_target_format_or_blend_comp_swap")
+        );
+    }
+}
+
+/// IEC 61966-2-1 linear-to-sRGB encode in f64, as an 8-bit code.
+fn srgb_code(linear: f64) -> u8 {
+    let l = linear.clamp(0.0, 1.0);
+    let e = if l <= 0.003_130_8 {
+        12.92 * l
+    } else {
+        1.055 * l.powf(1.0 / 2.4) - 0.055
+    };
+    (e * 255.0).round() as u8
+}
+
+/// A first draw through one number type (sRGB or UNORM) of RGBA8, then a
+/// second draw on the same bytes through the other that writes only alpha
+/// (CB_TARGET_MASK=8). The second draw must reload the first draw's
+/// published raw bytes and publish them unchanged: R, G, B equal what the
+/// first draw alone stores, on every path, never decoded or re-encoded.
+/// A single sRGB draw with an alpha-only mask likewise keeps the loaded R,
+/// G, B bytes (17), and the sRGB codes are within one of the reference.
+#[test]
+#[ignore = "requires headless Vulkan; sRGB/UNORM alias reloads keep raw bytes"]
+fn srgb_and_unorm_aliases_keep_raw_bytes() {
+    use enums::{color_format as c, surface_number as n};
+    // FP16-exact, no 8-bit rounding ties in either encoding.
+    let values = [0.25f32, 0.75, 0.125, 0.375];
+    let alpha = (0.375f32 * 255.0).round() as u8;
+    let code: Vec<u8> = ps(values, Export::Fp16)
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    for path in PATHS {
+        for swap in [0u32, 1] {
+            let (case, srgb_info) = srgb8(swap);
+            let srgb_info = srgb_info[0].1;
+            let unorm_info = info(c::COLOR_8_8_8_8, n::NUMBER_UNORM, false) | swap << 11;
+            // Memory position of R, G, B, A.
+            let at = |i: usize| if swap == 0 { i } else { [2, 1, 0, 3][i] };
+            for (first, second) in [(srgb_info, unorm_info), (unorm_info, srgb_info)] {
+                let base = |second_draw: bool| {
+                    let mut d = dump(case, &[(reg::CB_COLOR0_INFO, first)]);
+                    page_mut(&mut d, 0)[256..256 + code.len()].copy_from_slice(&code);
+                    if second_draw {
+                        edit_ib(&mut d, |words| {
+                            let draw = words
+                                .iter()
+                                .position(|&w| w == pkt3(opcode::DRAW_INDEX_AUTO, 1, false))
+                                .unwrap();
+                            let mut extra = Vec::new();
+                            for (r, v) in [(reg::CB_COLOR0_INFO, second), (reg::CB_TARGET_MASK, 8)]
+                            {
+                                extra.extend([
+                                    pkt3(opcode::SET_CONTEXT_REG, 1, false),
+                                    r - 0xa000,
+                                    v,
+                                ]);
+                            }
+                            extra.extend_from_slice(&words[draw..draw + 3]);
+                            words.splice(draw + 3..draw + 3, extra);
+                        });
+                    }
+                    d
+                };
+                let (one, bytes) = execute(&base(false), path, 1);
+                let (two, _) = execute(&base(true), path, 2);
+                let alone = texel(&one, bytes, COVERED).to_vec();
+                for i in 0..3 {
+                    let want = if first == srgb_info {
+                        srgb_code(f64::from(values[i]))
+                    } else {
+                        (values[i] * 255.0).round() as u8
+                    };
+                    assert!(
+                        alone[at(i)].abs_diff(want) <= u8::from(first == srgb_info),
+                        "{path:?} swap={swap} component {i}: {alone:?}"
+                    );
+                }
+                assert_eq!(alone[at(3)], alpha, "{path:?} swap={swap}");
+                assert_eq!(
+                    texel(&two, bytes, COVERED),
+                    alone,
+                    "{path:?} swap={swap} first={first:#x}: second draw changed R, G, B"
+                );
+                assert_eq!(texel(&two, bytes, UNCOVERED), [17; 4], "{path:?}");
+            }
+            // One sRGB draw, alpha only: R, G, B keep the loaded 17s.
+            let mut d = dump(
+                case,
+                &[(reg::CB_COLOR0_INFO, srgb_info), (reg::CB_TARGET_MASK, 8)],
+            );
+            page_mut(&mut d, 0)[256..256 + code.len()].copy_from_slice(&code);
+            let (pixels, bytes) = execute(&d, path, 1);
+            let mut want = [17u8; 4];
+            want[at(3)] = alpha;
+            assert_eq!(
+                texel(&pixels, bytes, COVERED),
+                want,
+                "{path:?} swap={swap} alpha-only sRGB draw"
+            );
+        }
     }
 }

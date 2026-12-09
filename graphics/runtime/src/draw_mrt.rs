@@ -17,6 +17,10 @@
 //! - targets sharing physical bytes with each other or with Z, stencil or
 //!   HTILE are refused (`skipped_mrt_target_overlap`): their publication
 //!   order would be undefined;
+//! - a target with CMASK fast clear (`INFO.FAST_CLEAR`) has every cleared
+//!   tile expanded before the draw (`colour_block::expand_before_draw`), the
+//!   single-target rule applied per attached slot; FMASK is refused
+//!   (`skipped_target_fmask`);
 //! - per-attachment blend states or write masks need `independentBlend`
 //!   (`skipped_host_independent_blend`), the highest slot must be below
 //!   `maxColorAttachments` (`skipped_host_colour_attachment_count`).
@@ -48,11 +52,19 @@ impl MrtTarget {
     fn new(d: &DrawState, t: &ColorTarget) -> Result<Self, DrawError> {
         let surface = opgpu_surface::resolve::color_target(&Tables::liverpool(RowSize::Kib2), t)
             .map_err(|_| DrawError::Skip("skipped_target_layout"))?;
-        if surface.metadata != Default::default() || surface.bytes > 128 * 1024 * 1024 {
+        if surface.metadata.fmask {
+            return skip("skipped_target_fmask");
+        }
+        // INFO.FAST_CLEAR alone is ordinary here, as for a single target:
+        // execute_inner expanded every cleared CMASK tile of every attached
+        // target before run() (colour_block::expand_before_draw), so memory
+        // holds every pixel.
+        if surface.metadata.htile || surface.bytes > 128 * 1024 * 1024 {
             return skip("skipped_target_metadata_or_extent");
         }
-        let format = colour::surface_storage(&surface, t.comp_swap())
-            .ok_or(DrawError::Skip("skipped_target_format_or_blend"))?;
+        let format = colour::surface_storage(&surface, t.comp_swap()).ok_or(DrawError::Skip(
+            colour::storage_refusal(t.format(), t.number_type()),
+        ))?;
         Ok(Self {
             slot: t.slot,
             comp_swap: t.comp_swap(),
