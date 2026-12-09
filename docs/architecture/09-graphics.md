@@ -866,6 +866,12 @@ Strategy: S10 (`op-5ry.14`).
   Blended sRGB draws keep their refusal. A console table of the encoder would close the gap. The gap
   is recorded in ADR-019.
 
+- **Amendment 2026-12-09 (S35 Little Nightmares, op-1y2.22, owner decision): reads of killed
+  quads.** After a pixel kill that does not narrow EXEC, lanes of fully killed quads still run on
+  the host and may issue texture and buffer reads that GCN skips. The owner accepted this: such
+  reads are admitted, writes, exports and LDS still require the lane to be out of EXEC, and a host
+  fault in such a lane fails the draw by name instead of producing output. Recorded in ADR-019.
+
 ## Elements
 
 | Element | Location |

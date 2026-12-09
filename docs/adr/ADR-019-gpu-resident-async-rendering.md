@@ -189,6 +189,18 @@ eager publication:
   yet measured on a console. Blending into sRGB targets is not admitted by this amendment and keeps
   its named refusal.
 
+- **Amendment 2026-12-09 (accepted gap, owner decision, op-1y2.22): reads of killed quads (W3).**
+  After a pixel-shader kill branch (`s_cbranch_scc*` on the SCC of a per-lane mask), the host runs
+  the surviving side in every invocation, while GCN skips a wave whose lanes are all killed. A lane
+  of a quad whose four lanes are all killed may therefore run vector memory reads (image
+  sample/load/gather, buffer and typed-buffer loads) and fault-checked ALU operations
+  (`v_div_scale_f32`) that the hardware would not run. Stores, atomics, LDS, FLAT and exports stay
+  fail-closed: the proof still requires EXEC 0 for such a lane at each of them, so a value read in
+  that lane cannot reach memory or the colour/depth output. Accepted: if such a read or operation
+  raises a host fault (`ImageQuad`, `ImageDescriptor`, `ImageLod`, `Memory`, `Resource`, `Format`,
+  `DivScale`), the draw is reported as failed by name although the hardware would have completed
+  it. The result is never silently wrong.
+
 ## Sources
 
 - `docs/architecture/09-graphics.md` (publication rules, host import, S33 decision).
