@@ -13,6 +13,10 @@ use std::{
 
 /// Bound each admitted image and snapshot; shared with runtime admission.
 pub const MAX_NATIVE_TEXTURE_BYTES: usize = 64 * 1024 * 1024;
+/// New image bytes (image plus staging) one submit may create before the idle
+/// trim runs inside the submit (S35 ln27, docs/research/s35-ln27-oom.md).
+/// The submit-end trim alone let a long submit keep every superseded version.
+pub(super) const WITHIN_SUBMIT_TRIM_BYTES: usize = 4 * MAX_NATIVE_TEXTURE_BYTES;
 
 #[derive(Clone, Debug)]
 /// An immutable image version. IDs must be unique across versions and devices;
@@ -249,6 +253,10 @@ pub struct TextureStats {
     pub image_released_conversion_bytes: u64,
     pub image_full_overwrites: u64,
     pub image_trims: u64,
+    /// Trims run inside a submit by `WITHIN_SUBMIT_TRIM_BYTES` of new images,
+    /// and the evictions among `image_evictions` that they made.
+    pub image_within_submit_trims: u64,
+    pub image_within_submit_evictions: u64,
     pub descriptor_sets: u64,
     pub descriptor_updates: u64,
     pub uploaded_bytes: u64,
@@ -462,6 +470,8 @@ pub(super) struct Textures {
     budget: ImageBudget,
     samplers: HashMap<TextureSampler, Arc<Sampler>>,
     descriptors: preparation::Cache<DescriptorKey, Arc<DescriptorAllocation>, 128>,
+    /// Image and staging bytes created since the last trim of either kind.
+    created_since_trim: usize,
     pub stats: TextureStats,
 }
 // Count each logical surface once per submit, even for untracked content
@@ -526,6 +536,7 @@ impl Textures {
     /// no reference drops between the idle sum and candidate selection below.
     pub(super) fn evict_idle(&mut self, limit: usize) {
         self.stats.image_trims += 1;
+        self.created_since_trim = 0;
         for image in self.images.values_mut() {
             // Completion alone is insufficient: a queued draw or recovery
             // prefix may still own this immutable version. Only the cache's
@@ -594,6 +605,81 @@ impl Textures {
         self.stats.image_idle_budget_bytes = budget as u64;
         self.stats.image_working_set_bytes = self.budget.working_set_bytes() as u64;
     }
+    /// Charge `bytes` of a new image; true once the bytes created since the
+    /// last trim reach `WITHIN_SUBMIT_TRIM_BYTES`. One add per created image.
+    fn charge_created(&mut self, bytes: usize) -> bool {
+        self.created_since_trim = self.created_since_trim.saturating_add(bytes);
+        self.created_since_trim >= WITHIN_SUBMIT_TRIM_BYTES
+    }
+    /// The submit-end idle trim, run inside a submit when new images reach
+    /// `WITHIN_SUBMIT_TRIM_BYTES` (S35 ln27). A submit whose draws keep
+    /// creating new versions (a thrashing snapshot cache upstream, or many new
+    /// textures) otherwise holds every superseded version until it ends; the
+    /// memory plan reserves one recording interval, not those. Same budget
+    /// and LRU order as `evict_idle`, but only versions the cache owns alone
+    /// and whose upload completed (`ready`) are destroyed: no queued, sealed,
+    /// recovery or in-flight owner remains (Arc) and no recorded upload is
+    /// pending. Conversion resources and the gauges stay with `evict_idle`.
+    pub(super) fn evict_idle_within_submit(&mut self, limit: usize) -> WithinSubmitTrim {
+        self.stats.image_within_submit_trims += 1;
+        let created = std::mem::take(&mut self.created_since_trim);
+        let budget = self.budget.idle_bytes(limit);
+        let (mut cached, mut referenced, mut idle) = (0usize, 0usize, 0usize);
+        let mut candidates = Vec::new();
+        for (&id, image) in &self.images {
+            cached += image.bytes;
+            if Arc::strong_count(image) > 1 {
+                referenced += image.bytes;
+                continue;
+            }
+            idle += image.retained_bytes();
+            if image.ready.load(Ordering::Acquire) {
+                candidates.push((self.used.get(&id).copied().unwrap_or(0), id));
+            }
+        }
+        candidates.sort_unstable();
+        let mut trim = WithinSubmitTrim {
+            created,
+            images: self.images.len(),
+            cached,
+            referenced,
+            idle,
+            budget,
+            ..Default::default()
+        };
+        for (_, id) in candidates {
+            if trim.idle <= budget {
+                break;
+            }
+            let image = self.images.remove(&id).unwrap();
+            let storage = image.retained_bytes();
+            trim.idle -= storage;
+            trim.evicted += 1;
+            trim.evicted_retained += storage;
+            self.used.remove(&id);
+            self.stats.image_evictions += 1;
+            self.stats.image_within_submit_evictions += 1;
+            self.stats.image_evicted_bytes += image.bytes as u64;
+            self.stats.image_evicted_retained_bytes += storage as u64;
+        }
+        trim
+    }
+}
+/// One within-submit trim, for its bounded log line.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct WithinSubmitTrim {
+    /// Image and staging bytes created since the previous trim.
+    pub created: usize,
+    /// The cache before eviction: versions, their image bytes, and the image
+    /// bytes prepared draws still hold.
+    pub images: usize,
+    pub cached: usize,
+    pub referenced: usize,
+    /// Idle retained bytes after eviction, and the idle budget.
+    pub idle: usize,
+    pub budget: usize,
+    pub evicted: usize,
+    pub evicted_retained: usize,
 }
 struct Image {
     descriptor_identity: Arc<()>,
@@ -1111,6 +1197,21 @@ impl Vk {
         let base = texture_idle_base(heap_bytes);
         (crate::memory_budget::scaled(base as u64, scale) as usize).max(working_set.min(base))
     }
+    /// Charge a new image's bytes on the miss path, before its allocation;
+    /// once `WITHIN_SUBMIT_TRIM_BYTES` were created since the last trim, run
+    /// the idle trim with the submit-end limit (S35 ln27). Never on a hit; a
+    /// submit that creates less than the threshold never trims here.
+    fn bound_texture_growth(&self, cache: &mut Textures, bytes: usize) {
+        if !cache.charge_created(bytes) {
+            return;
+        }
+        let limit = self.texture_idle_limit_for(cache.working_set_bytes());
+        let t = cache.evict_idle_within_submit(limit);
+        // Bounded: one line per WITHIN_SUBMIT_TRIM_BYTES of new images.
+        crate::profile_eprintln!("opgpu: phase=texture_trim_within_submit created_bytes={} images={} cached_bytes={} referenced_bytes={} idle_bytes={} idle_budget_bytes={} evicted={} evicted_retained_bytes={} trims_total={}",
+            t.created, t.images, t.cached, t.referenced, t.idle, t.budget, t.evicted,
+            t.evicted_retained, cache.stats.image_within_submit_trims);
+    }
 
     pub fn texture_stats(&self) -> TextureStats {
         self.textures.lock().unwrap().stats
@@ -1216,6 +1317,7 @@ impl Vk {
                     cache.stats.images_updated += 1;
                     image
                 } else {
+                    self.bound_texture_growth(&mut cache, tiled.plan.output_bytes());
                     let mut objects = self.image_objects(
                         data.width,
                         data.height,
@@ -1336,6 +1438,12 @@ impl Vk {
                     cache.used.remove(&id);
                     cache.images.remove(&id).unwrap()
                 } else {
+                    // The image and its staging buffer (retained_bytes).
+                    let created = data
+                        .tiled
+                        .as_ref()
+                        .map_or(data.pixels.len(), |t| t.plan.output_bytes());
+                    self.bound_texture_growth(&mut cache, created + data.pixels.len());
                     let objects = self.sampled_image_objects(
                         data.width,
                         data.height,
@@ -2783,6 +2891,98 @@ pub(super) mod tests {
             !crate::lifetime_tests::events().contains(&crate::lifetime_tests::Event::FenceComplete)
         );
         drop(held);
+    }
+
+    /// S35 ln27: idle versions a submit superseded are trimmed inside the
+    /// submit with the submit-end budget and LRU order; held and unfinished
+    /// versions stay, and the submit-end gauges are left alone.
+    #[test]
+    fn within_submit_trim_evicts_only_ready_cache_owned_versions_in_lru_order() {
+        let gpu = crate::lifetime_tests::gpu();
+        let atlas = MAX_NATIVE_TEXTURE_BYTES;
+        let mut cache = Textures::default();
+        for id in 0..6 {
+            let image = image(&gpu, id, atlas);
+            // Unfinished upload: never destroyed inside a submit.
+            image.ready.store(id != 1, Ordering::Release);
+            cache.used.insert(id, id);
+            cache.images.insert(id, Arc::new(image));
+        }
+        let held = cache.images[&0].clone();
+        cache.created_since_trim = WITHIN_SUBMIT_TRIM_BYTES;
+        // Working set 0: the budget is the two-image floor.
+        let trim = cache.evict_idle_within_submit(8 * atlas);
+        assert_eq!(trim.budget, 2 * atlas);
+        assert_eq!(trim.created, WITHIN_SUBMIT_TRIM_BYTES);
+        assert_eq!((trim.images, trim.cached, trim.referenced), (6, 6 * atlas, atlas));
+        // Idle: 1 (unfinished) and 2..=5; 2, 3 and 4 are the oldest ready ones.
+        assert_eq!(trim.evicted, 3);
+        assert_eq!(trim.evicted_retained, 3 * atlas);
+        assert_eq!(trim.idle, 2 * atlas);
+        assert!(cache.images.contains_key(&0) && cache.images.contains_key(&1));
+        assert!(!cache.images.contains_key(&2) && !cache.images.contains_key(&3));
+        assert!(!cache.images.contains_key(&4) && cache.images.contains_key(&5));
+        assert_eq!(cache.created_since_trim, 0);
+        assert_eq!(cache.stats.image_within_submit_trims, 1);
+        assert_eq!(cache.stats.image_within_submit_evictions, 3);
+        assert_eq!(cache.stats.image_evictions, 3);
+        assert_eq!(cache.stats.image_evicted_bytes, (3 * atlas) as u64);
+        assert_eq!(cache.stats.image_trims, 0);
+        assert_eq!(cache.stats.image_idle_budget_bytes, 0);
+        // Within budget: nothing more goes, held or not.
+        drop(held);
+        let trim = cache.evict_idle_within_submit(8 * atlas);
+        assert_eq!((trim.evicted, trim.idle, trim.referenced), (1, 2 * atlas, 0));
+        assert!(!cache.images.contains_key(&0), "least recently used ready version");
+        assert!(cache.images.contains_key(&1) && cache.images.contains_key(&5));
+        // The submit-end trim restarts the creation count.
+        cache.created_since_trim = 7;
+        cache.evict_idle(8 * atlas);
+        assert_eq!(cache.created_since_trim, 0);
+        assert!(
+            !crate::lifetime_tests::events().contains(&crate::lifetime_tests::Event::FenceComplete)
+        );
+    }
+
+    /// The trim runs on the miss path before a new image is allocated, and
+    /// only once a submit has created `WITHIN_SUBMIT_TRIM_BYTES`; below that
+    /// a miss changes nothing (no scan, no eviction).
+    #[test]
+    fn misses_trim_inside_a_submit_only_past_the_creation_threshold() {
+        use crate::lifetime_tests::{events, Event};
+        let atlas = MAX_NATIVE_TEXTURE_BYTES;
+        for created in [0, WITHIN_SUBMIT_TRIM_BYTES - 8] {
+            let gpu = crate::lifetime_tests::gpu();
+            {
+                let mut cache = gpu.textures.lock().unwrap();
+                for id in 10..16 {
+                    cache.used.insert(id, id);
+                    cache.images.insert(id, Arc::new(image(&gpu, id, atlas)));
+                }
+                cache.created_since_trim = created;
+            }
+            // A new allocation identity: no reuse candidate. The fake device
+            // refuses the image allocation that follows the trim.
+            let binding = binding(2, 2);
+            assert!(gpu
+                .texture_descriptors([&[binding], &[]], [vk::DescriptorSetLayout::null(); 2])
+                .is_err());
+            assert!(events().contains(&Event::Object("image_allocation_attempt", 1)));
+            let mut cache = gpu.textures.lock().unwrap();
+            let trimmed = created != 0;
+            assert_eq!(cache.stats.image_within_submit_trims, u64::from(trimmed));
+            // 1x1 RGBA8: 4 image + 4 staging bytes crossed the threshold.
+            let (evicted, left) = if trimmed { (4, 2) } else { (0, 6) };
+            assert_eq!(cache.stats.image_within_submit_evictions, evicted);
+            assert_eq!(cache.images.len(), left);
+            if trimmed {
+                assert!(cache.images.contains_key(&14) && cache.images.contains_key(&15));
+                assert_eq!(cache.created_since_trim, 0);
+            } else {
+                assert_eq!(cache.created_since_trim, 8);
+            }
+            cache.images.clear();
+        }
     }
 
     #[test]
