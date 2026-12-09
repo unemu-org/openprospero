@@ -228,7 +228,7 @@ measured hardware scheduling contract.
   pointer faults the queue.
 - **Execution.** Each queue has its own register state. Accepted: `NOP`, `SET_SH_REG` of the
   `COMPUTE_*` window (0x2e00…0x2e7f), `DISPATCH_DIRECT`, `DISPATCH_INDIRECT` with its 64-bit argument
-  address, `WRITE_DATA` (ME), `WAIT_REG_MEM` (ME, memory), `RELEASE_MEM` without an interrupt,
+  address, `WRITE_DATA` (ME), `WAIT_REG_MEM` (ME, memory), `RELEASE_MEM` (its interrupt: see Fences),
   `ACQUIRE_MEM`, `DMA_DATA` (ME), `EVENT_WRITE`, and `INDIRECT_BUFFER` (not `CHAIN` out of the ring).
   Each keeps the validation the graphics queue applies. Every other packet faults the queue by name.
 - **Read pointer.** It moves past a packet only after the packet executed and its stores were
@@ -256,8 +256,11 @@ measured hardware scheduling contract.
   read pointer stays on the faulting packet and no later fence of the queue is written. The runtime
   logs the fault; a graphics wait on that queue's fence then fails as above.
 - **Fences.** Labels from a ring are written and reported as `LABEL` with `int_sel` 0. A
-  `RELEASE_MEM` that asks for an interrupt is refused: `LABEL` carries no queue identity, and the
-  kernel would raise the graphics queue's event. Compute and graphics labels share one response's
+  `RELEASE_MEM` that asks for an interrupt (`INT_SEL` != 0) still performs its data write and is
+  reported with `int_sel` 0; only the interrupt is not delivered, because `LABEL` carries no queue
+  identity and the kernel would raise the graphics queue's event. The runtime records that as the
+  named gap `compute_release_mem_interrupt` (amended 2026-12-08, S35 ln17: refusing the whole
+  packet dropped the label a ring then waited on). Compute and graphics labels share one response's
   label-event budget across all queues, acquisitions and service rounds. Exhaustion precedes the
   store, including on an empty-submit kick.
 

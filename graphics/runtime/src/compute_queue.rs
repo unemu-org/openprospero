@@ -323,7 +323,7 @@ impl Queues {
         for ((_, id), q) in self.queues.range((ctx, 0)..=(ctx, u32::MAX)) {
             let what = match (&q.fault, &q.pending) {
                 (Some(f), _) => format!("faulted: {f}"),
-                (None, Some(_)) => "blocked at a wait".to_string(),
+                (None, Some(p)) => p.blocked_at(&q.map),
                 (None, None) => "idle (doorbell equals read pointer)".to_string(),
             };
             out.push(format!(

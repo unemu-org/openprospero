@@ -269,16 +269,17 @@ impl Diagnostics {
         self.commands.is_multiple_of(4096)
     }
 }
-struct Events {
+struct Events<'a> {
     events: Vec<Event>,
     verbose: bool,
     packets: u64,
     capture_ib_faults: bool,
     ib_faults: Vec<crate::executor::IbFault>,
     label_writes: Vec<crate::executor::LabelWrite>,
+    ring_capture: Option<&'a mut crate::capture::Capture>,
     log_us: u64,
 }
-impl Sink for Events {
+impl Sink for Events<'_> {
     fn label_write(&mut self, write: crate::executor::LabelWrite) {
         self.label_writes.push(write);
     }
@@ -287,6 +288,13 @@ impl Sink for Events {
     }
     fn ib_fault(&mut self, fault: crate::executor::IbFault) {
         self.ib_faults.push(fault);
+    }
+    fn ring_ib(&mut self, ib: crate::executor::RingIb<'_>) {
+        if let Some(capture) = &mut self.ring_capture {
+            if let Err(error) = capture.ring_ibs(&[ib]) {
+                profile_eprintln!("opgpu: compute ring IB capture failed: {error}");
+            }
+        }
     }
     fn event(&mut self, event: Event) {
         self.events.push(event);
@@ -698,15 +706,6 @@ impl<C: Clock> Session<C> {
                 }
             }
         }
-        let mut events = Events {
-            events: Vec::new(),
-            verbose: self.verbose,
-            packets: 0,
-            capture_ib_faults: self.capture.is_some(),
-            ib_faults: Vec::new(),
-            label_writes: Vec::new(),
-            log_us: 0,
-        };
         let previous_policy = if h.ty == 0x42 {
             Some(self.runtime.scanout_policy_revision())
         } else {
@@ -819,6 +818,16 @@ impl<C: Clock> Session<C> {
         if async_head.is_some() && !self.runtime.defer_waits {
             self.runtime.limits.queue_wait_rounds = 0;
         }
+        let mut events = Events {
+            events: Vec::new(),
+            verbose: self.verbose,
+            packets: 0,
+            capture_ib_faults: self.capture.is_some(),
+            ib_faults: Vec::new(),
+            label_writes: Vec::new(),
+            ring_capture: self.capture.as_mut(),
+            log_us: 0,
+        };
         let result = if let Err(fault) = capture_publication {
             Err(fault)
         } else if matches!(
@@ -845,6 +854,12 @@ impl<C: Clock> Session<C> {
             )
         } else {
             Err(Fault::BadMessage("unsupported live command".into()))
+        };
+        // Ring records were selected and charged synchronously while their
+        // execution bytes were borrowed; no response-wide snapshots remain.
+        let events: Events<'static> = Events {
+            ring_capture: None,
+            ..events
         };
         self.runtime.limits.queue_wait_rounds = saved_rounds;
         if result.is_ok() && h.ty == proto::DOORBELL {
@@ -1896,6 +1911,68 @@ impl<C: Clock + Send> Backend for Session<C> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ring_capture_selects_and_spends_budgets_during_observation() {
+        // Model one response observing 63 almost-16-MiB acquisitions/IBs.
+        // The live sink borrows each snapshot and writes at most 512 KiB total,
+        // including records observed by a later response after exhaustion.
+        let bytes = vec![0x5a; (16 << 20) - 4];
+        for selected in [None, Some(2), Some(3)] {
+            let directory = std::env::temp_dir().join(format!(
+                "opgpu-ring-capture-{}-{}-{selected:?}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let mut capture = crate::capture::Capture::new(directory.clone()).unwrap();
+            if let Some(ctx) = selected {
+                capture = capture.ib_context(ctx);
+            }
+            for response in 0..2 {
+                let mut sink = Events {
+                    events: Vec::new(),
+                    verbose: false,
+                    packets: 0,
+                    capture_ib_faults: true,
+                    ib_faults: Vec::new(),
+                    label_writes: Vec::new(),
+                    ring_capture: Some(&mut capture),
+                    log_us: 0,
+                };
+                for i in 0..63 {
+                    sink.ring_ib(crate::executor::RingIb {
+                        ctx: 3,
+                        queue: i + 1,
+                        depth: (i % 2) as u8,
+                        va: 0x10000,
+                        bytes: &bytes,
+                    });
+                }
+                // Records already exist before the response/sink is dropped.
+                let manifest = std::fs::read_to_string(directory.join("captures.jsonl")).unwrap();
+                let lines: Vec<_> = manifest.lines().collect();
+                assert_eq!(lines.len(), if selected == Some(3) { 8 } else { 0 });
+                let mut saved = 0;
+                for (i, line) in lines.iter().enumerate() {
+                    let record: serde_json::Value = serde_json::from_str(line).unwrap();
+                    assert_eq!(record["size"], bytes.len());
+                    assert_eq!(record["captured"], 65536);
+                    assert_eq!(record["truncated"], true);
+                    assert_eq!(record["depth"], i % 2);
+                    let data =
+                        std::fs::read(directory.join(record["file"].as_str().unwrap())).unwrap();
+                    assert_eq!(data, bytes[..65536]);
+                    saved += data.len();
+                }
+                assert!(saved <= 524288, "response {response}");
+            }
+            drop(capture);
+            std::fs::remove_dir_all(directory).unwrap();
+        }
+    }
 
     mod display_scheduler_tests {
         use super::*;

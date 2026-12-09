@@ -48,7 +48,13 @@ pub(crate) type MissingImageCoords = BTreeMap<usize, ImageCoords>;
 pub(crate) struct Access {
     reads: Vec<usize>,
     writes: Vec<usize>,
+    /// READFIRSTLANE reads lane zero even if EXEC is empty (CI ISA, p. 12-102).
+    /// Active-lane definitions alone cannot prove its VGPR source valid.
+    reads_whole_wave: bool,
     changes_exec: bool,
+    /// Every EXEC change of this instruction leaves a subset of the incoming
+    /// EXEC active (`exec & x`): lanes it keeps were active before.
+    narrows_exec: bool,
 }
 impl Access {
     pub fn operand(&mut self, o: Operand, width: u8, read: bool) {
@@ -89,6 +95,7 @@ impl Access {
     }
     pub fn implicit(&mut self, i: &Instruction) {
         let n = i.name();
+        self.reads_whole_wave = n == "v_readfirstlane_b32";
         // SCC writes follow AMD table 5.2. Unimplemented opcodes still fail in
         // the interpreter, so they cannot make any initialized result visible.
         let sets_scc = match i.format {
@@ -165,14 +172,35 @@ impl Access {
         if n.starts_with("v_cmpx") || n.starts_with("v_cmpsx") {
             self.changes_exec = true;
         }
+        // Narrowing forms only (CI ISA S_AND_SAVEEXEC_B64: EXEC = S0 & EXEC;
+        // V_CMPX: EXEC = EXEC & test, the interpreter's VCC rule; S_AND_B64 and
+        // S_ANDN2_B64 with EXEC as the kept operand). Every other EXEC write,
+        // including the else/restore forms, may enable lanes that were off.
+        self.narrows_exec = n == "s_and_saveexec_b64"
+            || n.starts_with("v_cmpx")
+            || n.starts_with("v_cmpsx")
+            || match i.body {
+                Body::Sop2 {
+                    sdst: Operand::ExecLo,
+                    ssrc0,
+                    ssrc1,
+                } if n == "s_and_b64" => ssrc0 == Operand::ExecLo || ssrc1 == Operand::ExecLo,
+                Body::Sop2 {
+                    sdst: Operand::ExecLo,
+                    ssrc0: Operand::ExecLo,
+                    ..
+                } => n == "s_andn2_b64",
+                _ => false,
+            };
     }
     /// One access for a straight-line sequence (a fetch subroutine summarized at its call
     /// site, `crate::gs`): what it reads before writing, and everything it writes. A step
-    /// that changes EXEC has no such summary under the conservative gate.
+    /// that changes EXEC or reads inactive lanes has no such summary under the
+    /// conservative gate: preceding vector writes may only define active lanes.
     pub fn sequence<'a>(steps: impl IntoIterator<Item = &'a Access>) -> Option<Access> {
         let mut out = Access::default();
         for step in steps {
-            if step.changes_exec {
+            if step.changes_exec || step.reads_whole_wave {
                 return None;
             }
             for &r in &step.reads {
@@ -192,39 +220,66 @@ impl Access {
             }
         }
         self.writes.extend(other.writes);
+        self.reads_whole_wave |= other.reads_whole_wave;
+        if other.changes_exec {
+            self.narrows_exec = (!self.changes_exec || self.narrows_exec) && other.narrows_exec;
+        }
         self.changes_exec |= other.changes_exec;
     }
 }
 
+/// `bits`: defined in every lane EXEC currently enables (what ordinary reads need).
+/// `all`: defined in every lane of the wave. Scalars are always in both;
+/// `all` is a subset of `bits`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Known {
     bits: [u64; 6],
+    all: [u64; 6],
     full_exec: bool,
 }
 impl Known {
     fn set(&mut self, r: usize) {
         self.bits[r / 64] |= 1 << (r % 64);
     }
+    fn set_all(&mut self, r: usize) {
+        self.set(r);
+        self.all[r / 64] |= 1 << (r % 64);
+    }
     fn has(self, r: usize) -> bool {
         self.bits[r / 64] >> (r % 64) & 1 != 0
     }
+    fn has_all(self, r: usize) -> bool {
+        self.all[r / 64] >> (r % 64) & 1 != 0
+    }
     fn join(&mut self, other: Self) {
+        // A join is reached with the EXEC of the path taken (branches are
+        // scalar), and each path's `bits` describe that path's EXEC.
         for (a, b) in self.bits.iter_mut().zip(other.bits) {
+            *a &= b;
+        }
+        for (a, b) in self.all.iter_mut().zip(other.all) {
             *a &= b;
         }
         self.full_exec &= other.full_exec;
     }
     fn apply(&mut self, access: &Access) {
         for &r in &access.writes {
-            // After any EXEC change, only scalar destinations are definitely
-            // initialized. Already initialized VGPRs remain initialized under
-            // masked writes. Restoring EXEC needs a richer proof, not a guess.
+            // A vector write under a changed EXEC defines the active lanes
+            // only; already initialized VGPRs remain initialized under it.
             if !(104..360).contains(&r) || self.full_exec {
+                self.set_all(r);
+            } else {
                 self.set(r);
             }
         }
         if access.changes_exec {
             self.full_exec = false;
+            // A narrowed EXEC keeps a subset of the lanes `bits` covered. Any
+            // other EXEC write (else, restore, move) may enable lanes that were
+            // off, so only whole-wave definitions survive it.
+            if !access.narrows_exec {
+                self.bits = self.all;
+            }
         }
     }
 }
@@ -237,10 +292,11 @@ pub(crate) fn validate(
 ) -> Result<MissingImageCoords, Fault> {
     let mut initial = Known {
         bits: [0; 6],
+        all: [0; 6],
         full_exec: true,
     };
     for r in 0..usize::from(launch.user_sgprs) {
-        initial.set(r);
+        initial.set_all(r);
     }
     for &(r, input) in &launch.sgprs {
         // The ES/GS ring offsets and wave id are written by the CPU launch (`crate::gs`).
@@ -251,14 +307,14 @@ pub(crate) fn validate(
                 | SgprInput::GsVsOffset
                 | SgprInput::GsWaveId
         ) {
-            initial.set(usize::from(r));
+            initial.set_all(usize::from(r));
         }
     }
     for &(r, _) in &launch.vgprs {
-        initial.set(104 + usize::from(r));
+        initial.set_all(104 + usize::from(r));
     }
-    initial.set(EXEC);
-    initial.set(EXEC + 1);
+    initial.set_all(EXEC);
+    initial.set_all(EXEC + 1);
     // ES/GS launches have no workgroup; their caller masks messages to launched lanes.
     if launch.group.is_some_and(|g| !g.size().is_multiple_of(64))
         && accesses.values().any(|a| a.changes_exec)
@@ -279,6 +335,7 @@ pub(crate) fn validate(
     // initialization from their own writes on the first iteration.
     let top = Known {
         bits: [u64::MAX; 6],
+        all: [u64::MAX; 6],
         full_exec: true,
     };
     let mut outputs = vec![top; p.blocks.len()];
@@ -317,7 +374,9 @@ pub(crate) fn validate(
         for (o, i) in p.instructions(b) {
             let access = &accesses[o];
             for &r in &access.reads {
-                if !known.has(r) {
+                if !known.has(r)
+                    || (access.reads_whole_wave && (104..360).contains(&r) && !known.has_all(r))
+                {
                     let name = match r {
                         0..104 => format!("s{r}"),
                         104..360 => format!("v{}", r - 104),

@@ -141,6 +141,56 @@ class GPUCapture(unittest.TestCase):
             self.assertEqual(Path(tmp, record['file']).read_bytes(), b'\x00\x37\x03\xc0')
             self.assertEqual(decode.call_args.args[0][-1], '0x200000000')
 
+    def test_runtime_ring_captures_preserve_bytes_and_metadata_in_artifacts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp, 'opgpu-ibs'); root.mkdir()
+            captures = []
+            for index, (depth, size) in enumerate([(0, 4), (1, 8)]):
+                name = f'ib-{index:04d}.bin'
+                (root / name).write_bytes(b'\x00\x37\x03\xc0')
+                # Capture::ring_ibs emits execution snapshots, with no SUBMIT
+                # request sequence, descriptor kind or flip association.
+                captures.append(dict(pid=3, ctx=1, ring=True, queue=41, depth=depth,
+                                     address=0x200000000 + index * 0x1000, size=size,
+                                     captured=4, truncated=size > 4, file=name))
+            (root / 'captures.jsonl').write_text(
+                ''.join(json.dumps(meta) + '\n' for meta in captures))
+            with patch.object(capture.subprocess, 'run') as decode:
+                decode.return_value.returncode = 0
+                capture.write_artifacts('', tmp, s24.REPO, decoder='/decoder')
+            artifact = json.loads(Path(tmp, 'gpu-captures.json').read_text())
+            self.assertEqual(artifact['diagnostics'], [])
+            self.assertEqual(len(artifact['records']), 2)
+            self.assertEqual(decode.call_count, 2)
+            decoded = Path(tmp, 'gpu-ib-decoded.txt').read_text()
+            for record, meta, call in zip(artifact['records'], captures, decode.call_args_list):
+                for key in meta.keys() - {'file'}:
+                    self.assertEqual(record[key], meta[key])
+                self.assertEqual(record['kind'], 'ib')
+                self.assertEqual(record['capture_source'], 'opgpu-ring')
+                self.assertEqual(record['recovered'], 4)
+                self.assertTrue(record['complete'])
+                self.assertIsNone(record['ib_kind'])
+                self.assertIsNone(record['seq'])
+                self.assertFalse(record['flip_token_known'])
+                self.assertIsNone(record['flip_token'])
+                self.assertEqual(record['flip_relation'], 'compute ring; no SUBMIT flip association')
+                self.assertEqual(Path(tmp, record['file']).read_bytes(), b'\x00\x37\x03\xc0')
+                self.assertEqual(call.args[0],
+                                 ['/decoder', str(Path(tmp, record['file'])), hex(record['address'])])
+                self.assertIn(json.dumps(record, sort_keys=True), decoded)
+
+    def test_runtime_ring_capture_rejects_short_binary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp, 'opgpu-ibs'); root.mkdir()
+            (root / 'ib-0000.bin').write_bytes(b'\x00\x37')
+            meta = dict(pid=3, ctx=1, ring=True, queue=41, depth=0, address=0x200000000,
+                        size=4, captured=4, truncated=False, file='ib-0000.bin')
+            (root / 'captures.jsonl').write_text(json.dumps(meta) + '\n')
+            records, errors = capture.runtime_records(tmp)
+            self.assertEqual(records, [])
+            self.assertEqual(errors, ['invalid runtime IB record 0: binary length disagrees with manifest'])
+
     def test_phase_and_eop_delivery_artifacts(self):
         text = (' 2 3 gc_exec gpu-phase phase export submit 1 us 123 tid 4\n'
                 ' 3 3 gc_exec kevent-deliver tid 4 filter -14 ident 0x41\n'

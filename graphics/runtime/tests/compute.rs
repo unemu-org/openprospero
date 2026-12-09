@@ -809,6 +809,124 @@ fn undefined_inputs_and_cfg_joins_never_inherit_interpreter_zeros() {
     }
 }
 
+// S35 ln17: `ShaderClear` and another LN kernel write their store data (or the
+// v_sad_u32 input) after a bounds-check EXEC narrowing and read it under the
+// same EXEC. A narrowed EXEC only keeps lanes that were active, so those lanes
+// are defined; any other EXEC write may enable lanes the write never reached.
+const V_CMP_GT_U32_16_V0: u32 = 0x7d880090; // vcc = 16 > v0
+const V_CMPX_GT_U32_16_V0: u32 = 0x7da80090; // exec = vcc = 16 > v0
+const S_AND_SAVEEXEC_S4_VCC: u32 = 0xbe84246a;
+const S_AND_EXEC_EXEC_VCC: u32 = 0x87fe6a7e;
+const S_MOV_EXEC_S4: u32 = 0xbefe0404;
+const S_ANDN2_EXEC_S4_EXEC: u32 = 0x8afe7e04;
+const S_MOV_EXEC_ALL: u32 = 0xbefe04c1;
+
+#[test]
+fn readfirstlane_with_empty_exec_requires_a_whole_wave_definition() {
+    // READFIRSTLANE reads lane zero with EXEC=0. A write under that EXEC
+    // initializes no lane; restoring EXEC must not publish interpreter zeros.
+    let readfirst = [0x7e080501]; // v_readfirstlane_b32 s4, v1
+
+    // A plain clear and a bounds check that drops every lane.
+    for clear in [0xbefe0480, 0x7da80080] {
+        for initialized in [false, true] {
+            let mut words = launch([64, 1, 1], &descriptor(DATA, 4, 2048), 0);
+            direct(&mut words, [1, 1, 1]);
+            label(&mut words, 9);
+            let mut code = Vec::new();
+            if initialized {
+                code.extend([mov(1, 0xff), 0x600d]);
+            }
+            code.extend([clear, mov(1, 0xff), 0xdecafbad]);
+            code.extend(readfirst);
+            code.extend([S_MOV_EXEC_ALL, mov(2, 4)]);
+            code.extend(store(2, 0, 0, 0));
+            code.push(END);
+            let (mut r, mut p, s) = setup(&words, &code);
+            if initialized {
+                let sum = r
+                    .submit(&s, &mut p, &mut Time, &mut Capture::default())
+                    .unwrap();
+                assert_eq!(sum.executed_dispatches, 1);
+                assert_eq!(read(&r, &p, DATA, 64), vec![0x600d; 64]);
+                assert_eq!(read(&r, &p, LABEL, 1), [9]);
+            } else {
+                failed(&mut r, &mut p, &s, "undefined initial register v1");
+                assert_eq!(read(&r, &p, DATA, 64), vec![0xa5a5a5a5; 64]);
+                assert_eq!(read(&r, &p, LABEL, 1), [0xa5a5a5a5]);
+            }
+        }
+    }
+}
+
+#[test]
+fn vector_writes_under_a_narrowed_exec_define_the_active_lanes() {
+    let narrowings: [&[u32]; 3] = [
+        &[V_CMPX_GT_U32_16_V0],
+        &[V_CMP_GT_U32_16_V0, S_AND_SAVEEXEC_S4_VCC],
+        &[V_CMP_GT_U32_16_V0, S_AND_EXEC_EXEC_VCC],
+    ];
+    for narrow in narrowings {
+        let mut words = launch([64, 1, 1], &descriptor(DATA, 4, 2048), 0);
+        direct(&mut words, [1, 1, 1]);
+        label(&mut words, 9);
+        let mut code = narrow.to_vec();
+        code.extend([mov(1, 0xff), 0xdecafbad]);
+        code.extend(store(1, 0, 0, 0));
+        code.push(END);
+        let (mut r, mut p, s) = setup(&words, &code);
+        let sum = r
+            .submit(&s, &mut p, &mut Time, &mut Capture::default())
+            .unwrap_or_else(|e| panic!("{narrow:x?}: {e:?}"));
+        assert_eq!(sum.executed_dispatches, 1);
+        assert_eq!(
+            read(&r, &p, DATA, 64),
+            [vec![0xdecafbad; 16], vec![0xa5a5a5a5; 48]].concat(),
+            "{narrow:x?}"
+        );
+        assert_eq!(read(&r, &p, LABEL, 1), [9]);
+    }
+}
+
+#[test]
+fn exec_writes_that_can_enable_lanes_drop_active_lane_definitions() {
+    let narrowed = [
+        V_CMP_GT_U32_16_V0,
+        S_AND_SAVEEXEC_S4_VCC,
+        mov(1, 0xff),
+        0xdecafbad,
+    ];
+    // Restore, else-branch flip and a plain move may each enable lanes 16..63,
+    // which never received v1. A whole-wave write before the narrowing stays.
+    for widen in [S_MOV_EXEC_S4, S_ANDN2_EXEC_S4_EXEC, S_MOV_EXEC_ALL] {
+        let mut words = launch([64, 1, 1], &descriptor(DATA, 4, 2048), 0);
+        direct(&mut words, [1, 1, 1]);
+        label(&mut words, 9);
+        let mut code = narrowed.to_vec();
+        code.push(widen);
+        code.extend(store(1, 0, 0, 0));
+        code.push(END);
+        let (mut r, mut p, s) = setup(&words, &code);
+        failed(&mut r, &mut p, &s, "undefined initial register v1");
+        assert_eq!(read(&r, &p, DATA, 1), [0xa5a5a5a5]);
+    }
+    let mut words = launch([64, 1, 1], &descriptor(DATA, 4, 2048), 0);
+    direct(&mut words, [1, 1, 1]);
+    label(&mut words, 9);
+    let mut code = vec![mov(1, 0xff), 0x600d];
+    code.extend(narrowed);
+    code.push(S_MOV_EXEC_S4);
+    code.extend(store(1, 0, 0, 0));
+    code.push(END);
+    let (mut r, mut p, s) = setup(&words, &code);
+    r.submit(&s, &mut p, &mut Time, &mut Capture::default())
+        .unwrap();
+    assert_eq!(
+        read(&r, &p, DATA, 64),
+        [vec![0xdecafbad; 16], vec![0x600d; 48]].concat()
+    );
+}
+
 // Every CI MUBUF/MTBUF load/store, with an independent opcode-based oracle for
 // VDATA direction and width. Formats use 32-bit UINT components and identity
 // DST_SEL so register values and memory bytes have simple analytic expectations.

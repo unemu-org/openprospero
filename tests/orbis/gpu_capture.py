@@ -113,6 +113,7 @@ def runtime_records(directory):
     for index, line in enumerate(manifest.read_text().splitlines()):
         try:
             meta = json.loads(line)
+            ring = meta.get('ring') is True
             n, size = meta['captured'], meta['size']
             if index >= RECORD_LIMIT or not 0 <= n <= min(size, IB_LIMIT) or reserved + n > RUN_LIMIT:
                 raise ValueError('capture exceeds budget')
@@ -121,12 +122,16 @@ def runtime_records(directory):
             if name is not None and not re.fullmatch(r'ib-\d{4}\.bin', name):
                 raise ValueError('invalid binary name')
             data = (root / name).read_bytes() if name else b''
-            if len(data) != meta['recovered'] or len(data) > n:
+            # Ring snapshots are written in full after reserving n bytes; they
+            # have no SUBMIT sequence, descriptor kind or flip association.
+            if len(data) != (n if ring else meta['recovered']) or len(data) > n:
                 raise ValueError('binary length disagrees with manifest')
-            records.append(dict(meta, kind='ib', ib_kind=meta['kind'], data=data,
-                                seq=meta['request_seq'], tid=None, capture_source='opgpu-maps',
+            records.append(dict(meta, kind='ib', ib_kind=None if ring else meta['kind'], data=data,
+                                seq=None if ring else meta['request_seq'], tid=None,
+                                capture_source='opgpu-ring' if ring else 'opgpu-maps',
+                                recovered=len(data),
                                 complete=bool(data) and len(data) == n,
-                                truncated=n < size, flip_token_known=True))
+                                truncated=n < size, flip_token_known=not ring))
             if len(data) != n:
                 diagnostics.append(f'incomplete runtime IB record {index}: {len(data)}/{n} bytes')
         except (OSError, ValueError, KeyError, TypeError) as error:
@@ -147,7 +152,9 @@ def write_artifacts(text, directory, repo, decoder=None):
     for index, record in enumerate(records):
         meta = {k: v for k, v in record.items() if k != 'data'}
         if record['kind'] == 'ib':
-            meta['flip_relation'] = ('protocol SUBMIT flip_token; 0 means no association'
+            meta['flip_relation'] = ('compute ring; no SUBMIT flip association'
+                                     if record.get('capture_source') == 'opgpu-ring' else
+                                     'protocol SUBMIT flip_token; 0 means no association'
                                      if record.get('capture_source') == 'opgpu-maps' else
                                      'latest observed DCE flip in submitting pid; absent from GC ABI')
             if not meta['flip_token_known']:

@@ -7,13 +7,13 @@ use crate::{
 };
 use opgpu_pm4::{
     opcode,
-    packet::{Engine, Jump, Op},
+    packet::{EndOfPipe, Engine, Jump, Op},
     Applied, Item, ShadowRegs, Walker,
 };
 use std::{
     collections::{BTreeMap, VecDeque},
     sync::{
-        atomic::{fence, Ordering},
+        atomic::{fence, AtomicBool, Ordering},
         Arc,
     },
 };
@@ -127,6 +127,13 @@ pub trait Sink {
     }
     fn ib_fault(&mut self, _fault: IbFault) {}
     fn label_write(&mut self, _write: LabelWrite) {}
+    /// A packet executed, but one named part of it is not modelled. Not a
+    /// refusal or a skip: everything else the packet does was performed.
+    fn gap(&mut self, _gap: Gap) {}
+    /// Opt-in diagnostics (with `observe_ib_faults`): the bytes of a compute
+    /// ring acquisition or of an indirect buffer the ring called, exactly as
+    /// the executor consumed them. Never used for execution.
+    fn ring_ib(&mut self, _ib: RingIb<'_>) {}
     /// Emitted only by the discovery specialization, at the ordered skip. The
     /// site borrows the actual ordered state; a recorder builds (or counts) its
     /// signature before the next packet changes that state or memory.
@@ -142,6 +149,37 @@ pub struct SkipSite<'a> {
     pub item: &'a Item<'a>,
     pub engine: u32,
     pub reason: &'a str,
+}
+
+/// A packet part the executor does not model, named for the inventory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Gap {
+    pub ctx: u32,
+    /// Compute queue id; 0 for graphics.
+    pub queue: u32,
+    pub packet_va: u64,
+    pub name: &'static str,
+    pub reason: &'static str,
+    /// The packet's own selectors (for RELEASE_MEM: DATA_SEL, INT_SEL).
+    pub selectors: (u8, u8),
+}
+
+/// The compute-ring RELEASE_MEM interrupt gap (SPEC "Fences").
+pub const RING_INTERRUPT_GAP: &str = "compute_release_mem_interrupt";
+const RING_INTERRUPT_REASON: &str =
+    "label written; interrupt not delivered: a v1 LABEL has no compute-pipe event identity";
+
+/// Bytes a compute ring executed: an acquired ring snapshot (depth 0, `va`
+/// unwrapped past the ring end when it crosses the seam) or a called IB.
+/// Borrows the execution snapshot so the observer can select and reserve its
+/// bounded capture before copying any bytes.
+#[derive(Debug, Clone, Copy)]
+pub struct RingIb<'a> {
+    pub ctx: u32,
+    pub queue: u32,
+    pub depth: u8,
+    pub va: u64,
+    pub bytes: &'a [u8],
 }
 
 /// Opt-in write provenance, including physical aliases. Never used for execution.
@@ -714,6 +752,15 @@ fn service_queue<B: Backing, C: Clock, S: Sink, const DISCOVERY: bool>(
                 Ok(Some(a)) => {
                     queue.acquisitions += 1;
                     let dwords = (a.bytes.len() / 4) as u32;
+                    if sink.observe_ib_faults() {
+                        sink.ring_ib(RingIb {
+                            ctx,
+                            queue: queue.map.queue,
+                            depth: 0,
+                            va: queue.map.ring_address(u64::from(a.start)),
+                            bytes: &a.bytes,
+                        });
+                    }
                     queue.pending = Some(RingResume {
                         start: a.start,
                         end: a.end,
@@ -907,6 +954,36 @@ pub(crate) struct RingResume {
     start: u32,
     end: u32,
     frames: Vec<Frame>,
+}
+
+impl RingResume {
+    /// The packet the stopped ring resumes at, for an unsatisfied-wait report:
+    /// the WAIT_REG_MEM's address, reference, mask and function. A ring VA past
+    /// the seam is folded back into the ring.
+    pub(crate) fn blocked_at(&self, map: &crate::compute_queue::QueueMap) -> String {
+        let Some(top) = self.frames.last() else {
+            return "blocked".into();
+        };
+        let mut at = top.ib.va + top.resume as u64 * 4;
+        let bytes = u64::from(map.ring_dwords()) * 4;
+        if top.depth == 0 && at >= map.ring_va + bytes {
+            at -= bytes;
+        }
+        let depth = top.depth;
+        match Walker::at(&top.bytes, top.ib.va, top.resume).next() {
+            Some(Item::Type3 {
+                op: Op::WaitRegMem(w),
+                ..
+            }) => format!(
+                "blocked at a wait: packet_va={at:#x} depth={depth} address={:#x} reference={:#x} mask={:#x} function={:?}",
+                w.addr(),
+                w.reference,
+                w.mask,
+                w.function()
+            ),
+            _ => format!("blocked at packet_va={at:#x} depth={depth} (not a WAIT_REG_MEM)"),
+        }
+    }
 }
 
 pub(crate) struct RootCommands {
@@ -1339,6 +1416,15 @@ impl<B: Backing, C: Clock, S: Sink, const DISCOVERY: bool> Run<'_, B, C, S, DISC
                 .ib(ib, depth, bytes.as_ref().map(Vec::as_slice), parent_ib)
         });
         let bytes = bytes?;
+        if let Some(queue) = self.ring.filter(|_| self.sink.observe_ib_faults()) {
+            self.sink.ring_ib(RingIb {
+                ctx: self.submit.ctx,
+                queue,
+                depth,
+                va: ib.va,
+                bytes: &bytes,
+            });
+        }
         Ok(Frame {
             trace_ib,
             bytes,
@@ -1521,11 +1607,8 @@ impl<B: Backing, C: Clock, S: Sink, const DISCOVERY: bool> Run<'_, B, C, S, DISC
                 return Err(jump_fault(at, *j, "CHAIN from the ring itself"))
             }
             Op::Jump(j) => j.engine == Engine::Draw,
-            Op::EndOfPipe(e) if e.release_mem && e.int_sel() != 0 => {
-                return refuse(
-                    "RELEASE_MEM interrupt: a v1 LABEL has no compute-pipe event identity".into(),
-                )
-            }
+            // INT_SEL != 0 is admitted: the label is written faithfully and
+            // only the interrupt is a recorded gap (`Run::packet`).
             Op::EndOfPipe(e) => e.release_mem,
             _ => false,
         };
@@ -1754,6 +1837,26 @@ impl<B: Backing, C: Clock, S: Sink, const DISCOVERY: bool> Run<'_, B, C, S, DISC
         });
         Ok(())
     }
+    /// After the RELEASE_MEM's barrier or label: the interrupt is not delivered.
+    /// One log line per process; every occurrence reaches the sink (inventory).
+    fn ring_interrupt_gap(&mut self, at: u64, data_sel: u8, int_sel: u8) {
+        static LOGGED: AtomicBool = AtomicBool::new(false);
+        let queue = self.ring.unwrap_or(0);
+        if !LOGGED.swap(true, Ordering::Relaxed) {
+            eprintln!(
+                "opgpu: gap {RING_INTERRUPT_GAP} ctx={} queue={queue} packet_va={at:#x} data_sel={data_sel} int_sel={int_sel}: {RING_INTERRUPT_REASON} (logged once)",
+                self.submit.ctx
+            );
+        }
+        self.sink.gap(Gap {
+            ctx: self.submit.ctx,
+            queue,
+            packet_va: at,
+            name: RING_INTERRUPT_GAP,
+            reason: RING_INTERRUPT_REASON,
+            selectors: (data_sel, int_sel),
+        });
+    }
     fn dma(&mut self, at: u64, kind: u32, d: opgpu_pm4::packet::DmaData) -> Result<(), Fault> {
         // Mesa sid.h/pkt3.json: S_501_* control, S_415_* command.
         // SRC_SEL=3 bypasses SAS and selects L2 memory explicitly.
@@ -1910,6 +2013,20 @@ impl<B: Backing, C: Clock, S: Sink, const DISCOVERY: bool> Run<'_, B, C, S, DISC
             }
             Item::Type3 { header, op, .. } => (header, op),
             _ => return Err(Fault::packet(at, format!("malformed PM4: {item:?}"))),
+        };
+        // A compute ring's RELEASE_MEM interrupt has no v1 LABEL identity (SPEC
+        // "Fences"). Fences are written faithfully (chapter 09): the packet runs
+        // as its INT_SEL=0 form, reports LABEL with int_sel 0, and the interrupt
+        // alone becomes a named gap. The graphics queue keeps its EOP rules.
+        let (op, ring_interrupt) = match op {
+            Op::EndOfPipe(e) if self.ring.is_some() && e.release_mem && e.int_sel() != 0 => (
+                Op::EndOfPipe(EndOfPipe {
+                    sel: e.sel & !(3 << 24),
+                    ..e
+                }),
+                Some(e.int_sel()),
+            ),
+            op => (op, None),
         };
         let code = header.opcode();
         log.opcode = Some(code);
@@ -2190,7 +2307,7 @@ impl<B: Backing, C: Clock, S: Sink, const DISCOVERY: bool> Run<'_, B, C, S, DISC
                 log.action = "ib";
             }
             Op::EndOfPipe(e) => {
-                log.selectors = Some((e.data_sel(), e.int_sel()));
+                log.selectors = Some((e.data_sel(), ring_interrupt.unwrap_or(e.int_sel())));
                 log.action = "eop";
                 if packet_form_refusal(kind, op, header.body_len()).is_some() {
                     return Err(Fault::packet(
@@ -2205,6 +2322,9 @@ impl<B: Backing, C: Clock, S: Sink, const DISCOVERY: bool> Run<'_, B, C, S, DISC
                 }
                 if e.data_sel() == 0 {
                     self.barrier("eop_without_label")?;
+                    if let Some(int_sel) = ring_interrupt {
+                        self.ring_interrupt_gap(at, e.data_sel(), int_sel);
+                    }
                     return Ok(());
                 }
                 // Timestamp the completed prefix, after Vulkan completion and
@@ -2227,6 +2347,9 @@ impl<B: Backing, C: Clock, S: Sink, const DISCOVERY: bool> Run<'_, B, C, S, DISC
                     _ => unreachable!(),
                 };
                 self.label(at, e.addr, value, width, e.int_sel() as u32)?;
+                if let Some(int_sel) = ring_interrupt {
+                    self.ring_interrupt_gap(at, e.data_sel(), int_sel);
+                }
             }
             Op::EndOfShader(e) => {
                 log.action = "eos";

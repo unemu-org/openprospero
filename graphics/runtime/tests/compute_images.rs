@@ -666,6 +666,53 @@ fn da_store_on_a_two_d_view_ignores_the_unwritten_slice_word() {
 }
 
 #[test]
+fn store_data_written_under_a_bounds_check_exec_is_defined_for_its_lanes() {
+    // S35 ln17: every compute image_store of the run has DA clear, and the
+    // static proof refused `ShaderClear` (0x884bff100, TIDIG_COMP_CNT 1, eight
+    // VGPRs) at "image_store at dword 26: undefined initial register v2". The
+    // shape that produces it: the data VGPRs are written after an EXEC
+    // narrowing and stored under that same EXEC.
+    let img = image(4, 4, [8, 8], 8, 9, 1, (0, 0), 1, RGBA);
+    let mut w = Vec::new();
+    launch(&mut w, [8, 8, 1], &img.t, 1, false);
+    direct(&mut w, [1, 1, 1]);
+    label(&mut w, 0x600d);
+    let mut code = vec![0x7da80084]; // v_cmpx_gt_u32 exec, 4, v0: x < 4
+    code.extend(mov(2, 0x1234));
+    code.extend(mimg(STORE, 1, false, 0, 2, 0));
+    code.push(END);
+    let (mut r, mut p, s) = setup(&w, &code, &img, GPU_READ | GPU_WRITE);
+    let before = linear(&img, &read_image(&r, &p, &img), 0);
+    let (result, c) = submit(&mut r, &mut p, &s);
+    assert_eq!(result.unwrap().executed_dispatches, 1);
+    assert!(completed(&c));
+    let plane = linear(&img, &read_image(&r, &p, &img), 0);
+    for y in 0..8 {
+        for x in 0..8 {
+            let expected = if x < 4 {
+                0x1234u32.to_le_bytes().to_vec()
+            } else {
+                texel(&img, &before, x, y)
+            };
+            assert_eq!(texel(&img, &plane, x, y), expected, "({x},{y})");
+        }
+    }
+    // Re-enabling every lane before the store leaves lanes 4..7 undefined.
+    let mut code = vec![0x7da80084];
+    code.extend(mov(2, 0x1234));
+    code.push(0xbefe04c1); // s_mov_b64 exec, -1
+    code.extend(mimg(STORE, 1, false, 0, 2, 0));
+    refused(
+        &img,
+        &code,
+        &img.t,
+        "undefined initial register v2",
+        GPU_READ | GPU_WRITE,
+        false,
+    );
+}
+
+#[test]
 fn array_views_still_require_the_da_slice_word() {
     // A layered view reads the slice word under DA, also when the view holds a
     // single slice (its value is read, then range-checked against the view).

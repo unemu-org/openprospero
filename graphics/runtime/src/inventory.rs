@@ -224,6 +224,7 @@ const D_LOG: u8 = 21;
 const D_SKIP: u8 = 22;
 const D_CONTENT: u8 = 23;
 const D_IB_CONTROL: u8 = 24;
+const D_LIVE_GAP: u8 = 25;
 
 #[derive(Default, Clone, Copy)]
 struct Counts {
@@ -1823,6 +1824,27 @@ impl<S: Sink> Sink for Observed<'_, S> {
     }
     fn label_write(&mut self, w: crate::executor::LabelWrite) {
         self.sink.label_write(w);
+    }
+    /// A named gap of an executed packet: unresolved (not refused, not
+    /// admitted), so it never reads as a skip or as complete support.
+    fn gap(&mut self, gap: crate::executor::Gap) {
+        let (ctx, queue, name, reason, selectors) =
+            (gap.ctx, gap.queue, gap.name, gap.reason, gap.selectors);
+        self.inventory.cached(
+            fingerprint(D_LIVE_GAP, &(ctx, queue, name, selectors)),
+            LIVE | EXECUTED,
+            || {
+                (
+                    json!({"kind":"gap","gate":"live_executor","name":name,"ctx":ctx,"queue":queue,"selectors":[selectors.0, selectors.1]}),
+                    Some(reason.to_owned()),
+                    true,
+                )
+            },
+        );
+        self.sink.gap(gap);
+    }
+    fn ring_ib(&mut self, ib: crate::executor::RingIb<'_>) {
+        self.sink.ring_ib(ib);
     }
 }
 

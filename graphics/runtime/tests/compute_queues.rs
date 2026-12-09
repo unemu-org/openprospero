@@ -487,10 +487,6 @@ fn refused_ring_packets_stop_only_their_queue_at_a_precise_read_pointer() {
         ),
         ("EVENT_WRITE_EOP", Box::new(|w| eop(w, LABEL + 8, 1))),
         (
-            "RELEASE_MEM interrupt",
-            Box::new(|w| release(w, LABEL + 8, 1, 2)),
-        ),
-        (
             "SET_CONTEXT_REG",
             Box::new(|w| packet(w, op::SET_CONTEXT_REG, &[0x10, 1])),
         ),
@@ -547,6 +543,214 @@ fn refused_ring_packets_stop_only_their_queue_at_a_precise_read_pointer() {
             matches!(&e, Fault::UnsatisfiedWait { producers, .. } if producers.contains("faulted")),
             "{e:?}"
         );
+    }
+}
+
+/// Records the gap and ring-IB hooks next to the ordinary events.
+#[derive(Default)]
+struct Hooks {
+    c: Capture,
+    observe: bool,
+    gaps: Vec<executor::Gap>,
+    ring_ibs: Vec<(u32, u32, u8, u64, Vec<u8>)>,
+}
+impl Sink for Hooks {
+    fn event(&mut self, e: Event) {
+        self.c.event(e);
+    }
+    fn log(&mut self, l: Log) {
+        self.c.log(l);
+    }
+    fn observe_ib_faults(&self) -> bool {
+        self.observe
+    }
+    fn gap(&mut self, gap: executor::Gap) {
+        self.gaps.push(gap);
+    }
+    fn ring_ib(&mut self, ib: executor::RingIb<'_>) {
+        self.ring_ibs
+            .push((ib.ctx, ib.queue, ib.depth, ib.va, ib.bytes.to_vec()));
+    }
+}
+
+#[test]
+fn ring_release_mem_interrupts_write_the_label_and_record_only_the_interrupt_gap() {
+    // S35 ln17: queue 41 ends its work with RELEASE_MEM data_sel 1, int_sel 3
+    // and then waits on that label. Refusing the packet dropped the label and
+    // blocked the ring and every graphics wait behind it.
+    for data_sel in [0u32, 1, 2] {
+        for int_sel in 1..=3u32 {
+            let g = graphics(|w| {
+                wait(w, LABEL + 4, 7);
+                eop(w, LABEL + 16, 9);
+            });
+            let (mut r, mut p, s) = setup(&g, 8);
+            let mut rw = Vec::new();
+            packet(
+                &mut rw,
+                op::RELEASE_MEM,
+                &[
+                    0x514,
+                    data_sel << 29 | int_sel << 24,
+                    LABEL as u32,
+                    0,
+                    0x55,
+                    0,
+                ],
+            );
+            if data_sel != 0 {
+                wait(&mut rw, LABEL, 0x55);
+            }
+            write(&mut rw, LABEL + 4, &[7]);
+            let wptr = rw.len() as u32;
+            ring(&mut p, 0, &rw, wptr);
+            let mut h = Hooks::default();
+            submit_synced(&mut r, &s, &mut p, &mut Time, &mut h).unwrap();
+            let what = format!("data_sel={data_sel} int_sel={int_sel}");
+            let expected = if data_sel == 0 {
+                vec![(LABEL + 4, 7), (LABEL + 16, 9)]
+            } else {
+                vec![(LABEL, 0x55), (LABEL + 4, 7), (LABEL + 16, 9)]
+            };
+            assert_eq!(labels(&h.c), expected, "{what}");
+            // The kernel raises the graphics queue's EOP event for int_sel 2:
+            // a ring label is never reported with an interrupt selector.
+            assert!(
+                h.c.events
+                    .iter()
+                    .all(|e| !matches!(e, Event::Label { int_sel, .. } if *int_sel != 0)),
+                "{what}"
+            );
+            assert_eq!(
+                h.gaps,
+                [executor::Gap {
+                    ctx: 1,
+                    queue: 3,
+                    packet_va: RING,
+                    name: executor::RING_INTERRUPT_GAP,
+                    reason: h.gaps[0].reason,
+                    selectors: (data_sel as u8, int_sel as u8),
+                }],
+                "{what}"
+            );
+            assert!(h.gaps[0].reason.contains("interrupt not delivered"));
+            let st = r.queue_status(1, 3).unwrap();
+            assert_eq!(
+                (st.rptr, st.blocked, st.fault),
+                (wptr, false, None),
+                "{what}"
+            );
+            assert_eq!(read(&r, &p, LABEL, 2)[1], 7);
+            if data_sel != 0 {
+                assert_eq!(read(&r, &p, LABEL, 1), [0x55]);
+            }
+        }
+    }
+}
+
+#[test]
+fn ring_interrupt_gaps_are_named_unresolved_inventory_records() {
+    let g = graphics(|w| eop(w, LABEL + 16, 9));
+    let (mut r, mut p, s) = setup(&g, 8);
+    let path = std::env::temp_dir().join(format!("opgpu-ring-gap-{}.json", std::process::id()));
+    r.inventory = Some(opgpu_runtime::inventory::Inventory::new(path.clone()).unwrap());
+    let mut rw = Vec::new();
+    release(&mut rw, LABEL, 1, 3);
+    release(&mut rw, LABEL + 4, 2, 3);
+    let wptr = rw.len() as u32;
+    ring(&mut p, 0, &rw, wptr);
+    let mut c = Capture::default();
+    submit_synced(&mut r, &s, &mut p, &mut Time, &mut c).unwrap();
+    assert_eq!(labels(&c), [(LABEL, 1), (LABEL + 4, 2), (LABEL + 16, 9)]);
+    let summary = r.inventory.as_ref().unwrap().summary();
+    let gaps: Vec<_> = summary["requirements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["requirement"]["kind"] == "gap")
+        .collect();
+    assert_eq!(gaps.len(), 1, "{gaps:?}");
+    let gap = gaps[0];
+    assert_eq!(gap["requirement"]["name"], executor::RING_INTERRUPT_GAP);
+    assert_eq!(gap["requirement"]["queue"], 3);
+    assert_eq!(gap["requirement"]["selectors"], serde_json::json!([1, 3]));
+    assert_eq!(gap["counts"]["unresolved"], 2);
+    assert_eq!(gap["counts"]["refused"], 0);
+    assert_eq!(gap["counts"]["executed"], 2);
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn unsatisfied_waits_name_the_wait_a_blocked_ring_is_stopped_at() {
+    for nested in [false, true] {
+        let g = graphics(|w| wait(w, LABEL + 8, 1));
+        let (mut r, mut p, s) = setup(&g, 8);
+        let mut body = Vec::new();
+        write(&mut body, LABEL + 12, &[1]);
+        let at = body.len() as u64 * 4;
+        // Mask 0xff00, function GREATER (6): visible in the report.
+        packet(
+            &mut body,
+            op::WAIT_REG_MEM,
+            &[0x16, LABEL as u32, 0, 0x300, 0xff00, 10],
+        );
+        write(&mut body, LABEL + 8, &[1]);
+        // The read pointer stops on the wait, or after the IB packet that called it.
+        let (rw, va, depth, rptr) = if nested {
+            p.write(1, 0x3000, &to_bytes(&body)).unwrap();
+            let mut rw = Vec::new();
+            jump(&mut rw, NESTED, body.len(), false);
+            let called = rw.len() as u64;
+            (rw, NESTED + at, 1, called)
+        } else {
+            (body, RING + at, 0, at / 4)
+        };
+        let wptr = rw.len() as u32;
+        ring(&mut p, 0, &rw, wptr);
+        let e = submit_synced(&mut r, &s, &mut p, &mut Time, &mut Capture::default()).unwrap_err();
+        let Fault::UnsatisfiedWait { producers, .. } = &e else {
+            panic!("{e:?}")
+        };
+        assert!(
+            producers.contains(&format!(
+                "queue 3 pipe=0 slot=2 rptr={rptr:#x} blocked at a wait: packet_va={va:#x} depth={depth} address={LABEL:#x} reference=0x300 mask=0xff00 function=Greater"
+            )),
+            "{producers}"
+        );
+    }
+}
+
+#[test]
+fn ring_bytes_reach_the_sink_only_when_diagnostics_observe_them() {
+    for observe in [false, true] {
+        let g = graphics(|w| nop(w, 2));
+        let (mut r, mut p, s) = setup(&g, 8);
+        let mut ib = Vec::new();
+        write(&mut ib, LABEL + 4, &[1]);
+        p.write(1, 0x3000, &to_bytes(&ib)).unwrap();
+        let mut rw = Vec::new();
+        jump(&mut rw, NESTED, ib.len(), false);
+        release(&mut rw, LABEL, 2, 0);
+        let wptr = rw.len() as u32;
+        ring(&mut p, 0, &rw, wptr);
+        let mut h = Hooks {
+            observe,
+            ..Hooks::default()
+        };
+        submit_synced(&mut r, &s, &mut p, &mut Time, &mut h).unwrap();
+        assert_eq!(labels(&h.c), [(LABEL + 4, 1), (LABEL, 2)]);
+        let seen = h.ring_ibs;
+        if observe {
+            assert_eq!(
+                seen,
+                [
+                    (1, 3, 0, RING, to_bytes(&rw)),
+                    (1, 3, 1, NESTED, to_bytes(&ib)),
+                ]
+            );
+        } else {
+            assert!(seen.is_empty());
+        }
     }
 }
 

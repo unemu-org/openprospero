@@ -841,6 +841,37 @@ impl Capture {
         Ok(())
     }
 
+    /// Compute-ring bytes the executor consumed (ring acquisitions at depth 0
+    /// and the IBs they called), recorded with the submit IBs in
+    /// `captures.jsonl` under the same record/byte budget. Only with an IB
+    /// context selection (`OPGPU_CAPTURE_IB_CTX`) and only for that context:
+    /// rings re-acquire at every doorbell and would otherwise fill the budget.
+    pub fn ring_ibs(&mut self, ibs: &[crate::executor::RingIb<'_>]) -> std::io::Result<()> {
+        for ib in ibs {
+            if self.records == 4096 || self.ib_context != Some(ib.ctx) {
+                continue;
+            }
+            let n = ib.bytes.len().min(65536).min(524288 - self.reserved);
+            if n == 0 {
+                continue;
+            }
+            self.reserved += n;
+            let record = self.records;
+            self.records += 1;
+            let name = format!("ib-{record:04}.bin");
+            File::options()
+                .write(true)
+                .create_new(true)
+                .open(self.directory.join(&name))?
+                .write_all(&ib.bytes[..n])?;
+            let pid = self.pids.get(&ib.ctx).copied().unwrap_or(0);
+            writeln!(self.manifest,
+                "{{\"pid\":{pid},\"ctx\":{},\"ring\":true,\"queue\":{},\"depth\":{},\"address\":{},\"size\":{},\"captured\":{n},\"truncated\":{},\"file\":\"{name}\"}}",
+                ib.ctx, ib.queue, ib.depth, ib.va, ib.bytes.len(), n < ib.bytes.len())?;
+        }
+        Ok(())
+    }
+
     /// Two later same-address submissions per fault, within the ordinary
     /// 16-MiB per-admission bound. No bytes feed back into execution.
     fn observe_following(&mut self, ctx: u32, submit_id: u64) -> std::io::Result<()> {
@@ -2482,6 +2513,101 @@ mod tests {
         assert_eq!(
             std::fs::read(directory.join("ib-0000.bin")).unwrap(),
             vec![3; 64]
+        );
+    }
+
+    #[test]
+    fn ring_capture_respects_remaining_shared_byte_and_record_budgets() {
+        for (records, reserved, captured) in [(0, 524280, 8), (4095, 0, 20)] {
+            let directory = std::env::temp_dir().join(format!(
+                "opgpu-capture-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let mut capture = Capture::new(directory.clone()).unwrap().ib_context(3);
+            // These counters also charge ordinary submit IB observations.
+            capture.records = records;
+            capture.reserved = reserved;
+            let ib = crate::executor::RingIb {
+                ctx: 3,
+                queue: 41,
+                depth: 1,
+                va: 0x9000,
+                bytes: &[4; 20],
+            };
+            capture.ring_ibs(&[ib, ib]).unwrap();
+            assert_eq!(capture.records, records + 1);
+            assert_eq!(capture.reserved, reserved + captured);
+            let manifest = std::fs::read_to_string(directory.join("captures.jsonl")).unwrap();
+            assert_eq!(manifest.lines().count(), 1);
+            let record: serde_json::Value = serde_json::from_str(manifest.trim()).unwrap();
+            assert_eq!(record["size"], 20);
+            assert_eq!(record["captured"], captured);
+            assert_eq!(record["truncated"], captured < 20);
+            assert_eq!(
+                std::fs::read(directory.join(format!("ib-{records:04}.bin"))).unwrap(),
+                vec![4; captured]
+            );
+            drop(capture);
+            std::fs::remove_dir_all(directory).unwrap();
+        }
+    }
+
+    #[test]
+    fn ring_ibs_are_recorded_only_for_the_selected_context() {
+        // S35 ln17: every record was a graphics submit; the compute ring that
+        // blocked the frame chain left no bytes. Ring IBs join captures.jsonl.
+        let ring = |ctx, depth, va, bytes| crate::executor::RingIb {
+            ctx,
+            queue: 41,
+            depth,
+            va,
+            bytes,
+        };
+        let ibs = [
+            ring(2, 0, 0x7000, &[2; 20]),
+            ring(3, 0, 0x8000, &[3; 20]),
+            ring(3, 1, 0x9000, &[4; 20]),
+        ];
+        let directory = std::env::temp_dir().join(format!(
+            "opgpu-capture-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        // Without a context selection the default capture is unchanged.
+        let mut capture = Capture::new(directory.clone()).unwrap();
+        capture.ring_ibs(&ibs).unwrap();
+        assert_eq!(capture.records, 0);
+        let directory = std::env::temp_dir().join(format!(
+            "opgpu-capture-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut capture = Capture::new(directory.clone()).unwrap().ib_context(3);
+        capture.ring_ibs(&ibs).unwrap();
+        assert_eq!((capture.records, capture.reserved), (2, 40));
+        let manifest = std::fs::read_to_string(directory.join("captures.jsonl")).unwrap();
+        let lines: Vec<_> = manifest.lines().collect();
+        assert_eq!(lines.len(), 2);
+        for (line, (depth, va, file)) in lines
+            .iter()
+            .zip([(0, 0x8000, "ib-0000.bin"), (1, 0x9000, "ib-0001.bin")])
+        {
+            let v: serde_json::Value = serde_json::from_str(line).unwrap();
+            assert_eq!(v["ring"], true);
+            assert_eq!(
+                (v["ctx"].as_u64(), v["queue"].as_u64()),
+                (Some(3), Some(41))
+            );
+            assert_eq!(
+                (v["depth"].as_u64(), v["address"].as_u64()),
+                (Some(depth), Some(va))
+            );
+            assert_eq!(v["file"], file);
+        }
+        assert_eq!(
+            std::fs::read(directory.join("ib-0001.bin")).unwrap(),
+            vec![4; 20]
         );
     }
 
