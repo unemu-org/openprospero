@@ -621,6 +621,10 @@ impl DrawEngine {
             .as_ref()
             .map_or_else(BTreeMap::new, |g| g.host_import_fallbacks())
     }
+    /// Import windows, live heap budget and idle pool current/cap bytes.
+    pub fn memory_report(&self) -> Option<opgpu_vulkan::MemoryReport> {
+        self.gpu.as_ref().map(|g| g.memory_report())
+    }
     pub fn host_import_stats(&self) -> opgpu_vulkan::HostImportStats {
         self.gpu
             .as_ref()

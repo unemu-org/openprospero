@@ -442,6 +442,18 @@ pub(super) fn formats() -> Vec<i32> {
     v.push(vk::Format::D32_SFLOAT.as_raw());
     v
 }
+/// Idle texture ceiling for the creation-time device budget: the same
+/// budget as recording admission, without its portable floor overriding a
+/// known small heap. When no heap budget is available, retain recording
+/// admission's bounded fallback. The live budget scale applies on top.
+pub(super) fn texture_idle_base(heap_bytes: u64) -> usize {
+    let allocation_budget = crate::batch::recording_limit(heap_bytes);
+    if heap_bytes == 0 {
+        allocation_budget
+    } else {
+        (heap_bytes / 4).min(allocation_budget as u64) as usize
+    }
+}
 #[derive(Default)]
 pub(super) struct Textures {
     images: HashMap<u64, Arc<Image>>,
@@ -487,6 +499,9 @@ impl ImageBudget {
     }
 }
 impl Textures {
+    pub(super) fn working_set_bytes(&self) -> usize {
+        self.budget.working_set_bytes()
+    }
     pub(super) fn begin_submit(&mut self) {
         self.budget.begin_submit();
     }
@@ -1044,17 +1059,20 @@ impl Vk {
         }
         Ok(objects)
     }
+    #[cfg(test)]
     pub(super) fn texture_idle_limit(&self) -> usize {
-        let allocation_budget = self.recording_budget_bytes();
-        // Use the same device budget as recording admission, without its
-        // portable floor overriding a known small heap. When no heap budget
-        // is available, retain recording admission's bounded fallback.
+        self.texture_idle_limit_for(0)
+    }
+    /// The live budget scale never cuts below the high-water working set:
+    /// those images are needed again next submit, so evicting them only adds
+    /// re-uploads without lowering peak memory. The device bound still wins.
+    pub(super) fn texture_idle_limit_for(&self, working_set: usize) -> usize {
         let heap_bytes = *self.recording_heap_bytes.lock().unwrap();
-        if heap_bytes == 0 {
-            allocation_budget
-        } else {
-            (heap_bytes / 4).min(allocation_budget as u64) as usize
-        }
+        let scale = self
+            .memory_scale_ppm
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let base = texture_idle_base(heap_bytes);
+        (crate::memory_budget::scaled(base as u64, scale) as usize).max(working_set.min(base))
     }
 
     pub fn texture_stats(&self) -> TextureStats {
@@ -2659,6 +2677,48 @@ pub(super) mod tests {
         gpu.end_submit();
         assert_eq!(gpu.texture_stats().image_evictions, 3);
         assert!(!gpu.textures.lock().unwrap().images.contains_key(&0));
+        drain_descriptors(&gpu);
+    }
+
+    #[test]
+    fn live_budget_scale_evicts_stale_images_but_never_the_working_set() {
+        let gpu = crate::lifetime_tests::gpu();
+        *gpu.recording_heap_bytes.lock().unwrap() = 4 * 1024 * 1024 * 1024;
+        let atlas = MAX_NATIVE_TEXTURE_BYTES;
+        {
+            let mut cache = gpu.textures.lock().unwrap();
+            // Seven images in the working set and one stale one, all idle.
+            for id in 0..8 {
+                cache.images.insert(id, Arc::new(image(&gpu, id, atlas)));
+                cache.used.insert(id, id + 10);
+                if id >= 1 {
+                    cache.budget.touch(id, atlas);
+                }
+            }
+        }
+        gpu.end_submit();
+        assert_eq!(gpu.texture_stats().image_evictions, 0);
+        // Full pressure: 1/8 of the 1 GiB ceiling is below the 448 MiB set.
+        gpu.memory_scale_ppm.store(
+            crate::memory_budget::MIN_SCALE_PPM,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        assert_eq!(gpu.texture_idle_limit(), 128 * 1024 * 1024);
+        gpu.end_submit();
+        {
+            let cache = gpu.textures.lock().unwrap();
+            assert_eq!(cache.stats.image_idle_budget_bytes, (7 * atlas) as u64);
+            assert_eq!(cache.stats.image_evictions, 1);
+            assert!(!cache.images.contains_key(&0));
+            assert!((1..8).all(|id| cache.images.contains_key(&id)));
+        }
+        // The device bound still wins over the working-set floor.
+        *gpu.recording_heap_bytes.lock().unwrap() = 1024 * 1024 * 1024;
+        gpu.end_submit();
+        assert_eq!(
+            gpu.texture_stats().image_idle_budget_bytes,
+            (4 * atlas) as u64
+        );
         drain_descriptors(&gpu);
     }
 

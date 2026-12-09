@@ -1136,7 +1136,7 @@ fn interval_backup_ranges(commands: &[Command]) -> Vec<(vk::Buffer, u64, u64)> {
 fn scratch_bytes(bytes: usize) -> usize {
     bytes.max(4)
 }
-fn recording_limit(heap: u64) -> usize {
+pub(super) fn recording_limit(heap: u64) -> usize {
     (heap / 4).clamp(768 * 1024 * 1024, 1024 * 1024 * 1024) as usize
 }
 #[derive(Clone, Default)]

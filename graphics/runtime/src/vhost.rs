@@ -1387,6 +1387,11 @@ impl<C: Clock> Session<C> {
                     draws.sync_points
                 );
                 profile_println!("opgpu: draw transfers target_loads={} target_readbacks={} mirror_uploaded_bytes={} feedback_retries={}", draws.target_loads, draws.target_readbacks, draws.mirror_uploaded_bytes, draws.feedback_retries);
+                // One bounded line: import windows, live heap budget/usage
+                // and every idle pool's current/cap bytes (S35 LN20).
+                if let Some(memory) = draws.memory_report() {
+                    profile_println!("opgpu: memory {memory}");
+                }
             }
         }
         assert!(

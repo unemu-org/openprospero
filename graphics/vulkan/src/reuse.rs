@@ -187,6 +187,8 @@ struct Entry<K, T> {
 
 pub(super) struct Pool<K, T> {
     idle: std::collections::VecDeque<Entry<K, T>>,
+    /// The configured cap; a live budget may lower `max_bytes` below it.
+    ceiling: u64,
     max_bytes: u64,
     max_count: usize,
     clock: Box<dyn Fn() -> Instant + Send>,
@@ -205,6 +207,7 @@ impl<K: PartialEq, T> Pool<K, T> {
     ) -> Self {
         Self {
             idle: Default::default(),
+            ceiling: max_bytes,
             max_bytes,
             max_count,
             clock: Box::new(clock),
@@ -286,6 +289,27 @@ impl<K: PartialEq, T> Pool<K, T> {
         removed
     }
 
+    /// Live budget (memory_budget.rs): a lower cap evicts the oldest idle
+    /// entries at once; they are returned for destruction like `put`'s.
+    /// Never above the configured ceiling.
+    pub fn set_max_bytes(&mut self, max_bytes: u64) -> Vec<T> {
+        self.max_bytes = max_bytes.min(self.ceiling);
+        let mut removed = Vec::new();
+        while self.stats.bytes > self.max_bytes {
+            self.stats.trim_bytes += 1;
+            removed.push(self.remove_oldest());
+        }
+        removed
+    }
+
+    pub fn max_bytes(&self) -> u64 {
+        self.max_bytes
+    }
+
+    pub fn ceiling(&self) -> u64 {
+        self.ceiling
+    }
+
     pub fn drain(&mut self) -> impl Iterator<Item = T> + '_ {
         self.stats.bytes = 0;
         self.idle.drain(..).map(|entry| entry.value)
@@ -360,6 +384,29 @@ mod tests {
         drop((view, tail));
         assert_eq!(storage.lock().unwrap().mapped_bos, 0);
         assert_eq!(storage.lock().unwrap().staging_bytes, 0);
+    }
+
+    #[test]
+    fn lowered_byte_cap_evicts_oldest_and_bounds_later_puts() {
+        let mut pool = Pool::new(64, 8);
+        for id in 0..4 {
+            assert!(pool.put((), id, 16).is_empty());
+        }
+        assert_eq!(pool.set_max_bytes(40), vec![0, 1]);
+        assert_eq!(
+            (pool.stats.bytes, pool.len(), pool.max_bytes()),
+            (32, 2, 40)
+        );
+        assert_eq!(pool.stats.trim_bytes, 2);
+        // A put above the new cap is rejected; one within it evicts the oldest.
+        assert_eq!(pool.put((), 9, 41), vec![9]);
+        assert_eq!(pool.put((), 5, 16), vec![2]);
+        assert_eq!(pool.stats.bytes, 32);
+        // Raising the cap evicts nothing, admits again, and stops at the ceiling.
+        assert!(pool.set_max_bytes(1 << 40).is_empty());
+        assert_eq!((pool.max_bytes(), pool.ceiling()), (64, 64));
+        assert!(pool.put((), 6, 32).is_empty());
+        assert_eq!(pool.stats.bytes, 64);
     }
 
     #[test]

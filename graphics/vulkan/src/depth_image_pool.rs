@@ -6,7 +6,7 @@ use super::{reuse, vk};
 use std::sync::{Arc, Mutex, Weak};
 
 // Each pool has its own bound: depth and retained colour never evict each other.
-const MAX_IDLE_BYTES: u64 = 64 * 1024 * 1024;
+pub(super) const MAX_IDLE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_IDLE_IMAGES: usize = 16;
 
 #[derive(Clone, Copy, PartialEq, Eq)]

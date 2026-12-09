@@ -12,6 +12,11 @@ pub(super) struct ResidencyBudget {
     reserved: u64,
     entries: usize,
 }
+impl ResidencyBudget {
+    pub(super) fn bytes(&self) -> u64 {
+        self.bytes
+    }
+}
 pub(super) fn process_residency() -> std::sync::Arc<Mutex<ResidencyBudget>> {
     static BUDGET: std::sync::OnceLock<std::sync::Arc<Mutex<ResidencyBudget>>> =
         std::sync::OnceLock::new();

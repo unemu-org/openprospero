@@ -34,6 +34,10 @@ pub use host_import::{
     HostImportFallbackStats, HostImportStats, ImportedRange, SharedImportStatus, SharedRegion,
 };
 mod depth_image_pool;
+mod memory_budget;
+pub use memory_budget::{
+    Heap as MemoryHeap, MemoryReport, Plan as MemoryPlan, Sample as MemorySample,
+};
 mod mrt;
 pub use mrt::{mrt_needs_independent_blend, MrtAttachment, MrtOutput, MAX_COLOUR_TARGETS};
 mod pipeline;
@@ -98,7 +102,13 @@ pub struct Device {
     timestamp_bits: u32,
     memory: vk::PhysicalDeviceMemoryProperties,
     limits: vk::PhysicalDeviceLimits,
+    /// Device heap budget at creation. Recording admission and the texture
+    /// device bound derive from it; the live budget never lowers it.
     recording_heap_bytes: Mutex<u64>,
+    /// Live budget scale of the idle pool caps, in parts per million. Leaf.
+    memory_scale_ppm: std::sync::atomic::AtomicU64,
+    /// Leaf lock; never held across a Vulkan call or another lock.
+    memory_budget: Mutex<memory_budget::State>,
     native_residency: std::sync::Arc<Mutex<guest_surface::ResidencyBudget>>,
     submission: std::sync::Mutex<()>,
     buffer_pool: std::sync::Arc<Mutex<reuse::Pool<reuse::BufferKey, CachedBuffer>>>,
@@ -379,12 +389,16 @@ impl Vk {
 
     pub fn end_submit(&self) {
         self.discard_intervals_at_boundary();
+        // Rate-limited (memory_budget::REFRESH) or on an import change; caps
+        // apply before the texture trim below uses the new scale.
+        self.refresh_memory_budget(false);
         // READ: idle image destruction never waits on a fence. Trim once here,
         // after completion releases draw owners, outside per-draw preparation.
-        self.textures
-            .lock()
-            .expect("texture cache poisoned")
-            .evict_idle(self.texture_idle_limit());
+        {
+            let mut textures = self.textures.lock().expect("texture cache poisoned");
+            let limit = self.texture_idle_limit_for(textures.working_set_bytes());
+            textures.evict_idle(limit);
+        }
         let (buffers, before, after, idle_count) = {
             let mut pool = self.buffer_pool.lock().unwrap();
             let before = pool.stats;
@@ -641,6 +655,11 @@ impl Vk {
                 dext.push(c"VK_EXT_extended_dynamic_state3".as_ptr());
             }
             Self::log_dynamic_blend(blend_extension, &blend_features, dynamic_blend_enabled);
+            // Live heap budget/usage for the idle pool caps (memory_budget.rs).
+            let memory_budget_extension = dexts.iter().any(|e| e == "VK_EXT_memory_budget");
+            if memory_budget_extension {
+                dext.push(c"VK_EXT_memory_budget".as_ptr());
+            }
             // Port 8d: guest memory through buffer device addresses (MAP table).
             if !dexts.iter().any(|e| e == "VK_KHR_buffer_device_address") {
                 return Err(format!("{name}: no VK_KHR_buffer_device_address"));
@@ -811,7 +830,7 @@ impl Vk {
             // Prefer the driver's current heap budget; heap size is the
             // portable fallback (including drivers without EXT_memory_budget).
             let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
-            if dexts.iter().any(|e| e == "VK_EXT_memory_budget") {
+            if memory_budget_extension {
                 let mut properties =
                     vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
                 instance.get_physical_device_memory_properties2(pd, &mut properties);
@@ -890,6 +909,16 @@ impl Vk {
                     family,
                     memory,
                     recording_heap_bytes: Mutex::new(recording_heap_bytes),
+                    memory_scale_ppm: memory_budget::FULL_SCALE_PPM.into(),
+                    memory_budget: Mutex::new(memory_budget::State {
+                        source: Some(memory_budget::Source {
+                            physical: pd,
+                            live: memory_budget_extension,
+                            unified: props.device_type == vk::PhysicalDeviceType::INTEGRATED_GPU
+                                || memory.memory_heap_count == 1,
+                        }),
+                        ..Default::default()
+                    }),
                     native_residency: guest_surface::process_residency(),
                     limits: props.limits,
                     timestamp_bits,
@@ -937,6 +966,8 @@ impl Vk {
             if probe {
                 gpu.initialize_host_import()?;
             }
+            // After the probe, whose windows were released.
+            gpu.refresh_memory_budget(true);
             Ok(gpu)
         }
     }
@@ -3610,6 +3641,8 @@ mod tests {
                     timestamp_bits: 0,
                     memory: Default::default(),
                     recording_heap_bytes: Mutex::new(0),
+                    memory_scale_ppm: memory_budget::FULL_SCALE_PPM.into(),
+                    memory_budget: Default::default(),
                     native_residency: Default::default(),
                     limits: Default::default(),
                     submission: Default::default(),

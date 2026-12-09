@@ -12,7 +12,7 @@ const MAX_IDLE: usize = 7;
 /// working set is a few 1920x1088 and smaller BGRA pairs (about 17 MB per
 /// 1920x1088 pair), so it fits several times over. A pair larger than this is
 /// never retained idle. The active resident is not counted: it is in use.
-const MAX_IDLE_BYTES: u64 = 256 * 1024 * 1024;
+pub(super) const MAX_IDLE_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Key {
@@ -87,6 +87,29 @@ impl TargetCache {
         self.idle.push_back(target);
         evicted
     }
+    /// Live budget (memory_budget.rs): returns the LRU pairs to destroy so
+    /// the idle bytes fit the new bound. Active and batch-retired pairs are
+    /// not in the idle list and are never affected.
+    /// Never above `MAX_IDLE_BYTES`.
+    pub fn set_byte_limit(&mut self, limit: u64) -> Vec<CachedTarget> {
+        self.byte_limit = limit.min(MAX_IDLE_BYTES);
+        let mut evicted = Vec::new();
+        while self.idle_bytes > self.byte_limit {
+            let old = self
+                .idle
+                .pop_front()
+                .expect("idle bytes without idle pairs");
+            self.idle_bytes -= old.retained_bytes();
+            evicted.push(old);
+        }
+        evicted
+    }
+    pub fn idle_bytes(&self) -> u64 {
+        self.idle_bytes
+    }
+    pub fn byte_limit(&self) -> u64 {
+        self.byte_limit
+    }
     pub fn drain(&mut self) -> impl Iterator<Item = CachedTarget> + '_ {
         self.idle_bytes = 0;
         self.active.take().into_iter().chain(self.idle.drain(..))
@@ -104,6 +127,9 @@ impl Vk {
     /// Releases every idle pair; returns whether any storage was released.
     /// Active and batch-retired pairs (pending commands, recovery) are never
     /// in the idle list, so they are untouched.
+    pub(super) fn limit_idle_targets(&self, cache: &mut TargetCache, limit: u64) {
+        self.evict_cached_targets(cache.set_byte_limit(limit));
+    }
     pub(super) fn trim_idle_targets(&self, cache: &mut TargetCache) -> bool {
         let reclaimed = !cache.idle.is_empty();
         self.evict_cached_targets(cache.drain_idle());
@@ -261,6 +287,30 @@ mod tests {
         // Real BGRA pairs, plus generous driver padding, for every idle slot.
         let pair = 2 * 1920 * 1088 * 4;
         assert!(MAX_IDLE as u64 * pair * 3 / 2 <= MAX_IDLE_BYTES);
+    }
+
+    #[test]
+    fn lowered_byte_limit_evicts_lru_idle_pairs_but_never_the_active_pair() {
+        const MIB: u64 = 1024 * 1024;
+        let mut cache = TargetCache::default();
+        cache.active = Some(synthetic(99, 100 * MIB));
+        for width in 1..=3 {
+            assert!(cache.put(synthetic(width, 64 * MIB)).is_empty());
+        }
+        assert_eq!(widths(&cache.set_byte_limit(100 * MIB)), [1, 2]);
+        assert_eq!(idle_widths(&cache), [3]);
+        assert_eq!(
+            (cache.idle_bytes(), cache.byte_limit()),
+            (64 * MIB, 100 * MIB)
+        );
+        assert_eq!(cache.active.as_ref().unwrap().key.width, 99);
+        // Later returns respect the lowered bound until it is raised again.
+        assert_eq!(widths(&cache.put(synthetic(4, 101 * MIB))), [4]);
+        assert_eq!(widths(&cache.put(synthetic(5, 64 * MIB))), [3]);
+        assert!(cache.set_byte_limit(u64::MAX).is_empty());
+        assert_eq!(cache.byte_limit(), MAX_IDLE_BYTES);
+        assert!(cache.put(synthetic(6, 101 * MIB)).is_empty());
+        assert_eq!(cache.drain().count(), 3);
     }
 
     #[test]
