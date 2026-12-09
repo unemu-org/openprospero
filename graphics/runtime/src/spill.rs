@@ -24,7 +24,9 @@ pub fn register_array(words: &[u32]) -> Result<Vec<u32>, String> {
         })
         .and_then(|i| i.result_id)
         .ok_or("spill u32 type")?;
-    let ptr = m
+    // No Private u32 pointer type means no register variable to spill (the
+    // host-built null-PS fragment stage, shader::null_fragment).
+    let Some(ptr) = m
         .types_global_values
         .iter()
         .find(|i| {
@@ -36,7 +38,9 @@ pub fn register_array(words: &[u32]) -> Result<Vec<u32>, String> {
                     ]
         })
         .and_then(|i| i.result_id)
-        .ok_or("spill register pointer")?;
+    else {
+        return Ok(words.to_vec());
+    };
     let vars: Vec<_> = m
         .types_global_values
         .iter()

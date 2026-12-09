@@ -2648,6 +2648,53 @@ mod tests {
     }
 }
 
+/// The fragment stage of a draw bound to GNM's null pixel shader (PS address
+/// 0): no guest program runs, so no colour is exported and the DB receives the
+/// rasterized depth of each covered sample. The module reads no input and
+/// writes no colour; a draw's colour writes are all masked (it has no CB
+/// target). With a DB_RENDER_CONTROL depth clear it replaces the fragment depth
+/// with DB_DEPTH_CLEAR, exactly as the guest-PS path does (`depth_clear`).
+///
+/// The Vulkan pipeline layer always builds a VS+FS pair (keys, spill fallback,
+/// batched pipeline creation). An FS without outputs or side effects is
+/// observably the same as no fragment stage for a pass whose colour writes are
+/// masked: Vulkan then also takes depth from rasterization and leaves colour
+/// undefined (Vulkan spec, "Fragment Shaders" / "No Fragment Shader").
+pub fn null_fragment(depth_clear: Option<u32>) -> Vec<u32> {
+    use opgpu_gcn_spirv::rspirv::binary::Assemble;
+    fn build(depth_clear: Option<u32>) -> Result<Vec<u32>, opgpu_gcn_spirv::rspirv::dr::Error> {
+        let mut s = Spv::new();
+        let mut interface = Vec::new();
+        let depth = depth_clear.map(|bits| {
+            let var = s.global(s.t.f32, StorageClass::Output);
+            s.b.decorate(
+                var,
+                Decoration::BuiltIn,
+                [Operand::BuiltIn(BuiltIn::FragDepth)],
+            );
+            interface.push(var);
+            (var, bits)
+        });
+        let ft = s.b.type_function(s.t.void, []);
+        let main =
+            s.b.begin_function(s.t.void, None, FunctionControl::NONE, ft)?;
+        s.b.begin_block(None)?;
+        if let Some((var, bits)) = depth {
+            let clear = s.b.constant_bit32(s.t.f32, bits);
+            s.store(var, clear)?;
+        }
+        s.b.ret()?;
+        s.b.end_function()?;
+        s.b.entry_point(ExecutionModel::Fragment, main, "main", interface);
+        s.b.execution_mode(main, ExecutionMode::OriginUpperLeft, []);
+        if depth.is_some() {
+            s.b.execution_mode(main, ExecutionMode::DepthReplacing, []);
+        }
+        Ok(s.b.module().assemble())
+    }
+    build(depth_clear).expect("the null fragment module uses only fixed builder operations")
+}
+
 /// Cheap fragment diagnostic retaining every user varying. Consuming their bits
 /// prevents the driver from eliminating the colour VS's coefficient exports and
 /// its extra corner executions merely because the replacement FS ignores them.

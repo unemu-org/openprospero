@@ -80,7 +80,17 @@ pub(crate) fn execute(
     op: &Op<'_>,
     at: u64,
 ) -> Result<Executed, Fault> {
-    let staged = run(engine, maps, backing, ctx, regs, indirect_base, op, at)?;
+    let staged = run(
+        engine,
+        maps,
+        backing,
+        ctx,
+        regs,
+        indirect_base,
+        op,
+        at,
+        false,
+    )?;
     commit(engine, staged)
 }
 
@@ -89,8 +99,10 @@ pub(crate) fn execute(
 /// per-dispatch budget, or a GPU-route refusal on the `Compare` route) found
 /// before anything was committed, so the caller can skip it. A GPU-route
 /// refusal on the `Gpu` route is not a refusal: the interpreter decides the
-/// dispatch. Memory faults (unmapped/unreadable/unwritable, `BadAddress`) and
-/// commit failures still fail the submit, exactly as in `execute`.
+/// dispatch. An unreadable program address is such a refusal too
+/// (`skipped_shader_program_unreadable`). Memory faults of the dispatch itself
+/// (unmapped/unreadable/unwritable, `BadAddress`) and commit failures still
+/// fail the submit, exactly as in `execute`.
 #[cold]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_discovery(
@@ -103,7 +115,17 @@ pub(crate) fn execute_discovery(
     op: &Op<'_>,
     at: u64,
 ) -> Result<Result<Executed, String>, Fault> {
-    match run(engine, maps, backing, ctx, regs, indirect_base, op, at) {
+    match run(
+        engine,
+        maps,
+        backing,
+        ctx,
+        regs,
+        indirect_base,
+        op,
+        at,
+        true,
+    ) {
         Ok(staged) => commit(engine, staged).map(Ok),
         Err(Fault::BadPacket { reason, .. }) => Ok(Err(reason)),
         Err(fault) => Err(fault),
@@ -180,6 +202,7 @@ fn run<'a, B: Backing>(
     indirect_base: Option<u64>,
     op: &Op<'_>,
     at: u64,
+    discovery: bool,
 ) -> Result<Staged<'a, B>, Fault> {
     use crate::compute_gpu::{ComputeRoute, Outcome};
     let initiator = match op {
@@ -256,7 +279,17 @@ fn run<'a, B: Backing>(
         interpreter_budgets()?;
     }
     let code_va = program_address(regs, at)?;
-    let program = crate::draw::read_program(maps, backing, ctx, code_va)?;
+    // Discovery: an unreadable program address is a refusal of this dispatch
+    // (the BadPacket arm of execute_discovery), never a guest access.
+    let program = crate::draw::read_program(maps, backing, ctx, code_va).map_err(|e| {
+        match crate::draw::discovery_program_unreadable(discovery, "CS", code_va, &e) {
+            Some(message) => Fault::packet(
+                at,
+                format!("{}: {message}", crate::draw::DISCOVERY_PROGRAM_UNREADABLE),
+            ),
+            None => e,
+        }
+    })?;
     let missing_image_coords = admit(&program, &launch, at)?;
     let mut user = Vec::new();
     for i in 0..launch.user_sgprs {

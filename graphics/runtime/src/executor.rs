@@ -2412,8 +2412,9 @@ impl<B: Backing, C: Clock, S: Sink, const DISCOVERY: bool> Run<'_, B, C, S, DISC
                             // Resolve each draw before following CP state: a later
                             // deferred refusal cannot erase the continuation point.
                             self.flush_draws("discovery_draw")?;
-                            if log.action == crate::draw::DISCOVERY_SHADER_FAULT {
-                                // The draw ran; its run-time shader fault is
+                            if crate::draw::discovery_skip_has_detail(log.action) {
+                                // The draw ran and faulted at run time, or its
+                                // program could not be read: the message is
                                 // this skip's diagnostic, not a submit failure.
                                 let fault = self
                                     .draws

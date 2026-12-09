@@ -171,6 +171,9 @@ pub struct DrawEngine {
     held_depth: Option<(ResidentDepth, Vec<u8>)>,
     pub depth_handoffs: u64,
     diagnostic_fragments: BTreeMap<std::sync::Arc<[u32]>, std::sync::Arc<[u32]>>,
+    /// Host fragment modules of null-PS draws, by DB_DEPTH_CLEAR bits when a
+    /// depth clear is enabled ([`crate::shader::null_fragment`]).
+    null_fragments: BTreeMap<Option<u32>, std::sync::Arc<[u32]>>,
     pub host: HostStats,
     gpu: Option<opgpu_vulkan::Vk>,
     /// Where graphics-queue compute dispatches run. The library default keeps the
@@ -1039,6 +1042,18 @@ impl DrawEngine {
                 self.shader_read_words(maps, ctx, va),
             )?
             .ok_or_else(|| Fault::packet(va, "shader read requires pending GPU publication"))
+    }
+    /// A failed program read: in discovery an unreadable address skips this
+    /// draw by name (nothing is committed before program reads); otherwise the
+    /// fault fails the submit.
+    fn program_read_fault(&mut self, what: &str, va: u64, e: Fault) -> DrawError {
+        match discovery_program_unreadable(self.discovery_shader_faults, what, va, &e) {
+            Some(message) => {
+                self.discovery_shader_fault = Some(message);
+                DrawError::Skip(DISCOVERY_PROGRAM_UNREADABLE)
+            }
+            None => DrawError::Fault(e),
+        }
     }
     fn needs_shader_host_read(
         &self,
@@ -2692,6 +2707,7 @@ impl DrawEngine {
         packet: DrawPacket,
     ) -> Option<&'static str> {
         let d = state::derive(regs, packets, packet);
+        let d = if d.null_ps { vertex_only(&d) } else { d };
         match validate_state(regs, &d) {
             Ok(()) => None,
             Err(DrawError::Skip(reason)) => Some(reason),
@@ -3199,6 +3215,15 @@ impl DrawEngine {
         d: &DrawState,
         preparation_epoch: u64,
     ) -> Result<(), DrawError> {
+        // GNM's null pixel shader (VA 0) is a binding, not a program: never
+        // read it. The draw runs with its VS alone (see `vertex_only`).
+        let vertex_only_state;
+        let d = if d.null_ps {
+            vertex_only_state = vertex_only(d);
+            &vertex_only_state
+        } else {
+            d
+        };
         let detail_before =
             (self.profile_sync && self.verbose).then(|| self.preparation_profile.stats());
         let mut prep = self.prep_mark();
@@ -3245,10 +3270,9 @@ impl DrawEngine {
             return skip("skipped_empty_draw");
         }
         validate_state(regs, d)?;
-        if d.null_ps && d.targets.is_empty() && !db_active(d) {
-            // GNM's null pixel shader (VA 0) is a binding, not a program: never
-            // read it. Without any colour or DB output this is the same
-            // refusal as below, reached without a submit fault.
+        if d.null_ps && d.targets.is_empty() && !db_output(d) {
+            // Without any colour or DB output this is the same refusal as
+            // below, reached without reading the VS either.
             return skip("skipped_no_output_contract");
         }
         if self.mode == GpuMode::Resident {
@@ -3288,7 +3312,7 @@ impl DrawEngine {
                         );
                         DrawError::Skip("skipped_shader_cfg")
                     }
-                    _ => DrawError::Fault(e),
+                    e => self.program_read_fault(&format!("{:?}", shader.stage), shader.addr, e),
                 })?;
             if p.lds {
                 return skip("skipped_lds_8f");
@@ -3306,7 +3330,11 @@ impl DrawEngine {
                     .read_current_program(maps, backing, ctx, va, Kind::Subroutine)
                     .map_err(|e| match e {
                         Fault::BadPacket { .. } => DrawError::Skip("skipped_fetch_shader_cfg"),
-                        _ => DrawError::Fault(e),
+                        e => self.program_read_fault(
+                            &format!("{:?} fetch subroutine", shader.stage),
+                            va,
+                            e,
+                        ),
                     })?;
                 subs.insert(va, sub);
             }
@@ -3832,6 +3860,22 @@ impl DrawEngine {
         }
         self.runtime_parameters.truncate(shaders.len());
         self.parameter_tables.truncate(shaders.len());
+        if d.null_ps {
+            // The fragment stage of a null PS: no guest program, so no
+            // runtime parameters, user data or textures (index 1 stays empty).
+            let clear = z_clear(d).then_some(d.depth.depth_clear.to_bits());
+            let words = self
+                .null_fragments
+                .entry(clear)
+                .or_insert_with(|| crate::shader::null_fragment(clear).into())
+                .clone();
+            shader_shapes.push(opgpu_gcn_spirv::shape::ShaderShape {
+                spirv: opgpu_gcn_spirv::shape::SpirvShape::from_words(&words)
+                    .expect("the null fragment builder produces a valid module"),
+                ..Default::default()
+            });
+            shaders.push(words);
+        }
         let htile_fallback = if htile_layout.is_some() && self.batching {
             htile::defer_fallback(
                 self.immediate_htile,
@@ -4804,9 +4848,11 @@ impl DrawEngine {
         }
 
         let mut push = [0; 96];
+        // A null PS keeps its guest address, 0 (the host fragment stage has no
+        // guest code, so nothing reads it).
         for (i, stage) in [Stage::Vs, Stage::Ps].into_iter().enumerate() {
             push[64 + i * 8..72 + i * 8]
-                .copy_from_slice(&d.shader(stage).unwrap().addr.to_le_bytes());
+                .copy_from_slice(&d.shader(stage).map_or(0, |s| s.addr).to_le_bytes());
         }
         if !feedback.bytes.is_empty() {
             let root = base + feedback_offset as u64;
@@ -4824,13 +4870,14 @@ impl DrawEngine {
         push[0..8].copy_from_slice(&base.to_le_bytes());
         push[8..16].copy_from_slice(&(base + fault_offset as u64).to_le_bytes());
         for (i, stage) in [Stage::Vs, Stage::Ps].into_iter().enumerate() {
-            let s = d.shader(stage).unwrap();
+            // A null PS has no user data (vertex_only removed its shader).
+            let user_data = d.shader(stage).map_or(&[][..], |s| &s.user_data[..]);
             let off = fault_offset + 16 + i * 64;
             let mut values = [0; 64];
-            for (dst, word) in values.chunks_exact_mut(4).zip(s.user_data.iter()) {
+            for (dst, word) in values.chunks_exact_mut(4).zip(user_data.iter()) {
                 dst.copy_from_slice(&word.to_le_bytes());
             }
-            let values = &values[..s.user_data.len() * 4];
+            let values = &values[..user_data.len() * 4];
             if let Some(launch) = &mut launch {
                 launch.write_bytes(off - fault_offset, values);
             } else {
@@ -4864,6 +4911,12 @@ impl DrawEngine {
             }
             push[80 + i * 8..88 + i * 8].copy_from_slice(&(base + at as u64).to_le_bytes());
             at += len;
+        }
+        if d.null_ps {
+            // The host fragment stage of a null PS has no runtime parameters
+            // and reads none. Its slot must still lie inside the launch
+            // snapshot (relocated per launch): alias the VS block.
+            push.copy_within(80..88, 88);
         }
         self.finish_other(mark, 4);
         self.prep_finish(prep, PrepPhase::Parameters);
@@ -5682,6 +5735,48 @@ fn validate_varying_limits(
     Ok(())
 }
 
+/// The draw a null pixel shader (PS address 0, GNM's null PS) runs: its VS
+/// alone. ASSUMED (docs/research/port-drawstate.md): the SPI launches no PS
+/// wave for it, so nothing reads the PS interpolation/export registers; they
+/// hold CLEAR_STATE or an earlier draw's values and are cleared here, so no
+/// stale PS input asks the VS for parameters and no export format applies.
+/// The fragment stage is `crate::shader::null_fragment`. Whether the draw has
+/// an output at all is decided by `validate_state` (DB only, never CB).
+fn vertex_only(d: &DrawState) -> DrawState {
+    let mut v = d.clone();
+    v.shaders.retain(|s| s.stage != Stage::Ps);
+    v.io.ps_input_ena = 0;
+    v.io.ps_input_addr = 0;
+    v.io.ps_in_control = 0;
+    v.io.baryc_cntl = 0;
+    v.io.z_format = 0;
+    v.io.col_format = 0;
+    v.io.ps_input_cntl = Default::default();
+    v
+}
+
+/// DB_SHADER_CONTROL fields that only a running pixel shader can satisfy:
+/// exported Z/stencil/mask, kill, coverage-to-mask and the forced execution
+/// controls. Z_ORDER, ALPHA_TO_MASK_DISABLE, DEPTH_BEFORE_SHADER and
+/// CONSERVATIVE_Z_EXPORT (meaningful only with a Z export) do not change a
+/// draw without a PS. gfx7.json DB_SHADER_CONTROL field definitions.
+fn null_ps_shader_control_refusal(control: u32) -> bool {
+    use fields::db_shader_control as c;
+    let needs_ps = [
+        c::Z_EXPORT_ENABLE,
+        c::STENCIL_TEST_VAL_EXPORT_ENABLE,
+        c::STENCIL_OP_VAL_EXPORT_ENABLE,
+        c::KILL_ENABLE,
+        c::COVERAGE_TO_MASK_ENABLE,
+        c::MASK_EXPORT_ENABLE,
+        c::EXEC_ON_HIER_FAIL,
+        c::EXEC_ON_NOOP,
+    ]
+    .iter()
+    .fold(0, |m, f| m | f.mask());
+    control & needs_ps != 0
+}
+
 fn validate_state(regs: &opgpu_pm4::ShadowRegs, d: &DrawState) -> Result<(), DrawError> {
     // Depth register formats are immaterial with every DB test/write disabled;
     // PS inputs may be allocated but unread. Every effective raster/scissor input
@@ -5770,6 +5865,16 @@ fn validate_state(regs: &opgpu_pm4::ShadowRegs, d: &DrawState) -> Result<(), Dra
     if d.targets.is_empty() && !db_output(d) {
         return Ok(());
     }
+    if d.null_ps {
+        // No PS wave exports colour. What the CB would write for an enabled
+        // target is not specified; refuse it instead of guessing.
+        if !d.targets.is_empty() {
+            return skip("skipped_null_ps_colour_output");
+        }
+        if null_ps_shader_control_refusal(d.depth.shader_control) {
+            return skip("skipped_null_ps_shader_control");
+        }
+    }
     let mrt = colour::is_mrt(d);
     if mrt {
         colour::validate_mrt(d, regs.get(0xa2dc))?;
@@ -5804,6 +5909,12 @@ fn validate_state(regs: &opgpu_pm4::ShadowRegs, d: &DrawState) -> Result<(), Dra
         opgpu_vulkan::BlendState::decode(t.blend, !t.blend_enabled()).map_err(DrawError::Skip)?;
     }
     match (d.targets.first(), storage) {
+        // No PS: no interpolated input and no export format (vertex_only).
+        _ if d.null_ps => {
+            if d.io.ps_inputs() != 0 || !pos_format_admitted(d.io.pos_format) {
+                return skip("skipped_graphics_io");
+            }
+        }
         // validate_mrt checked every attached slot's export format.
         _ if mrt => {
             if d.io.ps_inputs() > 32 || !pos_format_admitted(d.io.pos_format) || d.io.z_format != 0 {
@@ -7019,6 +7130,31 @@ fn read_program_prefix_words(
 /// Skip reason of a discovery-mode run-time shader fault. The executor adds
 /// the fault message from `DrawEngine::discovery_shader_fault`.
 pub(crate) const DISCOVERY_SHADER_FAULT: &str = "skipped_shader_runtime_fault";
+
+/// Skip reason of a discovery-mode shader program (or fetch subroutine) whose
+/// code cannot be read: its address is unmapped or not GPU-readable. Only the
+/// host's read of the program converts; a guest access fault stays fatal. The
+/// executor adds the message from `DrawEngine::discovery_shader_fault`.
+pub(crate) const DISCOVERY_PROGRAM_UNREADABLE: &str = "skipped_shader_program_unreadable";
+
+/// Discovery only: the message of a program read that failed on its address
+/// (`Fault::BadAddress`). `None` keeps the fault: every other fault, and every
+/// fault outside discovery, where the submit fails as before.
+pub(crate) fn discovery_program_unreadable(
+    discovery: bool,
+    what: &str,
+    va: u64,
+    e: &Fault,
+) -> Option<String> {
+    (discovery && matches!(e, Fault::BadAddress { .. }))
+        .then(|| format!("{what} program va={va:#x} unreadable: {e}"))
+}
+
+/// Whether a discovery skip reason carries the message left in
+/// `DrawEngine::discovery_shader_fault`.
+pub(crate) fn discovery_skip_has_detail(reason: &str) -> bool {
+    reason == DISCOVERY_SHADER_FAULT || reason == DISCOVERY_PROGRAM_UNREADABLE
+}
 
 /// Discovery continues after value/control-flow/image faults of one draw.
 /// Fault::Memory (an unmapped or unpermitted access) and bits outside the

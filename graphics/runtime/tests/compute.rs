@@ -1166,6 +1166,46 @@ fn discovery_skips_a_refused_dispatch_and_publishes_a_later_label() {
     }
 }
 
+/// An unreadable program address is a refusal of the dispatch in discovery
+/// (the host never reads the program), with the address in its reason. Without
+/// discovery the submit still fails with the address fault.
+#[test]
+fn discovery_skips_a_dispatch_whose_program_address_is_unmapped() {
+    const UNMAPPED: u64 = 0xdead_0000;
+    let mut words = launch([1, 1, 1], &descriptor(DATA, 4, 2048), 0);
+    sh(
+        &mut words,
+        0x2e0c,
+        &[(UNMAPPED >> 8) as u32, (UNMAPPED >> 40) as u32],
+    );
+    direct(&mut words, [1, 1, 1]);
+    label(&mut words, 9);
+    for enabled in [false, true] {
+        let (mut r, mut p, s) = setup(&words, &[END]);
+        if !enabled {
+            failed(&mut r, &mut p, &s, "BadAddress");
+            assert_eq!(read(&r, &p, LABEL, 1), [0xa5a5a5a5]);
+            continue;
+        }
+        let mut inventory = inventory::Inventory::default();
+        inventory.enable_discovery();
+        r.inventory = Some(inventory);
+        let mut c = Capture::default();
+        let sum = r.submit(&s, &mut p, &mut Time, &mut c).unwrap();
+        assert_eq!((sum.skipped_dispatches, sum.executed_dispatches), (1, 0));
+        assert_eq!(read(&r, &p, LABEL, 1), [9]);
+        let summary = r.inventory.as_ref().unwrap().summary();
+        let reason = summary["skipped"]["records"][0]["signature"]["reason"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            reason.starts_with("skipped_shader_program_unreadable: CS program va=0xdead0000"),
+            "{reason}"
+        );
+    }
+}
+
 #[test]
 fn discovery_keeps_failing_compute_memory_faults() {
     // An unmapped store destination is a memory fault, never a skip.

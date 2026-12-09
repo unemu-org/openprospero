@@ -44,7 +44,11 @@ fn live_fetch_preparation_retains_main_cached_loop_and_incremental_insertion() {
                     .read_current_program(maps, backing, ctx, va, Kind::Subroutine)
                     .map_err(|e| match e {
                         Fault::BadPacket { .. } => DrawError::Skip("skipped_fetch_shader_cfg"),
-                        _ => DrawError::Fault(e),
+                        e => self.program_read_fault(
+                            &format!("{:?} fetch subroutine", shader.stage),
+                            va,
+                            e,
+                        ),
                     })?;
                 subs.insert(va, sub);
             }
@@ -60,7 +64,13 @@ fn live_fetch_preparation_retains_main_cached_loop_and_incremental_insertion() {
         .1;
     let pointer_gate = between(live, "let va = shader", "let sub = self");
     assert!(compact(diagnostic).contains(&compact(pointer_gate)));
-    let cfg_gate = between(live, ".map_err(|e| match e {", "})?;");
+    // The CFG arm; the live loop's other arm only adds discovery's named skip
+    // of an unreadable program address (program_read_fault).
+    let cfg_gate = between(
+        live,
+        ".map_err(|e| match e {",
+        "e => self.program_read_fault",
+    );
     assert!(compact(diagnostic).contains(&compact(cfg_gate)));
 
     let live_draw = DRAW

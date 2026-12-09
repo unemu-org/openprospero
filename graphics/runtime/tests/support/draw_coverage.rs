@@ -1893,6 +1893,286 @@ fn gpu_htile_expansion_and_covered_depth_stencil_clears() {
     }
 }
 
+/// GNM's null pixel shader (PS address 0) with every colour write off: the
+/// draw is a depth/stencil-only draw (S35 ln18, Little Nightmares'
+/// `ShaderClear`: RECTLIST, CB_TARGET_MASK 0, DB_SHADER_CONTROL 0).
+fn null_ps(mut dump: Dump) -> Dump {
+    edit_register(&mut dump, reg::SPI_SHADER_PGM_LO_PS, 0);
+    edit_register(&mut dump, reg::SPI_SHADER_PGM_HI_PS, 0);
+    inject_setup_context(&mut dump, &[(reg::CB_TARGET_MASK, 0)]);
+    dump
+}
+
+/// The same draw as one RECTLIST rectangle; the fixture's three corners span
+/// the whole 64x64 target, so the generic scissor decides coverage.
+fn as_rectlist(mut dump: Dump) -> Dump {
+    use opgpu_pm4::{header::pkt3, opcode};
+    edit_fixture_ib(&mut dump, |words| {
+        let at = words
+            .iter()
+            .position(|&w| w == pkt3(opcode::DRAW_INDEX_AUTO, 1, false))
+            .unwrap();
+        words.splice(
+            at..at,
+            [
+                pkt3(opcode::SET_UCONFIG_REG, 1, false),
+                reg::VGT_PRIMITIVE_TYPE - 0xc000,
+                17,
+            ],
+        );
+    });
+    dump
+}
+
+/// The ln18 register state: stencil test ALWAYS with REPLACE on every outcome,
+/// full masks, Z test off, STENCIL_CLEAR_ENABLE only.
+fn ln18_stencil_clear(dump: &mut Dump) {
+    inject_setup_context(
+        dump,
+        &[
+            (reg::DB_DEPTH_CONTROL, 0x771),
+            (reg::DB_STENCIL_CONTROL, 0x333),
+            (reg::DB_STENCILREFMASK, 0xffff_ffff),
+            (reg::DB_RENDER_CONTROL, 2),
+            (reg::DB_SHADER_CONTROL, 0),
+        ],
+    );
+}
+
+#[test]
+fn null_ps_depth_stencil_clears_admit_and_colour_or_ps_state_refuse_by_name() {
+    for bits in [1, 2, 3] {
+        for rect in [false, true] {
+            let dump = null_ps(clear_draw(bits));
+            let dump = if rect { as_rectlist(dump) } else { dump };
+            let (_, _, states) = rectangle_capture_states(&dump);
+            assert!(states[0].null_ps && states[0].targets.is_empty());
+            assert_eq!(state_refusal(&dump), None, "bits={bits} rect={rect}");
+        }
+    }
+    let mut dump = as_rectlist(null_ps(htile_fixture(true, true)));
+    ln18_stencil_clear(&mut dump);
+    assert_eq!(state_refusal(&dump), None);
+    // Stale PS interpolation/export registers are not PS state of a null PS.
+    for (register, value) in [
+        (reg::SPI_SHADER_COL_FORMAT, 0),
+        (reg::SPI_PS_IN_CONTROL, 0x3f),
+        (reg::SPI_SHADER_Z_FORMAT, 4),
+    ] {
+        let mut dump = null_ps(clear_draw(3));
+        inject_setup_context(&mut dump, &[(register, value)]);
+        assert_eq!(state_refusal(&dump), None, "register={register:#x}");
+    }
+    for (register, value, reason) in [
+        // No PS exports colour: an enabled CB target is not guessed.
+        (reg::CB_TARGET_MASK, 15, "skipped_null_ps_colour_output"),
+        (reg::DB_SHADER_CONTROL, 1, "skipped_null_ps_shader_control"), // Z export
+        // EXEC_ON_NOOP
+        (
+            reg::DB_SHADER_CONTROL,
+            1 << 10,
+            "skipped_null_ps_shader_control",
+        ),
+        // The clear contracts of the guest-PS path still apply.
+        (
+            reg::DB_STENCILREFMASK,
+            0x000f_ff2a,
+            "skipped_stencil_clear_write_mask",
+        ),
+        (
+            reg::DB_DEPTH_CONTROL,
+            0x737,
+            "skipped_depth_clear_conditional_test",
+        ),
+    ] {
+        let mut dump = null_ps(clear_draw(3));
+        inject_setup_context(&mut dump, &[(register, value)]);
+        assert_refusal_preserves_pixels_and_eop(dump, reason);
+    }
+    // No DB output either: the existing refusal, never a read of VA 0.
+    let mut dump = null_ps(clear_draw(3));
+    inject_setup_context(
+        &mut dump,
+        &[(reg::DB_RENDER_CONTROL, 0), (reg::DB_DEPTH_CONTROL, 0)],
+    );
+    assert_refusal_preserves_pixels_and_eop(dump, "skipped_no_output_contract");
+}
+
+#[test]
+fn null_fragment_modules_validate() {
+    for clear in [None, Some(0.75f32.to_bits())] {
+        let words = opgpu_runtime::shader::null_fragment(clear);
+        validate(&words, &format!("null-fragment-{clear:?}"));
+        let words = opgpu_runtime::spill::register_array(&words).unwrap();
+        validate(&words, &format!("null-fragment-{clear:?}-spill"));
+    }
+}
+
+/// Discovery: an unreadable VS or PS program address skips the draw by name,
+/// with the address in its detail, and the submit's label still publishes.
+/// Without discovery the same submit fails with the address fault.
+#[test]
+fn discovery_skips_a_draw_whose_program_address_is_unmapped() {
+    for register in [reg::SPI_SHADER_PGM_LO_VS, reg::SPI_SHADER_PGM_LO_PS] {
+        for discovery in [false, true] {
+            let mut dump = fixture::fixture();
+            edit_register(&mut dump, register, 0xdead00);
+            let mut runtime = Runtime::default();
+            runtime.lane.draws = Some(Default::default());
+            if discovery {
+                let mut inventory = opgpu_runtime::inventory::Inventory::default();
+                inventory.enable_discovery();
+                runtime.inventory = Some(inventory);
+            }
+            let mut pages = PageImages::default();
+            let mut out = Output::default();
+            let result = dump.replay(&mut runtime, &mut pages, &mut Time, &mut out);
+            if !discovery {
+                assert!(
+                    matches!(
+                        result,
+                        Err(opgpu_runtime::Fault::BadAddress { va: 0xdead0000, .. })
+                    ),
+                    "{result:?}"
+                );
+                continue;
+            }
+            let summaries = result.unwrap();
+            assert_eq!(
+                (summaries[0].executed_draws, summaries[0].skipped_draws),
+                (0, 1)
+            );
+            assert_label_and_interrupt(&out);
+            let summary = runtime.inventory.as_ref().unwrap().summary();
+            let reason = summary["skipped"]["records"][0]["signature"]["reason"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            assert!(
+                reason.starts_with("skipped_shader_program_unreadable: ")
+                    && reason.contains("program va=0xdead0000 unreadable"),
+                "{reason}"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires Vulkan/MoltenVK; null-PS depth/stencil-only clears run with a host fragment stage"]
+fn gpu_null_ps_depth_stencil_clears() {
+    // (bits, rect, ln18 state, HTILE clear tag)
+    let mut cases = Vec::new();
+    for bits in [1, 2, 3] {
+        for rect in [false, true] {
+            cases.push((bits, rect, false, false));
+        }
+    }
+    cases.push((2, true, true, false));
+    cases.push((2, true, true, true));
+    for (bits, rect, ln18, clear_tag) in cases {
+        let label = format!("bits={bits} rect={rect} ln18={ln18} clear_tag={clear_tag}");
+        let mut dump = null_ps(htile_fixture(clear_tag, true));
+        if ln18 {
+            ln18_stencil_clear(&mut dump);
+        } else {
+            inject_setup_context(
+                &mut dump,
+                &[
+                    (reg::DB_RENDER_CONTROL, bits),
+                    (
+                        reg::DB_DEPTH_CONTROL,
+                        match bits {
+                            1 => 0x776,
+                            2 => 0x773,
+                            _ => 0x777,
+                        },
+                    ),
+                ],
+            );
+        }
+        let dump = if rect { as_rectlist(dump) } else { dump };
+        let (_, _, states) = rectangle_capture_states(&dump);
+        let t = states[0].depth.target.unwrap();
+        let tables = opgpu_tiling::Tables::liverpool(opgpu_tiling::RowSize::Kib2);
+        let z = opgpu_surface::resolve::depth_plane(&tables, &t).unwrap();
+        let s = opgpu_surface::resolve::stencil_plane(&tables, &t).unwrap();
+        let mut runtime = Runtime::default();
+        runtime.lane.draws = Some(Default::default());
+        let mut pages = PageImages::default();
+        let mut out = Output::default();
+        let summaries = dump
+            .replay(&mut runtime, &mut pages, &mut Time, &mut out)
+            .unwrap_or_else(|e| panic!("{label}: {e}"));
+        assert_eq!(
+            (
+                summaries[0].executed_draws,
+                summaries[0].skipped_draws,
+                summaries[0].faults
+            ),
+            (1, 0, 0),
+            "{label}: {:?}",
+            runtime.lane.draws.as_ref().unwrap().refusals
+        );
+        assert_label_and_interrupt(&out);
+        let mut depth = vec![0; z.bytes as usize];
+        let mut stencil = vec![0; s.bytes as usize];
+        let mut metadata = vec![0; 16384];
+        let maps = &runtime.device.mappings;
+        maps.read(&pages, 2, z.base, &mut depth).unwrap();
+        maps.read(&pages, 2, s.base, &mut stencil).unwrap();
+        maps.read(&pages, 2, HTILE_VA, &mut metadata).unwrap();
+        // A draw that tests or writes Z leaves HTILE expanded (the plane
+        // holds every logical depth). The ln18 draw never touches Z: a
+        // cleared tag stays, and the plane keeps its stale bytes behind it.
+        let untouched_tag = ln18 && clear_tag;
+        assert_eq!(
+            metadata,
+            if untouched_tag {
+                (0x2fffu32 << 4) | (0x2fff << 18)
+            } else {
+                HTILE_EXPANDED
+            }
+            .to_le_bytes()
+            .repeat(4096),
+            "{label}"
+        );
+        let initial = if clear_tag && !untouched_tag {
+            0.75f32
+        } else {
+            0.25
+        };
+        for (x, y) in [
+            (24, 40),
+            (40, 24),
+            (8, 55),
+            (55, 8),
+            (16, 47),
+            (15, 47),
+            (16, 48),
+            (47, 16),
+        ] {
+            let scissor = (16..48).contains(&x) && (16..48).contains(&y);
+            let covered = scissor && (rect || y > x);
+            let at = z.levels[0].layout.offset(x, y, 0) as usize;
+            assert_eq!(
+                f32::from_le_bytes(depth[at..at + 4].try_into().unwrap()),
+                if covered && bits & 1 != 0 && !ln18 {
+                    0.75
+                } else {
+                    initial
+                },
+                "depth {label} xy=({x},{y})"
+            );
+            let at = s.levels[0].layout.offset(x, y, 0) as usize;
+            assert_eq!(
+                stencil[at],
+                if covered && bits & 2 != 0 { 0xa5 } else { 7 },
+                "stencil {label} xy=({x},{y})"
+            );
+        }
+    }
+}
+
 #[test]
 fn measured_blends_decode_and_ignore_inactive_alpha() {
     use opgpu_vulkan::BlendState;
