@@ -164,6 +164,14 @@ eager publication:
   for an infinite or NaN colour. The host blend unit defines neither, so for NaN, infinity, signed
   zero, subnormal values and overflow the stored value is unspecified within the accepted gap for
   both `SIMPLE_FLOAT` values.
+- **Amendment 2026-12-09 (accepted sampling gap, owner decision, op-1y2.22):** a GCN sampler with
+  anisotropic filtering (`MAX_ANISO_RATIO` > 0) also programs `ANISO_THRESHOLD` and `ANISO_BIAS`,
+  which choose how many anisotropic taps the texture unit takes. Vulkan exposes only
+  `maxAnisotropy`; host drivers derive their own threshold and bias (Mesa RADV: threshold =
+  ratio/2, bias = ratio). Samplers whose threshold and bias differ from the host's derivation are
+  admitted with `maxAnisotropy` equal to the guest ratio; the anisotropic tap selection, and so the
+  filtered value on surfaces viewed at an angle, may differ from GCN. This is an accepted gap, not a
+  faithful result. Ratios the host cannot express keep their named refusal.
 
 ## Sources
 

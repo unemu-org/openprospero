@@ -848,6 +848,12 @@ Strategy: S10 (`op-5ry.14`).
   narrow-float draw are unspecified within the gap, for both values of `CB_COLORn_INFO.SIMPLE_FLOAT`
   (0: IEEE special values, Little Nightmares; 1: zero factor gives a zero term, Mesa). Emulating
   either would need programmable blending.
+- **Amendment 2026-12-09 (S35 Little Nightmares, op-1y2.22, owner decision): anisotropic
+  threshold and bias.** Little Nightmares programs an 8x anisotropic sampler with
+  `ANISO_THRESHOLD=0` and `ANISO_BIAS=0`. Vulkan has only `maxAnisotropy`, and host drivers choose
+  their own threshold and bias, so the tap selection cannot be reproduced. The owner accepted this
+  as a named gap: such samplers are admitted with `maxAnisotropy` set to the guest ratio, and the
+  filtered value on surfaces at an angle may differ from GCN. The gap is recorded in ADR-019.
 
 ## Elements
 
