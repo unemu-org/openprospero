@@ -3524,7 +3524,22 @@ impl DrawEngine {
                 self.gpu = Some(self.create_gpu()?);
             }
             let (vs, ps) = self.gpu.as_ref().unwrap().graphics_interface_limits();
-            stored_corners = varying_route(d, vs, ps, self.force_stored_corners)?;
+            stored_corners = match varying_route(d, vs, ps, self.force_stored_corners) {
+                Ok(stored) => stored,
+                Err(e) => {
+                    if validate_varying_limits(&d.io, d.primitive_type == 17, vs, ps).is_err() {
+                        let shader = d
+                            .shaders
+                            .iter()
+                            .zip(&programs)
+                            .find(|(s, _)| s.stage == Stage::Ps)
+                            .map(|(s, p)| (s, &p.program));
+                        let (detail, class) = varying_refusal_detail(ctx, d, shader, vs, ps);
+                        self.report_class(class, detail);
+                    }
+                    return Err(e);
+                }
+            };
         }
         let mut native_bindings = [Vec::new(), Vec::new()];
         let mut vertex_prepass = None;
@@ -4515,6 +4530,9 @@ impl DrawEngine {
         if db_active(d) && !gpu.supports_depth(depth_format(d)) {
             return skip("skipped_host_depth_attachment_format");
         }
+        if bounds_test(d) && !gpu.supports_depth_bounds() {
+            return skip("skipped_depth_bounds_device");
+        }
         // RGBA8 (B8G8R8A8_UNORM) is the backend's baseline attachment; only
         // the S35 formats need a host capability query.
         if mrt {
@@ -5076,6 +5094,7 @@ impl DrawEngine {
                 write: z_test(d) && z_write(d),
                 format: depth_format(d),
                 stencil: stencil_state(d).unwrap_or_else(|_| unreachable!("validated stencil")),
+                bounds: depth_bounds(d).unwrap_or_else(|_| unreachable!("validated bounds")),
             }),
         };
         self.prep_finish(draw_depth, PrepPhase::DrawDepthPlan);
@@ -5772,6 +5791,43 @@ fn prepass_budget(d: &DrawState, stride: usize, stored: bool) -> Result<(), Draw
     Ok(())
 }
 
+/// The measurement behind a varying-limit refusal (S35 ln19): the corner
+/// interface needs three Locations per PS-read VS parameter, plus two for the
+/// barycentrics. `interp` lists every VINTRP (attr, channel mask) the PS
+/// program reads, so a later capture shows whether dropping never-interpolated
+/// inputs or packing unread channels could fit the device limit. Both are
+/// reported, never applied: neither changes the interface today.
+fn varying_refusal_detail(
+    ctx: u32,
+    d: &DrawState,
+    ps: Option<(&state::Shader, &opgpu_gcn::cfg::Program)>,
+    vertex_limit: u32,
+    fragment_limit: u32,
+) -> (String, String) {
+    let rectlist = d.primitive_type == 17;
+    let (vertex, fragment) = crate::shader::varying_components(&d.io, rectlist);
+    let mut interp = std::collections::BTreeMap::<u8, u8>::new();
+    if let Some((_, p)) = ps {
+        for (_, i) in &p.insts {
+            if let opgpu_gcn::decode::Body::Vintrp { attr, chan, .. } = i.body {
+                *interp.entry(attr).or_default() |= 1 << (chan & 3);
+            }
+        }
+    }
+    let channels: u32 = interp.values().map(|m| m.count_ones()).sum();
+    let shaders: Vec<_> = d.shaders.iter().map(|s| (s.stage, s.addr)).collect();
+    let class = format!("varying ctx={ctx} {shaders:x?} {:#x}", d.io.ps_in_control);
+    let detail = format!(
+        "varying limit refusal ctx={ctx} shaders={shaders:x?} vs_exports={} num_interp={} read_parameters={} vertex_components={vertex}/{vertex_limit} fragment_components={fragment}/{fragment_limit} interpolated_attrs={} interpolated_channels={channels} packed_vertex_components={} interp(attr->chan_mask)={interp:?}",
+        d.io.vs_exports(),
+        d.io.ps_inputs(),
+        crate::shader::parameter_mask(&d.io).count_ones(),
+        interp.len(),
+        (3 * channels.div_ceil(4) + 2) * 4,
+    );
+    (detail, class)
+}
+
 fn validate_varying_limits(
     io: &state::ShaderIo,
     rectlist: bool,
@@ -5904,13 +5960,15 @@ fn validate_state(regs: &opgpu_pm4::ShadowRegs, d: &DrawState) -> Result<(), Dra
     let depth_bits = inactive_depth
         | fields::db_depth_control::Z_ENABLE.mask()
         | fields::db_depth_control::Z_WRITE_ENABLE.mask()
-        | fields::db_depth_control::STENCIL_ENABLE.mask();
+        | fields::db_depth_control::STENCIL_ENABLE.mask()
+        | fields::db_depth_control::DEPTH_BOUNDS_ENABLE.mask();
     if !z_test(d) && z_write(d) && d.depth.target.is_some() {
         return skip("skipped_depth_stencil");
     }
     if effective_depth_control(d) & !depth_bits != 0 {
         return skip("skipped_depth_stencil");
     }
+    depth_bounds(d)?;
     validate_db_render(d, regs)?;
     stencil_state(d)?;
     resolve_depth(d)?;
@@ -6217,6 +6275,7 @@ fn validate_db_render(d: &DrawState, regs: &opgpu_pm4::ShadowRegs) -> Result<(),
     // tests, partial stencil masks or shader kills. Do not guess those forms.
     let control = effective_depth_control(d);
     if (z_test(d) && d.depth.depth_func() != 7)
+        || bounds_test(d)
         || (s_test(d)
             && ((control >> 8) & 7 != 7 || (control & 128 != 0 && (control >> 20) & 7 != 7)))
     {
@@ -6280,9 +6339,13 @@ fn resolve_depth(d: &DrawState) -> Result<Option<opgpu_surface::resolve::Resolve
         .ok_or(DrawError::Skip("skipped_depth_stencil"))?;
     if !matches!(target.z_format(), 1 | 3)
         || (stencil_used(d) && (target.z_format(), target.stencil_format()) != (3, 1))
-        || target.slices() != (0, 1)
     {
         return skip("skipped_depth_target_format");
+    }
+    // A DB_DEPTH_VIEW slice range other than the single slice 0 (array or cube
+    // depth, layered rendering) is a view gap, not a format gap (S35 ln19).
+    if target.slices() != (0, 1) {
+        return skip("skipped_depth_target_slices");
     }
     if !target.size_consistent() {
         return skip("skipped_depth_target_slice_size");
@@ -6361,6 +6424,35 @@ fn effective_depth_control(d: &DrawState) -> u32 {
 fn z_test(d: &DrawState) -> bool {
     effective_depth_control(d) & 2 != 0
 }
+/// DEPTH_BOUNDS_ENABLE with a Z plane (S35 ln19).
+fn bounds_test(d: &DrawState) -> bool {
+    fields::db_depth_control::DEPTH_BOUNDS_ENABLE.is_set(effective_depth_control(d))
+}
+// READ: CIK DB_DEPTH_CONTROL.DEPTH_BOUNDS_ENABLE and DB_DEPTH_BOUNDS_MIN/MAX
+// (32-bit floats), p.208-209: the DB tests the depth already stored at the
+// pixel against [MIN, MAX], independently of Z_ENABLE.
+// https://docs.amd.com/v/u/en-US/CIK_3D_registers_v2
+// READ: Mesa programs exactly these registers for the API tests, whose
+// definitions compare the stored depth: radeonsi si_create_dsa_state /
+// si_pm4_emit_dsa (DEPTH_BOUNDS_ENABLE, fui(depth_bounds_min/max)) and RADV
+// radv_emit_depth_stencil_state (S_028800_DEPTH_BOUNDS_ENABLE and
+// R_028020/R_028024 from depthBoundsTestEnable/minDepthBounds/maxDepthBounds).
+// Vulkan "Depth Bounds Test" compares the attachment's stored value; the
+// MoltenVK GPU test (setup_depth_bounds_gpu_test_the_stored_depth) checks it.
+// https://github.com/chaotic-cx/mesa-mirror/blob/main/src/gallium/drivers/radeonsi/si_state.c
+// https://github.com/chaotic-cx/mesa-mirror/blob/main/src/amd/vulkan/radv_cmd_buffer.c
+// Vulkan requires both bounds in [0, 1] without
+// VK_EXT_depth_range_unrestricted; other values refuse by name.
+fn depth_bounds(d: &DrawState) -> Result<Option<[f32; 2]>, DrawError> {
+    if !bounds_test(d) {
+        return Ok(None);
+    }
+    let (min, max) = d.depth.bounds;
+    if ![min, max].iter().all(|v| (0.0..=1.0).contains(v)) {
+        return skip("skipped_depth_bounds_range");
+    }
+    Ok(Some([min, max]))
+}
 fn z_write(d: &DrawState) -> bool {
     effective_depth_control(d) & 4 != 0
 }
@@ -6373,7 +6465,7 @@ fn stencil_used(d: &DrawState) -> bool {
     s_test(d) || s_clear(d)
 }
 fn db_active(d: &DrawState) -> bool {
-    z_test(d) || s_test(d)
+    z_test(d) || s_test(d) || bounds_test(d)
 }
 /// Whether the DB produces any output: an enabled test, or a depth/stencil
 /// clear enable. `validate_db_render` admits a clear only together with its

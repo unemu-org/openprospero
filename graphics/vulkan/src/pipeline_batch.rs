@@ -34,6 +34,10 @@ pub(crate) struct GraphicsRecipe {
     depth_test: bool,
     depth_write: bool,
     depth_compare: i32,
+    /// DB depth-bounds test (S35 ln19). Its range is dynamic state, so the
+    /// create info and key never hold guest bound values; draws without the
+    /// test keep exactly their previous create info and key.
+    depth_bounds: bool,
     /// None for the single colour attachment of every other draw, whose
     /// create info and key stay exactly as before.
     mrt: Option<Arc<MrtLayout>>,
@@ -74,6 +78,7 @@ impl GraphicsRecipe {
             depth_test: info.depth_buffer.is_some_and(|d| d.test),
             depth_write: info.depth_buffer.is_some_and(|d| d.write),
             depth_compare: info.depth_buffer.map_or(7, |d| d.compare) as i32,
+            depth_bounds: info.depth_buffer.is_some_and(|d| d.bounds.is_some()),
         }
     }
     fn with_info<T>(&self, f: impl FnOnce(&[vk::GraphicsPipelineCreateInfo<'_>]) -> T) -> T {
@@ -122,9 +127,12 @@ impl GraphicsRecipe {
             .depth_write_enable(self.depth_write)
             .depth_compare_op(vk::CompareOp::from_raw(self.depth_compare))
             .stencil_test_enable(self.stencil.enabled)
+            .depth_bounds_test_enable(self.depth_bounds)
             .front(self.stencil.front)
             .back(self.stencil.back);
-        let dynamic_states = [
+        // This bounded list stays on the stack: warm pipeline lookups build
+        // create infos twice per draw, including when bounds testing is off.
+        let mut dynamic_states = [
             vk::DynamicState::VIEWPORT,
             vk::DynamicState::SCISSOR,
             vk::DynamicState::BLEND_CONSTANTS,
@@ -133,9 +141,17 @@ impl GraphicsRecipe {
             vk::DynamicState::COLOR_BLEND_ENABLE_EXT,
             vk::DynamicState::COLOR_BLEND_EQUATION_EXT,
             vk::DynamicState::COLOR_WRITE_MASK_EXT,
+            vk::DynamicState::DEPTH_BOUNDS,
         ];
+        let mut dynamic_count = if self.dynamic_blend { 8 } else { 5 };
+        // Appended last so every pipeline without the test keeps its key.
+        // min/max stay 0 in the create info; Prepared sets them per draw.
+        if self.depth_bounds {
+            dynamic_states[dynamic_count] = vk::DynamicState::DEPTH_BOUNDS;
+            dynamic_count += 1;
+        }
         let dynamic = vk::PipelineDynamicStateCreateInfo::default()
-            .dynamic_states(&dynamic_states[..if self.dynamic_blend { 8 } else { 5 }]);
+            .dynamic_states(&dynamic_states[..dynamic_count]);
         f(&[vk::GraphicsPipelineCreateInfo::default()
             .stages(&stages)
             .vertex_input_state(&vertex)

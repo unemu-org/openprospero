@@ -2899,6 +2899,32 @@ pub(super) mod tests {
             b.sampler.max_anisotropy = ratio;
             assert!(b.validate().is_err());
         }
+        // The accepted threshold/bias gap never clamps an unsupported guest
+        // ratio to the device limit or disables anisotropy to admit it.
+        let mut gpu = crate::lifetime_tests::gpu();
+        for enabled in [false, true] {
+            for limit in [1., 2., 4., 7.5, 8., 16.] {
+                let device = Arc::get_mut(&mut gpu.shared).unwrap();
+                device.sampler_anisotropy = enabled;
+                device.limits.max_sampler_anisotropy = limit;
+                for ratio in [0, 2, 4, 8, 16] {
+                    b.sampler.max_anisotropy = ratio;
+                    let supported = ratio == 0 || (enabled && ratio as f32 <= limit);
+                    assert_eq!(gpu.supports_anisotropy(ratio), supported);
+                    if !supported {
+                        assert_eq!(
+                            gpu.texture_descriptors(
+                                [std::slice::from_ref(&b), &[]],
+                                [vk::DescriptorSetLayout::null(); 2],
+                            )
+                            .err()
+                            .unwrap(),
+                            "native sampler anisotropy device capability mismatch"
+                        );
+                    }
+                }
+            }
+        }
         b.sampler.max_anisotropy = 0;
         Arc::make_mut(&mut b.data).pixels = vec![0; 11].into();
         assert!(b.validate().unwrap_err().contains("extent"));

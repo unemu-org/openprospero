@@ -196,9 +196,11 @@ impl TransferPlan {
                 return Err("depth plane source extent".into());
             }
         }
+        // The clear is a 32-bit fill word over the plane: D32 bits, or the
+        // UNORM16 value in both halves for D16 (S35 ln19).
         if (self.depth_clear.is_some() || self.htile_bytes != 0)
             && (self.role != TransferRole::Depth
-                || s.element_bytes != 4
+                || !matches!(s.element_bytes, 2 | 4)
                 || self
                     .source
                     .is_some_and(|s| !matches!(s, SurfaceSource::Native(_)))

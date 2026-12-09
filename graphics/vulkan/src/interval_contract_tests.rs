@@ -29,6 +29,7 @@ fn interval(gpu: &Vk, heap: &Buffer<'_>, flag: u32, payload: u32) {
             mrt_blend: None,
             blend_constants: [0.; 4],
             stencil_reference: [0; 2],
+            depth_bounds: None,
             profile_key: 0,
             guest_key: 0,
             textures: None,
@@ -605,6 +606,7 @@ fn independent_imported_depth_planes_admit_empty_cpu_pixels_and_reject_invalid_c
                     write: true,
                     format,
                     stencil: Default::default(),
+                    bounds: None,
                 }),
             };
             let mut invalid = plan.clone();
@@ -717,7 +719,7 @@ unsafe impl std::alloc::GlobalAlloc for CountAllocations {
 }
 #[global_allocator]
 static ALLOCATOR: CountAllocations = CountAllocations;
-fn allocations(f: impl FnOnce()) -> usize {
+pub(crate) fn allocations(f: impl FnOnce()) -> usize {
     ALLOCATIONS.with(|n| n.set(Some(0)));
     f();
     ALLOCATIONS.with(|n| n.replace(None).unwrap())

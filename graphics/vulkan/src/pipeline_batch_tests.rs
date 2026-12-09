@@ -145,6 +145,7 @@ fn recipe(module: u64) -> GraphicsRecipe {
         depth_test: false,
         depth_write: false,
         depth_compare: 7,
+        depth_bounds: false,
         mrt: None,
     }
 }
@@ -908,6 +909,7 @@ fn cold_eager_prefix_and_later_graphics_and_prepass_join_one_compile_phase() {
             mrt_blend: None,
             blend_constants: [0.; 4],
             stencil_reference: [0; 2],
+            depth_bounds: None,
             profile_key: 0,
             guest_key: 0,
             textures: None,
@@ -991,4 +993,101 @@ fn cold_eager_prefix_and_later_graphics_and_prepass_join_one_compile_phase() {
     // table before returning its fixture.
     gpu.lane.batch.lock().unwrap().sealed.clear();
     Arc::get_mut(&mut gpu.shared).unwrap().device = original;
+}
+
+/// S35 ln19: the depth-bounds test is a pipeline bit with dynamic bounds.
+/// Pipelines without it keep their exact create info; ranges never split keys.
+#[test]
+fn depth_bounds_are_dynamic_and_leave_other_pipelines_unchanged() {
+    let words = [1];
+    let pixels = [0u8; 4];
+    let depth = |bounds| crate::DepthBuffer {
+        pixels: &pixels,
+        tiling: None,
+        compare: 7,
+        test: false,
+        write: false,
+        format: crate::DepthFormat::D16,
+        stencil: Default::default(),
+        bounds,
+    };
+    let make = |bounds: Option<Option<[f32; 2]>>| {
+        let mut info = draw_info(&words);
+        info.depth_buffer = bounds.map(depth);
+        GraphicsRecipe::new(
+            &info,
+            [vk::ShaderModule::from_raw(1); 2],
+            vk::PipelineLayout::from_raw(1),
+            vk::RenderPass::from_raw(1),
+            vk::Format::B8G8R8A8_UNORM,
+            false,
+            None,
+        )
+    };
+    let plain = make(Some(None));
+    let a = make(Some(Some([0.25, 0.5])));
+    let b = make(Some(Some([0.0, 1.0])));
+    assert_eq!(a.key(), b.key(), "bound values are dynamic state");
+    assert_ne!(a.key(), plain.key());
+    let states = |r: &GraphicsRecipe| {
+        r.with_info(|infos| unsafe {
+            let d = &*infos[0].p_dynamic_state;
+            let z = &*infos[0].p_depth_stencil_state;
+            (
+                std::slice::from_raw_parts(d.p_dynamic_states, d.dynamic_state_count as usize)
+                    .to_vec(),
+                z.depth_bounds_test_enable,
+                (z.min_depth_bounds, z.max_depth_bounds),
+            )
+        })
+    };
+    let base = vec![
+        vk::DynamicState::VIEWPORT,
+        vk::DynamicState::SCISSOR,
+        vk::DynamicState::BLEND_CONSTANTS,
+        vk::DynamicState::STENCIL_REFERENCE,
+        vk::DynamicState::DEPTH_BIAS,
+    ];
+    assert_eq!(states(&plain), (base.clone(), 0, (0.0, 0.0)));
+    assert_eq!(states(&make(None)), (base.clone(), 0, (0.0, 0.0)));
+    let mut with = base;
+    with.push(vk::DynamicState::DEPTH_BOUNDS);
+    assert_eq!(states(&a), (with, 1, (0.0, 0.0)));
+
+    for mut recipe in [make(None), plain, a] {
+        for dynamic_blend in [false, true] {
+            recipe.dynamic_blend = dynamic_blend;
+            let mut expected = vec![
+                vk::DynamicState::VIEWPORT,
+                vk::DynamicState::SCISSOR,
+                vk::DynamicState::BLEND_CONSTANTS,
+                vk::DynamicState::STENCIL_REFERENCE,
+                vk::DynamicState::DEPTH_BIAS,
+            ];
+            if dynamic_blend {
+                expected.extend([
+                    vk::DynamicState::COLOR_BLEND_ENABLE_EXT,
+                    vk::DynamicState::COLOR_BLEND_EQUATION_EXT,
+                    vk::DynamicState::COLOR_WRITE_MASK_EXT,
+                ]);
+            }
+            if recipe.depth_bounds {
+                expected.push(vk::DynamicState::DEPTH_BOUNDS);
+            }
+            assert_eq!(states(&recipe).0, expected);
+            assert_eq!(
+                crate::batch::interval_contract_tests::allocations(|| {
+                    // A warm hit reconstructs create infos twice. Observe
+                    // those infos without allocating in the callback.
+                    for _ in 0..2 {
+                        recipe.with_info(|infos| {
+                            std::hint::black_box(infos);
+                        });
+                    }
+                }),
+                0,
+                "with_info must keep dynamic states on the stack"
+            );
+        }
+    }
 }

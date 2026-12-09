@@ -17,6 +17,8 @@ pub(super) struct Layout {
     pub base: u64,
     pub bytes: usize,
     clear_value: Option<u32>,
+    /// Z_16 plane: a ZMASK=0 tile reads as DB_DEPTH_CLEAR in UNORM16.
+    z16: bool,
 }
 
 impl Layout {
@@ -40,7 +42,18 @@ impl Layout {
         if !fields::db_stencil_info::TILE_STENCIL_DISABLE.is_set(t.stencil_info) {
             return skip("skipped_htile_combined_z_stencil");
         }
-        if t.z_format() != 3 || t.tile_mode_index() > 4 || t.slices() != (0, 1) {
+        // READ: the Z-only HTILE word (ZMASK[3:0], MINZ[17:4], MAXZ[31:18]) and
+        // its 8x8-pixel granularity do not depend on the Z format: Mesa
+        // initializes Z_16 and Z_32_FLOAT surfaces alike (radv_image.h
+        // radv_get_htile_initial_value returns ac_descriptors.h
+        // HTILE_Z_UNCOMPRESSED whenever TILE_STENCIL_DISABLE), AddrLib1
+        // ComputeHtileInfo sizes HTILE from pitch/height/pipes only, and
+        // radeonsi si_fast_clear/si_can_fast_clear_depth fast-clears any Z
+        // format through HTILE ZMASK=0 plus DB_DEPTH_CLEAR (si_clear.c).
+        // https://github.com/chaotic-cx/mesa-mirror/blob/main/src/amd/vulkan/radv_image.h
+        // https://github.com/chaotic-cx/mesa-mirror/blob/main/src/gallium/drivers/radeonsi/si_clear.c
+        // https://github.com/chaotic-cx/mesa-mirror/blob/main/src/amd/addrlib/src/core/addrlib1.cpp
+        if !matches!(t.z_format(), 1 | 3) || t.tile_mode_index() > 4 || t.slices() != (0, 1) {
             return skip("skipped_htile_layout");
         }
         let control = regs
@@ -73,10 +86,14 @@ impl Layout {
             base,
             bytes: bytes as usize,
             clear_value: regs.get(reg::DB_DEPTH_CLEAR),
+            z16: t.z_format() == 1,
         })
     }
 
-    /// The DB_DEPTH_CLEAR bits a ZMASK=0 tile reads as, when admitted.
+    /// The 32-bit plane fill word a ZMASK=0 tile reads as, when admitted:
+    /// the DB_DEPTH_CLEAR bits for Z_32_FLOAT, and its UNORM16 value in both
+    /// halves for Z_16 (two pixels per word; every plane is a whole number of
+    /// 128-byte micro tiles, so word fills cover it exactly).
     pub fn clear_bits(&self) -> Result<u32, DrawError> {
         let bits = self
             .clear_value
@@ -85,7 +102,17 @@ impl Layout {
         if !value.is_finite() || !(0.0..=1.0).contains(&value) {
             return skip("skipped_htile_clear_value_range");
         }
-        Ok(bits)
+        if !self.z16 {
+            return Ok(bits);
+        }
+        // The DB's float-to-UNORM16 rounding of the clear register is not
+        // documented. Admit only values that every rounding maps alike: those
+        // whose product with 65535 is an integer (0 and 1 among them).
+        let scaled = f64::from(value) * 65535.0;
+        if scaled.fract() != 0.0 {
+            return skip("skipped_htile_clear_value_z16_rounding");
+        }
+        Ok((scaled as u32) * 0x0001_0001)
     }
 }
 
@@ -198,7 +225,7 @@ impl Frame {
             self.layout.bytes == next.bytes
                 && match self.state {
                     State::Unknown => false,
-                    State::UniformClear(bits) => next.clear_value == Some(bits),
+                    State::UniformClear(bits) => next.clear_bits().ok() == Some(bits),
                     State::Expanded => true,
                 }
         })
@@ -251,19 +278,34 @@ mod tests {
         opgpu_surface::resolve::Resolved,
         Layout,
     ) {
+        setup_format(write_metadata, false)
+    }
+
+    /// `z16`: the S35 ln19 Z_16 shadow-map form (clear 1.0, no stencil).
+    pub(super) fn setup_format(
+        write_metadata: bool,
+        z16: bool,
+    ) -> (
+        Mappings,
+        PageImages,
+        DrawState,
+        opgpu_surface::resolve::Resolved,
+        Layout,
+    ) {
         let (runtime, mut pages, states) =
             crate::capture_states::rectangle_capture_states(&fixture::fixture());
         let mut regs = runtime.state(fixture::CTX).unwrap().regs.clone();
         let mut maps = runtime.device.mappings;
         let mut d = states[0].clone();
         d.depth.depth_control = 0x76;
-        d.depth.depth_clear = 0.75;
+        let clear = if z16 { 1.0f32 } else { 0.75 };
+        d.depth.depth_clear = clear;
         let tables = Tables::liverpool(RowSize::Kib2);
         let layout = opgpu_tiling::Layout::new(
             &tables,
             opgpu_tiling::Surface {
                 tile_index: 0,
-                element_bytes: 4,
+                element_bytes: if z16 { 2 } else { 4 },
                 pitch: 2048,
                 height: 1152,
             },
@@ -271,8 +313,8 @@ mod tests {
         .unwrap();
         let b = layout.macro_geometry().unwrap().banks;
         d.depth.target = Some(state::DepthTarget {
-            z_info: 0xa0000003,
-            stencil_info: 0x20000001,
+            z_info: if z16 { 0xa0000001 } else { 0xa0000003 },
+            stencil_info: if z16 { 0x20000000 } else { 0x20000001 },
             depth_info: 0xc40
                 | b.bank_width.trailing_zeros() << 13
                 | b.bank_height.trailing_zeros() << 15
@@ -289,8 +331,7 @@ mod tests {
             htile_base: 0x20000,
         });
         regs.write(reg::DB_HTILE_SURFACE, [8]).unwrap();
-        regs.write(reg::DB_DEPTH_CLEAR, [0.75f32.to_bits()])
-            .unwrap();
+        regs.write(reg::DB_DEPTH_CLEAR, [clear.to_bits()]).unwrap();
         let metadata = Layout::resolve(&regs, &d)
             .unwrap_or_else(|_| panic!("layout"))
             .unwrap();
@@ -298,7 +339,7 @@ mod tests {
         let surface = resolve_depth(&d)
             .unwrap_or_else(|_| panic!("plane"))
             .unwrap();
-        assert_eq!(surface.bytes, 9437184);
+        assert_eq!(surface.bytes, if z16 { 4718592 } else { 9437184 });
         for (id, va, bytes, attr) in [
             (
                 100,
@@ -577,6 +618,56 @@ mod gpu_plan_host_tests {
         assert!(!cpu.gpu_tiled);
         assert_eq!(cpu_host.cpu_depth_tiling_control, 1);
         assert_eq!(cpu_host.cpu_depth_tiling_plan, 0);
+    }
+
+    /// S35 ln19: a cleared Z_16 HTILE target plans the same GPU LOAD with the
+    /// UNORM16 fill word; the CPU control materializes identical pixels.
+    #[test]
+    fn cleared_z16_htile_plans_gpu_load_and_cpu_control_with_unorm16_word() {
+        let (maps, pages, d, surface, metadata) = super::tests::setup_format(true, true);
+        assert_eq!(surface.levels[0].layout.surface().element_bytes, 2);
+        let mut host = HostStats::default();
+        let frame = DepthFrame::load(
+            &maps,
+            &pages,
+            fixture::CTX,
+            &d,
+            surface.clone(),
+            Some(metadata),
+            32,
+            16,
+            &mut host,
+            true,
+            None,
+        )
+        .unwrap_or_else(|_| panic!("GPU transfer planning"));
+        assert!(frame.gpu_tiled);
+        assert_eq!(frame.htile.as_ref().unwrap().clear, Some(0xffff_ffff));
+        for defer in [false, true] {
+            let plan = frame
+                .transfer_plan(32, 16, defer)
+                .unwrap_or_else(|e| panic!("Z_16 HTILE plan: {e}"));
+            assert_eq!(plan.depth_clear, Some(0xffff_ffff));
+            assert!(plan
+                .validate_depth(opgpu_vulkan::DepthFormat::D16, 32, 16)
+                .is_ok());
+        }
+        let cpu = DepthFrame::load(
+            &maps,
+            &pages,
+            fixture::CTX,
+            &d,
+            surface,
+            Some(metadata),
+            32,
+            16,
+            &mut HostStats::default(),
+            false,
+            None,
+        )
+        .unwrap_or_else(|_| panic!("CPU control"));
+        assert!(!cpu.gpu_tiled);
+        assert_eq!(cpu.pixels, 0xffffu16.to_le_bytes().repeat(32 * 16));
     }
 
     #[test]

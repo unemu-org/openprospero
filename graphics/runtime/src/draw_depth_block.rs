@@ -139,7 +139,8 @@ fn plan(regs: &opgpu_pm4::ShadowRegs, d: &DrawState) -> Result<Plan, DrawError> 
         return skip("skipped_depth_read_base_swizzle");
     }
     validate_depth_storage(&plane, false)?;
-    if plane.format.element.bytes != 4 {
+    // Z_32_FLOAT or Z_16: the fill word from clear_bits covers either.
+    if !matches!(plane.format.element.bytes, 2 | 4) {
         return skip("skipped_db_decompress_element_size");
     }
     Ok(Plan::Expand { layout, plane })
@@ -260,6 +261,11 @@ mod tests {
     }
 
     fn case_with(htile_word: u32, htile_attr: u32, clear_register: bool) -> Case {
+        case_format(htile_word, htile_attr, clear_register.then_some(0.75), 3)
+    }
+
+    /// `z_format` 3 (Z_32_FLOAT) or 1 (Z_16, S35 ln19 shadow maps).
+    fn case_format(htile_word: u32, htile_attr: u32, clear: Option<f32>, z_format: u32) -> Case {
         let (mut runtime, mut pages, snapshots) =
             crate::capture_states::rectangle_capture_snapshots(&fixture::fixture());
         let (mut regs, packets, packet) = snapshots[0].clone();
@@ -268,7 +274,7 @@ mod tests {
             &tables,
             opgpu_tiling::Surface {
                 tile_index: 0,
-                element_bytes: 4,
+                element_bytes: if z_format == 1 { 2 } else { 4 },
                 pitch: 2048,
                 height: 1152,
             },
@@ -282,7 +288,7 @@ mod tests {
             (reg::SPI_SHADER_PGM_HI_PS, 0),
             (reg::DB_RENDER_CONTROL, 0x60),
             (reg::DB_DEPTH_CONTROL, 0),
-            (reg::DB_Z_INFO, 0xa000_0003),
+            (reg::DB_Z_INFO, 0xa000_0000 | z_format),
             (reg::DB_STENCIL_INFO, 0x2000_0001),
             (
                 reg::DB_DEPTH_INFO,
@@ -305,8 +311,8 @@ mod tests {
         ] {
             put(&mut regs, r, v);
         }
-        if clear_register {
-            put(&mut regs, reg::DB_DEPTH_CLEAR, 0.75f32.to_bits());
+        if let Some(clear) = clear {
+            put(&mut regs, reg::DB_DEPTH_CLEAR, clear.to_bits());
         }
         for (id, va, bytes, attr) in [
             (
@@ -426,6 +432,60 @@ mod tests {
             "db_decompress_expanded"
         );
         untouched(&c, htile::EXPANDED);
+    }
+
+    #[test]
+    fn z16_uniform_clear_is_materialised_as_unorm16_or_refused_by_name() {
+        // Little Nightmares' Z_16 shadow maps (S35 ln19): DB_Z_INFO 0xa0000001,
+        // DB_STENCIL_INFO 0x20000000 (Z-only HTILE), DB_HTILE_SURFACE 8.
+        const Z16_BYTES: usize = PLANE_BYTES / 2;
+        for (clear, pixel) in [(1.0f32, 0xffffu16), (0.0, 0)] {
+            let mut c = case_format(CLEAR_WORD, GPU_READ | GPU_WRITE, Some(clear), 1);
+            let mut engine = DrawEngine::default();
+            assert_eq!(
+                execute(&mut engine, &mut c).unwrap(),
+                "db_decompress_in_place",
+                "{clear}"
+            );
+            assert!(engine.refusals.is_empty(), "{:?}", engine.refusals);
+            assert_eq!(
+                read(&c, PLANE, Z16_BYTES),
+                pixel.to_le_bytes().repeat(Z16_BYTES / 2)
+            );
+            // Bytes past the Z_16 plane belong to nothing the DB writes.
+            assert!(read(&c, PLANE, PLANE_BYTES)[Z16_BYTES..]
+                .iter()
+                .all(|&b| b == STALE));
+            assert_eq!(
+                read(&c, HTILE, HTILE_BYTES),
+                htile::EXPANDED.to_le_bytes().repeat(HTILE_BYTES / 4)
+            );
+        }
+        // 0.75 * 65535 is not an integer: the DB's rounding is unknown.
+        for clear in [0.75f32, 0.5, 1.0 / 65535.0] {
+            let mut c = case_format(CLEAR_WORD, GPU_READ | GPU_WRITE, Some(clear), 1);
+            assert_eq!(
+                execute(&mut DrawEngine::default(), &mut c).unwrap(),
+                "skipped_htile_clear_value_z16_rounding",
+                "{clear}"
+            );
+            untouched(&c, CLEAR_WORD);
+        }
+        // Expanded Z_16 metadata: memory already holds every depth.
+        let mut c = case_format(htile::EXPANDED, GPU_READ | GPU_WRITE, Some(1.0), 1);
+        assert_eq!(
+            execute(&mut DrawEngine::default(), &mut c).unwrap(),
+            "db_decompress_expanded"
+        );
+        untouched(&c, htile::EXPANDED);
+        // Z_16 with combined Z/S metadata keeps its refusal.
+        let mut c = case_format(CLEAR_WORD, GPU_READ | GPU_WRITE, Some(1.0), 1);
+        put(&mut c.regs, reg::DB_STENCIL_INFO, 0x0000_0001);
+        assert_eq!(
+            execute(&mut DrawEngine::default(), &mut c).unwrap(),
+            "skipped_htile_combined_z_stencil"
+        );
+        untouched(&c, CLEAR_WORD);
     }
 
     #[test]

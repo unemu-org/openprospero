@@ -5756,6 +5756,144 @@ fn setup_d16_gpu_comparisons_and_depth_only_writeback() {
     }
 }
 
+/// S35 ln19 depth-bounds cases on the D16 fixture: stored depth 0.25
+/// (0x4000), fragments at 0.5 (0x8000). Each is (DB_DEPTH_CONTROL, [MIN, MAX],
+/// pass). Inside/outside are chosen so that a test of the fragment's own depth
+/// would give the opposite answer for the first two cases.
+const DEPTH_BOUNDS_CASES: [(u32, [f32; 2], bool); 4] = [
+    // Z ALWAYS + write + bounds: stored inside, fragment outside.
+    (0x7e, [0.0, 0.3], true),
+    // Stored outside, fragment inside.
+    (0x7e, [0.4, 1.0], false),
+    // Bounds alone (Z and stencil off, the ln19 0x778 shape): colour only.
+    (0x778, [0.2, 0.3], true),
+    // An empty range fails every pixel.
+    (0x778, [0.3, 0.2], false),
+];
+
+fn setup_depth_bounds_fixture(control: u32, bounds: [f32; 2]) -> opgpu_runtime::dump::Dump {
+    use opgpu_drawstate::regs::reg;
+    let mut dump = setup_depth_fixture(control, true);
+    inject_setup_context(
+        &mut dump,
+        &[
+            (reg::DB_DEPTH_BOUNDS_MIN, bounds[0].to_bits()),
+            (reg::DB_DEPTH_BOUNDS_MAX, bounds[1].to_bits()),
+        ],
+    );
+    dump
+}
+
+#[test]
+fn setup_depth_bounds_state_and_modules_validate() {
+    use opgpu_drawstate::state::DrawPacket;
+    for (control, bounds, _) in DEPTH_BOUNDS_CASES {
+        let dump = setup_depth_bounds_fixture(control, bounds);
+        let (_, _, states) = rectangle_capture_states(&dump);
+        let d = states.last().unwrap();
+        assert!(d.depth.depth_bounds());
+        assert_eq!(d.depth.bounds, (bounds[0], bounds[1]));
+        let (r, p, _) = rectangle_capture_snapshots(&dump).2.pop().unwrap();
+        assert_eq!(
+            opgpu_runtime::draw::DrawEngine::state_refusal(
+                &r,
+                &p,
+                DrawPacket {
+                    kind: d.draw.kind,
+                    count: d.draw.count,
+                    initiator: d.draw.initiator,
+                    predicate: false
+                }
+            ),
+            None,
+            "{control:#x} {bounds:?}"
+        );
+        compile_frame(dump);
+    }
+    // Outside Vulkan's [0, 1] (no VK_EXT_depth_range_unrestricted): named.
+    let dump = setup_depth_bounds_fixture(0x778, [0.0, 2.0]);
+    let (_, _, states) = rectangle_capture_states(&dump);
+    let d = states.last().unwrap();
+    let (r, p, _) = rectangle_capture_snapshots(&dump).2.pop().unwrap();
+    assert_eq!(
+        opgpu_runtime::draw::DrawEngine::state_refusal(
+            &r,
+            &p,
+            DrawPacket {
+                kind: d.draw.kind,
+                count: d.draw.count,
+                initiator: d.draw.initiator,
+                predicate: false
+            }
+        ),
+        Some("skipped_depth_bounds_range")
+    );
+}
+
+#[test]
+#[ignore = "requires Vulkan with depthBounds; the DB bounds test compares the stored depth, not the fragment depth"]
+fn setup_depth_bounds_gpu_test_the_stored_depth() {
+    for (control, bounds, pass) in DEPTH_BOUNDS_CASES {
+        let dump = setup_depth_bounds_fixture(control, bounds);
+        let (_, _, states) = rectangle_capture_states(&dump);
+        let surface = opgpu_surface::resolve::depth_plane(
+            &opgpu_tiling::Tables::liverpool(opgpu_tiling::RowSize::Kib2),
+            &states.last().unwrap().depth.target.unwrap(),
+        )
+        .unwrap();
+        let mut runtime = Runtime::default();
+        runtime.lane.draws = Some(Default::default());
+        let mut pages = PageImages::default();
+        let mut out = Output::default();
+        let summaries = dump
+            .replay(&mut runtime, &mut pages, &mut Time, &mut out)
+            .unwrap();
+        let engine = runtime.lane.draws.as_ref().unwrap();
+        assert_eq!(
+            (summaries[0].executed_draws, summaries[0].skipped_draws),
+            (1, 0),
+            "{control:#x} {bounds:?}: {:?}",
+            engine.refusals
+        );
+        assert_label_and_interrupt(&out);
+        let mut depth = vec![0; 8192];
+        runtime
+            .device
+            .mappings
+            .read(&pages, 2, surface.base, &mut depth)
+            .unwrap();
+        let writes = control & 4 != 0;
+        for (x, y, covered) in [(8, 55, true), (55, 8, false)] {
+            let at = surface.levels[0].layout.offset(x, y, 0) as usize;
+            let got = u16::from_le_bytes(depth[at..at + 2].try_into().unwrap());
+            let expected = if pass && writes && covered {
+                0x8000
+            } else {
+                0x4000
+            };
+            assert!(
+                (i32::from(got) - expected).abs() <= 1,
+                "{control:#x} {bounds:?} ({x},{y}) depth={got:#x}"
+            );
+        }
+        let (_, _, baseline) = rectangle_capture_states(&fixture::fixture());
+        let colour_surface = opgpu_surface::resolve::color_target(
+            &opgpu_tiling::Tables::liverpool(opgpu_tiling::RowSize::Kib2),
+            &baseline[0].targets[0],
+        )
+        .unwrap();
+        let mut bytes = vec![0; 16384];
+        runtime
+            .device
+            .mappings
+            .read(&pages, 2, fixture::TARGET, &mut bytes)
+            .unwrap();
+        let at = colour_surface.levels[0].layout.offset(8, 55, 0) as usize;
+        let expected: [u8; 4] = if pass { [0, 255, 128, 255] } else { [17; 4] };
+        assert_eq!(&bytes[at..at + 4], &expected, "{control:#x} {bounds:?}");
+    }
+}
+
 fn setup_1d_float_fixture(filtered: bool) -> opgpu_runtime::dump::Dump {
     use opgpu_pm4::words::to_bytes;
     let mut dump = textured_size_fixture(filtered, 8, 64, 1);

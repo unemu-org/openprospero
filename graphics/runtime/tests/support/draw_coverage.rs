@@ -245,8 +245,18 @@ fn anisotropy_profile_maps_ratios_and_emits_explicit_quad_gradients() {
         dr::Operand,
         spirv::{ImageOperands, Op},
     };
-    for ratio in 0..=4 {
-        let dump = anisotropic_fixture(ratio, false);
+    for (ratio, tuning) in
+        (0..=4).flat_map(|ratio| [(ratio, None), (ratio, Some([0, 0])), (ratio, Some([7, 63]))])
+    {
+        let mut dump = anisotropic_fixture(ratio, false);
+        // ADR-019's accepted threshold/bias gap must retain the guest ratio
+        // through admission, native sampler planning and shader lowering.
+        if let Some([threshold, bias]) = tuning {
+            let page = page_mut(&mut dump, 0);
+            let word = u32::from_le_bytes(page[3104..3108].try_into().unwrap());
+            let word = (word & !((7 << 16) | (63 << 21))) | threshold << 16 | bias << 21;
+            page[3104..3108].copy_from_slice(&word.to_le_bytes());
+        }
         let (runtime, pages, states) = rectangle_capture_states(&dump);
         let d = states.last().unwrap();
         let shader = d.shader(opgpu_drawstate::state::Stage::Ps).unwrap();

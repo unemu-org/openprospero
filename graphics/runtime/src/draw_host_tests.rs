@@ -4238,3 +4238,155 @@ fn stored_corners_route_and_modules_for_seventeen_parameters() {
         assert_eq!(locations(&words), 2, "{label}: PS interface");
     }
 }
+
+/// S35 ln19: Little Nightmares' DB_DEPTH_CONTROL values with
+/// DEPTH_BOUNDS_ENABLE, the [0, 1] Vulkan range, the conditional-clear
+/// refusal and the slice-view depth refusal name.
+#[test]
+fn depth_bounds_admission_range_clear_and_slice_views() {
+    let (runtime, _, states) = crate::capture_states::rectangle_capture_states(&fixture::fixture());
+    let regs = &runtime.state(fixture::CTX).unwrap().regs;
+    let base = states[0].clone();
+    let target = |z_info: u32, stencil_info: u32| state::DepthTarget {
+        z_info,
+        stencil_info,
+        depth_info: 0xc20,
+        z_read_base: 0x1000,
+        z_write_base: 0x1000,
+        stencil_read_base: 0x2000,
+        stencil_write_base: 0x2000,
+        size: 7 | (7 << 11),
+        slice: 63,
+        view: 0,
+        htile_base: 0,
+    };
+    let d16 = target(1 | (5 << 20), 0);
+    let d32s8 = target(3 | (5 << 20), 1 | (5 << 20));
+    let with = |control: u32, t: Option<state::DepthTarget>, bounds: (f32, f32)| {
+        let mut d = base.clone();
+        d.depth.depth_control = control;
+        d.depth.target = t;
+        d.depth.bounds = bounds;
+        d.depth.stencil_ref_mask = 0x00ff_ff00;
+        d.depth.stencil_ref_mask_bf = 0x00ff_ff00;
+        d
+    };
+    // Bounds only (Z and stencil off), Z GEQUAL + bounds on D16, and the
+    // stencil/back-face forms on D32/S8, all with the bounds test kept.
+    for (control, t) in [
+        (0x778, d16),
+        (0x76a, d16),
+        (0x7e, d16),
+        (0x7007eb, d32s8),
+        (0x579, d32s8),
+        (0x279, d32s8),
+    ] {
+        let d = with(control, Some(t), (0.25, 0.75));
+        assert!(validate_state(regs, &d).is_ok(), "{control:#x}");
+        assert!(bounds_test(&d) && db_active(&d), "{control:#x}");
+        assert_eq!(depth_bounds(&d).ok(), Some(Some([0.25, 0.75])));
+        assert!(resolve_depth(&d).ok().flatten().is_some(), "{control:#x}");
+    }
+    // A bounds-only draw reads the plane but writes nothing.
+    let d = with(0x778, Some(d16), (0.0, 1.0));
+    assert!(!z_test(&d) && !z_write(&d) && !db_writes(&d));
+    // An empty range is legal in both APIs (every pixel fails).
+    assert!(validate_state(regs, &with(0x778, Some(d16), (0.75, 0.25))).is_ok());
+    for bounds in [
+        (-0.5, 0.5),
+        (0.0, 1.5),
+        (f32::NAN, 1.0),
+        (0.0, f32::INFINITY),
+    ] {
+        assert!(
+            matches!(
+                validate_state(regs, &with(0x778, Some(d16), bounds)),
+                Err(DrawError::Skip("skipped_depth_bounds_range"))
+            ),
+            "{bounds:?}"
+        );
+    }
+    // Without a Z plane the bit is inert (CIK DB_DEPTH_CONTROL), whatever the
+    // register values are.
+    let d = with(0x778, None, (f32::NAN, f32::NAN));
+    assert!(validate_state(regs, &d).is_ok());
+    assert!(!bounds_test(&d) && !db_active(&d));
+    assert_eq!(depth_bounds(&d).ok(), Some(None));
+    // A clear under the bounds test is conditional; never guessed.
+    let mut d = with(0x7e, Some(d16), (0.25, 0.75));
+    d.depth.render_control = 1;
+    assert!(matches!(
+        validate_state(regs, &d),
+        Err(DrawError::Skip("skipped_depth_clear_conditional_test"))
+    ));
+    // Other reserved/extra DB_DEPTH_CONTROL bits keep their refusal.
+    assert!(matches!(
+        validate_state(regs, &with(0x2000_0778, Some(d16), (0.25, 0.75))),
+        Err(DrawError::Skip("skipped_depth_stencil"))
+    ));
+    // Slice views (a cube depth target, DB_DEPTH_VIEW SLICE_MAX=5) are named
+    // apart from formats.
+    let mut cube = d16;
+    cube.view = 5 << 13;
+    assert_eq!(cube.slices(), (0, 6));
+    assert!(matches!(
+        validate_state(regs, &with(0x736, Some(cube), (0.0, 0.0))),
+        Err(DrawError::Skip("skipped_depth_target_slices"))
+    ));
+    assert!(matches!(
+        validate_state(
+            regs,
+            &with(0x736, Some(target(2 | (5 << 20), 0)), (0.0, 0.0))
+        ),
+        Err(DrawError::Skip("skipped_depth_target_format"))
+    ));
+}
+
+/// S35 ln19: Z_16 Z-only HTILE resolves with the Z_32 layout; its clear word
+/// is the UNORM16 value in both halves, and only exact UNORM16 values admit.
+#[test]
+fn z16_htile_layout_and_clear_word() {
+    let (runtime, _, states) = crate::capture_states::rectangle_capture_states(&fixture::fixture());
+    let mut regs = runtime.state(fixture::CTX).unwrap().regs.clone();
+    regs.write(reg::DB_HTILE_SURFACE, [8]).unwrap();
+    let mut d = states[0].clone();
+    d.depth.depth_control = 0x736;
+    // The ln19 shadow-map registers: DB_Z_INFO 0xa0000001, 2048x2048.
+    d.depth.target = Some(state::DepthTarget {
+        z_info: 0xa000_0001,
+        stencil_info: 0x2000_0000,
+        depth_info: 0xc20,
+        z_read_base: 0x1000,
+        z_write_base: 0x1000,
+        stencil_read_base: 0,
+        stencil_write_base: 0,
+        size: 0x0007_f8ff,
+        slice: 0xffff,
+        view: 0,
+        htile_base: 0x8000,
+    });
+    let z32 = {
+        let mut d = d.clone();
+        d.depth.target.as_mut().unwrap().z_info = 0xa000_0003;
+        htile::Layout::resolve(&regs, &d).ok().flatten().unwrap()
+    };
+    for (clear, word) in [(1.0f32, Some(0xffff_ffffu32)), (0.0, Some(0)), (0.5, None)] {
+        regs.write(reg::DB_DEPTH_CLEAR, [clear.to_bits()]).unwrap();
+        let layout = htile::Layout::resolve(&regs, &d).ok().flatten().unwrap();
+        assert_eq!((layout.base, layout.bytes), (z32.base, z32.bytes));
+        assert_eq!(layout.bytes, 2048 * 2048 / 16);
+        match word {
+            Some(w) => assert_eq!(layout.clear_bits().ok(), Some(w)),
+            None => assert!(matches!(
+                layout.clear_bits(),
+                Err(DrawError::Skip("skipped_htile_clear_value_z16_rounding"))
+            )),
+        }
+    }
+    // Z_32 keeps the raw register bits.
+    regs.write(reg::DB_DEPTH_CLEAR, [0.5f32.to_bits()]).unwrap();
+    let mut d32 = d.clone();
+    d32.depth.target.as_mut().unwrap().z_info = 0xa000_0003;
+    let layout = htile::Layout::resolve(&regs, &d32).ok().flatten().unwrap();
+    assert_eq!(layout.clear_bits().ok(), Some(0.5f32.to_bits()));
+}

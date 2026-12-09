@@ -52,7 +52,9 @@ impl Sampler {
     /// https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa/+/fd6941650c7b5ce30889a96af47b5faadf616054/src/amd/llvm/ac_nir_to_llvm.c
     /// READ: Mesa ac_build_sampler_descriptor (gfx6/7) encodes the standard
     /// ratio enum with threshold=ratio/2, bias=ratio and PERF_MIP=ratio+6.
-    /// Active custom threshold/bias/snapping cannot be selected by Vulkan.
+    /// Vulkan derives threshold/bias from maxAnisotropy. ADR-019 amendment
+    /// 2026-12-09 accepts differing tap selection for custom threshold/bias;
+    /// preserve the guest ratio cap. Custom snapping remains unsupported.
     /// READ: radeonsi si_tex_filter/si_create_sampler_state independently emit
     /// mag/min XY families and the ratio cap (2/3 versus 0/1).
     /// https://fuchsia.googlesource.com/third_party/mesa/+/refs/tags/gitlab/mesa-22.3.6/src/gallium/drivers/radeonsi/si_state.c
@@ -71,9 +73,6 @@ impl Sampler {
         // the public descriptor/emission sources do not establish that rule.
         if (xy[0] >= 2) != (xy[1] >= 2) {
             return Err("sampler mixed anisotropic/isotropic filters");
-        }
-        if w[0] >> 16 & 7 != ratio >> 1 || w[0] >> 21 & 63 != ratio {
-            return Err("sampler anisotropy custom threshold/bias");
         }
         let perf = w[1] >> 24 & 15;
         if perf != 0 && perf != ratio + 6 {
@@ -651,8 +650,6 @@ mod tests {
                     "software must not discard anisotropy"
                 );
                 for (word, bit, reason) in [
-                    (0, 1 << 16, "sampler anisotropy custom threshold/bias"),
-                    (0, 1 << 21, "sampler anisotropy custom threshold/bias"),
                     (1, 1 << 24, "sampler anisotropy custom PERF_MIP"),
                     (0, 1 << 15, "sampler anisotropy unnormalized coordinates"),
                 ] {
@@ -668,6 +665,45 @@ mod tests {
                 Sampler::anisotropy([ratio << 9, 0, 3 << 20 | 3 << 22, 0]),
                 Err("sampler reserved MAX_ANISO_RATIO")
             );
+        }
+    }
+
+    #[test]
+    fn anisotropy_threshold_and_bias_keep_the_guest_ratio_under_the_accepted_gap() {
+        // All tuning values are admitted, including threshold=bias=0 from
+        // LN19, without making anisotropy available to the software sampler.
+        for ratio in 1..=4 {
+            for filter in 2..=3 {
+                for threshold in 0..8 {
+                    for bias in 0..64 {
+                        let raw = [
+                            ratio << 9 | threshold << 16 | bias << 21,
+                            0,
+                            filter << 20 | filter << 22,
+                            0,
+                        ];
+                        assert_eq!(Sampler::anisotropy(raw), Ok(1 << ratio));
+                        assert_eq!(Sampler::decode_native(raw).unwrap().xy, [filter & 1; 2]);
+                        assert_eq!(
+                            Sampler::decode(raw).unwrap_err(),
+                            "sampler anisotropic filtering"
+                        );
+                    }
+                }
+            }
+        }
+        let ln19 = [0x00000692, 0x00fff000, 0x06f00000, 0];
+        assert_eq!(Sampler::anisotropy(ln19), Ok(8));
+        assert_eq!(Sampler::decode_native(ln19).unwrap().xy, [1, 1]);
+        for (word, bits, reason) in [
+            (0, 4 << 9, "sampler reserved MAX_ANISO_RATIO"),
+            (1, 1 << 24, "sampler anisotropy custom PERF_MIP"),
+            (0, 1 << 15, "sampler anisotropy unnormalized coordinates"),
+            (2, 1 << 21, "sampler mixed anisotropic/isotropic filters"),
+        ] {
+            let mut bad = ln19;
+            bad[word] ^= bits;
+            assert_eq!(Sampler::decode_native(bad).unwrap_err(), reason);
         }
     }
 

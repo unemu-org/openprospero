@@ -654,6 +654,8 @@ pub(super) struct Prepared {
     pub mrt_blend: Option<std::sync::Arc<[vk::PipelineColorBlendAttachmentState]>>,
     pub blend_constants: [f32; 4],
     pub stencil_reference: [u32; 2],
+    /// Dynamic depth bounds of a pipeline created with the bounds test on.
+    pub depth_bounds: Option<[f32; 2]>,
     pub profile_key: u64,
     pub guest_key: u64,
     pub textures: Option<texture::Descriptors>,
@@ -804,6 +806,9 @@ impl Prepared {
             );
             d.cmd_set_stencil_reference(cmd, vk::StencilFaceFlags::BACK, self.stencil_reference[1]);
             d.cmd_set_depth_bias(cmd, 0.0, 0.0, 0.0);
+            if let Some([min, max]) = self.depth_bounds {
+                d.cmd_set_depth_bounds(cmd, min, max);
+            }
             d.cmd_push_constants(
                 cmd,
                 self.layout,
@@ -5093,24 +5098,42 @@ mod tests {
 
     #[test]
     fn fast_clear_detiles_logical_input_and_replays_from_the_raw_snapshot() {
+        fast_clear_case(DepthFormat::D32);
+    }
+
+    /// S35 ln19: Z_16 HTILE. The clear is the UNORM16 value in both halves
+    /// of the 32-bit fill word; the raw baseline stays physical.
+    #[test]
+    fn d16_fast_clear_fills_the_unorm16_word_and_keeps_the_raw_snapshot() {
+        fast_clear_case(DepthFormat::D16);
+    }
+
+    fn fast_clear_case(format: DepthFormat) {
         use crate::lifetime_tests::{events, Event};
+        let d16 = format == DepthFormat::D16;
         let gpu = crate::lifetime_tests::gpu();
         let layout = opgpu_tiling::Layout::new(
             &opgpu_tiling::Tables::liverpool(opgpu_tiling::RowSize::Kib2),
             opgpu_tiling::Surface {
                 tile_index: 5,
-                element_bytes: 4,
+                element_bytes: if d16 { 2 } else { 4 },
                 pitch: 64,
                 height: 64,
             },
         )
         .unwrap();
         let mut plan = TransferPlan::depth_planes(layout, None, 16, 16).unwrap();
-        let clear = 0.75f32.to_bits();
+        let clear = if d16 { 0xc000_c000 } else { 0.75f32.to_bits() };
         plan.depth_clear = Some(clear);
         plan.htile_bytes = 16384;
+        assert!(plan.validate_depth(format, 16, 16).is_ok());
         let zbytes = layout.size_bytes(1) as usize;
-        let mut raw = 0.25f32.to_le_bytes().repeat(zbytes / 4);
+        let physical = if d16 {
+            0x4000_4000u32
+        } else {
+            0.25f32.to_bits()
+        };
+        let mut raw = physical.to_le_bytes().repeat(zbytes / 4);
         raw.extend(vec![0; plan.htile_bytes]);
         let usage = vk::BufferUsageFlags::STORAGE_BUFFER
             | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
@@ -5137,7 +5160,7 @@ mod tests {
             Command::DepthLoad {
                 publication_required: true,
                 image: vk::Image::from_raw(12),
-                format: DepthFormat::D32,
+                format,
                 pixels: raw.clone(),
                 tiling: Some(plan),
                 width: 16,
@@ -5170,7 +5193,7 @@ mod tests {
                 "real detile dispatch must read logical Z, also on prefix replay"
             );
             let output = executed.depth.unwrap();
-            assert_eq!(&output[..zbytes], 0.75f32.to_le_bytes().repeat(zbytes / 4));
+            assert_eq!(&output[..zbytes], clear.to_le_bytes().repeat(zbytes / 4));
             assert_eq!(&output[zbytes..], 0xfffc_000fu32.to_le_bytes().repeat(4096));
             let mut baseline = vec![0; raw.len()];
             snapshots[1]
@@ -5193,6 +5216,7 @@ mod tests {
                 mrt_blend: None,
                 blend_constants: [0.; 4],
                 stencil_reference: [0; 2],
+                depth_bounds: None,
                 profile_key: 0,
                 guest_key: 0,
                 textures: None,
@@ -5881,7 +5905,7 @@ pub(super) unsafe fn copy_native_image(
 
 #[cfg(test)]
 #[path = "interval_contract_tests.rs"]
-mod interval_contract_tests;
+pub(crate) mod interval_contract_tests;
 
 #[cfg(test)]
 mod recording_budget_tests {

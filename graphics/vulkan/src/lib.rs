@@ -124,6 +124,9 @@ pub struct Device {
     /// `independentBlend`: MRT attachments may use different blend states
     /// and write masks (enabled whenever the device reports it).
     independent_blend: bool,
+    /// `depthBounds`: the DB depth-bounds test (S35 ln19), enabled whenever
+    /// the device reports it; without it such draws refuse by name.
+    depth_bounds: bool,
     textures: Mutex<texture::Textures>,
     compute: Mutex<tiling::ComputeStore>,
     depth_formats: [bool; 3],
@@ -282,6 +285,10 @@ impl Vk {
         self.shader_resource_min_lod
     }
 
+    /// Whether the device enabled `depthBounds` (DB_DEPTH_CONTROL.DEPTH_BOUNDS_ENABLE).
+    pub fn supports_depth_bounds(&self) -> bool {
+        self.depth_bounds
+    }
     pub fn supports_anisotropy(&self, ratio: u32) -> bool {
         ratio == 0
             || (self.sampler_anisotropy && ratio as f32 <= self.limits.max_sampler_anisotropy)
@@ -772,6 +779,7 @@ impl Vk {
                 // Cube-array views (S35); without it they refuse by name.
                 .image_cube_array(feats.image_cube_array != 0)
                 .independent_blend(feats.independent_blend != 0)
+                .depth_bounds(feats.depth_bounds != 0)
                 .shader_int64(true)
                 .fragment_stores_and_atomics(true)
                 .vertex_pipeline_stores_and_atomics(true);
@@ -908,6 +916,7 @@ impl Vk {
                     depth_renderpasses: Mutex::default(),
                     mrt_renderpasses: Mutex::default(),
                     independent_blend: feats.independent_blend != 0,
+                    depth_bounds: feats.depth_bounds != 0,
                     bda,
                     external_host,
                     dynamic_blend,
@@ -1081,6 +1090,7 @@ impl Vk {
                 mrt_blend: mrt.map(|m| m.blend.as_slice().into()),
                 blend_constants: info.blend_constants,
                 stencil_reference: [stencil.front.reference, stencil.back.reference],
+                depth_bounds: info.depth_buffer.and_then(|d| d.bounds),
                 profile_key: info.profile_key,
                 guest_key: info.guest_key,
                 textures,
@@ -2407,6 +2417,9 @@ pub struct DepthBuffer<'a> {
     pub write: bool,
     pub format: DepthFormat,
     pub stencil: StencilState,
+    /// The depth-bounds test range `[min, max]` (compared with the stored
+    /// depth), or None when the test is off. Requires `supports_depth_bounds`.
+    pub bounds: Option<[f32; 2]>,
 }
 
 pub struct Draw<'a> {
@@ -3622,6 +3635,7 @@ mod tests {
                     depth_renderpasses: Mutex::default(),
                     mrt_renderpasses: Mutex::default(),
                     independent_blend: false,
+                    depth_bounds: false,
                     bda,
                     external_host: None,
                     dynamic_blend: None,
