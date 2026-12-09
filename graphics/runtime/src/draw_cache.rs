@@ -342,6 +342,104 @@ mod tests {
         )
     }
     #[test]
+    fn cube_without_da_translation_cache_preserves_view_admission() {
+        use opgpu_gcn_spirv::image::{Bindings, Resource, SampleType, Sampler};
+
+        for op in [0x24, 0x27] {
+            // image_sample_l, image_sample_lz
+            let mut code: Vec<u32> = (0..4)
+                .flat_map(|v| [0x7e00_02ff | v << 17, 1.5f32.to_bits()])
+                .collect();
+            let site = code.len();
+            code.extend([
+                0xf000_0f00 | op << 18, // DA clear, DMASK XYZW
+                4 << 8 | 2 << 21,       // vaddr v0, vdata v4, T# s0, S# s8
+                0xf800_180f,
+                0x0706_0504,
+                0xbf81_0000, // export v4..7, end
+            ]);
+            let p = Program::build(&code, Kind::Shader).unwrap();
+            let name = p.insts.iter().find(|(o, _)| *o == site).unwrap().1.name();
+            assert!(matches!(name, "image_sample_l" | "image_sample_lz"));
+            let make = |size: u32, cubes: u32, base: u32, last: u32| {
+                // Authored linear RGBA8 T#, with two or three cubes of backing.
+                let t = [
+                    0x10000 >> 8,
+                    10 << 20,
+                    (size - 1) | (size - 1) << 14,
+                    4 | 5 << 3 | 6 << 6 | 7 << 9 | 8 << 20 | 11 << 28,
+                    (cubes - 1) | (size - 1) << 13,
+                    base | last << 13,
+                    0,
+                    0,
+                ];
+                let r = Resource::new(&t).unwrap();
+                let s = Sampler::new([2 | 2 << 3 | 2 << 6, 15 * 256 << 12, 0, 0]).unwrap();
+                let shader = Shader {
+                    stage: Stage::Ps,
+                    addr: 0x4000,
+                    rsrc1: 0x002c_0000 | 7 | 3 << 6,
+                    rsrc2: 13 << 1,
+                    user_data: vec![0; 13],
+                };
+                // All views have the same valid hardware route. The compiler's
+                // DA-clear admission must distinguish them independently of it.
+                GraphicsAbi::new(
+                    shader.clone(),
+                    launch::pixel(shader.rsrc1, shader.rsrc2, 0, 0).unwrap(),
+                    9,
+                    true,
+                )
+                .with_images(BTreeMap::from([(
+                    site,
+                    Bindings {
+                        resources: vec![r],
+                        samplers: vec![s],
+                    },
+                )]))
+                .with_native_images(BTreeMap::from([(
+                    (site, 0, 0),
+                    (0, SampleType::NativeFloat),
+                )]))
+            };
+            let subs = BTreeMap::new();
+            let mut cache = Translations::default();
+            let words = cache.compile(&p, &subs, &mut make(16, 2, 0, 5)).unwrap();
+            // A different T# shape in the admitted domain must still hit.
+            assert!(Arc::ptr_eq(
+                &words,
+                &cache.compile(&p, &subs, &mut make(32, 3, 0, 5)).unwrap()
+            ));
+            assert_eq!(cache.stats.hits, 1);
+            for (base, last) in [(6, 11), (0, 11)] {
+                let warm = cache
+                    .compile(&p, &subs, &mut make(16, 2, base, last))
+                    .expect_err("cached DA-clear sampling must not admit another cube view")
+                    .to_string();
+                let cold = Translations::default()
+                    .compile(&p, &subs, &mut make(16, 2, base, last))
+                    .unwrap_err()
+                    .to_string();
+                assert_eq!(warm, cold);
+                assert!(warm.contains(name), "{warm}");
+                assert!(
+                    warm.contains("view other than one cube at slices 0..5"),
+                    "{warm}"
+                );
+            }
+            assert_eq!(cache.stats.compiled, 1);
+            assert_eq!(
+                cache.stats.hits, 1,
+                "refused views must never reuse the module"
+            );
+            assert!(Arc::ptr_eq(
+                &words,
+                &cache.compile(&p, &subs, &mut make(16, 2, 0, 5)).unwrap()
+            ));
+        }
+    }
+
+    #[test]
     fn min_lod_device_refusal_precedes_cached_words() {
         // Prepopulate an entry to exercise device admission on an actual hit;
         // translation's descriptor/initialization checks have already happened.

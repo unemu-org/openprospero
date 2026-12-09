@@ -587,6 +587,19 @@ fn render_pixels_supported(
     gpu_tiling: bool,
     supported: impl Fn(i32, bool, u32, u32) -> bool,
 ) -> Vec<u8> {
+    let (pixels, flags) = render_flags_supported(gpu, c, native, gpu_tiling, supported);
+    assert_eq!(flags, 0, "authored draw fault");
+    pixels
+}
+
+/// The rendered pixels and the draw's fault mask.
+fn render_flags_supported(
+    gpu: &opgpu_vulkan::Vk,
+    c: &Case,
+    native: bool,
+    gpu_tiling: bool,
+    supported: impl Fn(i32, bool, u32, u32) -> bool,
+) -> (Vec<u8>, u32) {
     let (compiled, a, textures) = compile_case_supported(c, native, gpu_tiling, supported);
     let vs = super::gpu_cost::fullscreen_vertex();
     const L2: usize = 262144;
@@ -668,8 +681,7 @@ fn render_pixels_supported(
     gpu.load_target(64, 64, &pixels).unwrap();
     gpu.draw_resident(&info).unwrap();
     let result = gpu.finish_batch(&mut pixels).unwrap();
-    assert!(result.flags.iter().all(|&v| v == 0), "authored draw fault");
-    pixels
+    (pixels, result.flags.iter().fold(0, |a, &f| a | f))
 }
 
 #[test]

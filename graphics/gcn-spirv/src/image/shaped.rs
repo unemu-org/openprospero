@@ -30,6 +30,13 @@
 //!   GFX6-8 clamp the combined `face_id` (Mesa prepare_cube_coords comment): the
 //!   route clamps `floor(face_id)` to [0, 8 * cubes - 3]. ASSUMED: face 6 or 7 of
 //!   an in-range slice (not produced by V_CUBEID) reads face 5.
+//! * Cube with DA clear (docs/research/s35-cube-no-da.md): the third register is
+//!   still face_id (tables 8.8/8.9 have no DA condition on the cube row; Mesa
+//!   radeonsi sampled one-cube views with DA clear on GFX6-8, 2014-2018). Admitted
+//!   for explicit-LOD/LOD-zero samples on one cube at slices 0..5 (mod.rs
+//!   `cube_without_da`); implicit LOD across faces remains refused. A
+//!   live face_id outside [0, 6) faults (ImageCoordinate) rather than guessing
+//!   whether the hardware clamps it or drops its slice part.
 //! * Volume: TYPE 3D is a true volume, `z` normalised by the level's depth
 //!   `max(DEPTH + 1 >> level, 1)` (Shape::Volume). Z_FILTER NONE follows the XY
 //!   filter: Mesa (radeonsi, radv) never programs Z_FILTER and relies on 3D linear
@@ -441,6 +448,7 @@ pub(super) fn sample(
     addr: &[Word],
     xy: [Word; 2],
     third: Option<Word>,
+    da: bool,
     quad: Option<Quad>,
     unorm: bool,
     go: Word,
@@ -493,6 +501,20 @@ pub(super) fn sample(
         }
         _ => None,
     };
+    // DA clear on a cube (mod.rs cube_without_da: one cube at slices 0..5): the
+    // public evidence covers the faces V_CUBEID produces. Whether the hardware
+    // clamps a larger face_id or drops its slice part without DA is unmeasured,
+    // so a live invocation outside [0, 6) stops instead of picking either rule.
+    if let (true, false, Some(v)) = (cube, da, index) {
+        let lo = fc(&mut c.s, 0.0);
+        let hi = fc(&mut c.s, 6.0);
+        let ge = c.s.cmp(Op::FOrdGreaterThanEqual, v, lo)?;
+        let lt = c.s.cmp(Op::FOrdLessThan, v, hi)?;
+        let inside = and(&mut c.s, ge, lt)?;
+        let outside = not(&mut c.s, inside)?;
+        let bad = and(&mut c.s, go, outside)?;
+        c.fault_stop(Fault::ImageCoordinate, o, bad)?;
+    }
     // GCN LOD relative to BASE_LEVEL (host.rs sample, module comment).
     let single = op.zero || modes.mip == 0 || r.desc.last_level() == base;
     let mut raw = fc(&mut c.s, 0.0);

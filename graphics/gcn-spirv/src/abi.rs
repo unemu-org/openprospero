@@ -176,9 +176,11 @@ pub enum Fault {
     ImageDescriptor,
     /// An implicit image operation needs a complete executing quad.
     ImageQuad,
-    /// Reserved: coordinates or LOD outside the admitted finite domain used to
-    /// fault. They are now converted and reported as [`Diagnostic::ImageCoordinate`];
-    /// the bit is no longer emitted.
+    /// An image address value outside the domain whose meaning is established:
+    /// a `get_resinfo` mip past LAST_LEVEL, or a cube face_id outside [0, 6) at
+    /// an instruction with DA clear (docs/research/s35-cube-no-da.md). Finite-domain
+    /// coordinate and LOD conversion no longer faults; it is reported as
+    /// [`Diagnostic::ImageCoordinate`].
     ImageCoordinate,
     /// Reserved ABI bit from the original strict LOD profile. General finite
     /// quad gradients now use the documented software precision model.

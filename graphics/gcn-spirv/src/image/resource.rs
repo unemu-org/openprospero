@@ -195,16 +195,16 @@ impl Resource {
             .collect::<Result<Vec<_>, _>>()
             .map_err(U)?;
         if !super::address::Plan::shared_split(&plans) {
-            return Err(U("image tiling: split plane masks differ between mip levels"));
+            return Err(U(
+                "image tiling: split plane masks differ between mip levels",
+            ));
         }
         // ImageRsrc::base drops the L2 memory type (word1[7:6]); a nonzero
         // word1[5:0] is an address at or above 2^40 and stays refused.
         if surface.range().end > 1 << 40 {
             return Err(U("image range exceeds the 40-bit guest VA space"));
         }
-        if matches!(ty, 11..=13)
-            && surface.levels.iter().any(|l| l.slices <= t.last_array())
-        {
+        if matches!(ty, 11..=13) && surface.levels.iter().any(|l| l.slices <= t.last_array()) {
             return Err(U("image level holds fewer slices than LAST_ARRAY"));
         }
         let mut resource = Self {
@@ -254,6 +254,11 @@ impl Resource {
     pub fn shaped(&self) -> bool {
         self.desc.rsrc_type() >= 10 || self.desc.base_level() != 0
     }
+    /// The view domain established for cube samples with DA clear. Keep the
+    /// compiler admission and translation-cache classification on one predicate.
+    pub(super) fn cube_without_da_view(&self) -> bool {
+        self.desc.rsrc_type() == 11 && self.desc.base_array() == 0 && self.desc.last_array() == 5
+    }
     /// Parameter index of the volume depth (TYPE 3D only). It follows the
     /// split-plane strides when some level splits.
     pub(super) fn depth_parameter(&self) -> usize {
@@ -265,8 +270,8 @@ impl Resource {
         self.raw.len() + 3 + self.surface.levels.len() * 65 + split
     }
 
-    /// Only fields that change emitted control flow, register spans or format
-    /// conversion. Addresses, dimensions, pitch and complete XOR plans are data.
+    /// Fields that change admission, emitted control flow, register spans or
+    /// format conversion. Addresses, dimensions, pitch and complete XOR plans are data.
     pub fn structural_key(&self) -> Vec<u32> {
         let mut v = vec![
             self.raw.len() as u32,
@@ -284,7 +289,12 @@ impl Resource {
         }
         if self.desc.rsrc_type() == 11 {
             // A cube view of more than one cube declares a cube-array image.
-            v.push(u32::from(super::view_shape(self).dim == super::ViewDim::CubeArray));
+            // DA-clear admission also distinguishes slices 0..5 from a shifted
+            // single-cube view. Key that domain so a hit cannot bypass refusal.
+            v.push(
+                u32::from(super::view_shape(self).dim == super::ViewDim::CubeArray)
+                    | u32::from(!self.cube_without_da_view()) << 1,
+            );
         }
         for l in &self.surface.levels {
             Self::plan(l).append_structural_key(&mut v);

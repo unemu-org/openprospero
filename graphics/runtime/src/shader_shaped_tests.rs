@@ -175,7 +175,7 @@ fn shaped_case(name: &'static str, t: [u32; 8], s: [u32; 4], addr: &[u32], da: b
     }
     let site = code.len();
     let op = opcodes::MIMG.iter().find(|(_, n)| *n == name).unwrap().0 as u32;
-    let mask = if name.contains("_c") {
+    let mask = if name.contains("_c") || name.starts_with("image_gather4") {
         1
     } else if name == "image_get_lod" {
         3
@@ -725,18 +725,114 @@ fn shaped_routes_refuse_unadmitted_features_and_never_fall_back_to_software() {
             .to_string();
         assert!(error.contains("no software sampling"), "{name}: {error}");
     }
-    // A cube sampled without DA has no face_id register: refused by name.
-    let c = shaped_case("image_sample_l", cube, sampler(true, 0, 2, 2), &a, false);
-    let p = Program::build(&c.code, Kind::Shader).unwrap();
-    let (routes, _, reasons) = plan(&c, false);
-    let mut abi = abi()
-        .with_images(BTreeMap::from([(c.sites[0], c.bindings.clone())]))
-        .with_native_images(routes)
-        .with_native_reasons(reasons);
-    let error = opgpu_gcn_spirv::compile(&p, &mut abi)
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("without DA"), "{error}");
+    // A cube with DA clear is admitted only where the public evidence holds
+    // (gcn-spirv image/mod.rs cube_without_da, docs/research/s35-cube-no-da.md):
+    // explicit-LOD/LOD-zero samples on one cube at slices 0..5.
+    let cubes = tsharp(T {
+        ty: 11,
+        w: 16,
+        h: 16,
+        d: 2,
+        base: 0,
+        last: 11,
+        last_level: 0,
+        ..ARRAY
+    });
+    let second = tsharp(T {
+        ty: 11,
+        w: 16,
+        h: 16,
+        d: 2,
+        base: 6,
+        last: 11,
+        last_level: 0,
+        ..ARRAY
+    });
+    for (name, t, expected) in [
+        ("image_sample_l", cubes, "view other than one cube"),
+        ("image_sample_l", second, "view other than one cube"),
+        ("image_load", cube, "image_load without DA"),
+    ] {
+        let c = shaped_case(name, t, sampler(true, 0, 2, 2), &a, false);
+        let p = Program::build(&c.code, Kind::Shader).unwrap();
+        let (routes, _, reasons) = plan(&c, false);
+        let mut abi = abi()
+            .with_images(BTreeMap::from([(c.sites[0], c.bindings.clone())]))
+            .with_native_images(routes)
+            .with_native_reasons(reasons);
+        let error = opgpu_gcn_spirv::compile(&p, &mut abi)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("without DA"), "{name}: {error}");
+        assert!(error.contains(expected), "{name}: {error}");
+    }
+}
+
+#[test]
+fn cube_without_da_refuses_implicit_lod_forms_by_name() {
+    // Admission follows the opcode, even when the sampler/view would elide LOD
+    // derivatives. Include every compare/offset/clamp/gradient/gather variant.
+    for last_level in [0, 7] {
+        let cube = tsharp(T {
+            ty: 11,
+            w: 128,
+            h: 128,
+            d: 1,
+            base: 0,
+            last: 5,
+            last_level,
+            ..ARRAY
+        });
+        for &(_, name) in opcodes::MIMG {
+            if !name.starts_with("image_sample")
+                && !name.starts_with("image_gather4")
+                && name != "image_get_lod"
+            {
+                continue;
+            }
+            let suffix = name.strip_suffix("_o").unwrap_or(name);
+            let explicit = suffix.ends_with("_l") || suffix.ends_with("_lz");
+            if explicit && name.starts_with("image_gather4") {
+                // Explicit gathers already have no shaped native route.
+                continue;
+            }
+            if explicit
+                && !name.contains("_c")
+                && !name.ends_with("_o")
+                && name.starts_with("image_sample")
+            {
+                // The admitted plain _l/_lz forms are compiled below.
+                continue;
+            }
+            let c = shaped_case(
+                name,
+                cube,
+                sampler(true, u32::from(last_level != 0) * 2, 2, 2),
+                &[f(1.5), f(1.5), f(3.0), f(1.0)],
+                false,
+            );
+            let (routes, _, reasons) = plan(&c, false);
+            let p = Program::build(&c.code, Kind::Shader).unwrap();
+            let mut abi = abi()
+                .with_images(BTreeMap::from([(c.sites[0], c.bindings.clone())]))
+                .with_native_images(routes)
+                .with_native_reasons(reasons);
+            let error = opgpu_gcn_spirv::compile(&p, &mut abi)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(name), "{name}: {error}");
+            if explicit {
+                // Compare/offset variants keep the shaped route's
+                // independent feature refusals; they pass the new LOD check.
+                assert!(error.contains("no software sampling"), "{name}: {error}");
+            } else {
+                assert!(
+                    error.contains("cube T# without DA: implicit LOD across faces"),
+                    "{name}, last_level={last_level}: {error}"
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -812,6 +908,14 @@ fn shaped_forms_translate_to_one_native_sample_without_software_levels() {
             true,
         ),
         ("image_sample", cube, vec![f(1.3), f(1.6), f(3.0)], true),
+        // DA clear: the same x, y, face_id (, lod) registers (cube_without_da).
+        (
+            "image_sample_l",
+            cube,
+            vec![f(1.3), f(1.6), f(3.0), f(1.0)],
+            false,
+        ),
+        ("image_sample_lz", cube, vec![f(1.3), f(1.6), f(3.0)], false),
         (
             "image_sample_lz",
             cubes,
@@ -1023,7 +1127,14 @@ fn shaped_gpu_cube_face_selection_orientation_and_seams() {
         };
         let cubes = tsharp(t);
         let one = tsharp(T { last: 5, ..t });
-        for (words, layer) in [(one, 0u32), (cubes, 0), (cubes, 1)] {
+        for (words, layer, da) in [
+            (one, 0u32, true),
+            (cubes, 0, true),
+            (cubes, 1, true),
+            // DA clear on one cube: face_id from the third register as with DA
+            // (cube_without_da; radeonsi GFX6-8 sampled cubes this way).
+            (one, 0, false),
+        ] {
             for dir in [
                 [1., 0.2, -0.3],
                 [-1., -0.4, 0.1],
@@ -1035,14 +1146,8 @@ fn shaped_gpu_cube_face_selection_orientation_and_seams() {
                 let (x, y, face) = cube_coords(dir);
                 let face_id = (layer * 8 + face) as f32;
                 let addr = [f(x), f(y), f(face_id), f(0.0)];
-                let c = shaped_case(
-                    "image_sample_l",
-                    words,
-                    sampler(false, 1, 2, 2),
-                    &addr,
-                    true,
-                );
-                let what = format!("tile={tile} layer={layer} dir={dir:?}");
+                let c = shaped_case("image_sample_l", words, sampler(false, 1, 2, 2), &addr, da);
+                let what = format!("tile={tile} layer={layer} da={da} dir={dir:?}");
                 let (u, v) = ((x - 1.) * 16., (y - 1.) * 16.);
                 let e = texel(0, layer * 6 + face, u as u32, v as u32);
                 near(channel(&gpu, &c, 0), unorm(e[0].into()), 1e-6, &what);
@@ -1067,6 +1172,20 @@ fn shaped_gpu_cube_face_selection_orientation_and_seams() {
         let expected =
             (unorm(texel(0, 0, 0, 0)[0].into()) + unorm(texel(0, 4, 0, 0)[0].into())) / 2.;
         near(channel(&gpu, &c, 0), expected, 1.5 / 255., "seam +X/+Z");
+        // DA clear: a face_id outside [0, 6) is not covered by the evidence and
+        // faults instead of choosing between a clamp and a dropped slice part.
+        for face_id in [-1.0f32, 6.0, 8.0] {
+            let addr = [f(1.5), f(1.5), f(face_id), f(0.0)];
+            let c = shaped_case("image_sample_l", one, sampler(false, 1, 2, 2), &addr, false);
+            let (_, flags) = render_flags_supported(&gpu, &c, true, false, |f, l, w, h| {
+                gpu.supports_texture(f, l, w, h)
+            });
+            assert_ne!(
+                flags & opgpu_gcn_spirv::abi::Fault::ImageCoordinate.bit(),
+                0,
+                "face_id {face_id}: flags {flags:#x}"
+            );
+        }
     }
 }
 

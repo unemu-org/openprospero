@@ -360,6 +360,12 @@ pub fn sample(backend: &mut dyn Texels, q: &ImageRequest) -> Result<[u32; 4], &'
     if q.da || q.tfe || q.lwe {
         return Err("software texture DA/TFE/LWE");
     }
+    // TYPE 10 (3D) and 11 (cube) send a third address register under either DA
+    // (CI ISA tables 8.8/8.9; docs/research/s35-cube-no-da.md). This unit models
+    // 1D/2D views only and would read that register as the next operand.
+    if matches!(q.resource[3] >> 28, 10 | 11) {
+        return Err("software texture 3D/cube T#");
+    }
     let view = backend.view(q)?;
     if view.size.iter().any(|n| *n == 0 || *n > 16384)
         || view.last > view.size[0].max(view.size[1]).ilog2()
@@ -798,6 +804,73 @@ mod tests {
         assert_eq!(wrap(8, 4, 1), Some(0));
         assert_eq!(wrap(-1, 4, 2), Some(0));
         assert_eq!(wrap(-1, 4, 6), None);
+    }
+}
+
+#[cfg(test)]
+mod shape_refusal_tests {
+    use super::*;
+    use crate::interp::ImageRequest;
+
+    /// Admits every view; only the unit's own T# TYPE rule can refuse.
+    struct Flat;
+    impl Texels for Flat {
+        fn view(&mut self, _: &ImageRequest) -> Result<View, &'static str> {
+            Ok(View {
+                size: [4, 4],
+                last: 0,
+                min_lod: 0.0,
+                integer: false,
+                swizzle: [4, 5, 6, 7],
+            })
+        }
+        fn texel(
+            &mut self,
+            _: &ImageRequest,
+            _: u32,
+            _: [u32; 2],
+        ) -> Result<[u32; 4], &'static str> {
+            Ok([0; 4])
+        }
+    }
+
+    #[test]
+    fn cube_and_volume_t_sharps_refuse_without_da_instead_of_reading_face_id_as_lod() {
+        // sample_l with DA clear: the hardware reads x, y, face_id (or z), lod
+        // (docs/research/s35-cube-no-da.md); the 2D model would take the third
+        // register as the LOD.
+        for (ty, expected) in [
+            (9u32, None),
+            (10, Some("software texture 3D/cube T#")),
+            (11, Some("software texture 3D/cube T#")),
+        ] {
+            let mut resource = [0u32; 8];
+            resource[3] = ty << 28 | 4 | 5 << 3 | 6 << 6 | 7 << 9;
+            let addr = vec![0.5f32.to_bits(), 0.5f32.to_bits(), 0];
+            let q = ImageRequest {
+                offset: 0,
+                name: "image_sample_l",
+                lane: 0,
+                quad_addr: addr.iter().map(|&a| [a; 4]).collect(),
+                addr,
+                quad_exec: 15,
+                data: [0; 4],
+                resource,
+                sampler: Some([2 | 2 << 3 | 2 << 6, 0, 0, 0]),
+                dmask: 15,
+                unorm: false,
+                da: false,
+                glc: false,
+                slc: false,
+                tfe: false,
+                lwe: false,
+            };
+            let got = sample(&mut Flat, &q);
+            match expected {
+                Some(why) => assert_eq!(got, Err(why), "TYPE {ty}"),
+                None => assert!(got.is_ok(), "TYPE {ty}: {got:?}"),
+            }
+        }
     }
 }
 

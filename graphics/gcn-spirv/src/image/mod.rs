@@ -129,7 +129,9 @@ impl Operation {
     /// volume, whose third register is `z` under either DA (8.2.5: DA gates the
     /// array index only; Mesa ac_get_image_dim sends three registers for 3D).
     /// A non-indexed T# ignores a supplied index (8.2.5); an indexed one without
-    /// DA reads index zero. Cubes always carry face_id (admitted with DA only).
+    /// DA reads index zero. Cubes always carry face_id: tables 8.8/8.9 list the
+    /// cube row without a DA condition, and radeonsi sampled one-cube views with
+    /// DA clear and (sc, tc, face[, lod]) on GFX6-8 (see [`cube_without_da`]).
     fn body_count(r: &Resource, da: bool) -> usize {
         match r.desc.rsrc_type() {
             8 | 12 => 1 + usize::from(da),
@@ -170,6 +172,39 @@ impl Operation {
                     || (!self.gather && modes.xy[0] != modes.xy[1])
                     || (modes.mip != 0 && r.desc.last_level() != r.desc.base_level())))
     }
+}
+
+/// Static admission of a cube T# (TYPE 11) at an MIMG instruction with DA clear
+/// (docs/research/s35-cube-no-da.md). Other TYPEs pass unchanged.
+///
+/// Sources: Sea Islands ISA 8.2.2/8.2.3, tables 8.8 and 8.9, list the cube row
+/// as `x, y, face_id` (then `lod`, `clamp` or `mipid`) with no DA condition;
+/// 8.2.5 makes DA gate the *array index*. Mesa radeonsi sampled
+/// `TGSI_TEXTURE_CUBE`/`SHADOWCUBE` with DA clear (`tgsi_is_array_sampler`
+/// excludes them) and address `(sc, tc, face[, lod])` from `ac_prepare_cube_coords`
+/// on GFX6-8 from 2176b3b09f4 (2014-07-03) until f931583828f (2018-02-16), when
+/// LLVM's dim intrinsics started to set DA for cubes. That establishes: the third
+/// register is the face of the single cube and the fourth is the LOD, for sampler
+/// forms, with faces 0..5 as V_CUBEID produces. It does not establish image
+/// loads (radeonsi set DA for cube image operations), cube arrays (radeonsi set DA
+/// for them), views starting past slice 0, or a face_id outside 0..5 (the run
+/// time check in `shaped::sample`).
+/// Only explicit-LOD and LOD-zero samples are admitted: shaped::implicit_lod
+/// differences projected coordinates without transforming neighboring cube faces.
+fn cube_without_da(op: Operation, r: &Resource) -> Result<(), &'static str> {
+    if r.desc.rsrc_type() != 11 {
+        return Ok(());
+    }
+    if op.load {
+        return Err("MIMG cube image_load without DA (face_id without DA is established for sampler forms only)");
+    }
+    if !r.cube_without_da_view() {
+        return Err("MIMG cube T# without DA on a view other than one cube at slices 0..5 (slice part unmeasured)");
+    }
+    if !op.lod && !op.zero {
+        return Err("MIMG cube T# without DA: implicit LOD across faces");
+    }
+    Ok(())
 }
 
 fn and(s: &mut Spv, a: Word, b: Word) -> R<Word> {
@@ -252,9 +287,6 @@ fn emit_site(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
             "MIMG DMASK (query: XY; sample compare: X; gather: one component; nonzero)",
         ));
     }
-    if op.clamp && !c.abi.shader_resource_min_lod() {
-        return Err(unsupported(o, i, "shaderResourceMinLod is unavailable"));
-    }
     mem::no_load_after_store(c, o, i)?;
     if c.divergent() != 0 && op.query {
         return Err(unsupported(
@@ -268,12 +300,13 @@ fn emit_site(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
     if bindings.resources.is_empty() || (!op.load && bindings.samplers.is_empty()) {
         return Err(unsupported(o, i, "empty image descriptor catalogue"));
     }
-    if !da && bindings.resources.iter().any(|r| r.desc.rsrc_type() == 11) {
-        return Err(unsupported(
-            o,
-            i,
-            "MIMG cube T# without DA (face_id unmeasured)",
-        ));
+    if !da {
+        for r in &bindings.resources {
+            cube_without_da(op, r).map_err(|why| unsupported(o, i, why))?;
+        }
+    }
+    if op.clamp && !c.abi.shader_resource_min_lod() {
+        return Err(unsupported(o, i, "shaderResourceMinLod is unavailable"));
     }
     if bindings.resources.len() * bindings.samplers.len().max(1) > 32 {
         return Err(unsupported(
@@ -463,7 +496,7 @@ fn emit_site(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
                         if !hardware {
                             return Err(unsupported(o, i, SHAPED_ONLY));
                         }
-                        shaped::sample(c, o, op, r, s, image, addr, xy, third, q, unorm, go)?
+                        shaped::sample(c, o, op, r, s, image, addr, xy, third, da, q, unorm, go)?
                     } else {
                         native::evaluate(
                             c, o, op, r, s, image, bounded, raw, hardware, reason, addr, xy, q,
