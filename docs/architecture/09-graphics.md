@@ -854,6 +854,14 @@ Strategy: S10 (`op-5ry.14`).
   their own threshold and bias, so the tap selection cannot be reproduced. The owner accepted this
   as a named gap: such samplers are admitted with `maxAnisotropy` set to the guest ratio, and the
   filtered value on surfaces at an angle may differ from GCN. The gap is recorded in ADR-019.
+- **Amendment 2026-12-09 (S35 Little Nightmares, op-1y2.22, owner decision): sRGB render
+  targets.** Little Nightmares' UE4 GBuffer pass writes six targets at once; slot 3 is
+  `COLOR_8_8_8_8` with `NUMBER_SRGB`, blending off and FP16 exports. The GCN sRGB encoder's rounding
+  is not documented and Vulkan leaves the sRGB encode's precision open, so the bits cannot be shown
+  equal. The owner accepted a named gap: unblended draws into sRGB `8_8_8_8` targets are admitted
+  using the host's sRGB format, and R, G and B may differ from GCN by at most one code (alpha exact).
+  Blended sRGB draws keep their refusal. A console table of the encoder would close the gap. The gap
+  is recorded in ADR-019.
 
 ## Elements
 

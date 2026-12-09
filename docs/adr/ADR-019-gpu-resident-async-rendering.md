@@ -173,6 +173,16 @@ eager publication:
   filtered value on surfaces viewed at an angle, may differ from GCN. This is an accepted gap, not a
   faithful result. Ratios the host cannot express keep their named refusal.
 
+- **Amendment 2026-12-09 (accepted numeric gap, owner decision, op-1y2.22):** a GCN colour block
+  encodes a linear export into an sRGB `COLOR_8_8_8_8` target (`CB_COLORn_INFO.NUMBER_TYPE` =
+  `NUMBER_SRGB`) with an encoder whose rounding no public source documents, and Vulkan specifies the
+  sRGB transfer function without a rounding or precision rule. Unblended draws into such targets are
+  admitted with the host's sRGB encode; the stored R, G and B codes may differ from GCN by at most
+  one code per channel for finite inputs in [0, 1], and alpha (linear) stays exact. This is an
+  accepted gap, not a faithful result; the one-code bound follows the D3D 0.6 ULP tolerance and is not
+  yet measured on a console. Blending into sRGB targets is not admitted by this amendment and keeps
+  its named refusal.
+
 ## Sources
 
 - `docs/architecture/09-graphics.md` (publication rules, host import, S33 decision).
