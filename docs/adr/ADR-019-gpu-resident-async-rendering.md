@@ -171,7 +171,13 @@ eager publication:
   ratio/2, bias = ratio). Samplers whose threshold and bias differ from the host's derivation are
   admitted with `maxAnisotropy` equal to the guest ratio; the anisotropic tap selection, and so the
   filtered value on surfaces viewed at an angle, may differ from GCN. This is an accepted gap, not a
-  faithful result. Ratios the host cannot express keep their named refusal.
+  faithful result. Ratios the host cannot express keep their named refusal. Extended the same
+  day (owner decision, op-1y2.22): for an anisotropic sampler over a mip chain (BCn and plain
+  formats alike) the host sampler chooses the mip level with its own LOD precision and rounding,
+  not GCN's 4.8 fixed-point LOD with `floor(lod + 0.5)`. Near a level boundary the host may
+  sample the neighbouring level, so whole texels can differ in bands at level boundaries. Level
+  selection under anisotropic samplers is part of this accepted gap; the texel values of every
+  level stay exact.
 
 - **Amendment 2026-12-09 (accepted numeric gap, owner decision, op-1y2.22):** a GCN colour block
   encodes a linear export into an sRGB `COLOR_8_8_8_8` target (`CB_COLORn_INFO.NUMBER_TYPE` =

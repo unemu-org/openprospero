@@ -854,6 +854,9 @@ Strategy: S10 (`op-5ry.14`).
   their own threshold and bias, so the tap selection cannot be reproduced. The owner accepted this
   as a named gap: such samplers are admitted with `maxAnisotropy` set to the guest ratio, and the
   filtered value on surfaces at an angle may differ from GCN. The gap is recorded in ADR-019.
+  The owner extended it the same day to mip level selection: anisotropic samples of BCn and plain
+  mip chains run on the host sampler, which picks the level with its own LOD rounding, so bands at
+  level boundaries may use the neighbouring level. Texel values of each level stay exact.
 - **Amendment 2026-12-09 (S35 Little Nightmares, op-1y2.22, owner decision): sRGB render
   targets.** Little Nightmares' UE4 GBuffer pass writes six targets at once; slot 3 is
   `COLOR_8_8_8_8` with `NUMBER_SRGB`, blending off and FP16 exports. The GCN sRGB encoder's rounding
