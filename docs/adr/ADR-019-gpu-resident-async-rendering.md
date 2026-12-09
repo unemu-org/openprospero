@@ -199,7 +199,10 @@ eager publication:
   that lane cannot reach memory or the colour/depth output. Accepted: if such a read or operation
   raises a host fault (`ImageQuad`, `ImageDescriptor`, `ImageLod`, `Memory`, `Resource`, `Format`,
   `DivScale`), the draw is reported as failed by name although the hardware would have completed
-  it. The result is never silently wrong.
+  it; a fault in a lane the host runs as a helper invocation is not reported, and its result stays
+  correct. Executor checks may also see such a lane: a read of a dirty resident page costs a
+  publish and retry, and a refused descriptor form is a named skip. The result is never silently
+  wrong.
 
 ## Sources
 
