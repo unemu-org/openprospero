@@ -203,6 +203,9 @@ eager publication:
   correct. Executor checks may also see such a lane: a read of a dirty resident page costs a
   publish and retry, and a refused descriptor form is a named skip. The result is never silently
   wrong.
+  Clarified 2026-12-10 (review of the S35 undefined-register rule): in such a lane, a VGPR the
+  launch leaves undefined may hold 0 on the host where GCN holds leftover data; the same proof
+  shows the value never reaches a live lane, memory or an output.
 
 - **Amendment 2026-12-09 (accepted numeric gap, owner decision, op-1y2.22): pixel-shader position
   Z and W.** `POS_Z_FLOAT` is read from the host's `FragCoord.z` and `POS_W_FLOAT` (the
