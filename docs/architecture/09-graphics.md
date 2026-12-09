@@ -878,6 +878,18 @@ Strategy: S10 (`op-5ry.14`).
   interpolation is exact, and states where more could differ are refused by name; the owner
   accepted the 1 to 2 ulp difference as a named gap, recorded in ADR-019.
 
+- **Amendment 2026-12-09 (S35 Little Nightmares, op-1y2.22, owner decision): pixel depth export
+  into 16-bit depth.** The UE4 shadow depth pass writes depth from the pixel shader into a `Z_16`
+  target. The GCN float-to-UNORM16 rounding of the depth block is undocumented, so the host's
+  conversion is used; the owner accepted a difference of at most one UNORM16 code per pixel as a
+  named gap, recorded in ADR-019. Only the `32_R` single-export, late-Z subset is admitted.
+
+- **Amendment 2026-12-09 (S35 Little Nightmares, op-1y2.22, owner decision): counted uniform loops
+  before the watchdog.** Until the GPU watchdog (op-3yj.4) exists, a shader loop is admitted only
+  with a static termination proof: a uniform counter with a constant initial value, a constant
+  step and a constant bound, and a single exit. Every other loop keeps its named refusal
+  (`skipped_graphics_loop`). This keeps the rule that a guest shader cannot hang the host GPU.
+
 ## Elements
 
 | Element | Location |

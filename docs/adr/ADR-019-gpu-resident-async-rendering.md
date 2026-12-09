@@ -215,6 +215,18 @@ eager publication:
   MoltenVK: at most 4.5e-8 absolute in Z and 2.6e-7 relative in W (1 to 2 ulp) on a perspective
   triangle. This is an accepted gap, not a faithful result.
 
+- **Amendment 2026-12-09 (accepted numeric gap, owner decision, op-1y2.22): pixel-shader depth
+  export into 16-bit depth.** A pixel shader that exports depth (`exp mrtz`, Z export enabled in
+  `DB_SHADER_CONTROL`) into a `Z_16` depth target has its float depth converted to UNORM16 by the
+  GCN depth block, whose rounding no public source documents. Such draws are admitted with the
+  host's `FragDepth` and depth-replacing write, the `ZMIN`/`ZMAX` clamp applied as the hardware
+  does, and the host's float-to-UNORM16 conversion; the stored depth code may differ from GCN by at
+  most one UNORM16 code per pixel for finite depths in [0, 1]. The depth comparison against such
+  values inherits the same bound. The admitted subset is a single depth export on every path, the
+  `32_R` export format and late Z; other export formats, early-Z with a shader depth, stencil or
+  sample-mask exports and partial depth exports stay refused by name. This is an accepted gap, not
+  a faithful result; exports into `Z_32_FLOAT` targets are exact and outside this gap.
+
 ## Sources
 
 - `docs/architecture/09-graphics.md` (publication rules, host import, S33 decision).
