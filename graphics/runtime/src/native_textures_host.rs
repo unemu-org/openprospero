@@ -461,12 +461,14 @@ impl Cache {
             let mut entry = entry.unwrap();
             entry.used = used;
             let data = entry.data.clone();
+            self.stats.identity_hits += u64::from(entry.demoted);
             self.entries.insert(key, entry);
             self.stats.hits += 1;
             self.stats.generation_hits += 1;
             self.stats.refresh_us += started.elapsed().as_micros() as u64;
             return Ok(data);
         }
+        let why = Entry::refresh_reason(entry.as_ref());
         let mut raw = vec![0u8; size];
         let mut changed = entry.is_none();
         for (at, bytes) in raw.chunks_mut(4096).enumerate() {
@@ -475,7 +477,8 @@ impl Cache {
             self.stats.checked_bytes += bytes.len() as u64;
         }
         if let Some(old) = &entry {
-            changed = old.raw != raw;
+            // A demoted entry kept no bytes to compare: refresh in full.
+            changed = old.demoted || old.raw != raw;
         }
         self.stats.refresh_us += started.elapsed().as_micros() as u64;
         if !changed {
@@ -544,27 +547,9 @@ impl Cache {
             tiled: None,
             shape,
         });
-        let incoming = raw.len() + data.pixels.len();
-        let mut retained = self
-            .entries
-            .values()
-            .map(|e| e.raw.len() + e.linear.len() + e.data.pixels.len())
-            .sum::<usize>();
-        while !self.entries.is_empty()
-            && (self.entries.len() >= 256 || retained + incoming > 128 * 1024 * 1024)
-        {
-            let oldest = self
-                .entries
-                .iter()
-                .min_by_key(|(_, e)| e.used)
-                .unwrap()
-                .0
-                .clone();
-            let e = self.entries.remove(&oldest).unwrap();
-            retained -= e.raw.len() + e.linear.len() + e.data.pixels.len();
-            self.stats.evictions += 1;
-        }
+        self.make_room(raw.len() + data.pixels.len());
         self.stats.detiles += 1;
+        self.note_refresh(r, format, levels, why, data.pixels.len());
         self.entries.insert(
             key,
             Entry {
@@ -573,6 +558,7 @@ impl Cache {
                 raw,
                 linear: Vec::new(),
                 data: data.clone(),
+                demoted: false,
             },
         );
         Ok(data)

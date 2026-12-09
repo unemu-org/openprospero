@@ -156,6 +156,16 @@ pub struct NativeTextureStats {
     /// Cumulative software selections across the same planning calls.
     pub software_sites: u64,
     pub fallbacks: BTreeMap<&'static str, u64>,
+    /// Entries demoted under the byte bound: snapshot bytes dropped, version
+    /// and allocation kept (S35 ln29).
+    pub demotions: u64,
+    /// Generation hits served by a demoted entry: no read, detile, conversion
+    /// or upload. A subset of `generation_hits`.
+    pub identity_hits: u64,
+    /// OPGPU_PROFILE_SYNC only: detiles by reason (new, changed, untracked,
+    /// demoted) and shape (guest formats, size, levels, host format), each with
+    /// [count, output bytes]. At most 64 shapes plus "other".
+    pub refreshes: BTreeMap<String, [u64; 2]>,
 }
 #[derive(Default)]
 pub struct Cache {
@@ -167,21 +177,142 @@ pub struct Cache {
     resident_views: BTreeMap<(u32, Vec<u32>, i32), Arc<TextureData>>,
     pub stats: NativeTextureStats,
     clock: u64,
+    /// Some entry may be demoted; `end_submit` re-checks the byte bound.
+    demoted: bool,
+    /// Vulkan `image_evictions` at the last `rebound`.
+    vulkan_evictions: u64,
 }
+/// CPU bytes the snapshot cache keeps (`Entry::charge`), and its entry count.
+/// Demoted entries are small, so the count admits more than the bytes would.
+const ENTRY_BYTES: usize = 128 * 1024 * 1024;
+const ENTRY_LIMIT: usize = 1024;
 struct Entry {
     used: u64,
     spans: Vec<(u32, u64, usize, Option<u64>)>,
     raw: Vec<u8>,
     linear: Vec<u8>,
     data: Arc<TextureData>,
+    /// The snapshot bytes (`raw`, `linear`) were dropped under the byte bound
+    /// (S35 ln29, docs/research/s35-texture-thrash.md). Only the generation
+    /// proof and the immutable version remain: the entry serves a generation
+    /// hit (`unchanged`) or lends its allocation to a full refresh, and is
+    /// never diffed against.
+    demoted: bool,
 }
 impl Entry {
     fn unchanged(&self, spans: &[(u32, u64, usize, Option<u64>)]) -> bool {
         !spans.is_empty() && spans.iter().all(|s| s.3.is_some()) && self.spans == spans
     }
+    /// CPU bytes only this entry keeps alive. A demoted entry's pixels cost
+    /// nothing while another owner holds them: the Vulkan image of the same
+    /// version keeps `pixels` and charges them to its own budget
+    /// (`Image::retained_bytes`). A full entry is charged as before.
+    fn charge(&self) -> usize {
+        let pixels = if self.demoted && Arc::strong_count(&self.data.pixels) > 1 {
+            0
+        } else {
+            self.data.pixels.len()
+        };
+        self.raw.len() + self.linear.len() + pixels
+    }
+    /// CPU-converted versions only: a GPU-tiled version shares its pixels
+    /// with its own `TiledData` and keeps the old eviction.
+    fn demotable(&self) -> bool {
+        !self.demoted && self.data.tiled.is_none()
+    }
+    fn refresh_reason(entry: Option<&Self>) -> &'static str {
+        match entry {
+            None => "new",
+            Some(e) if e.demoted => "demoted",
+            Some(e) if e.spans.iter().any(|s| s.3.is_none()) => "untracked",
+            Some(_) => "changed",
+        }
+    }
 }
 static NEXT_TEXTURE: AtomicU64 = AtomicU64::new(1);
 impl Cache {
+    /// Bound the snapshot cache before inserting `incoming` charged bytes.
+    /// Past `ENTRY_LIMIT` the least recently used entry is evicted. Past
+    /// `ENTRY_BYTES` the least recently used charged entry is demoted when it
+    /// can be (its snapshot bytes go, its version and allocation stay), and
+    /// evicted otherwise. Without demotable entries this is the old LRU bound.
+    fn make_room(&mut self, incoming: usize) {
+        let mut retained = self.entries.values().map(Entry::charge).sum::<usize>();
+        loop {
+            let over_count = self.entries.len() >= ENTRY_LIMIT;
+            if !over_count && retained + incoming <= ENTRY_BYTES {
+                break;
+            }
+            let Some(key) = self
+                .entries
+                .iter()
+                .filter(|(_, e)| over_count || e.charge() > 0)
+                .min_by_key(|(_, e)| e.used)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            let entry = self.entries.get_mut(&key).unwrap();
+            let before = entry.charge();
+            if !over_count && entry.demotable() {
+                entry.raw = Vec::new();
+                entry.linear = Vec::new();
+                entry.demoted = true;
+                self.demoted = true;
+                self.stats.demotions += 1;
+                retained -= before - entry.charge();
+            } else {
+                self.entries.remove(&key);
+                retained -= before;
+                self.stats.evictions += 1;
+            }
+        }
+    }
+    /// Whether any entry is demoted (draws then call `rebound`).
+    pub(crate) fn has_demoted(&self) -> bool {
+        self.demoted
+    }
+    /// Before a draw's planning, while demoted entries exist: when the Vulkan
+    /// cache evicted images since the last call (`image_evictions`, submit-end
+    /// or within-submit trims), demoted entries may now own those pixels
+    /// alone. Re-apply the byte bound then, and only then.
+    pub(crate) fn rebound(&mut self, vulkan_evictions: u64) {
+        if self.demoted && vulkan_evictions != self.vulkan_evictions {
+            self.vulkan_evictions = vulkan_evictions;
+            self.make_room(0);
+        }
+    }
+    /// Submit end, after the Vulkan cache's trim: a demoted entry whose
+    /// version the Vulkan cache dropped now keeps those pixels alone. Enforce
+    /// the byte bound again. Nothing runs unless an entry was demoted.
+    pub(crate) fn end_submit(&mut self) {
+        if self.demoted {
+            self.make_room(0);
+            self.demoted = self.entries.values().any(|e| e.demoted);
+        }
+    }
+    /// OPGPU_PROFILE_SYNC only: count one refresh (a detile) by reason and
+    /// shape. Bounded to 64 shapes; the rest count under "other".
+    fn note_refresh(&mut self, r: &Resource, format: i32, levels: u32, why: &str, bytes: usize) {
+        if self.preparation_profile.is_none() {
+            return;
+        }
+        let t = r.descriptor();
+        let height = if t.rsrc_type() == 8 { 1 } else { t.height() };
+        let mut key = format!(
+            "{why} df{}/nf{} {}x{} l{levels} f{format}",
+            t.data_format(),
+            t.num_format(),
+            t.width(),
+            height
+        );
+        if self.stats.refreshes.len() >= 64 && !self.stats.refreshes.contains_key(&key) {
+            key = "other".into();
+        }
+        let count = self.stats.refreshes.entry(key).or_default();
+        count[0] += 1;
+        count[1] += bytes as u64;
+    }
     fn reuse_resident_view(
         &mut self,
         ctx: u32,
@@ -691,7 +822,7 @@ impl Cache {
                 // READ: Backing::generation certifies all bytes or returns None.
                 // Untracked imports still expand anew in each command interval;
                 // no byte scan or submit-wide clean epoch certifies their contents.
-                if self.entries.len() >= 256 {
+                if self.entries.len() >= ENTRY_LIMIT {
                     let oldest = self
                         .entries
                         .iter()
@@ -710,6 +841,7 @@ impl Cache {
                         raw: Vec::new(),
                         linear: Vec::new(),
                         data: data.clone(),
+                        demoted: false,
                     },
                 );
                 self.stats.refresh_us += refresh_started.elapsed().as_micros() as u64;
@@ -732,21 +864,28 @@ impl Cache {
             let mut entry = entry.unwrap();
             entry.used = used;
             let data = entry.data.clone();
+            self.stats.identity_hits += u64::from(entry.demoted);
             self.entries.insert(key, entry);
             self.stats.hits += 1;
             self.stats.generation_hits += 1;
             self.stats.refresh_us += refresh_started.elapsed().as_micros() as u64;
             return Ok(data);
         }
-        let (mut raw, mut linear, old_data) = match entry {
-            Some(entry) => (entry.raw, entry.linear, Some(entry.data)),
-            None => (vec![0; size], Vec::new(), None),
+        let why = Entry::refresh_reason(entry.as_ref());
+        let (mut raw, mut linear, old_data, demoted) = match entry {
+            Some(entry) => (entry.raw, entry.linear, Some(entry.data), entry.demoted),
+            None => (vec![0; size], Vec::new(), None, false),
         };
         raw.resize(size, 0);
         let old_data = old_data.filter(|d| {
             d.tiled.is_some() == self.gpu_tiling
                 && d.tiled.as_ref().is_none_or(|t| t.imported.is_none())
         });
+        // A demoted entry has no snapshot bytes to diff against: refresh in
+        // full, as for a new key, but keep its allocation so the Vulkan cache
+        // updates that image in place.
+        let allocation = old_data.as_ref().map(|d| d.allocation);
+        let old_data = old_data.filter(|_| !demoted);
         let mut dirty = vec![old_data.is_none(); size.div_ceil(4096)];
         for (block, bytes) in raw.chunks_mut(4096).enumerate() {
             let changed = maps
@@ -769,6 +908,7 @@ impl Cache {
                         raw,
                         linear,
                         data: data.clone(),
+                        demoted: false,
                     },
                 );
                 self.stats.hits += 1;
@@ -779,27 +919,9 @@ impl Cache {
         self.stats.refresh_us += refresh_started.elapsed().as_micros() as u64;
         if self.gpu_tiling {
             let data = gpu_texture_data(r, format, &raw, old_data.as_deref())?;
-            let incoming = raw.len() + data.pixels.len();
-            let mut retained = self
-                .entries
-                .values()
-                .map(|e| e.raw.len() + e.linear.len() + e.data.pixels.len())
-                .sum::<usize>();
-            while !self.entries.is_empty()
-                && (self.entries.len() >= 256 || retained + incoming > 128 * 1024 * 1024)
-            {
-                let key = self
-                    .entries
-                    .iter()
-                    .min_by_key(|(_, e)| e.used)
-                    .unwrap()
-                    .0
-                    .clone();
-                let e = self.entries.remove(&key).unwrap();
-                retained -= e.raw.len() + e.linear.len() + e.data.pixels.len();
-                self.stats.evictions += 1;
-            }
+            self.make_room(raw.len() + data.pixels.len());
             self.stats.detiles += 1;
+            self.note_refresh(r, format, 1, why, data.pixels.len());
             self.entries.insert(
                 key,
                 Entry {
@@ -808,6 +930,7 @@ impl Cache {
                     raw,
                     linear: Vec::new(),
                     data: data.clone(),
+                    demoted: false,
                 },
             );
             return Ok(data);
@@ -835,6 +958,7 @@ impl Cache {
                     raw,
                     linear,
                     data: data.clone(),
+                    demoted: false,
                 },
             );
             self.stats.hits += 1;
@@ -922,7 +1046,7 @@ impl Cache {
         }
         self.stats.tiling_us += tiling_started.elapsed().as_micros() as u64;
         let id = NEXT_TEXTURE.fetch_add(1, Ordering::Relaxed);
-        let allocation = old_data.as_ref().map_or(id, |d| d.allocation);
+        let allocation = allocation.unwrap_or(id);
         let bounded = t.num_format() != 7
             || bits == 16
             || pixels.chunks_exact(4).all(|b| {
@@ -942,27 +1066,9 @@ impl Cache {
             shape: opgpu_vulkan::TextureShape::PLAIN,
         });
         // Bound idle CPU snapshots; descriptors/draws own their immutable data.
-        let mut retained = self
-            .entries
-            .values()
-            .map(|e| e.raw.len() + e.linear.len() + e.data.pixels.len())
-            .sum::<usize>();
-        let incoming = raw.len() + linear.len() + data.pixels.len();
-        while !self.entries.is_empty()
-            && (self.entries.len() >= 256 || retained + incoming > 128 * 1024 * 1024)
-        {
-            let key = self
-                .entries
-                .iter()
-                .min_by_key(|(_, e)| e.used)
-                .unwrap()
-                .0
-                .clone();
-            let old = self.entries.remove(&key).unwrap();
-            retained -= old.raw.len() + old.linear.len() + old.data.pixels.len();
-            self.stats.evictions += 1;
-        }
+        self.make_room(raw.len() + linear.len() + data.pixels.len());
         self.stats.detiles += 1;
+        self.note_refresh(r, format, 1, why, data.pixels.len());
         self.entries.insert(
             key,
             Entry {
@@ -971,6 +1077,7 @@ impl Cache {
                 raw,
                 linear,
                 data: data.clone(),
+                demoted: false,
             },
         );
         Ok(data)
@@ -1479,6 +1586,10 @@ mod tests {
 #[cfg(test)]
 #[path = "native_texture_write_tracker_tests.rs"]
 mod write_tracker_tests;
+
+#[cfg(test)]
+#[path = "native_texture_demotion_tests.rs"]
+mod demotion_tests;
 
 #[path = "native_textures_host.rs"]
 mod host;

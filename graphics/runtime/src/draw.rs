@@ -757,6 +757,9 @@ impl DrawEngine {
         if let Some(gpu) = &self.gpu {
             gpu.end_submit();
         }
+        // After the Vulkan trim: demoted snapshot entries whose versions it
+        // dropped are bounded again (no-op unless an entry was demoted).
+        self.native_textures.end_submit();
         let trim_us = trim_started.map_or(0, |start| start.elapsed().as_micros());
         if self.profile_sync {
             for ((name, now), before) in
@@ -3781,6 +3784,17 @@ impl DrawEngine {
                     && i.name().split('_').any(|p| matches!(p, "d" | "cd" | "cl")))
             }) {
                 self.gpu = Some(self.create_gpu()?);
+            }
+            // Demoted snapshot entries share their pixels with Vulkan images.
+            // An image the Vulkan cache evicted since the last check (also by
+            // a within-submit trim) leaves its pixels with the entry alone:
+            // bound them again before this draw adds more. Only while some
+            // entry is demoted; one counter compare otherwise.
+            if self.native_textures.has_demoted() {
+                if let Some(gpu) = &self.gpu {
+                    self.native_textures
+                        .rebound(gpu.texture_stats().image_evictions);
+                }
             }
             let float_validation = image_bindings
                 .values()
