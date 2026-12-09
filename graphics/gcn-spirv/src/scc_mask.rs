@@ -16,8 +16,10 @@
 //!   proves that a dead lane has no effect after the branch on any path: at every export,
 //!   vector memory or LDS access reachable from the branch, its EXEC bit is 0. Its outcome
 //!   is then the same on both sides (no data, no valid-mask bit: a killed pixel).
-//!   Scalar memory accesses are refused even with EXEC 0 (they may fault), as are all
-//!   reachable cycles (termination for an all-dead wave has not been proven).
+//!   All reachable cycles are refused (termination for an all-dead wave has not been
+//!   proven). A scalar load is not masked by EXEC: one after the branch is admitted only
+//!   when it cannot fault in a wave the hardware would have sent to the other side (see
+//!   below, research note `docs/research/s35-scc-smem.md`).
 //!
 //! Every invocation then takes the `T != 0` side (`flow::cond`). This is LLVM's `kill`
 //! lowering (`s_andn2_b64 live, live, vcc; s_cbranch_scc0 <exit>; s_wqm_b64 exec, live`),
@@ -38,13 +40,29 @@
 //! one, while `B` is unchanged: a second fact ("killed"). `s_andn2_b64 x, y, B` of such a
 //! `y` is 0 in every dead lane.
 //!
+//! A scalar load after the branch runs, on the host, in every invocation that reaches it,
+//! including those of a wave whose lanes are all dead and which the hardware sends to
+//! the `T == 0` side. Its value only feeds work of dead lanes (EXEC 0 at every effect,
+//! acyclic scalar control flow, further loads that need the same proof), so it is
+//! harmless exactly when it cannot fault. That is proven in one of two ways:
+//!
+//! * Covered: on every path from the program's entry, this invocation already ran a
+//!   scalar load of the same form from the same base registers (and offset register),
+//!   unchanged since, whose words include all of this load's words ([`Load`]). That load
+//!   did not fault (a fault stops the invocation), and the MAP does not change during a
+//!   draw, so neither can this one. Facts flow through the CFG like [`subsets`].
+//! * Draw-validated: [`HostAbi::scalar_load_mapped`](crate::HostAbi::scalar_load_mapped)
+//!   says the host resolved the load's address from the draw's own inputs and read every
+//!   word of it before the draw.
+//!
 //! Named refusals: the SCC was written in another block, the branch is in a loop, a call,
-//! return, message, scalar memory access or downstream loop is reachable, an export ran
+//! return, message, unproven scalar memory access or downstream loop is reachable, an export ran
 //! before the branch (the valid mask could already hold the lane), or some reachable
 //! access may run with a dead lane in EXEC.
 
 use opgpu_gcn::cfg::{exec::scalar_writes, BlockId, Graph, Program, Terminator};
-use opgpu_gcn::decode::{Body, Format, Instruction};
+use opgpu_gcn::decode::{Body, Format, Instruction, SmrdOffset};
+use opgpu_gcn::disasm::widths::mem_data;
 use opgpu_gcn::Operand;
 
 /// The refusal when SCC was not written in the branch's block by a 64-bit bitwise
@@ -53,8 +71,12 @@ pub(crate) const W3: &str = "SCC of a per-lane mask (a whole-wave reduction; des
 const IN_LOOP: &str = "SCC of a per-lane mask at a branch in a loop (design note W3)";
 const AFTER_LOOP: &str =
     "SCC of a per-lane mask: a loop after the branch has unproven termination (design note W3)";
-const SCALAR_MEMORY: &str =
+/// The refusal for a scalar memory access after the branch without a proof that it
+/// cannot fault (runtime diagnostics match on it).
+pub const SCALAR_MEMORY: &str =
     "SCC of a per-lane mask: a scalar memory access after the branch may fault with EXEC zero (design note W3)";
+const REGISTER_SPAN: &str =
+    "SCC of a per-lane mask: scalar load base register span out of range (design note W3)";
 const CALL: &str =
     "SCC of a per-lane mask: a call, return or message after the branch (design note W3)";
 const EXPORTED: &str = "SCC of a per-lane mask: an export before the branch (design note W3)";
@@ -443,8 +465,24 @@ impl Dead {
 }
 
 /// Whether every invocation may take the `T != 0` side of the `s_cbranch_scc*` that ends
-/// block `b` (module docs). `Err` is the named refusal.
-pub(crate) fn admit(p: &Program, b: BlockId) -> Result<(), &'static str> {
+/// block `b` (module docs). `Err` is the named refusal. `mapped(offset)`: the ABI's
+/// draw-time proof that the scalar load at that dword offset cannot fault.
+pub(crate) fn admit(
+    p: &Program,
+    b: BlockId,
+    mapped: &dyn Fn(usize) -> bool,
+) -> Result<(), &'static str> {
+    check(p, b, mapped, None)
+}
+
+/// [`admit`]; with `unproven`, every scalar memory access after the branch without a
+/// proof is listed there (dword offsets) instead of ending the check.
+fn check(
+    p: &Program,
+    b: BlockId,
+    mapped: &dyn Fn(usize) -> bool,
+    mut unproven: Option<&mut Vec<usize>>,
+) -> Result<(), &'static str> {
     let insts = p.instructions(b);
     let body = &insts[..insts.len().saturating_sub(1)];
     // The SCC the branch reads: the last SCC write of the block.
@@ -517,37 +555,350 @@ pub(crate) fn admit(p: &Program, b: BlockId) -> Result<(), &'static str> {
     for (_, i) in &body[at + 1..] {
         z.step(i)?;
     }
-    let mut entry: Vec<Option<Dead>> = vec![None; p.blocks.len()];
+    // Loads every invocation has run at the branch (the whole block `b`).
+    let ran = loads(p, &g, b);
+    let mut entry: Vec<Option<(Dead, Vec<Load>)>> = vec![None; p.blocks.len()];
     let mut work = Vec::new();
     for &s in &g.succs[b] {
-        entry[s] = Some(entry[s].map_or(z, |e| e.meet(z)));
+        entry[s] = Some(match entry[s].take() {
+            None => (z, ran.clone()),
+            Some((e, l)) => (e.meet(z), meet_loads(&l, &ran)),
+        });
         work.push(s);
     }
     while let Some(x) = work.pop() {
-        let Some(mut f) = entry[x] else { continue };
+        let Some((mut f, mut l)) = entry[x].clone() else {
+            continue;
+        };
         if matches!(
             p.blocks[x].term,
             Terminator::Call { .. } | Terminator::Return { .. }
         ) {
             return Err(CALL);
         }
-        for (_, i) in p.instructions(x) {
+        for &(o, ref i) in p.instructions(x) {
             // SMRD is wave-scalar: clearing a dead lane's EXEC does not suppress it.
-            // Only accesses after the branch are introduced by forcing continuation.
+            // Only accesses after the branch are introduced by forcing continuation;
+            // each needs a proof that it cannot fault (module docs).
             if i.format == Format::Smrd {
-                return Err(SCALAR_MEMORY);
+                if load_op(i.name()) && fact_base(i).is_none() {
+                    return Err(REGISTER_SPAN);
+                }
+                let covered = fact(i).is_some_and(|m| l.iter().any(|a| covers(a, &m)));
+                if !(covered || load_op(i.name()) && mapped(o)) {
+                    match unproven.as_deref_mut() {
+                        Some(v) => v.push(o),
+                        None => return Err(SCALAR_MEMORY),
+                    }
+                }
             }
             f.step(i)?;
+            load_step(&mut l, i);
         }
         for &s in &g.succs[x] {
-            let n = entry[s].map_or(f, |e| e.meet(f));
-            if entry[s] != Some(n) {
+            let n = match &entry[s] {
+                None => (f, l.clone()),
+                Some((e, el)) => (e.meet(f), meet_loads(el, &l)),
+            };
+            if entry[s].as_ref() != Some(&n) {
                 entry[s] = Some(n);
                 work.push(s);
             }
         }
     }
     Ok(())
+}
+
+/// The dword offsets of the scalar memory accesses after the per-lane SCC branch at dword
+/// `branch` that have no proof (module docs), with the facts the proof looked at: the
+/// load's base and offset registers and where their values come from (`entry`: the
+/// value at wave start, e.g. a user SGPR; `name@dword`: the instruction that wrote it on
+/// every path; `mixed`). None when `branch` does not end a block with a branch.
+/// Diagnostics only; no instruction bytes.
+pub fn unproven_scalar_loads(
+    p: &Program,
+    branch: usize,
+    mapped: &dyn Fn(usize) -> bool,
+) -> Option<Vec<(usize, String)>> {
+    let b = (0..p.blocks.len()).find(|&b| {
+        p.instructions(b)
+            .last()
+            .is_some_and(|(o, i)| *o == branch && i.format == Format::Sopp)
+    })?;
+    let mut v = Vec::new();
+    // A refusal for another reason after the loads keeps those listed before it.
+    let _ = check(p, b, mapped, Some(&mut v));
+    let defs = reaching(p);
+    Some(
+        v.into_iter()
+            .map(|o| {
+                let k = p.insts.binary_search_by_key(&o, |(x, _)| *x).unwrap();
+                let i = &p.insts[k].1;
+                let d = &defs[k];
+                let src = |r: usize| -> String {
+                    match d.get(r).copied().unwrap_or(MIXED) {
+                        ENTRY => "entry".into(),
+                        MIXED => "mixed".into(),
+                        w => {
+                            let j = p
+                                .insts
+                                .binary_search_by_key(&(w as usize), |(x, _)| *x)
+                                .unwrap();
+                            format!("{}@{w}", p.insts[j].1.name())
+                        }
+                    }
+                };
+                let mut text = i.name().to_string();
+                if let Body::Smrd { sbase, offset, .. } = i.body {
+                    let sbase = usize::from(sbase);
+                    let n = if i.name().starts_with("s_buffer_") {
+                        4
+                    } else {
+                        2
+                    };
+                    let srcs: Vec<String> = (sbase..sbase + n).map(src).collect();
+                    let base = if srcs.iter().all(|x| *x == srcs[0]) {
+                        srcs[0].clone()
+                    } else {
+                        srcs.join("|")
+                    };
+                    text.push_str(&format!(
+                        " base=s[{sbase}:{}] base_src={base}",
+                        sbase + n - 1
+                    ));
+                    match offset {
+                        SmrdOffset::Imm(k) => text.push_str(&format!(" off=imm:{k}")),
+                        SmrdOffset::Literal(k) => text.push_str(&format!(" off=literal:{k}")),
+                        SmrdOffset::Sgpr(Operand::Sgpr(r)) => {
+                            text.push_str(&format!(" off=s{r} off_src={}", src(usize::from(r))))
+                        }
+                        SmrdOffset::Sgpr(x) => text.push_str(&format!(" off={x:?}")),
+                    }
+                }
+                (o, text)
+            })
+            .collect(),
+    )
+}
+
+/// Scalar loads after a candidate per-lane SCC branch that lack a static cover.
+/// Computed with immutable program analysis, so draws with no such loads need no
+/// proof collection. An ABI keys only these draw-time proofs.
+pub fn scalar_load_sites(p: &Program) -> std::collections::BTreeSet<usize> {
+    let mut sites = std::collections::BTreeSet::new();
+    for b in 0..p.blocks.len() {
+        let insts = p.instructions(b);
+        let Some(((_, last), body)) = insts.split_last() else {
+            continue;
+        };
+        if !matches!(last.name(), "s_cbranch_scc0" | "s_cbranch_scc1") {
+            continue;
+        }
+        let writer = body.iter().rev().find(|(_, i)| scalar_writes(i).scc);
+        if writer.is_some_and(|(_, i)| tested(i).is_some()) {
+            let mut unproven = Vec::new();
+            let _ = check(p, b, &|_| false, Some(&mut unproven));
+            sites.extend(unproven.into_iter().filter(|o| {
+                let k = p.insts.binary_search_by_key(o, |(x, _)| *x).unwrap();
+                load_op(p.insts[k].1.name())
+            }));
+        }
+    }
+    sites
+}
+
+const ENTRY: i64 = -1;
+const MIXED: i64 = -2;
+
+/// Per instruction (index into `p.insts`), the writer of each SGPR before it on every
+/// path: its dword offset, [`ENTRY`] or [`MIXED`]. Diagnostics only.
+fn reaching(p: &Program) -> Vec<Vec<i64>> {
+    let g = Graph::of(p);
+    let n = p.blocks.len();
+    let mut out: Vec<Option<Vec<i64>>> = vec![None; n];
+    let mut before = vec![vec![MIXED; 104]; p.insts.len()];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &x in &g.rpo {
+            let mut inn: Option<Vec<i64>> = (x == 0).then(|| vec![ENTRY; 104]);
+            for &q in &g.preds[x] {
+                if let Some(f) = &out[q] {
+                    inn = Some(match inn {
+                        None => f.clone(),
+                        Some(a) => a
+                            .iter()
+                            .zip(f)
+                            .map(|(&a, &b)| if a == b { a } else { MIXED })
+                            .collect(),
+                    });
+                }
+            }
+            let Some(mut f) = inn else { continue };
+            let range = p.blocks[x].insts.clone();
+            for k in range {
+                before[k] = f.clone();
+                let (o, ref i) = p.insts[k];
+                let w = scalar_writes(i).regs;
+                for (r, d) in f.iter_mut().enumerate() {
+                    if w >> r & 1 == 1 {
+                        *d = o as i64;
+                    }
+                }
+            }
+            if out[x].as_ref() != Some(&f) {
+                out[x] = Some(f);
+                changed = true;
+            }
+        }
+    }
+    before
+}
+
+/// A scalar load that ran: its form, first base SGPR, offset and dwords (module docs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Load {
+    buffer: bool,
+    base: u8,
+    off: Off,
+    words: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Off {
+    /// A dword offset (IMM or the CI literal; the address adds four times it).
+    Imm(u32),
+    /// A byte offset in an SGPR.
+    Sgpr(u8),
+}
+
+/// The scalar loads this proof knows: `mem.rs` gives them the address, range and fault
+/// rules the covering argument uses. Closed set.
+fn load_op(name: &str) -> bool {
+    matches!(
+        name,
+        "s_load_dword"
+            | "s_load_dwordx2"
+            | "s_load_dwordx4"
+            | "s_load_dwordx8"
+            | "s_load_dwordx16"
+            | "s_buffer_load_dword"
+            | "s_buffer_load_dwordx2"
+            | "s_buffer_load_dwordx4"
+            | "s_buffer_load_dwordx8"
+            | "s_buffer_load_dwordx16"
+    )
+}
+
+/// A load fact may name only complete SGPR address pairs/quads. In particular,
+/// decoded SBASE 126 must never put register 128 into the pair-clobber bitset.
+fn fact_base(i: &Instruction) -> Option<std::ops::Range<u32>> {
+    let Body::Smrd { sbase, .. } = i.body else {
+        return None;
+    };
+    base_span(sbase, i.name().starts_with("s_buffer_"))
+}
+
+fn base_span(base: u8, buffer: bool) -> Option<std::ops::Range<u32>> {
+    let start = u32::from(base);
+    let end = start.checked_add(if buffer { 4 } else { 2 })?;
+    (end <= 104).then_some(start..end)
+}
+
+fn fact(i: &Instruction) -> Option<Load> {
+    let Body::Smrd { sbase, offset, .. } = i.body else {
+        return None;
+    };
+    let name = i.name();
+    if !load_op(name) {
+        return None;
+    }
+    fact_base(i)?;
+    let off = match offset {
+        SmrdOffset::Imm(k) => Off::Imm(u32::from(k)),
+        SmrdOffset::Literal(k) => Off::Imm(k),
+        SmrdOffset::Sgpr(Operand::Sgpr(r)) if r < 104 => Off::Sgpr(r),
+        SmrdOffset::Sgpr(_) => return None,
+    };
+    Some(Load {
+        buffer: name.starts_with("s_buffer_"),
+        base: sbase,
+        off,
+        words: u32::from(mem_data(name)),
+    })
+}
+
+/// Whether every word load `b` reads, load `a` read from the same register values.
+///
+/// `s_load`: the words are at `align4(base + 4 * k) + 4 * j`. For `s_buffer_load` the same
+/// V# also gives the same range check, so a word of `b` in range was in range for `a`
+/// (and read), and a word out of range reads nothing. An `s_load` start cannot overflow
+/// where `a`'s did not: `a`'s first word was mapped, so below 2^40.
+fn covers(a: &Load, b: &Load) -> bool {
+    a.buffer == b.buffer
+        && a.base == b.base
+        && match (a.off, b.off) {
+            (Off::Imm(x), Off::Imm(y)) => {
+                x <= y && u64::from(y) + u64::from(b.words) <= u64::from(x) + u64::from(a.words)
+            }
+            (Off::Sgpr(r), Off::Sgpr(s)) => r == s && b.words <= a.words,
+            _ => false,
+        }
+}
+
+/// Forget the loads whose base or offset registers instruction `i` may write, then add
+/// `i` itself when it is a load that leaves its own address registers intact.
+fn load_step(f: &mut Vec<Load>, i: &Instruction) {
+    let gone = clobbers(i);
+    let keep = |l: &Load| {
+        let hit = |r: u32| gone >> (r & !1) & 1 == 1;
+        base_span(l.base, l.buffer).is_some_and(|mut span| !span.any(hit))
+            && !matches!(l.off, Off::Sgpr(r) if hit(u32::from(r)))
+    };
+    f.retain(keep);
+    if let Some(l) = fact(i).filter(keep) {
+        f.push(l);
+        f.sort_unstable();
+        f.dedup();
+    }
+}
+
+fn meet_loads(a: &[Load], b: &[Load]) -> Vec<Load> {
+    a.iter().copied().filter(|l| b.contains(l)).collect()
+}
+
+/// The loads every invocation has run, with unchanged address registers, at the end of
+/// block `b`, on every path from the program's entry (as [`subsets`]).
+fn loads(p: &Program, g: &Graph, b: BlockId) -> Vec<Load> {
+    let n = p.blocks.len();
+    let mut out: Vec<Option<Vec<Load>>> = vec![None; n];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &x in &g.rpo {
+            let mut inn: Option<Vec<Load>> = (x == 0).then(Vec::new);
+            for &q in &g.preds[x] {
+                if let Some(f) = &out[q] {
+                    inn = Some(match inn {
+                        None => f.clone(),
+                        Some(a) => meet_loads(&a, f),
+                    });
+                }
+            }
+            let Some(mut f) = inn else { continue };
+            for (_, i) in p.instructions(x) {
+                load_step(&mut f, i);
+            }
+            if matches!(p.blocks[x].term, Terminator::Call { .. }) {
+                f.clear();
+            }
+            if out[x].as_ref() != Some(&f) {
+                out[x] = Some(f);
+                changed = true;
+            }
+        }
+    }
+    out[b].clone().unwrap_or_default()
 }
 
 /// Subset facts `(x, y)`: every bit of 64-bit register `x` is set in `y` (low-half operand
@@ -662,6 +1013,33 @@ fn subset_step(f: &mut Vec<(u32, u32)>, i: &Instruction) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn load_facts_bound_every_base_span_before_clobber_shifts() {
+        for buffer in [false, true] {
+            for base in 0..=u8::MAX {
+                let mut i = opgpu_gcn::decode::decode(&[if buffer {
+                    0xc214_0100 // s_buffer_load_dword s40, s[0:3], 0
+                } else {
+                    0xc014_0100 // s_load_dword s40, s[0:1], 0
+                }])
+                .unwrap();
+                let Body::Smrd { ref mut sbase, .. } = i.body else {
+                    unreachable!();
+                };
+                *sbase = base;
+                let valid = u32::from(base) + if buffer { 4 } else { 2 } <= 104;
+                assert_eq!(fact(&i).is_some(), valid, "{buffer} {base}");
+                // This is also run for instructions before the SCC branch by
+                // the whole-program must-load analysis.
+                let mut facts = Vec::new();
+                load_step(&mut facts, &i);
+                if !valid {
+                    assert!(facts.is_empty());
+                }
+            }
+        }
+    }
 
     #[test]
     fn unknown_effects_forget_all_facts_in_both_analyses() {

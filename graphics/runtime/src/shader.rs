@@ -269,6 +269,9 @@ pub struct GraphicsAbi {
     shader_resource_min_lod: bool,
     native_reasons: NativeReasons,
     native_variables: std::collections::BTreeMap<u32, (Word, Word)>,
+    /// Main-program scalar loads descriptor discovery read in full for this draw
+    /// ([`HostAbi::scalar_load_mapped`]).
+    scalar_loads: std::collections::BTreeSet<usize>,
     subroutines: Vec<u64>,
     exported: Word,
     /// MRT shaders (any CB slot above 0 has an export format): one output
@@ -310,6 +313,19 @@ pub(crate) struct AbiKey {
     depth_clear: Option<u32>,
     export_rounding: u32,
     images: Vec<(usize, Vec<Vec<u32>>, Vec<Vec<u32>>)>,
+    /// Admission of a per-lane SCC branch depends on these proofs.
+    scalar_loads: ScalarLoadProofs,
+}
+/// The scalar-load proofs of a key. Hashes nothing when empty, so draws without a
+/// per-lane SCC branch keep their historical fingerprints.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ScalarLoadProofs(Vec<usize>);
+impl std::hash::Hash for ScalarLoadProofs {
+    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+        if !self.0.is_empty() {
+            self.0.hash(h);
+        }
+    }
 }
 impl GraphicsAbi {
     /// Called only before compilation mutates SPIR-V IDs. Keep this alongside
@@ -373,6 +389,7 @@ impl GraphicsAbi {
                     )
                 })
                 .collect(),
+            scalar_loads: ScalarLoadProofs(self.scalar_loads.iter().copied().collect()),
         }
     }
 
@@ -577,6 +594,7 @@ impl GraphicsAbi {
             native_images: Default::default(),
             native_reasons: Default::default(),
             native_variables: Default::default(),
+            scalar_loads: Default::default(),
             subroutines: Vec::new(),
             exported: 0,
             mrt_outputs: [0; COLOUR_SLOTS],
@@ -649,6 +667,12 @@ impl GraphicsAbi {
         images: std::collections::BTreeMap<usize, opgpu_gcn_spirv::image::Bindings>,
     ) -> Self {
         self.images = images;
+        self
+    }
+    /// Scalar loads (main-program dword offsets) whose every word this draw's
+    /// descriptor discovery read at the address every wave computes.
+    pub fn with_scalar_loads(mut self, loads: std::collections::BTreeSet<usize>) -> Self {
+        self.scalar_loads = loads;
         self
     }
     pub fn with_shader_resource_min_lod(mut self, enabled: bool) -> Self {
@@ -2046,6 +2070,9 @@ impl HostAbi for GraphicsAbi {
         )?;
         Ok(Some(result))
     }
+    fn scalar_load_mapped(&self, offset: usize) -> bool {
+        self.scalar_loads.contains(&offset)
+    }
     fn mem_word(&mut self, s: &mut Spv, va: Word, access: Access) -> R<Word> {
         if access == Access::Write {
             return Err(AbiError::Unsupported("graphics buffer stores"));
@@ -2364,6 +2391,12 @@ mod tests {
             assert_ne!(key, changed.compilation_key(), stringify!($field));
         )* }; }
         distinct! { col_format = 4, no_params = false, depth_before_shader = true, depth_clear = Some(0.75f32.to_bits()) }
+        distinct! { scalar_loads = std::collections::BTreeSet::from([7]) }
+        // No proofs: the key's fingerprint is the historical one.
+        assert_eq!(
+            key_fingerprint(&ScalarLoadProofs(vec![])),
+            key_fingerprint(&())
+        );
         // GCN CB export rounding changes the module; zero (RGBA8 and every
         // target storing exports as is) is the historical key.
         distinct! { export_rounding = EXPORT_ROUND_HALF_TRUNCATE }

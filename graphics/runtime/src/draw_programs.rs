@@ -30,8 +30,18 @@ pub(super) struct Analyzed {
     /// Count only data-bearing exports; the decoder visits only reachable code.
     pub output_exports: [usize; 9],
     pub validation: Result<(), &'static str>,
+    /// Scalar loads without a static cover whose draw-time no-fault proof the
+    /// per-lane SCC rule may consult
+    /// (`opgpu_gcn_spirv::scc_scalar_load_sites`).
+    pub scc_loads: std::collections::BTreeSet<usize>,
 }
 impl Analyzed {
+    /// Use the cached classification before descriptor discovery, including on
+    /// translation hits. `None` disables proof collection and its allocations.
+    pub fn scalar_load_proofs(&self) -> Option<std::collections::BTreeSet<usize>> {
+        (!self.scc_loads.is_empty()).then(std::collections::BTreeSet::new)
+    }
+
     fn new(program: Program) -> Self {
         let validation = match validate_program(&program) {
             Ok(()) => Ok(()),
@@ -60,6 +70,7 @@ impl Analyzed {
             }
         }
         Self {
+            scc_loads: opgpu_gcn_spirv::scc_scalar_load_sites(&program),
             analysis: Arc::new(crate::shader_analysis::Plan::new(&program)),
             conditional: program
                 .blocks
@@ -279,6 +290,42 @@ mod tests {
     }
     fn read(cache: &Programs, maps: &Mappings, mem: &Memory, va: u64, kind: Kind) -> Arc<Analyzed> {
         cache.read(maps, mem, 7, va, kind, 4096).unwrap().unwrap()
+    }
+
+    #[test]
+    fn scalar_proof_collection_is_disabled_on_cached_programs_without_unproven_loads() {
+        const LOAD: u32 = 0xc014_0502; // s_load_dword s40, s[4:5], 2
+        const END: u32 = 0xbf81_0000;
+        // Save the live mask, kill lanes, then branch on its SCC. Both paths end.
+        let kill = [
+            0xbe82_047e,
+            0x8a82_6a02,
+            0xbf84_0002,
+            0xbefe_0a02,
+            LOAD,
+            END,
+        ];
+        let covered: Vec<_> = [LOAD].into_iter().chain(kill).collect();
+        for (code, needed) in [
+            (&[LOAD, END][..], false),
+            (&[0xbf06_8000, 0xbf85_0001, LOAD, LOAD, END][..], false),
+            (&covered, false),
+            (&kill, true),
+        ] {
+            let (maps, mem) = memory(code);
+            let cache = Programs::default();
+            let first = read(&cache, &maps, &mem, 0x4000, Kind::Shader);
+            let hit = read(&cache, &maps, &mem, 0x4000, Kind::Shader);
+            assert!(Arc::ptr_eq(&first, &hit));
+            for p in [&first, &hit] {
+                let proofs = p.scalar_load_proofs();
+                assert_eq!(proofs.is_some(), needed);
+                if let Some(proofs) = proofs {
+                    assert!(proofs.is_empty());
+                    assert_eq!(p.scc_loads, std::collections::BTreeSet::from([4]));
+                }
+            }
+        }
     }
 
     #[test]

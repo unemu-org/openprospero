@@ -141,6 +141,9 @@ pub struct StateAbi {
     /// Whether the stage has a barrier over the wave ([`HostAbi::wave_barrier`]): this
     /// ABI's compute workgroup is one wave; false stands for a vertex or pixel stage.
     pub wave_barrier: bool,
+    /// Scalar loads (main-program dword offsets) the test declares draw-validated
+    /// ([`HostAbi::scalar_load_mapped`]).
+    pub scalar_loads: std::collections::BTreeSet<usize>,
 }
 
 impl Default for StateAbi {
@@ -166,6 +169,7 @@ impl Default for StateAbi {
             mem: 0,
             block: 0,
             wave_barrier: true,
+            scalar_loads: Default::default(),
         }
     }
 }
@@ -373,6 +377,9 @@ impl HostAbi for StateAbi {
         let scope = s.u32c(opgpu_gcn_spirv::rspirv::spirv::Scope::Subgroup as u32);
         let member = s.u32c(member);
         Ok(s.b.group_non_uniform_quad_broadcast(s.t.u32, None, scope, value, member)?)
+    }
+    fn scalar_load_mapped(&self, offset: usize) -> bool {
+        self.scalar_loads.contains(&offset)
     }
     fn mem_word(
         &mut self,

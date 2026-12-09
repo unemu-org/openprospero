@@ -547,3 +547,366 @@ fn either_exec_half_write_ends_the_zero_fact() {
         }
     }
 }
+
+// Scalar loads after the branch with a proof that they cannot fault (research note
+// `docs/research/s35-scc-smem.md`). Base registers start at s4, clear of the kill's
+// masks in s[2:3] and VCC.
+
+const SCALAR_MEMORY: &str = "SCC of a per-lane mask: a scalar memory access after the branch may fault with EXEC zero (design note W3)";
+
+/// `s_load_dword*` (`buffer` false) or `s_buffer_load_dword*` of `words` dwords into
+/// `s[dst..]` from base `s[base..]`, immediate dword offset `off`.
+fn smrd(buffer: bool, words: u32, dst: u32, base: u32, off: u32) -> u32 {
+    let op = words.trailing_zeros() + if buffer { 8 } else { 0 };
+    0xc000_0100 | op << 22 | dst << 15 | (base / 2) << 9 | off
+}
+
+/// The same with the byte offset in SGPR `off`.
+fn smrd_sgpr(buffer: bool, words: u32, dst: u32, base: u32, off: u32) -> u32 {
+    smrd(buffer, words, dst, base, 0) & !0x1ff | off
+}
+
+/// `before` ahead of the kill, `after` on its continuation; for SCC1 the exit comes first.
+fn around(before: &[u32], after: &[u32], scc1: bool) -> Vec<u32> {
+    before
+        .iter()
+        .copied()
+        .chain(continuation(after, scc1))
+        .collect()
+}
+
+/// The dword offset of the first occurrence of `word` in `code`.
+fn at(code: &[u32], word: u32) -> usize {
+    code.iter().position(|&w| w == word).unwrap()
+}
+
+fn admitted(name: &str, code: &[u32], proven: &[usize]) {
+    let p = Program::build(code, Kind::Shader).unwrap();
+    let mut abi = StateAbi::default();
+    abi.image_quads = true;
+    abi.scalar_loads = proven.iter().copied().collect();
+    let words =
+        compile_with(&p, &mut abi, &support::options()).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+    support::spirv_val(name, &words).unwrap();
+}
+
+fn refusal_with(code: &[u32], proven: &[usize]) -> &'static str {
+    let p = Program::build(code, Kind::Shader).unwrap();
+    let mut abi = StateAbi::default();
+    abi.image_quads = true;
+    abi.scalar_loads = proven.iter().copied().collect();
+    match compile_with(&p, &mut abi, &support::options()) {
+        Err(CompileError::Unsupported { why, .. }) => why,
+        r => panic!("{code:x?}: {:?}", r.map(|w| w.len())),
+    }
+}
+
+#[test]
+fn covered_scalar_loads_after_the_branch_are_admitted() {
+    for scc1 in [false, true] {
+        for buffer in [false, true] {
+            for words in [1, 2, 4, 8, 16] {
+                let first = smrd(buffer, words, 32, 4, 3);
+                // The same load, its last dword alone, and a sub-range of it.
+                let mut later = vec![first, smrd(buffer, 1, 60, 4, 3 + words - 1)];
+                if words > 1 {
+                    later.push(smrd(buffer, words / 2, 60, 4, 3 + words / 2));
+                }
+                for l in later {
+                    let name = format!("covered buffer={buffer} x{words} scc1={scc1}");
+                    admitted(&name, &around(&[first], &[l], scc1), &[]);
+                    // Behind an EXEC clear and on one arm of a scalar branch.
+                    admitted(
+                        &name,
+                        &around(&[first], &[0xbefe_0480, 0xbf06_8000, 0xbf85_0001, l], scc1),
+                        &[],
+                    );
+                    // Covered by a load between the SCC producer and its branch.
+                    let mut c = continuation(&[l], scc1);
+                    c.insert(5, first);
+                    admitted(&name, &c, &[]);
+                }
+            }
+            // The byte offset in an unchanged SGPR.
+            let first = smrd_sgpr(buffer, 4, 32, 4, 12);
+            admitted(
+                "covered sgpr offset",
+                &around(&[first], &[smrd_sgpr(buffer, 2, 60, 4, 12)], scc1),
+                &[],
+            );
+            // A covered load is itself a cover for a later one.
+            let first = smrd(buffer, 4, 32, 4, 0);
+            admitted(
+                "covered chain",
+                &around(
+                    &[first],
+                    &[smrd(buffer, 2, 40, 4, 0), smrd(buffer, 1, 41, 4, 1)],
+                    scc1,
+                ),
+                &[],
+            );
+        }
+    }
+}
+
+#[test]
+fn uncovered_scalar_loads_keep_the_named_refusal() {
+    for scc1 in [false, true] {
+        for buffer in [false, true] {
+            let first = smrd(buffer, 2, 32, 4, 4);
+            let cases: Vec<(&str, Vec<u32>)> = vec![
+                // A dword past the covered range, and one before it.
+                ("past", around(&[first], &[smrd(buffer, 1, 60, 4, 6)], scc1)),
+                (
+                    "before",
+                    around(&[first], &[smrd(buffer, 1, 60, 4, 3)], scc1),
+                ),
+                (
+                    "wider",
+                    around(&[first], &[smrd(buffer, 4, 60, 4, 4)], scc1),
+                ),
+                // Another base, and the other form on the same base.
+                ("base", around(&[first], &[smrd(buffer, 1, 60, 8, 4)], scc1)),
+                (
+                    "form",
+                    around(&[first], &[smrd(!buffer, 1, 60, 4, 4)], scc1),
+                ),
+                // The base rewritten after the cover: s_mov_b32 s5, 0 (s_load base
+                // high word; V# word 1) after the kill, or s7 for the V# only.
+                (
+                    "base written",
+                    around(&[first], &[0xbe85_0380, smrd(buffer, 1, 60, 4, 4)], scc1),
+                ),
+                // The cover's destination overwrote its own base.
+                (
+                    "own base",
+                    around(
+                        &[smrd(buffer, 2, 4, 4, 4)],
+                        &[smrd(buffer, 1, 60, 4, 4)],
+                        scc1,
+                    ),
+                ),
+                // The cover on one arm only: s_cmp_eq_u32 s0, 0; s_cbranch_scc1 +1;
+                // load; then the kill.
+                (
+                    "one arm",
+                    around(
+                        &[0xbf06_8000, 0xbf85_0001, first],
+                        &[smrd(buffer, 1, 60, 4, 4)],
+                        scc1,
+                    ),
+                ),
+                // The offset SGPR written between the two loads.
+                (
+                    "offset written",
+                    around(
+                        &[smrd_sgpr(buffer, 2, 32, 4, 12)],
+                        &[0xbe8c_0380, smrd_sgpr(buffer, 1, 60, 4, 12)],
+                        scc1,
+                    ),
+                ),
+                // An immediate cover for an SGPR-offset load.
+                (
+                    "offset kind",
+                    around(&[first], &[smrd_sgpr(buffer, 1, 60, 4, 12)], scc1),
+                ),
+                // A cover after the kill on one scalar arm only.
+                (
+                    "later arm",
+                    around(
+                        &[],
+                        &[0xbf06_8000, 0xbf85_0001, first, smrd(buffer, 1, 60, 4, 4)],
+                        scc1,
+                    ),
+                ),
+            ];
+            // (No interpreter run: the covers before the kill read unmapped memory.)
+            for (name, c) in cases {
+                assert_eq!(
+                    refusal_with(&c, &[]),
+                    SCALAR_MEMORY,
+                    "{name} buffer={buffer}"
+                );
+            }
+        }
+    }
+    // A cover inside a per-lane EXEC arm before the kill: lanes outside EXEC skip it.
+    // v_cmp_lt_f32 vcc, v0, v1; s_and_saveexec_b64 s[16:17], vcc; s_cbranch_execz +1;
+    // load; s_or_b64 exec, exec, s[16:17]; then the kill.
+    let first = smrd(false, 2, 32, 4, 4);
+    let c = around(
+        &[0x7c02_0300, 0xbe90_246a, 0xbf88_0001, first, 0x88fe_107e],
+        &[smrd(false, 1, 60, 4, 4)],
+        false,
+    );
+    assert_eq!(refusal_with(&c, &[]), SCALAR_MEMORY);
+}
+
+#[test]
+fn draw_validated_scalar_loads_are_admitted() {
+    for scc1 in [false, true] {
+        for buffer in [false, true] {
+            let load = smrd(buffer, 8, 32, 4, 9);
+            let c = continuation(&[load], scc1);
+            let o = at(&c, load);
+            assert_eq!(refusal_with(&c, &[]), SCALAR_MEMORY);
+            // Another offset's proof does not apply.
+            assert_eq!(refusal_with(&c, &[o + 1]), SCALAR_MEMORY);
+            admitted("validated", &c, &[o]);
+            // A validated load covers a later one on its registers.
+            let c = continuation(&[load, smrd(buffer, 1, 60, 4, 10)], scc1);
+            admitted("validated cover", &c, &[at(&c, load)]);
+        }
+    }
+}
+
+#[test]
+fn unproven_scalar_loads_are_listed_with_their_sources() {
+    // s_load_dwordx2 s[4:5], s[0:1], 0 (a pointer from wave start); the kill; then a
+    // load through it, one covered by the first, and one from wave-start registers.
+    let ptr = smrd(false, 2, 4, 0, 0);
+    let a = smrd(false, 1, 40, 4, 2);
+    let b = smrd(false, 2, 32, 0, 0);
+    let d = smrd_sgpr(true, 1, 41, 8, 12);
+    let c = around(&[ptr], &[a, b, d], false);
+    let p = Program::build(&c, Kind::Shader).unwrap();
+    let branch = c.iter().position(|&w| w >> 16 == 0xbf84).unwrap();
+    let got = opgpu_gcn_spirv::unproven_scalar_loads(&p, branch, &|_| false).unwrap();
+    let text: Vec<String> = got.iter().map(|(o, t)| format!("{o}: {t}")).collect();
+    assert_eq!(
+        text,
+        [
+            format!(
+                "{}: s_load_dword base=s[4:5] base_src=s_load_dwordx2@0 off=imm:2",
+                at(&c, a)
+            ),
+            format!(
+                "{}: s_buffer_load_dword base=s[8:11] base_src=entry off=s12 off_src=entry",
+                at(&c, d)
+            ),
+        ],
+        "{text:#?}"
+    );
+    // With the first one validated, only the buffer load is left.
+    let got = opgpu_gcn_spirv::unproven_scalar_loads(&p, branch, &|o| o == at(&c, a)).unwrap();
+    assert_eq!(got.len(), 1);
+    // Not the end of a block with a branch.
+    assert!(opgpu_gcn_spirv::unproven_scalar_loads(&p, 1, &|_| false).is_none());
+}
+
+#[test]
+fn scalar_load_sites_are_the_loads_after_a_bitwise_scc_branch() {
+    let ptr = smrd(false, 2, 4, 0, 0);
+    let a = smrd(false, 1, 40, 4, 2);
+    let c = around(&[ptr], &[a], false);
+    let p = Program::build(&c, Kind::Shader).unwrap();
+    assert_eq!(
+        opgpu_gcn_spirv::scc_scalar_load_sites(&p),
+        std::collections::BTreeSet::from([at(&c, a)])
+    );
+    // A wave-uniform `s_cmp` branch: no site, also for a load after it.
+    let c = [0xbf06_8000, 0xbf85_0001, a, a, END];
+    let p = Program::build(&c, Kind::Shader).unwrap();
+    assert!(opgpu_gcn_spirv::scc_scalar_load_sites(&p).is_empty());
+
+    // SMRD operations without a load/no-fault contract cannot use draw proofs.
+    for extra in [&[][..], &[0xc780_0100][..]] {
+        let c = continuation(extra, false); // s_memtime for the second case
+        let p = Program::build(&c, Kind::Shader).unwrap();
+        assert!(opgpu_gcn_spirv::scc_scalar_load_sites(&p).is_empty());
+    }
+
+    // A prior load covers the continuation: discovery has nothing to prove.
+    let c = around(&[a], &[a], false);
+    let p = Program::build(&c, Kind::Shader).unwrap();
+    assert!(opgpu_gcn_spirv::scc_scalar_load_sites(&p).is_empty());
+
+    // A statically covered load is excluded even when another load needs proof.
+    let b = smrd(false, 1, 42, 4, 3);
+    let c = around(&[a], &[a, b], false);
+    let p = Program::build(&c, Kind::Shader).unwrap();
+    assert_eq!(
+        opgpu_gcn_spirv::scc_scalar_load_sites(&p),
+        std::collections::BTreeSet::from([at(&c, b)])
+    );
+}
+
+#[test]
+fn out_of_range_scalar_load_bases_keep_a_named_refusal_even_with_draw_proof() {
+    let why =
+        "SCC of a per-lane mask: scalar load base register span out of range (design note W3)";
+    for scc1 in [false, true] {
+        for buffer in [false, true] {
+            let first_invalid = if buffer { 102 } else { 104 };
+            for base in (first_invalid..=126).step_by(2) {
+                for words in [1, 2, 4, 8, 16] {
+                    let load = smrd(buffer, words, 40, base, 0);
+                    let c = continuation(&[load], scc1);
+                    assert_eq!(refusal_with(&c, &[]), why);
+                    // A draw-time proof must not bypass register validation.
+                    assert_eq!(refusal_with(&c, &[at(&c, load)]), why);
+                    let p = Program::build(&c, Kind::Shader).unwrap();
+                    assert!(opgpu_gcn_spirv::scc_scalar_load_sites(&p).is_empty());
+                }
+            }
+            // The final complete SGPR address span remains usable.
+            let load = smrd(buffer, 1, 40, first_invalid - 2, 0);
+            let c = continuation(&[load], scc1);
+            admitted("last complete scalar base span", &c, &[at(&c, load)]);
+        }
+    }
+}
+
+/// A covered load after the kill feeds the export on live lanes; all-dead waves run it
+/// on the host (mapped, the same value) where the interpreter exits.
+#[test]
+fn covered_loads_agree_with_the_interpreter() {
+    let mut mem = Regions::default();
+    mem.map(0x10000, 64);
+    for (k, b) in mem.0.get_mut(&0x10000).unwrap()[..64]
+        .iter_mut()
+        .enumerate()
+    {
+        *b = (k as u8).wrapping_mul(37) | 0x40;
+    }
+    for buffer in [false, true] {
+        for scc1 in [false, true] {
+            // Load s[32:35]; on the continuation reload s33 from its own word and export
+            // it (v_mov_b32 v1, s33 instead of 1.0).
+            let mut c = around(
+                &[smrd(buffer, 4, 32, 4, 0)],
+                &[smrd(buffer, 1, 33, 4, 1)],
+                scc1,
+            );
+            let k = at(&c, MOV_V1);
+            c[k] = 0x7e02_0221;
+            let p = Program::build(&c, Kind::Shader).unwrap();
+            let cases: [(&str, Box<dyn Fn(usize) -> bool>); 4] = [
+                ("all live", Box::new(|_| false)),
+                ("odd quads dead", Box::new(|l| (l / 4) % 2 == 1)),
+                ("one live lane", Box::new(|l| l != 37)),
+                ("all dead", Box::new(|_| true)),
+            ];
+            for (name, dead) in &cases {
+                let name = format!("covered load buffer={buffer} scc1={scc1} {name}");
+                let mut w = wave(u64::MAX, 0, dead);
+                // s[4:5] a pointer, or s[4:7] a V# of 64 bytes, stride 0.
+                w.sgpr[4] = 0x10000;
+                w.sgpr[5] = 0;
+                w.sgpr[6] = 64;
+                w.sgpr[7] = 0;
+                let mut abi = StateAbi::for_wave(&w);
+                abi.image_quads = true;
+                let words = compile_with(&p, &mut abi, &support::options())
+                    .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+                support::spirv_val(&name, &words).unwrap();
+                let vk = support::gpu();
+                let (wf, r) = support::run_interp(w.clone(), mem.clone(), &p);
+                let o = r.unwrap_or_else(|e| panic!("{name}: interpreter {e:?}"));
+                let run = support::run_mem(&vk, &words, &w, &mem).unwrap();
+                support::compare(&run.out, &abi.spread, &wf, &o, support::nan_mode())
+                    .unwrap_or_else(|e| panic!("{name}: {e}"));
+            }
+        }
+    }
+}

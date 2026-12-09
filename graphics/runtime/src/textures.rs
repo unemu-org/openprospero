@@ -74,6 +74,31 @@ pub fn discover(
     )
 }
 
+/// [`discover`], also giving the main-program scalar loads whose every word it read at
+/// the address every wave computes (`GraphicsAbi::with_scalar_loads`).
+pub fn discover_with_loads(
+    maps: &Mappings,
+    backing: &impl Backing,
+    ctx: u32,
+    shader: &Shader,
+    p: &Program,
+    dirty_aliases: &[(u64, u64)],
+) -> Result<(BTreeMap<usize, Bindings>, std::collections::BTreeSet<usize>), Error> {
+    let mut loads = std::collections::BTreeSet::new();
+    let bindings = discover_resident_plan_loads(
+        maps,
+        backing,
+        ctx,
+        shader,
+        &crate::shader_analysis::Plan::new(p),
+        dirty_aliases,
+        false,
+        &mut |_, _, _| {},
+        Some(&mut loads),
+    )?;
+    Ok((bindings, loads))
+}
+
 /// Diagnostic catalogue of actual T# values, including a descriptor whose
 /// admission fails. Unknown scalar values still remain unknown. This does not
 /// grant execution support for an unsupported image format or layout.
@@ -144,6 +169,34 @@ pub(crate) fn discover_resident_plan(
     allow_surface_aliases: bool,
     inspect: &mut impl FnMut(usize, &[u32], Option<[u32; 4]>),
 ) -> Result<BTreeMap<usize, Bindings>, Error> {
+    discover_resident_plan_loads(
+        maps,
+        backing,
+        ctx,
+        shader,
+        p,
+        dirty_aliases,
+        allow_surface_aliases,
+        inspect,
+        None,
+    )
+}
+
+/// [`discover_resident_plan`], also giving the dword offsets of the scalar loads whose
+/// address it resolved from the draw's inputs and whose every word it read
+/// (`HostAbi::scalar_load_mapped`; research note `docs/research/s35-scc-smem.md`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn discover_resident_plan_loads(
+    maps: &Mappings,
+    backing: &impl Backing,
+    ctx: u32,
+    shader: &Shader,
+    p: &crate::shader_analysis::Plan,
+    dirty_aliases: &[(u64, u64)],
+    allow_surface_aliases: bool,
+    inspect: &mut impl FnMut(usize, &[u32], Option<[u32; 4]>),
+    loads: Option<&mut std::collections::BTreeSet<usize>>,
+) -> Result<BTreeMap<usize, Bindings>, Error> {
     discover_with_read::<false>(
         shader,
         p,
@@ -152,6 +205,7 @@ pub(crate) fn discover_resident_plan(
         inspect,
         &mut |at, word| maps.read(backing, ctx, at, word),
         None,
+        loads,
     )
 }
 
@@ -201,6 +255,7 @@ pub(crate) fn needs_host_read_plan(
             maps.read(backing, ctx, at, word)
         },
         None,
+        None,
     );
     blocked
 }
@@ -213,6 +268,7 @@ fn discover_with_read<const AUDIT: bool>(
     inspect: &mut impl FnMut(usize, &[u32], Option<[u32; 4]>),
     read: &mut impl FnMut(u64, &mut [u8]) -> Result<(), Fault>,
     mut audit: Option<&mut dyn FnMut(usize, &opgpu_gcn::Instruction, &[Option<u32>; 104])>,
+    mut loads: Option<&mut std::collections::BTreeSet<usize>>,
 ) -> Result<BTreeMap<usize, Bindings>, Error> {
     if p.relative {
         return Err(Error::Unresolved(
@@ -303,6 +359,7 @@ fn discover_with_read<const AUDIT: bool>(
                     sbase,
                     offset,
                 } => {
+                    let offset_dw = step.offset;
                     let Some((count, buffer)) = crate::shader_analysis::scalar_load(i.op) else {
                         invalidate(&mut r, sdst, 1);
                         continue;
@@ -372,6 +429,19 @@ fn discover_with_read<const AUDIT: bool>(
                                 r[dest] = Some(u32::from_le_bytes(word));
                             } else if AUDIT {
                                 r[dest] = None;
+                            } else {
+                                // An out-of-range scalar buffer word is zero (as
+                                // gcn::interp and the recompiler), never the
+                                // register's previous value.
+                                r[dest] = Some(0);
+                            }
+                        }
+                        // Every word this load makes was read through MAP at the
+                        // address every wave computes (a failed read ended the
+                        // draw above): HostAbi::scalar_load_mapped.
+                        if !AUDIT && matches!(sdst, Operand::Sgpr(_)) {
+                            if let Some(loads) = loads.as_deref_mut() {
+                                loads.insert(offset_dw);
                             }
                         }
                     } else {
@@ -767,6 +837,7 @@ mod tests {
                     seen.push(regs[8..16].to_vec());
                 }
             }),
+            None,
         )
         .unwrap();
         assert!(reads.is_empty());
@@ -781,6 +852,7 @@ mod tests {
                 reads.push(at);
                 Err(Fault::BadMessage("first read".into()))
             },
+            None,
             None,
         )
         .unwrap_err();
@@ -802,6 +874,7 @@ mod tests {
                 reads.push(at);
                 Err(Fault::BadMessage("unmapped".into()))
             },
+            None,
             None,
         )
         .unwrap();
@@ -969,6 +1042,7 @@ pub(crate) fn inspect_descriptors(
         &mut |_, _, _| {},
         &mut |at, word| maps.read(backing, ctx, at, word),
         Some(observer),
+        None,
     )
     .map(|_| ())
 }

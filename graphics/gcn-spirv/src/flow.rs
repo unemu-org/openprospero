@@ -418,7 +418,7 @@ impl<'p> Emitter<'p> {
         let (o, i) = self.last(header)?;
         c.at(o, &i);
         let exit_test = std::mem::take(&mut self.exit_test);
-        let (v, way) = cond(c, o, &i, cnd, Some((self.p, header)))?;
+        let (v, way) = cond(c, o, &i, cnd, Some((self.p, header, self.va.is_none())))?;
         let s0 = c.snapshot();
         let (t, f, m) = (c.s.b.id(), c.s.b.id(), c.s.b.id());
         c.s.b.selection_merge(m, SelectionControl::NONE)?;
@@ -699,7 +699,7 @@ impl<'p> Emitter<'p> {
                         taken,
                         fall,
                     } => {
-                        let (v, way) = cond(c, o, &i, cnd, Some((self.p, cb)))?;
+                        let (v, way) = cond(c, o, &i, cnd, Some((self.p, cb, self.va.is_none())))?;
                         // Review B4: a lane outside EXEC whose own EXEC test sends it back to
                         // the header goes round for ever. Reachable: a latch block that the
                         // body reaches on two paths (`tests/flow_regress.rs`, F2).
@@ -976,7 +976,7 @@ pub(crate) fn cond(
     o: usize,
     i: &opgpu_gcn::decode::Instruction,
     cnd: Cond,
-    at: Option<(&Program, BlockId)>,
+    at: Option<(&Program, BlockId, bool)>,
 ) -> CResult<(Word, Way)> {
     // A branch reads its condition like a vector instruction: a diverged value only
     // inside the region instance that wrote it.
@@ -993,8 +993,11 @@ pub(crate) fn cond(
                 if c.divergent() != 0 {
                     return Err(unsupported(o, i, crate::scc_mask::IN_REGION));
                 }
-                let (p, b) = at.ok_or_else(|| unsupported(o, i, crate::scc_mask::W3))?;
-                crate::scc_mask::admit(p, b).map_err(|why| unsupported(o, i, why))?;
+                let (p, b, main) = at.ok_or_else(|| unsupported(o, i, crate::scc_mask::W3))?;
+                // The ABI's draw-time scalar-load proofs name main-program offsets only.
+                let abi = &*c.abi;
+                crate::scc_mask::admit(p, b, &|at| main && abi.scalar_load_mapped(at))
+                    .map_err(|why| unsupported(o, i, why))?;
                 return Ok((c.s.boolc(cnd == Cond::Scc1), Way::Wave));
             }
             if outside(c, StateReg::Scc) {

@@ -1482,6 +1482,181 @@ fn kill_on_the_scc_of_the_live_mask_renders() {
     assert_ne!(killed, live);
 }
 
+/// S35 (`docs/research/s35-scc-smem.md`): the kill fixture with the scalar load `load`
+/// after the branch (after `s_wqm_b64 exec, s[2:3]`). The PS keeps its user pointer
+/// s[0:1]: `s_load_dwordx8 s[12:19], s[0:1], 0` and the sample's SRSRC s[12:19]; 24
+/// SGPRs. Before the kill it read the S# at dwords 8-11 of the table.
+fn kill_load_fixture(kill_all: bool, load: u32) -> opgpu_runtime::dump::Dump {
+    let mut dump = textured_tail(&[
+        0xbe82047e,
+        if kill_all { 0x7c0208f3 } else { 0x7c0808f3 },
+        0x87ea6a7e,
+        0x8a826a02,
+        0xbf840006,
+        0xbefe0a02,
+        load,
+        0xbefe0402,
+        0xf800180f,
+        0x07060504,
+        0xbf810000,
+        0xbefe0480,
+        0xf8001800,
+        0x00000000,
+        0xbf810000,
+    ]);
+    let page = page_mut(&mut dump, 0);
+    for (at, old, new) in [
+        (256 + 12, 0xc0c00100u32, 0xc0c60100u32),
+        (256 + 40, 0x00400404, 0x00430404),
+    ] {
+        assert_eq!(page[at..at + 4], old.to_le_bytes());
+        page[at..at + 4].copy_from_slice(&new.to_le_bytes());
+    }
+    edit_register(
+        &mut dump,
+        opgpu_drawstate::regs::reg::SPI_SHADER_PGM_RSRC1_PS,
+        0x002c0082,
+    );
+    dump
+}
+/// `s_load_dword s20, s[0:1], 0x10`: a table word nothing read before the kill.
+const LOAD_TABLE: u32 = 0xc00a0110;
+/// `s_load_dword s20, s[0:1], 0x8`: the first S# word, read before the kill.
+const LOAD_SAMPLER: u32 = 0xc00a0108;
+/// `s_load_dword s20, s[4:5], 0`: a base the draw does not know.
+const LOAD_UNKNOWN: u32 = 0xc00a0500;
+
+/// The live draw path's admission for every stage of `dump`: descriptor discovery with
+/// its scalar-load proofs (`with_scalar_loads`, unless `proofs` is false), then
+/// translation; native and spill modules validate. The first refusal's reason.
+fn compile_with_scalar_loads(
+    dump: opgpu_runtime::dump::Dump,
+    proofs: bool,
+) -> Result<(), &'static str> {
+    use opgpu_drawstate::state::{derive, DrawKind, DrawPacket, PacketState};
+    let mut r = Runtime::default();
+    let mut p = PageImages::default();
+    dump.replay(&mut r, &mut p, &mut Time, &mut Output::default())
+        .unwrap();
+    let s = r.state(2).unwrap();
+    let d = derive(
+        &s.regs,
+        &PacketState {
+            num_instances: s.instances,
+            ..Default::default()
+        },
+        DrawPacket {
+            kind: DrawKind::Auto,
+            count: 3,
+            initiator: 2,
+            predicate: false,
+        },
+    );
+    for shader in &d.shaders {
+        let program =
+            opgpu_runtime::draw::read_program(&r.device.mappings, &p, 2, shader.addr).unwrap();
+        assert_eq!(
+            opgpu_runtime::draw::DrawEngine::program_refusal(&program),
+            None
+        );
+        // As the draw path: discovery runs for programs that sample.
+        let (images, loads) = if program
+            .insts
+            .iter()
+            .any(|(_, i)| i.format == opgpu_gcn::decode::Format::Mimg)
+        {
+            opgpu_runtime::textures::discover_with_loads(
+                &r.device.mappings,
+                &p,
+                2,
+                shader,
+                &program,
+                &[],
+            )
+            .unwrap()
+        } else {
+            Default::default()
+        };
+        let mut abi = opgpu_runtime::shader::GraphicsAbi::new(
+            shader.clone(),
+            d.launch(shader.stage).unwrap(),
+            d.io.col_format,
+            true,
+        )
+        .with_io(d.io)
+        .with_images(images)
+        .with_scalar_loads(if proofs { loads } else { Default::default() });
+        let mut subs = std::collections::BTreeMap::new();
+        for block in &program.blocks {
+            if let opgpu_gcn::cfg::Terminator::Call { target, .. } = block.term {
+                let va = shader.user_pointer(target as usize).unwrap();
+                subs.insert(
+                    va,
+                    opgpu_runtime::draw::read_subroutine(&r.device.mappings, &p, 2, va).unwrap(),
+                );
+            }
+        }
+        let words = opgpu_gcn_spirv::compile_full(&program, &subs, &mut abi, &Default::default())
+            .map_err(|e| e.reason())?;
+        validate(&words, &format!("{:?}-native", shader.stage));
+        let words = opgpu_runtime::spill::register_array(&words).unwrap();
+        validate(&words, &format!("{:?}-spill", shader.stage));
+    }
+    Ok(())
+}
+
+#[test]
+fn scalar_loads_after_a_kill_need_a_no_fault_proof() {
+    for kill_all in [false, true] {
+        // Discovery read the table word at the address every wave computes.
+        assert_eq!(
+            compile_with_scalar_loads(kill_load_fixture(kill_all, LOAD_TABLE), true),
+            Ok(())
+        );
+        assert_eq!(
+            compile_with_scalar_loads(kill_load_fixture(kill_all, LOAD_TABLE), false),
+            Err(opgpu_gcn_spirv::SCC_SCALAR_MEMORY)
+        );
+        // Covered by the S# load before the kill, without a draw-time proof.
+        assert_eq!(
+            compile_with_scalar_loads(kill_load_fixture(kill_all, LOAD_SAMPLER), false),
+            Ok(())
+        );
+        // A base discovery cannot resolve keeps the named refusal.
+        assert_eq!(
+            compile_with_scalar_loads(kill_load_fixture(kill_all, LOAD_UNKNOWN), true),
+            Err(opgpu_gcn_spirv::SCC_SCALAR_MEMORY)
+        );
+    }
+}
+
+#[test]
+fn unproven_scalar_loads_after_a_kill_skip_the_draw() {
+    // The live path: the compile refusal (with its scalar-load diagnostic) skips the
+    // draw before any device work.
+    let mut runtime = Runtime::default();
+    runtime.lane.draws = Some(Default::default());
+    let mut pages = PageImages::default();
+    let s = kill_load_fixture(false, LOAD_UNKNOWN)
+        .replay(&mut runtime, &mut pages, &mut Time, &mut Output::default())
+        .unwrap();
+    assert_eq!((s[0].executed_draws, s[0].skipped_draws), (0, 1));
+}
+
+#[test]
+#[ignore = "requires headless Vulkan; a proven scalar load after a kill renders as the kill"]
+fn scalar_loads_after_a_kill_render_as_the_kill() {
+    for load in [LOAD_TABLE, LOAD_SAMPLER] {
+        for kill_all in [false, true] {
+            assert_eq!(
+                execute_synthetic_pixels(kill_load_fixture(kill_all, load)),
+                execute_synthetic_pixels(kill_fixture(kill_all)),
+                "{load:#x} kill_all={kill_all}"
+            );
+        }
+    }
+}
+
 fn lane_descriptor_fixture(dynamic: bool, add_tid: bool) -> opgpu_runtime::dump::Dump {
     use opgpu_drawstate::regs::reg;
     use opgpu_pm4::words::to_bytes;

@@ -641,6 +641,19 @@ pub trait HostAbi {
         Err(AbiError::Unsupported("guest memory"))
     }
 
+    /// Whether the scalar load (`s_load_*`/`s_buffer_load_*`) at dword `offset` of the
+    /// shader's main program cannot fault in this draw: the host computed the address
+    /// every wave of the draw gives it from the draw's own inputs (user SGPRs, constants
+    /// and words read by such loads, joined over every path) and read each word the load
+    /// makes through the same MAP and permission as [`HostAbi::mem_word`], before the
+    /// draw. Used only by the per-lane SCC branch rule (`scc_mask.rs`, research note
+    /// `docs/research/s35-scc-smem.md`); an ABI that answers true keys the answer in its
+    /// compilation key. The default proves nothing.
+    fn scalar_load_mapped(&self, offset: usize) -> bool {
+        let _ = offset;
+        false
+    }
+
     /// Require indivisible masked replacement for every vector buffer store,
     /// including full words. An ABI that publishes racing stores from a shared
     /// staging pool needs this to prevent competing byte writes from combining bits.

@@ -3563,6 +3563,7 @@ impl DrawEngine {
                 DrawError::Skip("skipped_shader_launch")
             })?;
             let texture_prep = self.prep_mark();
+            let mut scalar_loads = p.scalar_load_proofs();
             let image_bindings = if p.images {
                 has_images = true;
                 if shader.stage != Stage::Ps {
@@ -3570,7 +3571,7 @@ impl DrawEngine {
                 }
                 let aliases = backing.aliases(maps, ctx)?;
                 let mut descriptor = None;
-                crate::textures::discover_resident_plan(
+                crate::textures::discover_resident_plan_loads(
                     maps,
                     backing,
                     ctx,
@@ -3589,6 +3590,7 @@ impl DrawEngine {
                             sampler,
                         ));
                     },
+                    scalar_loads.as_mut(),
                 )
                 .map_err(|e| {
                     match e {
@@ -3806,6 +3808,11 @@ impl DrawEngine {
                         .as_ref()
                         .is_some_and(|gpu| gpu.supports_shader_resource_min_lod()),
                 );
+            if let Some(mut loads) = scalar_loads {
+                // Key only the proofs a per-lane SCC branch may consult.
+                loads.retain(|o| p.scc_loads.contains(o));
+                abi = abi.with_scalar_loads(loads);
+            }
             // Small draws retain the direct wrapper: its extra guest executions
             // cost less than allocating and dispatching an export buffer. Bound
             // exports and indices to the per-draw geometry budget. Its maximum
@@ -3844,6 +3851,7 @@ impl DrawEngine {
                             shader.addr,
                             &prepared[shaders.len()].main,
                             &e,
+                            &|o| opgpu_gcn_spirv::HostAbi::scalar_load_mapped(&abi, o),
                         )
                     };
                     self.report_class(
@@ -7192,17 +7200,37 @@ fn refused_instruction(
     va: u64,
     program: &Program,
     e: &opgpu_gcn_spirv::CompileError,
+    mapped: &dyn Fn(usize) -> bool,
 ) -> String {
     let Some((offset, name)) = e.instruction() else {
         return String::new();
     };
+    // S35: the per-lane SCC branch's scalar loads without a no-fault proof, each with
+    // its words and where its base and offset registers come from.
+    let smem = if e.reason() == opgpu_gcn_spirv::SCC_SCALAR_MEMORY {
+        scc_scalar_loads(maps, backing, ctx, va, program, offset, mapped)
+    } else {
+        String::new()
+    };
     let Ok(k) = program.insts.binary_search_by_key(&offset, |(o, _)| *o) else {
-        return String::new();
+        return smem;
     };
     let i = &program.insts[k].1;
     if i.name() != name {
-        return String::new();
+        return smem;
     }
+    instruction_words(maps, backing, ctx, va, offset, i) + &smem
+}
+
+/// The refusal detail of the instruction at dword `offset` of the program at `va`.
+fn instruction_words(
+    maps: &Mappings,
+    backing: &impl Backing,
+    ctx: u32,
+    va: u64,
+    offset: usize,
+    i: &opgpu_gcn::Instruction,
+) -> String {
     let mut bytes = vec![0; usize::from(i.dwords) * 4];
     if maps
         .read(backing, ctx, va + offset as u64 * 4, &mut bytes)
@@ -7217,6 +7245,32 @@ fn refused_instruction(
         .map(|w| u32::from_le_bytes(*w))
         .collect();
     refusal_summary::instruction_detail(&words, i)
+}
+
+/// For the per-lane SCC branch at dword `branch`: each scalar load after it that has no
+/// no-fault proof (at most eight), with its dword, words, base and offset registers and
+/// their sources (`opgpu_gcn_spirv::unproven_scalar_loads`).
+fn scc_scalar_loads(
+    maps: &Mappings,
+    backing: &impl Backing,
+    ctx: u32,
+    va: u64,
+    program: &Program,
+    branch: usize,
+    mapped: &dyn Fn(usize) -> bool,
+) -> String {
+    let Some(list) = opgpu_gcn_spirv::unproven_scalar_loads(program, branch, mapped) else {
+        return " smem_unproven=unlisted".into();
+    };
+    let mut out = format!(" smem_unproven={}", list.len());
+    for (o, text) in list.iter().take(8) {
+        let Ok(k) = program.insts.binary_search_by_key(o, |(x, _)| *x) else {
+            continue;
+        };
+        let words = instruction_words(maps, backing, ctx, va, *o, &program.insts[k].1);
+        out.push_str(&format!(" [smem_dw={o} {text}{words}]"));
+    }
+    out
 }
 
 fn read_program_prefix_words(
