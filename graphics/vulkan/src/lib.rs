@@ -137,6 +137,10 @@ pub struct Device {
     /// `depthBounds`: the DB depth-bounds test (S35 ln19), enabled whenever
     /// the device reports it; without it such draws refuse by name.
     depth_bounds: bool,
+    /// `VK_EXT_shader_viewport_index_layer` (S35 layered GS copy draws): a vertex
+    /// shader writes `Layer`. Enabled whenever the device lists it; the instance
+    /// is Vulkan 1.1, so the promoted 1.2 `shaderOutputLayer` feature is not used.
+    layer_output: bool,
     textures: Mutex<texture::Textures>,
     compute: Mutex<tiling::ComputeStore>,
     depth_formats: [bool; 3],
@@ -654,6 +658,14 @@ impl Vk {
             if dynamic_blend_enabled {
                 dext.push(c"VK_EXT_extended_dynamic_state3".as_ptr());
             }
+            // Layered GS copy draws (S35): Layer from the vertex stage. No feature
+            // struct; the extension alone enables the SPIR-V capability.
+            let layer_output = dexts
+                .iter()
+                .any(|e| e == "VK_EXT_shader_viewport_index_layer");
+            if layer_output {
+                dext.push(c"VK_EXT_shader_viewport_index_layer".as_ptr());
+            }
             Self::log_dynamic_blend(blend_extension, &blend_features, dynamic_blend_enabled);
             // Live heap budget/usage for the idle pool caps (memory_budget.rs).
             let memory_budget_extension = dexts.iter().any(|e| e == "VK_EXT_memory_budget");
@@ -946,6 +958,7 @@ impl Vk {
                     mrt_renderpasses: Mutex::default(),
                     independent_blend: feats.independent_blend != 0,
                     depth_bounds: feats.depth_bounds != 0,
+                    layer_output,
                     bda,
                     external_host,
                     dynamic_blend,
@@ -3674,6 +3687,7 @@ mod tests {
                     mrt_renderpasses: Mutex::default(),
                     independent_blend: false,
                     depth_bounds: false,
+                    layer_output: false,
                     bda,
                     external_host: None,
                     dynamic_blend: None,

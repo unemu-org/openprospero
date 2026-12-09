@@ -190,6 +190,11 @@ pub struct DrawEngine {
     geometry: geometry::Cache,
     /// The current GS copy draw's vertex list (`draw_gs.rs`), in place of the cache.
     gs_geometry: Option<std::sync::Arc<geometry::Geometry>>,
+    /// The current GS copy draw selects its render-target slice per primitive
+    /// (`PA_CL_VS_OUT_CNTL.USE_VTX_RENDER_TARGET_INDX`, `draw_gs.rs`): the draw is
+    /// admitted by `validate_state_route(.., true)`, runs the immediate MRT route
+    /// into layered attachments and its VS writes `Layer`.
+    gs_layered: bool,
     feedback_cache: crate::feedback::Cache,
     // CPU scratch only. Queued launches receive independent owned snapshots.
     runtime_parameters: Vec<Vec<u32>>,
@@ -2642,9 +2647,18 @@ impl DrawEngine {
                 convert_component_order(&mut pixels, target.comp_swap);
             }
             let mut tiled = target.baseline.clone();
+            // Every slice of the view: one, or the array layers of a layered
+            // GS copy draw (draw_mrt.rs).
+            let (first, last) = target.surface.view_slices;
             level
                 .layout
-                .tile(&pixels, level.pitch, level.height, 1, &mut tiled)
+                .tile(
+                    &pixels,
+                    level.pitch,
+                    level.height,
+                    last - first + 1,
+                    &mut tiled,
+                )
                 .map_err(|e| Fault::packet(0, format!("resident target tile: {e:?}")))?;
             let elapsed = started.elapsed().as_micros() as u64;
             self.host.tiling_us += elapsed;
@@ -3326,7 +3340,7 @@ impl DrawEngine {
             // RECTLIST count=1/2 must never dispatch a zero-size export prepass.
             return skip("skipped_empty_draw");
         }
-        validate_state(regs, d)?;
+        validate_state_route(regs, d, self.gs_layered)?;
         if d.null_ps && d.targets.is_empty() && !db_output(d) {
             // Without any colour or DB output this is the same refusal as
             // below, reached without reading the VS either.
@@ -3434,8 +3448,21 @@ impl DrawEngine {
         }
         let subroutines: Vec<_> = prepared.iter().map(|p| &p.subroutines).collect();
         // Multiple render targets run as one immediate, self-contained draw
-        // (S35 MRT). Single-target draws pay only this check.
-        let mrt = colour::is_mrt(d);
+        // (S35 MRT), and so do layered GS copy draws (S35, draw_gs.rs), which
+        // need array attachments. Single-target draws pay only this check.
+        let mrt = colour::is_mrt(d) || self.gs_layered;
+        // The CMASK expansion before a draw (draw_colour_block.rs) resolves
+        // targets with single-slice rules; a layered copy draw's multi-slice
+        // views are never expanded there, so a fast-cleared layered target
+        // would be read unexpanded. Refuse it by name.
+        if self.gs_layered
+            && d
+                .targets
+                .iter()
+                .any(|t| fields::cb_color0_info::FAST_CLEAR.is_set(t.info))
+        {
+            return skip("skipped_gs_layer_fast_clear");
+        }
         for (shader, p) in d.shaders.iter().zip(&programs) {
             if shader.stage == Stage::Vs && d.io.ps_inputs() != 0 {
                 if p.conditional {
@@ -3512,6 +3539,10 @@ impl DrawEngine {
         // (colour_block::expand_before_draw), so memory holds every pixel.
         if t.is_some() && (surface.metadata.htile || surface.bytes > 128 * 1024 * 1024) {
             return skip("skipped_target_metadata_or_extent");
+        }
+        // Array depth attachments are not modelled (draw_gs.rs refuses first).
+        if self.gs_layered && depth_surface.is_some() {
+            return skip("skipped_gs_layer_depth");
         }
         let mrt_targets = if mrt {
             self.mrt_targets(maps, ctx, d, depth_surface.as_ref(), htile_layout)?
@@ -3876,6 +3907,7 @@ impl DrawEngine {
             }
             let mut abi = abi
                 .with_stored_corners(stored_corners)
+                .with_layer(self.gs_layered)
                 .with_images(image_bindings)
                 .with_native_images(native_routes)
                 .with_native_reasons(native_reasons)
@@ -3903,6 +3935,10 @@ impl DrawEngine {
                     || d.primitive_type == 17
                     || stored_corners)
                 && d.draw.instances <= 65535;
+            // A layered copy draw writes Layer from the direct VS only.
+            if self.gs_layered && shader.stage == Stage::Vs && (cache_vertex || stored_corners) {
+                return skip("skipped_gs_layer_vertex_route");
+            }
             if cache_vertex {
                 abi = abi.with_vertex_mode(crate::shader::VertexMode::Cached);
             }
@@ -4629,6 +4665,9 @@ impl DrawEngine {
         // the S35 formats need a host capability query.
         if mrt {
             mrt_capabilities(gpu, &mrt_targets)?;
+            if self.gs_layered && !gpu.supports_layer_output() {
+                return skip("skipped_host_shader_output_layer");
+            }
         } else if let Some((t, format)) = t
             .and_then(|t| Some((t, colour::target_storage(t)?)))
             .filter(|(_, f)| *f != opgpu_vulkan::ColourFormat::Bgra8)
@@ -4735,8 +4774,9 @@ impl DrawEngine {
                     self.host.refresh_us += elapsed;
                     self.host.target_load_read_us += elapsed;
                 }
-                let storage = colour::target_storage(t)
-                    .ok_or(DrawError::Skip("skipped_target_format_or_blend"))?;
+                let storage = colour::target_storage(t).ok_or(DrawError::Skip(
+                    colour::storage_refusal(t.format(), t.number_type()),
+                ))?;
                 let pixels = if gpu_tiled {
                     let mut plan = opgpu_vulkan::TransferPlan::new(level.layout, width, height, 1)
                         .map_err(gpu_fault)?;
@@ -6035,6 +6075,18 @@ fn null_ps_shader_control_refusal(control: u32) -> bool {
 }
 
 fn validate_state(regs: &opgpu_pm4::ShadowRegs, d: &DrawState) -> Result<(), DrawError> {
+    validate_state_route(regs, d, false)
+}
+
+/// [`validate_state`] for a draw whose route may be a layered GS copy draw
+/// (`layered`, `draw_gs.rs`): it takes the MRT admission with multi-slice views
+/// (`colour::layered_slice_refusal`), and `PA_CL_VS_OUT_CNTL` must select exactly the
+/// render-target index from a 4COMP POS1 (`layered_vs_out_cntl`).
+pub(super) fn validate_state_route(
+    regs: &opgpu_pm4::ShadowRegs,
+    d: &DrawState,
+    layered: bool,
+) -> Result<(), DrawError> {
     // Depth register formats are immaterial with every DB test/write disabled;
     // PS inputs may be allocated but unread. Every effective raster/scissor input
     // must be present, either explicitly written or restored from the installed
@@ -6134,9 +6186,9 @@ fn validate_state(regs: &opgpu_pm4::ShadowRegs, d: &DrawState) -> Result<(), Dra
             return skip("skipped_null_ps_shader_control");
         }
     }
-    let mrt = colour::is_mrt(d);
+    let mrt = colour::is_mrt(d) || layered;
     if mrt {
-        colour::validate_mrt(d, regs.get(0xa2dc))?;
+        colour::validate_mrt(d, regs.get(0xa2dc), layered)?;
     }
     // Host storage of the one admitted colour attachment (RGBA8 or S35 3a).
     let storage = d
@@ -6223,7 +6275,15 @@ fn validate_state(regs: &opgpu_pm4::ShadowRegs, d: &DrawState) -> Result<(), Dra
         return skip("skipped_cliprect_rule");
     }
     pixel_center_offset(regs)?;
-    validate_raster(&d.raster)?;
+    if layered {
+        layered_vs_out_cntl(d)?;
+        validate_raster(&state::Raster {
+            vs_out_cntl: 0,
+            ..d.raster
+        })?;
+    } else {
+        validate_raster(&d.raster)?;
+    }
     if d.raster.sc_mode_cntl_0 & 1 != 0 {
         // Vulkan's one sample is at pixel center. With MSAA enabled GFX7's
         // programmed sample-0 locations and the parity-specific masks matter.
@@ -6306,6 +6366,22 @@ fn validate_raster(r: &state::Raster) -> Result<(), DrawError> {
     // PA reads no POS1-3 vector, so the ABI drops those exports (pos_format_admitted).
     if r.vs_out_cntl != 0 {
         return skip("skipped_PA_CL_VS_OUT_CNTL_exports");
+    }
+    Ok(())
+}
+/// `PA_CL_VS_OUT_CNTL` of a layered GS copy draw: the render-target index from the
+/// misc vector and nothing else. `VS_OUT_MISC_SIDE_BUS_ENA` only routes that vector
+/// (radv `radv_shader.c` sets it with every misc-vector use); point size, edge flag,
+/// viewport index, kill flag and clip/cull distances keep the generic refusal. The
+/// layer is POS1.z (Mesa `ac_nir_export_position`), so POS1 must be 4COMP.
+fn layered_vs_out_cntl(d: &DrawState) -> Result<(), DrawError> {
+    use fields::pa_cl_vs_out_cntl as f;
+    let layer = f::USE_VTX_RENDER_TARGET_INDX.mask() | f::VS_OUT_MISC_VEC_ENA.mask();
+    if d.raster.vs_out_cntl & !f::VS_OUT_MISC_SIDE_BUS_ENA.mask() != layer {
+        return skip("skipped_PA_CL_VS_OUT_CNTL_exports");
+    }
+    if (d.io.pos_format >> 4) & 0xf != 4 {
+        return skip("skipped_gs_layer_pos_format");
     }
     Ok(())
 }
@@ -8392,8 +8468,15 @@ pub(crate) fn target_format_refusal(
     if t.info & (1 << 18) != 0 && !storage.is_some_and(|f| f.is_float()) {
         return Some("skipped_CB_COLOR0_INFO_ROUND_MODE");
     }
-    if t.slot != 0 || storage.is_none() || color_control != 0xcc0010 {
-        return Some("skipped_target_format_or_blend");
+    // Sub-reasons of skipped_target_format_or_blend (colour::FORMAT_OR_BLEND).
+    if t.slot != 0 {
+        return Some("skipped_target_format_or_blend_slot");
+    }
+    if storage.is_none() {
+        return Some(colour::storage_refusal(t.format(), t.number_type()));
+    }
+    if let Some(reason) = colour::color_control_refusal(color_control) {
+        return Some(reason);
     }
     colour::slice_refusal(t)
 }

@@ -31,8 +31,12 @@ pub struct MrtAttachment<'a> {
     /// draw's framebuffer extent.
     pub width: u32,
     pub height: u32,
-    /// Linear texels (`width * height * format.bytes()`), or the guest's
-    /// tiled bytes when `tiling` is set.
+    /// Array layers (S35 layered GS copy draws): the slices of the CB view,
+    /// consecutive in `pixels` and in the transfer plan. 1 keeps the ordinary
+    /// single-layer attachment and command stream.
+    pub layers: u32,
+    /// Linear texels (`width * height * layers * format.bytes()`), or the
+    /// guest's tiled bytes when `tiling` is set.
     pub pixels: &'a [u8],
     pub tiling: Option<&'a TransferPlan>,
     pub blend: BlendState,
@@ -117,6 +121,18 @@ impl Vk {
     /// Whether MRT attachments may differ in blend state and write mask.
     pub fn supports_independent_blend(&self) -> bool {
         self.independent_blend
+    }
+    /// Whether a vertex shader may write `Layer`
+    /// (`VK_EXT_shader_viewport_index_layer`, S35 layered GS copy draws).
+    pub fn supports_layer_output(&self) -> bool {
+        self.layer_output
+    }
+    /// Array layers one colour attachment and the framebuffer may have:
+    /// `maxImageArrayLayers` and `maxFramebufferLayers`.
+    pub fn max_colour_layers(&self) -> u32 {
+        self.limits
+            .max_image_array_layers
+            .min(self.limits.max_framebuffer_layers)
     }
     /// `maxColorAttachments`: the highest admitted CB slot plus one.
     pub fn max_colour_attachments(&self) -> u32 {
@@ -218,6 +234,17 @@ impl Vk {
         if !self.independent_blend && !uniform_blend(&mrt_layout.blend) {
             return Err("MRT attachments need independentBlend".into());
         }
+        // One layer keeps the ordinary checks; array attachments need Layer
+        // output, the device's layer limits and no depth attachment.
+        if attachments.iter().any(|a| {
+            a.layers == 0
+                || a.layers > 1
+                    && (a.layers > self.max_colour_layers()
+                        || !self.layer_output
+                        || info.depth_buffer.is_some())
+        }) {
+            return Err("MRT attachment layers".into());
+        }
         for a in attachments {
             if !self.supports_colour(a.format, a.blend.0.blend_enable == vk::TRUE) {
                 return Err("unsupported Vulkan colour attachment format".into());
@@ -233,7 +260,7 @@ impl Vk {
                 Some(p) => {
                     p.key(0)?;
                     p.key(1)?;
-                    if (p.width, p.height, p.slices) != (a.width, a.height, 1)
+                    if (p.width, p.height, p.slices) != (a.width, a.height, a.layers)
                         || p.colour != a.format
                         || p.layout.surface().element_bytes as usize != a.format.bytes()
                         || p.conversion.is_some()
@@ -248,7 +275,7 @@ impl Vk {
                     }
                     p.tiled_bytes()
                 }
-                None => a.width as usize * a.height as usize * a.format.bytes(),
+                None => a.width as usize * a.height as usize * a.layers as usize * a.format.bytes(),
             };
             if a.pixels.len() != expected {
                 return Err("MRT attachment upload extent".into());
@@ -305,13 +332,17 @@ impl Vk {
 
         let mut staged = Vec::with_capacity(attachments.len());
         for a in attachments {
-            let objects = self.image_objects(
-                a.width,
-                a.height,
-                a.format.vk(),
-                vk::ImageAspectFlags::COLOR,
-                vk::ImageUsageFlags::COLOR_ATTACHMENT,
-            )?;
+            let objects = if a.layers > 1 {
+                self.layered_colour_objects(a.width, a.height, a.layers, a.format.vk())?
+            } else {
+                self.image_objects(
+                    a.width,
+                    a.height,
+                    a.format.vk(),
+                    vk::ImageAspectFlags::COLOR,
+                    vk::ImageUsageFlags::COLOR_ATTACHMENT,
+                )?
+            };
             let mut transfer =
                 Buffer::scratch(self, a.pixels.len().next_multiple_of(4), transfer_usage())?;
             transfer.write(0, a.pixels)?;
@@ -402,7 +433,9 @@ impl Vk {
                     .attachments(&views)
                     .width(info.width)
                     .height(info.height)
-                    .layers(1),
+                    // Every attachment covers the framebuffer's layers (Vulkan
+                    // "Framebuffers"); the runtime keeps each Layer below it.
+                    .layers(attachments.iter().map(|a| a.layers).min().unwrap_or(1)),
                 None,
             )
         }
@@ -491,10 +524,11 @@ impl Vk {
                 );
             }
             for (a, s) in attachments.iter().zip(&staged) {
-                image_barrier(
+                layered_barrier(
                     d,
                     cmd,
                     s.objects.image,
+                    a.layers,
                     vk::ImageLayout::UNDEFINED,
                     vk::AccessFlags::empty(),
                     vk::AccessFlags::TRANSFER_WRITE,
@@ -504,12 +538,13 @@ impl Vk {
                     s.linear.as_ref().unwrap_or(&s.transfer).buffer,
                     s.objects.image,
                     vk::ImageLayout::GENERAL,
-                    &copy_region(a.width, a.height),
+                    &layered_region(a.width, a.height, a.layers),
                 );
-                image_barrier(
+                layered_barrier(
                     d,
                     cmd,
                     s.objects.image,
+                    a.layers,
                     vk::ImageLayout::GENERAL,
                     vk::AccessFlags::TRANSFER_WRITE,
                     vk::AccessFlags::COLOR_ATTACHMENT_READ
@@ -572,10 +607,11 @@ impl Vk {
             prepared.record(d, self.dynamic_blend.as_ref(), cmd);
             d.cmd_end_render_pass(cmd);
             for (a, s) in attachments.iter().zip(&staged) {
-                image_barrier(
+                layered_barrier(
                     d,
                     cmd,
                     s.objects.image,
+                    a.layers,
                     vk::ImageLayout::GENERAL,
                     vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
                     vk::AccessFlags::TRANSFER_READ,
@@ -585,7 +621,7 @@ impl Vk {
                     s.objects.image,
                     vk::ImageLayout::GENERAL,
                     s.linear.as_ref().unwrap_or(&s.transfer).buffer,
-                    &copy_region(a.width, a.height),
+                    &layered_region(a.width, a.height, a.layers),
                 );
             }
             if let (true, Some(depth), Some(objects)) = (writes_depth, depth, &depth_objects) {
@@ -680,5 +716,134 @@ impl Vk {
         };
         drop((staged, depth_objects, depth_linear));
         Ok(MrtOutput { colour, depth })
+    }
+}
+
+/// The single-layer helpers for one layer (the unchanged ordinary command
+/// stream); otherwise every layer of an array attachment.
+unsafe fn layered_barrier(
+    d: &ash::Device,
+    cmd: vk::CommandBuffer,
+    image: vk::Image,
+    layers: u32,
+    old: vk::ImageLayout,
+    src: vk::AccessFlags,
+    dst: vk::AccessFlags,
+) {
+    if layers == 1 {
+        // SAFETY: forwarded caller contract.
+        unsafe { image_barrier(d, cmd, image, old, src, dst) };
+        return;
+    }
+    let range = vk::ImageSubresourceRange::default()
+        .aspect_mask(vk::ImageAspectFlags::COLOR)
+        .level_count(1)
+        .layer_count(layers);
+    let barriers = [vk::ImageMemoryBarrier::default()
+        .image(image)
+        .subresource_range(range)
+        .old_layout(old)
+        .new_layout(vk::ImageLayout::GENERAL)
+        .src_access_mask(if old == vk::ImageLayout::UNDEFINED {
+            vk::AccessFlags::empty()
+        } else {
+            src
+        })
+        .dst_access_mask(dst)
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)];
+    // SAFETY: recording into the caller's command buffer.
+    unsafe {
+        d.cmd_pipeline_barrier(
+            cmd,
+            vk::PipelineStageFlags::ALL_COMMANDS,
+            vk::PipelineStageFlags::ALL_COMMANDS,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &barriers,
+        );
+    }
+}
+
+/// Buffer <-> image copy of every layer: tightly packed rows and layers
+/// (zero `bufferRowLength`/`bufferImageHeight`), layer `n` at
+/// `n * width * height * texel` as in the transfer plan's linear output.
+fn layered_region(width: u32, height: u32, layers: u32) -> [vk::BufferImageCopy; 1] {
+    let mut region = copy_region(width, height);
+    region[0].image_subresource.layer_count = layers;
+    region
+}
+
+impl Vk {
+    /// A private 2D array colour image with a `TYPE_2D_ARRAY` view of all
+    /// `layers` (S35 layered GS copy draws). Not pooled: `Objects` destroys it.
+    fn layered_colour_objects(
+        &self,
+        width: u32,
+        height: u32,
+        layers: u32,
+        format: vk::Format,
+    ) -> Result<Objects, String> {
+        let d = &self.device;
+        let mut objects = Objects::new(self);
+        // SAFETY: extents checked by validate_mrt_attachments; Objects owns
+        // every partially created handle.
+        unsafe {
+            objects.image = d
+                .create_image(
+                    &vk::ImageCreateInfo::default()
+                        .image_type(vk::ImageType::TYPE_2D)
+                        .format(format)
+                        .extent(vk::Extent3D {
+                            width,
+                            height,
+                            depth: 1,
+                        })
+                        .mip_levels(1)
+                        .array_layers(layers)
+                        .samples(vk::SampleCountFlags::TYPE_1)
+                        .tiling(vk::ImageTiling::OPTIMAL)
+                        .usage(
+                            vk::ImageUsageFlags::COLOR_ATTACHMENT
+                                | vk::ImageUsageFlags::TRANSFER_SRC
+                                | vk::ImageUsageFlags::TRANSFER_DST,
+                        )
+                        .sharing_mode(vk::SharingMode::EXCLUSIVE),
+                    None,
+                )
+                .map_err(err("layered draw image"))?;
+            let req = d.get_image_memory_requirements(objects.image);
+            let ty = (0..self.memory.memory_type_count)
+                .find(|i| req.memory_type_bits & (1 << i) != 0)
+                .ok_or("image memory type")?;
+            objects.memory = d
+                .allocate_memory(
+                    &vk::MemoryAllocateInfo::default()
+                        .allocation_size(req.size)
+                        .memory_type_index(ty),
+                    None,
+                )
+                .map_err(err("layered image memory"))?;
+            objects.memory_bytes = req.size as usize;
+            d.bind_image_memory(objects.image, objects.memory, 0)
+                .map_err(err("bind layered image"))?;
+            objects.view = d
+                .create_image_view(
+                    &vk::ImageViewCreateInfo::default()
+                        .image(objects.image)
+                        .view_type(vk::ImageViewType::TYPE_2D_ARRAY)
+                        .format(format)
+                        .subresource_range(
+                            vk::ImageSubresourceRange::default()
+                                .aspect_mask(vk::ImageAspectFlags::COLOR)
+                                .level_count(1)
+                                .layer_count(layers),
+                        ),
+                    None,
+                )
+                .map_err(err("layered draw view"))?;
+        }
+        Ok(objects)
     }
 }

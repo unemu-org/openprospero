@@ -1051,7 +1051,7 @@ impl Inventory {
                 // export format and blend); single targets by their own gate.
                 let mrt = crate::draw::colour::is_mrt(&d);
                 let mrt_refusal = if mrt {
-                    match crate::draw::colour::validate_mrt(&d, shadow.regs.get(0xa2dc)) {
+                    match crate::draw::colour::validate_mrt(&d, shadow.regs.get(0xa2dc), false) {
                         Err(crate::draw::DrawError::Skip(reason)) => Some(reason),
                         _ => None,
                     }

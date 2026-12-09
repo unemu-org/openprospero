@@ -4002,7 +4002,7 @@ fn one_slice_mrt_aliases_follow_slice_zero_overlap_rules() {
                     };
                     for target in [sliced, zero] {
                         d.targets[0] = target;
-                        colour::validate_mrt(&d, Some(0)).unwrap();
+                        colour::validate_mrt(&d, Some(0), false).unwrap();
                         match engine.mrt_targets(&maps, fixture::CTX, &d, None, None) {
                             Err(DrawError::Skip("skipped_mrt_target_overlap")) if overlaps => (),
                             Ok(targets) if !overlaps => assert_eq!(targets.len(), 2),
@@ -4632,6 +4632,12 @@ fn stored_corners_route_and_modules_for_seventeen_parameters() {
     let mut with = off.clone();
     StoredCorners(false).hash(&mut with);
     assert_eq!(off.finish(), with.finish());
+    // Likewise the layered GS copy draw's Layer output (S35).
+    crate::shader::LayerOutput(false).hash(&mut with);
+    assert_eq!(off.finish(), with.finish());
+    let mut layered = off.clone();
+    crate::shader::LayerOutput(true).hash(&mut layered);
+    assert_ne!(off.finish(), layered.finish());
     let vs_program = Program::build(
         &[
             0xe00c2000, 0x80000400, 0xbf8c0f70, 0xf80008cf, 0x07060504, 0xf800020f, 0x07060504,

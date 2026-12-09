@@ -103,6 +103,19 @@ impl std::hash::Hash for StoredCorners {
     }
 }
 
+/// Compilation-key flag for the render-target layer output of a layered GS copy
+/// draw (`GraphicsAbi::with_layer`). It hashes nothing when off, so every key
+/// without a layer output keeps its previous hash.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LayerOutput(pub(crate) bool);
+impl std::hash::Hash for LayerOutput {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        if self.0 {
+            state.write_u8(1);
+        }
+    }
+}
+
 // Executor refusal bits, separate from the recompiler's program-fault bits.
 pub(crate) const LANE_DESCRIPTOR: u32 = 1 << 30;
 pub(crate) const NONFINITE_POSITION: u32 = 1 << 31;
@@ -238,6 +251,10 @@ pub struct GraphicsAbi {
     /// Corner parameters come from the vertex-prepass records, not from the
     /// varying interface (`with_stored_corners`).
     stored_corners: bool,
+    /// VS `exp pos1` Z is the render-target array index (`with_layer`).
+    layer: bool,
+    /// The `BuiltIn Layer` output when `layer` is set.
+    layer_output: Word,
     /// Flat u32 varying of the stored-corner route: the record index of the
     /// host triangle's first corner.
     triangle: Word,
@@ -312,6 +329,7 @@ pub(crate) struct AbiKey {
     vertex_mode: VertexMode,
     stored_corners: StoredCorners,
     instancing: Instancing,
+    layer: LayerOutput,
     rectlist: bool,
     rect_last: bool,
     io: Option<Vec<u32>>,
@@ -371,6 +389,7 @@ impl GraphicsAbi {
             } else {
                 None
             }),
+            layer: LayerOutput(self.layer),
             rectlist: self.rectlist,
             rect_last: self.rect_last,
             dx_clip: self.shader.stage == Stage::Vs && self.dx_clip,
@@ -596,6 +615,8 @@ impl GraphicsAbi {
             no_params,
             vertex_mode: VertexMode::Direct,
             stored_corners: false,
+            layer: false,
+            layer_output: 0,
             triangle: 0,
             instancing: None,
             instance: 0,
@@ -654,6 +675,15 @@ impl GraphicsAbi {
     /// corner interface exceeds the device's varying limits.
     pub fn with_stored_corners(mut self, enabled: bool) -> Self {
         self.stored_corners = enabled;
+        self
+    }
+    /// Layered GS copy draw (S35, `draw_gs.rs`): the VS writes `exp pos1` Z, the
+    /// render-target array index of GFX6-8 (Mesa `ac_nir_export_position`: the
+    /// misc vector is point size, edge flag, layer, viewport index), as an integer
+    /// to `BuiltIn Layer` (`SPV_EXT_shader_viewport_index_layer`). Vertex shaders
+    /// only; the caller admits only the direct vertex route.
+    pub fn with_layer(mut self, enabled: bool) -> Self {
+        self.layer = enabled && self.shader.stage == Stage::Vs;
         self
     }
     pub fn with_rectlist(mut self, enabled: bool, last: bool) -> Self {
@@ -1220,6 +1250,23 @@ impl HostAbi for GraphicsAbi {
                 );
                 self.interface.push(self.instance);
             }
+            self.layer_output = 0;
+            if self.layer {
+                if self.vertex_mode != VertexMode::Direct || self.stored_corners {
+                    return Err(AbiError::Unsupported("layer output vertex route"));
+                }
+                // Vulkan VK_EXT_shader_viewport_index_layer (also promoted to the
+                // 1.2 shaderOutputLayer feature): Layer from a vertex shader.
+                s.b.extension("SPV_EXT_shader_viewport_index_layer");
+                s.b.capability(Capability::ShaderViewportIndexLayerEXT);
+                self.layer_output = s.global(s.t.i32, StorageClass::Output);
+                s.b.decorate(
+                    self.layer_output,
+                    Decoration::BuiltIn,
+                    [Operand::BuiltIn(BuiltIn::Layer)],
+                );
+                self.interface.push(self.layer_output);
+            }
         } else {
             if self.depth_clear.is_some() {
                 self.fragdepth = s.global(s.t.f32, StorageClass::Output);
@@ -1615,6 +1662,27 @@ impl HostAbi for GraphicsAbi {
             }
             let value = s.b.composite_construct(self.v4, None, values)?;
             s.store(dest, value)?;
+            return Ok(());
+        }
+        // A layered GS copy draw (`with_layer`): the PA reads only POS1.z, the
+        // render-target array index, as an integer (Mesa ac_nir_export_position,
+        // GFX6-8). Admission (draw.rs validate_raster) admits exactly
+        // USE_VTX_RENDER_TARGET_INDX with the misc vector, so X, Y and W have no
+        // consumer. The CPU copy-shader run (gs.rs CopyLayers) refuses the same
+        // partial or compressed export before the draw.
+        if self.layer && e.target == ExportTarget::Pos(1) {
+            if e.compr || e.en & 4 == 0 {
+                return Err(AbiError::Unsupported("layer export without POS1.z"));
+            }
+            let layer = s.op1(Op::Bitcast, s.t.i32, data[2])?;
+            let yes = s.b.id();
+            let merge = s.b.id();
+            s.b.selection_merge(merge, SelectionControl::NONE)?;
+            s.b.branch_conditional(live, yes, merge, [])?;
+            s.b.begin_block(Some(yes))?;
+            s.store(self.layer_output, layer)?;
+            s.b.branch(merge)?;
+            s.b.begin_block(Some(merge))?;
             return Ok(());
         }
         // POS1-3 feed only PA_CL_VS_OUT_CNTL's misc and clip/cull vectors; draw

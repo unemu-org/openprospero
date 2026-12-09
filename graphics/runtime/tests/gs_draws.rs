@@ -710,31 +710,34 @@ fn copy_draw_refusals_are_named_and_leave_memory_untouched() {
             vec![(reg::VGT_GS_OUT_PRIM_TYPE, 1)],
             "skipped_gs_copy_output_prim",
         ),
-        // USE_VTX_RENDER_TARGET_INDX refuses before the ES/GS or copy shader runs.
+        // USE_VTX_RENDER_TARGET_INDX with a copy shader that never exports POS1:
+        // found by the CPU copy-shader run, before any ring store is replayed.
         (
             vec![
                 (reg::SPI_SHADER_POS_FORMAT, 0x44),
                 (reg::PA_CL_VS_OUT_CNTL, MISC_LAYER),
+                (DB_ALPHA_TO_MASK, 0),
             ],
-            "skipped_gs_layer",
+            "skipped_gs_layer_missing",
         ),
-        // Additional misc-vector exports still refuse by the same layered-draw name.
+        // Additional misc-vector exports (point size) keep the generic refusal.
         (
             vec![
                 (reg::SPI_SHADER_POS_FORMAT, 0x44),
                 (reg::PA_CL_VS_OUT_CNTL, MISC_LAYER | 1 << 16),
+                (DB_ALPHA_TO_MASK, 0),
             ],
-            "skipped_gs_layer",
+            "skipped_PA_CL_VS_OUT_CNTL_exports",
         ),
-        // The full layer-only register combination and a multi-slice view also
-        // refuse without reading POS1 or selecting a slice.
+        // The full layer-only register combination with a multi-slice view.
         (
             vec![
                 (reg::SPI_SHADER_POS_FORMAT, 0x44),
                 (reg::PA_CL_VS_OUT_CNTL, MISC_LAYER | 1 << 24),
                 (reg::CB_COLOR0_VIEW, 3 << 13),
+                (DB_ALPHA_TO_MASK, 0),
             ],
-            "skipped_gs_layer",
+            "skipped_gs_layer_missing",
         ),
         (
             vec![(reg::PA_CL_VS_OUT_CNTL, 1 << 16)],
@@ -779,6 +782,8 @@ fn gs_draw_is_skipped_by_name_without_a_draw_engine() {
 /// `PA_CL_VS_OUT_CNTL` `VS_OUT_MISC_VEC_ENA` (bit 21) | `USE_VTX_RENDER_TARGET_INDX`
 /// (bit 18), Mesa `gfx7.json`.
 const MISC_LAYER: u32 = 1 << 21 | 1 << 18;
+/// `DB_ALPHA_TO_MASK`: written 0, so the MRT route's alpha-to-mask rule admits it.
+const DB_ALPHA_TO_MASK: u32 = 0xa2dc;
 
 fn plain_triangles() -> Vec<[f32; 4]> {
     [
@@ -983,5 +988,278 @@ fn slice_views_are_admitted_or_refused_by_name() {
             reason,
             "{tweak:x?}"
         );
+    }
+}
+
+/// [`draw_copy_tri`] that also exports POS1 = (0, 0, dword 2 of the vertex, 0): the
+/// vertex's Z bits are its render-target layer (GFX6-8 misc vector, Mesa
+/// `ac_nir_export_position`). Hand-encoded gfx701 words, as `PS_CODE`:
+/// `v_mov_b32 v1, 0`; `exp pos0 v4, v5, v6, v7`; `exp pos1 v1, v1, v6, v1 done`.
+fn layer_copy_tri() -> Vec<u32> {
+    let mut code = draw_copy_tri();
+    let end = code.len() - 3;
+    assert_eq!(code[end..], [0xf80008cf, 0x07060504, 0xbf810000]);
+    code.splice(
+        end..,
+        [
+            0x7e020280, 0xf80000cf, 0x07060504, 0xf80008df, 0x01060101, 0xbf810000,
+        ],
+    );
+    code
+}
+
+/// [`layer_copy_tri`] with POS1 enabling only X and Y: no layer.
+fn layer_copy_tri_xy() -> Vec<u32> {
+    let mut code = layer_copy_tri();
+    let at = code.len() - 3;
+    code[at] = 0xf80008d3;
+    code
+}
+
+/// The triangle at `v` with its layer in every vertex's Z bits.
+fn layered(v: [[f32; 2]; 3], layer: [u32; 3]) -> Vec<[f32; 4]> {
+    (0..3)
+        .map(|n| [v[n][0], v[n][1], f32::from_bits(layer[n]), 1.0])
+        .collect()
+}
+
+/// The registers of a layered copy draw into the 64 x 64 RGBA8 target on tile `tile`
+/// with the view `first..=last`.
+fn layered_state(tile: u32, pitch: u32, height: u32, first: u32, last: u32) -> Vec<(u32, u32)> {
+    let mut state = target_state(tile, pitch, height, first, last);
+    state.extend([
+        (reg::SPI_SHADER_POS_FORMAT, 0x44),
+        (reg::PA_CL_VS_OUT_CNTL, MISC_LAYER | 1 << 24),
+        (DB_ALPHA_TO_MASK, 0),
+    ]);
+    state
+}
+
+const LAYER_TRI: Pipeline = Pipeline {
+    gs: draw_gs_tri,
+    copy: layer_copy_tri,
+    max_vert: 3,
+};
+
+#[test]
+fn layered_copy_refusals_are_named_and_leave_memory_untouched() {
+    let (tile, pitch, height) = SLICED[0];
+    let cell = |i| cell_triangle(i);
+    let untouched = [vec![17; PAGE], vec![0x5a; 2 * PAGE]].concat();
+    let xy = Pipeline {
+        gs: draw_gs_tri,
+        copy: layer_copy_tri_xy,
+        max_vert: 3,
+    };
+    let in_range = [layered(cell(0), [0; 3]), layered(cell(1), [1; 3])].concat();
+    for (pipeline, vertices, tweak, reason) in [
+        // Layer 2 of a two-slice view, in the second triangle.
+        (
+            &LAYER_TRI,
+            [layered(cell(0), [1; 3]), layered(cell(1), [2; 3])].concat(),
+            layered_state(tile, pitch, height, 0, 1),
+            "skipped_gs_layer_range",
+        ),
+        // A one-slice view admits layer 0 only (GCN past SLICE_MAX is unknown).
+        (
+            &LAYER_TRI,
+            in_range.clone(),
+            layered_state(tile, pitch, height, 2, 2),
+            "skipped_gs_layer_range",
+        ),
+        // Vulkan needs one Layer per primitive; GCN's pick is not established.
+        (
+            &LAYER_TRI,
+            layered(cell(0), [0, 0, 1]),
+            layered_state(tile, pitch, height, 0, 3),
+            "skipped_gs_layer_varying",
+        ),
+        // The layer is POS1.z: a 2COMP POS1 has none.
+        (
+            &LAYER_TRI,
+            in_range.clone(),
+            [
+                layered_state(tile, pitch, height, 0, 3),
+                vec![(reg::SPI_SHADER_POS_FORMAT, 0x24)],
+            ]
+            .concat(),
+            "skipped_gs_layer_pos_format",
+        ),
+        // POS1 is exported without Z.
+        (
+            &xy,
+            in_range.clone(),
+            layered_state(tile, pitch, height, 0, 3),
+            "skipped_gs_layer_export",
+        ),
+        // More than four parameters may take the stored-corner route.
+        (
+            &LAYER_TRI,
+            in_range.clone(),
+            [
+                layered_state(tile, pitch, height, 0, 3),
+                vec![(reg::SPI_VS_OUT_CONFIG, 4 << 1)],
+                (0..5).map(|n| (reg::SPI_PS_INPUT_CNTL_0 + n, n)).collect(),
+                vec![
+                    (reg::SPI_PS_INPUT_ENA, 2),
+                    (reg::SPI_PS_INPUT_ADDR, 2),
+                    (reg::SPI_PS_IN_CONTROL, 5),
+                ],
+            ]
+            .concat(),
+            "skipped_gs_layer_vertex_route",
+        ),
+    ] {
+        let dump = scene_sized(
+            Some(pipeline),
+            4,
+            &vertices,
+            &[],
+            &tweak,
+            draw_ref_vs,
+            4 * PAGE,
+        );
+        for mode in [draw::GpuMode::Faithful, draw::GpuMode::Resident] {
+            let (reasons, bytes) = refusal_in_mode(&dump, mode);
+            assert_eq!(reasons, [reason], "{mode:?}");
+            assert!(
+                bytes == untouched,
+                "{reason} {mode:?}: guest memory changed"
+            );
+        }
+    }
+}
+
+#[test]
+fn layered_copy_shader_validates_and_keeps_other_modules() {
+    let dump = scene_sized(
+        Some(&LAYER_TRI),
+        4,
+        &layered(cell_triangle(0), [1; 3]),
+        &[],
+        &layered_state(SLICED[0].0, SLICED[0].1, SLICED[0].2, 0, 3),
+        draw_ref_vs,
+        4 * PAGE,
+    );
+    let mut r = Runtime::default();
+    let mut pages = PageImages::default();
+    dump.replay(&mut r, &mut pages, &mut Time, &mut Capture)
+        .unwrap();
+    let mut regs = r.state(CTX).unwrap().regs.clone();
+    regs.write(reg::VGT_SHADER_STAGES_EN, [0]).unwrap();
+    let d = state::derive(
+        &regs,
+        &PacketState {
+            num_instances: Some(1),
+            ..Default::default()
+        },
+        DrawPacket {
+            kind: DrawKind::Auto,
+            count: 3,
+            initiator: 2,
+            predicate: false,
+        },
+    );
+    for shader in &d.shaders {
+        let program = draw::read_program(&r.device.mappings, &pages, CTX, shader.addr).unwrap();
+        let abi = || {
+            shader::GraphicsAbi::new(
+                shader.clone(),
+                d.launch(shader.stage).unwrap(),
+                d.io.col_format,
+                true,
+            )
+            .with_io(d.io)
+        };
+        let plain = opgpu_gcn_spirv::compile(&program, &mut abi()).unwrap();
+        // The flag off emits the module of an ordinary draw, word for word.
+        let off = opgpu_gcn_spirv::compile(&program, &mut abi().with_layer(false)).unwrap();
+        assert_eq!(plain, off, "{:?}", shader.stage);
+        let mut layered_abi = abi().with_layer(true);
+        let spv = opgpu_gcn_spirv::compile(&program, &mut layered_abi).unwrap();
+        // A pixel shader ignores the flag.
+        assert_eq!(spv == plain, shader.stage == state::Stage::Ps);
+        let path = std::env::temp_dir().join(format!(
+            "s35-gs-layer-{}-{:?}.spv",
+            std::process::id(),
+            shader.stage
+        ));
+        std::fs::write(&path, to_bytes(&spv)).unwrap();
+        let result = std::process::Command::new("spirv-val")
+            .args(["--target-env", "vulkan1.1"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        let dis = std::process::Command::new("spirv-dis")
+            .arg(&path)
+            .output()
+            .unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert!(
+            result.status.success(),
+            "{:?}: {}",
+            shader.stage,
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let text = String::from_utf8_lossy(&dis.stdout);
+        assert_eq!(
+            text.contains("BuiltIn Layer"),
+            shader.stage == state::Stage::Vs,
+            "{text}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires host Vulkan; one layered GS draw over several GS waves writes each triangle into the slice its copy shader selects"]
+fn layered_copy_draw_writes_each_primitive_to_its_layer() {
+    // 70 triangles in 64 cells (the last six reuse cells on another layer), layer i % 3
+    // of a four-slice view: slice 3 stays untouched. A 64-lane GS wave and a 6-lane one,
+    // so the second wave's layers come from the cumulative journal.
+    let layer_of = |i: usize| (i % 3) as u32;
+    let vertices: Vec<[f32; 4]> = (0..70)
+        .flat_map(|i| layered(cell_triangle(i), [layer_of(i); 3]))
+        .collect();
+    for (tile, pitch, height) in SLICED {
+        let l = parent_layout(tile, pitch, height);
+        let slice = l.slice_bytes() as usize;
+        for mode in [draw::GpuMode::Faithful, draw::GpuMode::Resident] {
+            let d = scene_sized(
+                Some(&LAYER_TRI),
+                4,
+                &vertices,
+                &[],
+                &layered_state(tile, pitch, height, 0, 3),
+                draw_ref_vs,
+                4 * slice,
+            );
+            let (actual, sum) = render_sized(&d, mode, 4 * slice);
+            assert_eq!((sum.executed_draws, sum.skipped_draws), (1, 0), "{mode:?}");
+            for layer in 0..3u32 {
+                let reference: Vec<[f32; 4]> = (0..70)
+                    .filter(|&i| layer_of(i) == layer)
+                    .flat_map(cell_triangle)
+                    .map(|v| [v[0], v[1], 0.0, 1.0])
+                    .collect();
+                let one = scene_sized(
+                    None,
+                    4,
+                    &[],
+                    &reference,
+                    &target_state(tile, pitch, height, 0, 0),
+                    draw_ref_vs,
+                    slice,
+                );
+                let (expected, sum) = render_sized(&one, mode, slice);
+                assert_eq!((sum.executed_draws, sum.skipped_draws), (1, 0));
+                assert_ne!(expected, vec![17; slice]);
+                let what = format!("slot {tile} layer {layer} {mode:?}");
+                assert_slice(&l, &actual, layer, &expected, &what);
+            }
+            assert!(
+                actual[3 * slice..].iter().all(|&b| b == 17),
+                "slot {tile} {mode:?}: slice 3 changed"
+            );
+        }
     }
 }

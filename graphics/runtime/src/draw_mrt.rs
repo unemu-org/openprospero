@@ -65,6 +65,12 @@ impl MrtTarget {
     fn extent(&self) -> (u32, u32) {
         (self.surface.levels[0].pitch, self.surface.levels[0].height)
     }
+    /// Slices of the view (`CB_COLOR*_VIEW`). More than one only on a layered GS
+    /// copy draw (`colour::layered_slice_refusal`); they become array layers.
+    pub(super) fn layers(&self) -> u32 {
+        let (first, last) = self.surface.view_slices;
+        last - first + 1
+    }
     /// The backend attachment. `DB_RENDER_OVERRIDE.FORCE_COLOR_KILL` masks
     /// every colour write, as for a single target.
     pub(super) fn attachment<'a>(
@@ -78,6 +84,7 @@ impl MrtTarget {
             format: self.format,
             width,
             height,
+            layers: self.layers(),
             pixels: &load.pixels,
             tiling: load.plan.as_ref(),
             blend: self.blend,
@@ -133,6 +140,9 @@ pub(super) fn mrt_capabilities(
     for t in targets {
         if !gpu.supports_colour(t.format, t.blend.0.blend_enable == ash::vk::TRUE) {
             return skip("skipped_host_colour_attachment_format");
+        }
+        if t.layers() > gpu.max_colour_layers() {
+            return skip("skipped_host_colour_attachment_layers");
         }
     }
     if !gpu.supports_independent_blend()
@@ -196,8 +206,9 @@ impl DrawEngine {
         self.host.target_load_read_us += elapsed;
         self.target_loads += 1;
         if !self.cpu_tiling {
-            let mut plan = opgpu_vulkan::TransferPlan::new(level.layout, width, height, 1)
-                .map_err(gpu_fault)?;
+            let mut plan =
+                opgpu_vulkan::TransferPlan::new(level.layout, width, height, target.layers())
+                    .map_err(gpu_fault)?;
             colour::plan_colour(&mut plan, surface, target.comp_swap).map_err(gpu_fault)?;
             return Ok(MrtLoad {
                 pixels: tiled.clone(),
@@ -205,11 +216,13 @@ impl DrawEngine {
                 plan: Some(plan),
             });
         }
-        let mut pixels = vec![0; width as usize * height as usize * target.format.bytes()];
+        let layers = target.layers();
+        let mut pixels =
+            vec![0; width as usize * height as usize * layers as usize * target.format.bytes()];
         let started = self.phase_clock();
         level
             .layout
-            .detile(&tiled, width, height, 1, &mut pixels)
+            .detile(&tiled, width, height, layers, &mut pixels)
             .map_err(|_| DrawError::Skip("skipped_target_detile"))?;
         if colour::swaps_components(surface, target.comp_swap) {
             convert_component_order(&mut pixels, target.comp_swap);

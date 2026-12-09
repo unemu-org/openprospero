@@ -78,6 +78,21 @@ pub(crate) fn slice_refusal(t: &ColorTarget) -> Option<&'static str> {
     }
 }
 
+/// Slice view of a colour target of a layered GS copy draw (`draw_gs.rs`): any number
+/// of slices. The target resolves every slice of its view from the first
+/// (`opgpu_surface::resolve::color_target`); the host attaches them as array layers and
+/// the copy shader's layer selects one per primitive.
+pub(crate) fn layered_slice_refusal(t: &ColorTarget) -> Option<&'static str> {
+    match opgpu_surface::resolve::color_target(
+        &opgpu_tiling::Tables::liverpool(opgpu_tiling::RowSize::Kib2),
+        t,
+    ) {
+        Err(opgpu_surface::resolve::Refusal::SliceView(_)) => Some("skipped_target_slice_layout"),
+        // Other layout refusals keep their draw-time name (skipped_target_layout).
+        _ => None,
+    }
+}
+
 pub(crate) fn target_storage(t: &ColorTarget) -> Option<ColourFormat> {
     storage(t.format(), t.number_type(), t.comp_swap())
 }
@@ -354,8 +369,13 @@ pub(crate) fn mrt_attachments(d: &DrawState) -> impl Iterator<Item = &ColorTarge
 /// Admission of a multiple-render-target draw: every attached slot
 /// separately under the single-target rules, with its own export format
 /// nibble, blend control and write mask. Host and memory rules (formats,
-/// independent blend, overlap, extents) are checked when the draw runs.
-pub(crate) fn validate_mrt(d: &DrawState, alpha_to_mask: Option<u32>) -> Result<(), DrawError> {
+/// independent blend, overlap, extents) are checked when the draw runs. A layered
+/// GS copy draw (`layered`) admits multi-slice views (`layered_slice_refusal`).
+pub(crate) fn validate_mrt(
+    d: &DrawState,
+    alpha_to_mask: Option<u32>,
+    layered: bool,
+) -> Result<(), DrawError> {
     let alpha_to_mask = effective_alpha_to_mask(d, alpha_to_mask);
     use enums::spi_shader_ex_format as e;
     if d.blend.color_control != 0xcc0010 {
@@ -377,7 +397,12 @@ pub(crate) fn validate_mrt(d: &DrawState, alpha_to_mask: Option<u32>) -> Result<
         if t.info & (1 << 18) != 0 && !format.is_float() {
             return skip("skipped_CB_COLOR0_INFO_ROUND_MODE");
         }
-        if let Some(reason) = slice_refusal(t) {
+        let slices = if layered {
+            layered_slice_refusal(t)
+        } else {
+            slice_refusal(t)
+        };
+        if let Some(reason) = slices {
             return skip(reason);
         }
         if t.blend_enabled()

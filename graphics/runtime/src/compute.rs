@@ -29,8 +29,8 @@ use std::collections::BTreeMap;
 
 const MAX_THREADS: u64 = 65_536;
 const MAX_STEPS: u64 = 1_000_000;
-const MAX_IO: usize = 16 * 1024 * 1024;
-const MAX_DIRTY: usize = 1024 * 1024;
+pub(crate) const MAX_IO: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_DIRTY: usize = 1024 * 1024;
 
 // Dword register indices from Mesa gfx7.json (not byte MMIO addresses).
 const PGM_LO: u32 = 0x2e0c;
@@ -582,6 +582,9 @@ pub(crate) struct Allow {
     pub lds: bool,
     /// Image load/store (`crate::compute_images`, the compute image unit).
     pub images: bool,
+    /// `exp` (the VS copy shader of a layered GS draw, `crate::gs::CopyLayers`). The
+    /// caller reads the executed exports; nothing is written to memory.
+    pub exports: bool,
 }
 impl Allow {
     pub const COMPUTE: Allow = Allow {
@@ -590,6 +593,7 @@ impl Allow {
         calls: false,
         lds: true,
         images: true,
+        exports: false,
     };
 }
 
@@ -625,7 +629,7 @@ pub(crate) fn accesses(
             Format::Mimg if !allow.images => Some("images are unsupported"),
             _ if name == "s_barrier" && !allow.lds => Some("workgroup barriers are unsupported"),
             Format::Ds => crate::compute_lds::refusal(&i),
-            Format::Exp => Some("compute exports are unsupported"),
+            Format::Exp if !allow.exports => Some("compute exports are unsupported"),
             Format::Vintrp => Some("pixel interpolation in compute is unsupported"),
             Format::Flat => Some("FLAT/scratch addressing is unsupported"),
             _ if name.starts_with("s_sendmsg") && !(allow.messages && name == "s_sendmsg") => {
@@ -847,6 +851,29 @@ pub(crate) fn accesses(
             Body::Ds { .. } => {
                 for (o, width, read) in crate::compute_lds::operands(&i) {
                     check(o, width, read)?;
+                }
+            }
+            // EXP reads the VGPR of each enabled channel; with COMPR, VSRC0 holds
+            // channels 0-1 and VSRC1 channels 2-3 (CI ISA, EXP). NULL and EN 0 read
+            // nothing.
+            Body::Exp {
+                en,
+                target,
+                compr,
+                vsrc,
+                ..
+            } => {
+                if target != opgpu_gcn::decode::ExportTarget::Null {
+                    for (c, v) in vsrc.into_iter().enumerate() {
+                        let used = if compr {
+                            c < 2 && en & (3 << (2 * c)) != 0
+                        } else {
+                            en & (1 << c) != 0
+                        };
+                        if used {
+                            check(Operand::Vgpr(v), 1, true)?;
+                        }
+                    }
                 }
             }
             // CI ISA S_SENDMSG: GS messages carry the wave id in M0[7:0].

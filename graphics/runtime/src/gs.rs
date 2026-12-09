@@ -54,6 +54,7 @@ use opgpu_drawstate::{
 };
 use opgpu_gcn::{
     cfg::{Program, Terminator},
+    decode::ExportTarget,
     interp::{self, Env, InterpError, MemFault, Memory, Wave},
 };
 use opgpu_pm4::ShadowRegs;
@@ -327,12 +328,14 @@ fn prepare_stage(
         // A VS primitive id has no single value for a vertex the ES shares.
         return skip("skipped_gs_es_primitive_id");
     }
-    // RSRC2: SCRATCH_EN (bit 0), TRAP_PRESENT (6) and EXCP_EN (ES 16:8, GS 15:7) have no
-    // CPU backing. RSRC1: PRIV (20), DEBUG_MODE (22) and CDBG_USER (ES 30, GS 28).
-    let (excp, cdbg) = if stage == Stage::Es {
-        (0x1ff << 8, 1 << 30)
-    } else {
-        (0x1ff << 7, 1 << 28)
+    // RSRC2: SCRATCH_EN (bit 0), TRAP_PRESENT (6) and EXCP_EN (ES 16:8, GS 15:7,
+    // VS 21:13) have no CPU backing, nor have the VS streamout enables (SO_BASE0..3_EN,
+    // SO_EN: 12:8) or OC_LDS_EN (7). RSRC1: PRIV (20), DEBUG_MODE (22) and CDBG_USER
+    // (ES/VS 30, GS 28). Mesa gfx7.json SPI_SHADER_PGM_RSRC1/2_{ES,GS,VS}.
+    let (excp, cdbg) = match stage {
+        Stage::Es => (0x1ff << 8, 1 << 30),
+        Stage::Vs => (0x1ff << 13 | 0x1f << 8 | 1 << 7, 1 << 30),
+        _ => (0x1ff << 7, 1 << 28),
     };
     if shader.rsrc2 & (1 | 1 << 6 | excp) != 0 || shader.rsrc1 & (1 << 20 | 1 << 22 | cdbg) != 0 {
         return skip("skipped_gs_scratch_trap_debug");
@@ -355,11 +358,16 @@ fn prepare_stage(
     let program = crate::draw::read_program(maps, backing, ctx, shader.addr)
         .map_err(|e| cfg_err(e, detail))?;
     let allow = Allow {
-        stage: if stage == Stage::Es { "es" } else { "gs" },
+        stage: match stage {
+            Stage::Es => "es",
+            Stage::Vs => "vs copy",
+            _ => "gs",
+        },
         messages: stage == Stage::Gs,
         calls: stage == Stage::Es,
         lds: false,
         images: false,
+        exports: stage == Stage::Vs,
     };
     let refused = |e: Fault, detail: &mut Option<String>| match e {
         Fault::BadPacket { reason, .. } => {
@@ -736,16 +744,7 @@ impl Frontend {
     }
 
     fn wave(&self, s: &StageProgram, lanes: usize) -> Wave {
-        debug_assert!((1..=64).contains(&lanes));
-        let mut wave = Wave {
-            exec: u64::MAX >> (64 - lanes),
-            sgprs: (s.launch.rsrc1.sgprs as usize).min(104),
-            vgprs: s.launch.rsrc1.vgprs as usize,
-            mode: s.mode,
-            ..Wave::default()
-        };
-        wave.sgpr[..s.user.len()].copy_from_slice(&s.user);
-        wave
+        new_wave(s, lanes)
     }
 
     fn execute<B: Backing>(
@@ -881,6 +880,214 @@ fn list(cfg: Config, strip: &[u32], out: &mut Vec<u32>) {
             }
         }
     }
+}
+
+/// Wave instructions the CPU copy-shader runs of one layered draw may execute.
+const MAX_COPY_STEPS: u64 = 4_000_000;
+
+/// The render-target array index of every vertex of a layered GS copy draw
+/// (S35, `docs/research/s35-gs-layer.md`): the title's VS copy shader runs on the CPU
+/// wave interpreter over the same ring bytes the host copy draw reads, and its
+/// `exp pos1` Z (the misc vector's layer, Mesa `ac_nir_export_position` on GFX6-8) is
+/// collected per vertex. Nothing is written: a store is a named refusal.
+pub(crate) struct CopyLayers {
+    vs: StageProgram,
+    steps: u64,
+    at: u64,
+    /// Detail of the last named refusal.
+    pub detail: Option<String>,
+}
+
+/// Memory of a copy-shader run: reads through the draw's cumulative ring overlay,
+/// recording every guest range; any store is refused.
+struct CopyReads<'t, 'a, B> {
+    txn: &'t mut Transaction<'a, B>,
+    budget: &'t mut usize,
+    reads: &'t mut Vec<(u64, u64)>,
+    refused: &'t mut Option<&'static str>,
+}
+impl<B: Backing> Memory for CopyReads<'_, '_, B> {
+    fn read(&mut self, va: u64, out: &mut [u8]) -> Result<(), MemFault> {
+        // The transaction's own I/O budget would fault; refuse by name first.
+        if out.len() > *self.budget || self.reads.len() >= MAX_COPY_READS {
+            *self.refused = Some("skipped_gs_layer_overlay_budget");
+            return Err(MemFault);
+        }
+        *self.budget -= out.len();
+        self.reads.push((va, va + out.len() as u64));
+        self.txn.read(va, out)
+    }
+    fn write(&mut self, _: u64, _: &[u8]) -> Result<(), MemFault> {
+        *self.refused = Some("skipped_gs_layer_copy_store");
+        Err(MemFault)
+    }
+}
+
+/// Recorded copy-shader read ranges one layered draw may keep.
+const MAX_COPY_READS: usize = 1 << 20;
+
+impl CopyLayers {
+    /// Read and admit the copy shader of the copy draw state `d` (VS and PS only).
+    pub(crate) fn prepare(
+        maps: &Mappings,
+        backing: &impl Backing,
+        ctx: u32,
+        regs: &ShadowRegs,
+        d: &DrawState,
+        at: u64,
+        detail: &mut Option<String>,
+    ) -> Result<CopyLayers, DrawError> {
+        let named = |e: DrawError, detail: &mut Option<String>| match e {
+            DrawError::Skip(reason) => {
+                detail.get_or_insert_with(|| reason.to_string());
+                DrawError::Skip("skipped_gs_layer_copy_shader")
+            }
+            e => e,
+        };
+        let vs = prepare_stage(maps, backing, ctx, regs, d, Stage::Vs, at, detail)
+            .map_err(|e| named(e, detail))?;
+        // User data only: streamout and scratch inputs have no CPU backing.
+        // The host copy draw runs one instance, so every instance input is 0.
+        if !vs.launch.sgprs.is_empty()
+            || vs.launch.vgprs.iter().any(|&(_, input)| {
+                !matches!(
+                    input,
+                    VgprInput::VertexId
+                        | VgprInput::InstanceId
+                        | VgprInput::InstanceIdStepRate0
+                        | VgprInput::InstanceIdStepRate1
+                )
+            })
+        {
+            return skip("skipped_gs_layer_copy_shader");
+        }
+        Ok(CopyLayers {
+            vs,
+            steps: 0,
+            at,
+            detail: None,
+        })
+    }
+
+    /// The layer each copy-shader vertex id of `ids` exports, reading guest memory
+    /// through `txn`. `budget` is the transaction I/O the caller still allows; every
+    /// read is appended to `reads` (VA ranges).
+    pub(crate) fn layers<B: Backing>(
+        &mut self,
+        txn: &mut Transaction<'_, B>,
+        budget: &mut usize,
+        reads: &mut Vec<(u64, u64)>,
+        ids: &[u32],
+    ) -> Result<Vec<u32>, DrawError> {
+        let mut out = Vec::with_capacity(ids.len());
+        for chunk in ids.chunks(64) {
+            let mut wave = new_wave(&self.vs, chunk.len());
+            for lane in 0..64 {
+                let id = chunk.get(lane).copied().unwrap_or(chunk[0]);
+                for &(r, input) in &self.vs.launch.vgprs {
+                    wave.vgpr[r as usize][lane] = if input == VgprInput::VertexId { id } else { 0 };
+                }
+            }
+            let launched = wave.exec;
+            let mut refused = None;
+            let mut memory = CopyReads {
+                txn,
+                budget,
+                reads,
+                refused: &mut refused,
+            };
+            let result = interp::run(
+                &mut wave,
+                &self.vs.program,
+                &mut Env {
+                    code_va: self.vs.code_va,
+                    subroutines: &self.vs.subroutines,
+                    memory: &mut memory,
+                    images: None,
+                    max_instructions: MAX_COPY_STEPS - self.steps,
+                    memtime: 0,
+                },
+            );
+            if let Some(reason) = refused {
+                return skip(reason);
+            }
+            if let Some(fault) = txn.take_fault() {
+                return Err(DrawError::Fault(fault));
+            }
+            let outcome = match result {
+                Ok(outcome) => outcome,
+                Err(InterpError::StepLimit) => return skip("skipped_gs_layer_copy_budget"),
+                Err(e) => {
+                    self.detail = Some(format!("VS copy at {:#x}: {e:?}", self.at));
+                    return skip("skipped_gs_layer_copy_interpreter");
+                }
+            };
+            self.steps += outcome.instructions;
+            let mut layer = [None; 64];
+            for e in outcome
+                .exports
+                .iter()
+                .filter(|e| e.target == ExportTarget::Pos(1))
+            {
+                for (lane, slot) in layer.iter_mut().enumerate().take(chunk.len()) {
+                    if (e.exec & launched) >> lane & 1 == 0 {
+                        continue;
+                    }
+                    // The host lowering stores Z only from an uncompressed export
+                    // that enables it (shader.rs `GraphicsAbi::export`).
+                    if e.compr || e.en & 4 == 0 {
+                        return skip("skipped_gs_layer_export");
+                    }
+                    // Which of two POS1 exports the PA keeps is not established.
+                    if slot.replace(e.data[lane][2]).is_some() {
+                        return skip("skipped_gs_layer_export_count");
+                    }
+                }
+            }
+            for slot in layer.iter().take(chunk.len()) {
+                out.push(slot.ok_or(DrawError::Skip("skipped_gs_layer_missing"))?);
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Check one copy draw's triangle list (`vertices`, three ids per triangle) against
+/// the per-vertex `layer`: every triangle has one layer, and it is below `limit`, the
+/// smallest slice count of the attached targets' views (`CB_COLOR*_VIEW`).
+///
+/// Vulkan requires the same `Layer` at every vertex of a primitive and leaves every
+/// layer undefined for a value outside the framebuffer ("Layer" built-in). GCN takes
+/// slice `SLICE_START + index`; neither its choice for mixed values in a primitive
+/// nor its behaviour past `SLICE_MAX` (clamp or drop) is established, so both refuse.
+pub(crate) fn check_primitive_layers(
+    vertices: &[u32],
+    layer: impl Fn(u32) -> u32,
+    limit: u32,
+) -> Result<(), DrawError> {
+    for triangle in vertices.chunks(3) {
+        let first = layer(triangle[0]);
+        if triangle[1..].iter().any(|&v| layer(v) != first) {
+            return skip("skipped_gs_layer_varying");
+        }
+        if first >= limit {
+            return skip("skipped_gs_layer_range");
+        }
+    }
+    Ok(())
+}
+
+fn new_wave(s: &StageProgram, lanes: usize) -> Wave {
+    debug_assert!((1..=64).contains(&lanes));
+    let mut wave = Wave {
+        exec: u64::MAX >> (64 - lanes),
+        sgprs: (s.launch.rsrc1.sgprs as usize).min(104),
+        vgprs: s.launch.rsrc1.vgprs as usize,
+        mode: s.mode,
+        ..Wave::default()
+    };
+    wave.sgpr[..s.user.len()].copy_from_slice(&s.user);
+    wave
 }
 
 #[cfg(test)]

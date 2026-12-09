@@ -767,3 +767,21 @@ fn unmapped_ring_is_a_fault_not_a_refusal() {
     fx.maps.unmap(1, GSVS, 0x10000).unwrap();
     assert!(matches!(fx.run(), Err(DrawError::Fault(_))));
 }
+
+#[test]
+fn primitive_layers_are_uniform_and_inside_the_view() {
+    let layer = |v: u32| [0, 0, 0, 3, 3, 3, 1, 2, 1][v as usize];
+    let check = |vertices: &[u32], limit| match check_primitive_layers(vertices, layer, limit) {
+        Ok(()) => "ok",
+        Err(DrawError::Skip(reason)) => reason,
+        Err(e) => panic!("{e:?}"),
+    };
+    assert_eq!(check(&[0, 1, 2, 3, 4, 5], 4), "ok");
+    // Layer 3 of a three-slice view.
+    assert_eq!(check(&[0, 1, 2, 3, 4, 5], 3), "skipped_gs_layer_range");
+    // Mixed layers in one triangle, even when every value is in range.
+    assert_eq!(check(&[0, 1, 2, 6, 7, 8], 4), "skipped_gs_layer_varying");
+    // A shared vertex with one layer serves triangles of that layer only.
+    assert_eq!(check(&[6, 8, 6], 2), "ok");
+    assert_eq!(check(&[], 1), "ok");
+}
