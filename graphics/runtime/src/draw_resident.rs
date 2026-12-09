@@ -175,6 +175,40 @@ pub(super) fn attachments_overlap(
     d: &DrawState,
     htile: Option<htile::Layout>,
 ) -> Result<bool, DrawError> {
+    let planes = attachment_spans(maps, ctx, colours, depth, d, htile)?;
+    Ok(planes_overlap(&planes.iter().collect::<Vec<_>>()))
+}
+/// Whether a metadata range (`(va, bytes)`, e.g. a CMASK) shares physical
+/// bytes with an attachment plane (colour, Z, stencil, HTILE), with another
+/// metadata range, or with itself through aliased mappings.
+pub(super) fn metadata_overlaps(
+    maps: &Mappings,
+    ctx: u32,
+    colours: &[&opgpu_surface::resolve::Resolved],
+    depth: Option<&opgpu_surface::resolve::Resolved>,
+    d: &DrawState,
+    htile: Option<htile::Layout>,
+    metadata: &[(u64, usize)],
+) -> Result<bool, DrawError> {
+    let planes = attachment_spans(maps, ctx, colours, depth, d, htile)?;
+    let mut ranges = Vec::with_capacity(metadata.len());
+    for &(va, bytes) in metadata {
+        ranges.push(maps.read_segments(ctx, va, bytes)?);
+    }
+    Ok(ranges.iter().enumerate().any(|(i, m)| {
+        planes_overlap(&[m])
+            || planes.iter().any(|p| overlap(m, p))
+            || ranges[i + 1..].iter().any(|n| overlap(m, n))
+    }))
+}
+fn attachment_spans(
+    maps: &Mappings,
+    ctx: u32,
+    colours: &[&opgpu_surface::resolve::Resolved],
+    depth: Option<&opgpu_surface::resolve::Resolved>,
+    d: &DrawState,
+    htile: Option<htile::Layout>,
+) -> Result<Vec<Spans>, DrawError> {
     let mut planes = Vec::new();
     for c in colours {
         planes.push(maps.read_segments(ctx, c.base, c.bytes as usize)?);
@@ -198,7 +232,7 @@ pub(super) fn attachments_overlap(
             planes.push(maps.read_segments(ctx, h.base, h.bytes)?);
         }
     }
-    Ok(planes_overlap(&planes.iter().collect::<Vec<_>>()))
+    Ok(planes)
 }
 enum Image {
     Colour(Resident),

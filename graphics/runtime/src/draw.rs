@@ -40,7 +40,7 @@ mod host_tests;
 mod htile;
 #[path = "draw_mrt.rs"]
 mod mrt;
-use mrt::{mrt_capabilities, mrt_extent};
+use mrt::{mrt_capabilities, mrt_extent, MrtTarget};
 #[cfg(test)]
 #[path = "draw_preparation_tests.rs"]
 mod preparation_tests;
@@ -2850,15 +2850,12 @@ impl DrawEngine {
                     Ok(action) => return Ok(action),
                     Err(error) => Err(error),
                 },
+                // A GS draw expands its fast-cleared targets in run_staged,
+                // after its static and CPU-side refusals.
+                None if staged => self.run_staged(maps, backing, ctx, regs, &d),
                 None => self
                     .expand_before_draw(maps, backing, ctx, regs, &d)
-                    .and_then(|()| {
-                        if staged {
-                            self.run_staged(maps, backing, ctx, regs, &d)
-                        } else {
-                            self.run(maps, backing, ctx, regs, &d)
-                        }
-                    }),
+                    .and_then(|()| self.run(maps, backing, ctx, regs, &d)),
             }
         };
         if !staged && matches!(outcome, Err(DrawError::Skip("retry_resident_feedback"))) {
@@ -3330,14 +3327,7 @@ impl DrawEngine {
         // Draws with extra stages take run_staged (execute_inner); its copy draws
         // have VS/PS only.
         debug_assert_eq!(d.stages_en.0, 0);
-        let draw_class = (matches!(d.draw.kind, DrawKind::Auto) && d.draw.initiator == 2
-            || matches!(
-                d.draw.kind,
-                DrawKind::IndexOffset2 { .. } | DrawKind::Index2 { .. }
-            ) && d.draw.initiator == 0)
-            && matches!(d.primitive_type, 4 | 6 | 17)
-            && !d.draw.predicate;
-        if !draw_class {
+        if !draw_class(d) {
             return skip("skipped_draw_class");
         }
         // NUM_INSTANCES > 1 (S35 ln21): the host draws the same instance count
@@ -3462,7 +3452,8 @@ impl DrawEngine {
         // The CMASK expansion before a draw (draw_colour_block.rs) resolves
         // targets with single-slice rules; a layered copy draw's multi-slice
         // views are never expanded there, so a fast-cleared layered target
-        // would be read unexpanded. Refuse it by name.
+        // would be read unexpanded. draw_gs::layer_limit refuses it by name
+        // before any memory access; this repeats that refusal.
         if self.gs_layered
             && d
                 .targets
@@ -3531,23 +3522,7 @@ impl DrawEngine {
         let t = d.targets.first();
         let depth_surface = resolve_depth(d)?;
         let htile_layout = htile::Layout::resolve(regs, d)?;
-        let surface = if let Some(t) = t {
-            opgpu_surface::resolve::color_target(&Tables::liverpool(RowSize::Kib2), t)
-                .map_err(|_| DrawError::Skip("skipped_target_layout"))?
-        } else {
-            // Depth-only prepasses still rasterize and update DB. Their Vulkan
-            // colour attachment is private scratch with every colour write masked.
-            depth_surface.as_ref().unwrap().clone()
-        };
-        if t.is_some() && surface.metadata.fmask {
-            return skip("skipped_target_fmask");
-        }
-        // INFO.FAST_CLEAR alone is ordinary here: execute_inner expanded every
-        // cleared CMASK tile of this single target before run()
-        // (colour_block::expand_before_draw), so memory holds every pixel.
-        if t.is_some() && (surface.metadata.htile || surface.bytes > 128 * 1024 * 1024) {
-            return skip("skipped_target_metadata_or_extent");
-        }
+        let surface = first_target_surface(d, depth_surface.as_ref())?;
         // Array depth attachments are not modelled (draw_gs.rs refuses first).
         if self.gs_layered && depth_surface.is_some() {
             return skip("skipped_gs_layer_depth");
@@ -4663,27 +4638,7 @@ impl DrawEngine {
         {
             return skip("skipped_sampler_anisotropy_device");
         }
-        if db_active(d) && !gpu.supports_depth(depth_format(d)) {
-            return skip("skipped_host_depth_attachment_format");
-        }
-        if bounds_test(d) && !gpu.supports_depth_bounds() {
-            return skip("skipped_depth_bounds_device");
-        }
-        // RGBA8 (B8G8R8A8_UNORM) is the backend's baseline attachment; only
-        // the S35 formats need a host capability query.
-        if mrt {
-            mrt_capabilities(gpu, &mrt_targets)?;
-            if self.gs_layered && !gpu.supports_layer_output() {
-                return skip("skipped_host_shader_output_layer");
-            }
-        } else if let Some((t, format)) = t
-            .and_then(|t| Some((t, colour::target_storage(t)?)))
-            .filter(|(_, f)| *f != opgpu_vulkan::ColourFormat::Bgra8)
-        {
-            if !gpu.supports_colour(format, t.blend_enabled()) {
-                return skip("skipped_host_colour_attachment_format");
-            }
-        }
+        attachment_capabilities(gpu, d, mrt.then_some(&mrt_targets[..]), self.gs_layered)?;
         if self.disable_host_import {
             gpu.record_host_import_fallback("disabled", 0);
         } else if self.cpu_tiling {
@@ -5655,6 +5610,99 @@ fn draw_vertex_count(d: &DrawState) -> Result<u32, DrawError> {
     // The byte budget also bounds every instance's u32 record index, and the
     // expanded per-instance vertex count returned to Vulkan.
     Ok(output as u32)
+}
+
+/// Draw kinds and primitives the VS/PS path draws (run()).
+fn draw_class(d: &DrawState) -> bool {
+    (matches!(d.draw.kind, DrawKind::Auto) && d.draw.initiator == 2
+        || matches!(
+            d.draw.kind,
+            DrawKind::IndexOffset2 { .. } | DrawKind::Index2 { .. }
+        ) && d.draw.initiator == 0)
+        && matches!(d.primitive_type, 4 | 6 | 17)
+        && !d.draw.predicate
+}
+
+/// run()'s fixed-function admission of a VS/PS draw, without memory access:
+/// draw class, instance step rates, the vertex budget and
+/// `validate_state_route`. Used before a draw writes guest memory on its own
+/// behalf (the CMASK expansion), so a draw that run() refuses here never
+/// changes memory. A null-PS draw with colour targets is refused there too.
+fn fixed_function_admits(regs: &opgpu_pm4::ShadowRegs, d: &DrawState) -> bool {
+    !(d.null_ps && !d.targets.is_empty())
+        && draw_class(d)
+        && instance_step_rates(regs, d).is_ok()
+        && matches!(draw_vertex_count(d), Ok(n) if n != 0)
+        && validate_state_route(regs, d, false).is_ok()
+}
+
+/// run()'s surface of a draw: the first bound colour target, attached or not
+/// (MRT draws too), under `colour_target_refusal`; a depth-only draw renders
+/// into private scratch of the depth surface's extent.
+fn first_target_surface(
+    d: &DrawState,
+    depth_surface: Option<&opgpu_surface::resolve::Resolved>,
+) -> Result<opgpu_surface::resolve::Resolved, DrawError> {
+    let Some(t) = d.targets.first() else {
+        // Depth-only prepasses still rasterize and update DB. Their Vulkan
+        // colour attachment is private scratch with every colour write masked.
+        return Ok(depth_surface.unwrap().clone());
+    };
+    let surface = opgpu_surface::resolve::color_target(&Tables::liverpool(RowSize::Kib2), t)
+        .map_err(|_| DrawError::Skip("skipped_target_layout"))?;
+    // INFO.FAST_CLEAR alone is ordinary here: execute_inner expanded every
+    // cleared CMASK tile before run() (colour_block::expand_before_draw), so
+    // memory holds every pixel.
+    if let Some(reason) = colour_target_refusal(&surface) {
+        return skip(reason);
+    }
+    Ok(surface)
+}
+
+/// Memory rules of one bound colour target (single or MRT slot): FMASK is not
+/// modelled, and HTILE metadata and planes above 128 MiB are refused.
+fn colour_target_refusal(surface: &opgpu_surface::resolve::Resolved) -> Option<&'static str> {
+    if surface.metadata.fmask {
+        Some("skipped_target_fmask")
+    } else if surface.metadata.htile || surface.bytes > 128 * 1024 * 1024 {
+        Some("skipped_target_metadata_or_extent")
+    } else {
+        None
+    }
+}
+
+/// Host capabilities of a draw's attachments: depth format, depth bounds and
+/// the colour targets (`mrt`: the attached MRT slots; otherwise the single
+/// target). RGBA8 (B8G8R8A8_UNORM) is the backend's baseline attachment;
+/// only the S35 formats need a host capability query.
+fn attachment_capabilities(
+    gpu: &opgpu_vulkan::Vk,
+    d: &DrawState,
+    mrt: Option<&[MrtTarget]>,
+    layered: bool,
+) -> Result<(), DrawError> {
+    if db_active(d) && !gpu.supports_depth(depth_format(d)) {
+        return skip("skipped_host_depth_attachment_format");
+    }
+    if bounds_test(d) && !gpu.supports_depth_bounds() {
+        return skip("skipped_depth_bounds_device");
+    }
+    if let Some(targets) = mrt {
+        mrt_capabilities(gpu, targets)?;
+        if layered && !gpu.supports_layer_output() {
+            return skip("skipped_host_shader_output_layer");
+        }
+    } else if let Some((t, format)) = d
+        .targets
+        .first()
+        .and_then(|t| Some((t, colour::target_storage(t)?)))
+        .filter(|(_, f)| *f != opgpu_vulkan::ColourFormat::Bgra8)
+    {
+        if !gpu.supports_colour(format, t.blend_enabled()) {
+            return skip("skipped_host_colour_attachment_format");
+        }
+    }
+    Ok(())
 }
 
 const VGT_INSTANCE_STEP_RATE_0: u32 = 0xa2a8;

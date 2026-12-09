@@ -973,22 +973,29 @@ const DEPTH: u64 = 0x1_0010_0000;
 
 /// The same MRT draw with a D16 depth buffer (uniform `depth`) at `DEPTH`.
 fn with_depth(slots: &[Slot], exports: &[Export], control: u32, depth: u16) -> Dump {
+    let mut d = dump(slots, exports, &depth_regs(control));
+    map_depth(&mut d, depth);
+    d
+}
+
+/// DB registers of a 64x64 D16 depth buffer at `DEPTH`.
+fn depth_regs(control: u32) -> [(u32, u32); 9] {
+    [
+        (reg::DB_DEPTH_CONTROL, control),
+        (reg::DB_Z_INFO, 1 | (5 << 20)),
+        (reg::DB_STENCIL_INFO, 0),
+        (reg::DB_DEPTH_INFO, 0xc20),
+        (reg::DB_Z_READ_BASE, (DEPTH >> 8) as u32),
+        (reg::DB_Z_WRITE_BASE, (DEPTH >> 8) as u32),
+        (reg::DB_DEPTH_SIZE, 7 | (7 << 11)),
+        (reg::DB_DEPTH_SLICE, 63),
+        (reg::DB_DEPTH_VIEW, 0),
+    ]
+}
+
+/// Map the D16 plane (page 3, uniform `depth`) before the submit of `d`.
+fn map_depth(d: &mut Dump, depth: u16) {
     use opgpu_runtime::{dump, Map, GPU_READ, GPU_WRITE};
-    let mut d = dump(
-        slots,
-        exports,
-        &[
-            (reg::DB_DEPTH_CONTROL, control),
-            (reg::DB_Z_INFO, 1 | (5 << 20)),
-            (reg::DB_STENCIL_INFO, 0),
-            (reg::DB_DEPTH_INFO, 0xc20),
-            (reg::DB_Z_READ_BASE, (DEPTH >> 8) as u32),
-            (reg::DB_Z_WRITE_BASE, (DEPTH >> 8) as u32),
-            (reg::DB_DEPTH_SIZE, 7 | (7 << 11)),
-            (reg::DB_DEPTH_SLICE, 63),
-            (reg::DB_DEPTH_VIEW, 0),
-        ],
-    );
     let submit = d.records.pop().unwrap();
     d.records.push(Record::Message(dump::map_message(
         fixture::CTX,
@@ -1008,7 +1015,6 @@ fn with_depth(slots: &[Slot], exports: &[Export], control: u32, depth: u16) -> D
         bytes: depth.to_le_bytes().repeat(4096),
     });
     d.records.push(submit);
-    d
 }
 
 /// Depth testing and depth writes reach every colour attachment of an MRT
@@ -1417,6 +1423,17 @@ fn within_gap(got: &[u8], want: &[u8]) -> bool {
 /// words `clear(n)`. `code` replaces the pixel shader (at `LN_PS_VA`);
 /// `extra` adds registers.
 fn ln_dump_with(slots: &[Slot], fast_clear: bool, code: &[u32], extra: &[(u32, u32)]) -> Dump {
+    ln_dump_without(slots, fast_clear, code, extra, &[])
+}
+
+/// `ln_dump_with` without the registers in `without` (never written).
+fn ln_dump_without(
+    slots: &[Slot],
+    fast_clear: bool,
+    code: &[u32],
+    extra: &[(u32, u32)],
+    without: &[u32],
+) -> Dump {
     use opgpu_drawstate::catalog::index;
     let mut regs = ln_infos(slots, fast_clear);
     if fast_clear {
@@ -1435,6 +1452,7 @@ fn ln_dump_with(slots: &[Slot], fast_clear: bool, code: &[u32], extra: &[(u32, u
     }
     regs.push((reg::SPI_SHADER_PGM_LO_PS, (LN_PS_VA >> 8) as u32));
     regs.extend_from_slice(extra);
+    regs.retain(|(r, _)| !without.contains(r));
     let mut d = dump(slots, &[Export::Fp16], &regs);
     let code: Vec<u8> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
     page_mut(&mut d, 0)[1024..1024 + code.len()].copy_from_slice(&code);
@@ -1772,5 +1790,306 @@ fn mrt_cmask_aliasing_another_target_is_refused() {
         let err = run(&d, path).unwrap_err();
         assert!(err.contains("skipped_cmask_plane_alias"), "{path:?} {err}");
         assert!(page_bytes_untouched(&d, path, 0..2), "{path:?}");
+    }
+}
+
+// --- Review debt op-al4 / op-ko2: a refused fast-cleared MRT draw writes nothing ---
+
+/// Page `id` of the dump as authored.
+fn page(d: &Dump, id: u32) -> &[u8] {
+    d.records
+        .iter()
+        .find_map(|r| match r {
+            Record::Page {
+                id: actual, bytes, ..
+            } if *actual == id => Some(bytes.as_slice()),
+            _ => None,
+        })
+        .unwrap()
+}
+
+/// Every guest byte the draw could reach after replaying `d` on `path`
+/// (published): the shader page, the target page with every slot and CMASK,
+/// and the depth page when there is one, by page id. The IB page is left
+/// out: its EOP label is written whether or not the draw runs.
+fn guest_pages(d: &Dump, path: (GpuMode, bool)) -> Vec<(u32, Vec<u8>)> {
+    use opgpu_runtime::Backing;
+    let mut runtime = Runtime::default();
+    let mut engine = DrawEngine::default();
+    engine.mode = path.0;
+    engine.cpu_tiling = path.1;
+    runtime.lane.draws = Some(engine);
+    let mut pages = PageImages::default();
+    d.replay(&mut runtime, &mut pages, &mut Time, &mut Output::default())
+        .unwrap();
+    runtime
+        .lane
+        .draws
+        .as_mut()
+        .unwrap()
+        .flush_for("byte_capture", &runtime.device.mappings, &mut pages)
+        .unwrap();
+    [0, 2, 3]
+        .into_iter()
+        .filter(|&id| {
+            d.records
+                .iter()
+                .any(|r| matches!(r, Record::Page { id: actual, .. } if *actual == id))
+        })
+        .map(|id| {
+            let mut bytes = vec![0; page(d, id).len()];
+            pages.read(id, 0, &mut bytes).unwrap();
+            (id, bytes)
+        })
+        .collect()
+}
+
+/// The pages `guest_pages` reads, as authored.
+fn authored_pages(d: &Dump) -> Vec<(u32, Vec<u8>)> {
+    [0, 2, 3]
+        .into_iter()
+        .filter(|&id| {
+            d.records
+                .iter()
+                .any(|r| matches!(r, Record::Page { id: actual, .. } if *actual == id))
+        })
+        .map(|id| (id, page(d, id).to_vec()))
+        .collect()
+}
+
+/// The LN GBuffer (UNORM slot 3) with every slot fast-cleared, plus `extra`
+/// registers and without the registers in `without`.
+fn ln_fast_clear(extra: &[(u32, u32)], without: &[u32]) -> Dump {
+    let values: Vec<_> = LN_VALUES.to_vec();
+    ln_dump_without(
+        &ln_gbuffer(false),
+        true,
+        &ps_values(&[Export::Fp16; 6], &values),
+        extra,
+        without,
+    )
+}
+
+/// Every refusal-capable rule of a fast-cleared MRT draw is checked for
+/// every slot before the first write (review s35-mrt-review1 P2-1 and
+/// P2-2). Each case is refused by name, not by a fault, and leaves every
+/// guest byte as authored: no slot is expanded, no CMASK tag changes. Each
+/// case refuses after slots 0..3 have passed, so an expansion of those
+/// slots before the refusal would show. CPU only: every refusal comes
+/// before the device is needed.
+#[test]
+fn refused_fast_clear_mrt_draws_leave_every_byte_unchanged() {
+    let slot_base = |n: usize| ((fixture::TARGET + (n * SLOT_BYTES) as u64) >> 8) as u32;
+    let plain_info = |n: usize| {
+        let s = ln_gbuffer(false)[n];
+        ln_infos(&[s], false)[0]
+    };
+    let mut cases = Vec::new();
+    // P2-1: slot 4's CMASK holds bytes that are neither CLEARED nor EXPANDED.
+    let mut d = ln_fast_clear(&[], &[]);
+    let at = 7 * SLOT_BYTES + 4 * CMASK_BYTES;
+    page_mut(&mut d, 2)[at..at + CMASK_BYTES].fill(0x3c);
+    cases.push(("skipped_cmask_compressed", d));
+    // P2-1: slot 4's CLEAR_WORD0/1 were never written.
+    cases.push((
+        "skipped_cmask_clear_word_missing",
+        ln_fast_clear(
+            &[],
+            &[
+                cb_color(reg::CB_COLOR0_CLEAR_WORD0, 4),
+                cb_color(reg::CB_COLOR0_CLEAR_WORD1, 4),
+            ],
+        ),
+    ));
+    // P2-2 (a): slots 4 and 5 on one base, both fast-cleared with different
+    // clear words.
+    cases.push((
+        "skipped_mrt_target_overlap",
+        ln_fast_clear(&[(cb_color(reg::CB_COLOR0_BASE, 5), slot_base(4))], &[]),
+    ));
+    // P2-2 (b): slot 5 without FAST_CLEAR is a 1 GiB plane, past the
+    // 128 MiB target rule and past its mapping.
+    cases.push((
+        "skipped_target_metadata_or_extent",
+        ln_fast_clear(
+            &[
+                plain_info(5),
+                (cb_color(reg::CB_COLOR0_PITCH, 5), 16384 / 8 - 1),
+                (cb_color(reg::CB_COLOR0_SLICE, 5), 16384 * 16384 / 64 - 1),
+            ],
+            &[],
+        ),
+    ));
+    // P2-2 (b): slot 5 without FAST_CLEAR in unmapped memory.
+    cases.push((
+        "skipped_mrt_target_overlap",
+        ln_fast_clear(
+            &[
+                plain_info(5),
+                (
+                    cb_color(reg::CB_COLOR0_BASE, 5),
+                    (0x2_0000_0000u64 >> 8) as u32,
+                ),
+            ],
+            &[],
+        ),
+    ));
+    // Review 2 P2-1: slot 0 bound (CB_TARGET_MASK) but unattached
+    // (CB_SHADER_MASK nibble 0), without FAST_CLEAR, under run()'s
+    // first-bound-slot rule: a 1 GiB plane, then an MSAA layout.
+    // Slot 0 keeps its export format, so the PS's mrt0 still lands there.
+    let unattached_slot_0 = [plain_info(0), (reg::CB_SHADER_MASK, 0x00ff_fff0)];
+    cases.push((
+        "skipped_target_metadata_or_extent",
+        ln_fast_clear(
+            &[
+                &unattached_slot_0[..],
+                &[
+                    (cb_color(reg::CB_COLOR0_PITCH, 0), 16384 / 8 - 1),
+                    (cb_color(reg::CB_COLOR0_SLICE, 0), 16384 * 16384 / 64 - 1),
+                ],
+            ]
+            .concat(),
+            &[],
+        ),
+    ));
+    cases.push((
+        "skipped_target_layout",
+        ln_fast_clear(
+            &[
+                &unattached_slot_0[..],
+                &[(cb_color(reg::CB_COLOR0_ATTRIB, 0), 13 | 1 << 12)],
+            ]
+            .concat(),
+            &[],
+        ),
+    ));
+    // Every CMASK already EXPANDED (the pre-pass returns after reading the
+    // tags) and a 1 GiB slot 5: run() still refuses, nothing is written.
+    let mut d = ln_fast_clear(
+        &[
+            plain_info(5),
+            (cb_color(reg::CB_COLOR0_PITCH, 5), 16384 / 8 - 1),
+            (cb_color(reg::CB_COLOR0_SLICE, 5), 16384 * 16384 / 64 - 1),
+        ],
+        &[],
+    );
+    page_mut(&mut d, 2)[7 * SLOT_BYTES..7 * SLOT_BYTES + 6 * CMASK_BYTES].fill(0xff);
+    cases.push(("skipped_target_metadata_or_extent", d));
+    // Slot 5's CMASK on slot 4's: an expansion of slot 4 would hide slot
+    // 5's cleared tiles.
+    cases.push((
+        "skipped_cmask_plane_alias",
+        ln_fast_clear(
+            &[(cb_color(reg::CB_COLOR0_CMASK, 5), (cmask_va(4) >> 8) as u32)],
+            &[],
+        ),
+    ));
+    // Slot 4's CMASK inside slot 5's pixels (the existing plane rule).
+    cases.push((
+        "skipped_cmask_plane_alias",
+        ln_fast_clear(&[(cb_color(reg::CB_COLOR0_CMASK, 4), slot_base(5))], &[]),
+    ));
+    // Slot 4's CMASK on the depth buffer (zero: a uniform fast clear).
+    let mut extra = depth_regs(1 << 1 | 1 << 4).to_vec();
+    extra.push((cb_color(reg::CB_COLOR0_CMASK, 4), (DEPTH >> 8) as u32));
+    let mut d = ln_fast_clear(&extra, &[]);
+    map_depth(&mut d, 0);
+    cases.push(("skipped_cmask_plane_alias", d));
+    for (reason, d) in &cases {
+        for path in PATHS {
+            let err = run(d, path).unwrap_err();
+            assert!(err.contains(reason), "{path:?} {reason}: {err}");
+            let pages = guest_pages(d, path);
+            assert!(
+                pages == authored_pages(d),
+                "{path:?} {reason}: guest memory changed"
+            );
+        }
+    }
+}
+
+/// A fast-cleared single target whose CMASK lies on the depth buffer is
+/// refused before the CMASK is written into the depth plane.
+#[test]
+fn single_target_cmask_on_depth_is_refused_without_writes() {
+    let slots = [Slot {
+        col_format: enums::spi_shader_ex_format::SPI_SHADER_FP16_ABGR,
+        ..rgba8(0)
+    }];
+    let mut regs = ln_infos(&slots, true);
+    regs.extend(depth_regs(1 << 1 | 1 << 4));
+    regs.extend([
+        (cb_color(reg::CB_COLOR0_ATTRIB, 0), 13),
+        (reg::CB_COLOR0_CMASK, (DEPTH >> 8) as u32),
+        (
+            opgpu_drawstate::catalog::index("CB_COLOR0_CMASK_SLICE").unwrap(),
+            7,
+        ),
+        (reg::CB_COLOR0_CLEAR_WORD0, 0x8040_2010),
+        (reg::CB_COLOR0_CLEAR_WORD1, 0),
+    ]);
+    let mut d = dump(&slots, &[Export::Fp16], &regs);
+    map_depth(&mut d, 0);
+    for path in PATHS {
+        let err = run(&d, path).unwrap_err();
+        assert!(err.contains("skipped_cmask_plane_alias"), "{path:?} {err}");
+        assert!(guest_pages(&d, path) == authored_pages(&d), "{path:?}");
+    }
+}
+
+/// Fast-cleared MRT slots with CMASKs in different states expand exactly:
+/// slot 2's cleared tiles (a mixed CMASK) take its clear words and its
+/// expanded tiles keep their bytes, slot 4 (every tile expanded) is not
+/// touched, slot 5 (uniform fast clear) is filled; the draw then renders over
+/// them. Every tag reads EXPANDED afterwards.
+#[test]
+#[ignore = "requires headless Vulkan; MRT expansion of mixed, expanded and uniform CMASKs"]
+fn mixed_cmask_states_expand_exactly_across_slots() {
+    use opgpu_surface::cmask::Cmask;
+    use opgpu_tiling::PipeConfig;
+    let codec = Cmask::new(PipeConfig::P8_32x32_16x16, 64, 64).unwrap();
+    let slots = ln_gbuffer(false);
+    let mut d = ln_fast_clear(&[], &[]);
+    let tags = |n: usize| 7 * SLOT_BYTES + n * CMASK_BYTES;
+    // Slot 2: expanded except the tiles at (56, 0) (uncovered) and (0, 56)
+    // (covered by the triangle).
+    {
+        let p = page_mut(&mut d, 2);
+        p[tags(2)..tags(2) + CMASK_BYTES].fill(0xff);
+        for (x, y) in [(56, 0), (0, 56)] {
+            let (at, shift) = codec.nibble(x, y);
+            p[tags(2) + at] &= !(0xf << shift);
+        }
+        p[tags(4)..tags(4) + CMASK_BYTES].fill(0xff);
+        // Slots 0, 1 and 3 stay uniform fast clears, as does slot 5.
+    }
+    for path in PATHS {
+        let out = run(&d, path).unwrap_or_else(|e| panic!("{path:?}: {e}"));
+        for s in &slots {
+            let n = s.slot;
+            let bytes = out[n].1;
+            let drawn = ln_model(n, false, &[0; 8][..bytes], 0xf);
+            let covered = texel(&out[n], COVERED);
+            assert_eq!(covered, drawn, "{path:?} slot {n} covered");
+            let at = |x: usize, y: usize| texel(&out[n], (x, y)).to_vec();
+            match n {
+                2 => {
+                    // Cleared tile outside the triangle: clear words.
+                    assert_eq!(at(60, 2), clear_texel(2, bytes), "{path:?}");
+                    // Expanded tile outside the triangle: authored bytes.
+                    assert_eq!(at(UNCOVERED.0, UNCOVERED.1 + 8), vec![17; bytes]);
+                    assert_eq!(at(40, 2), vec![17; bytes], "{path:?}");
+                }
+                4 => assert_eq!(at(UNCOVERED.0, UNCOVERED.1), vec![17; bytes], "{path:?}"),
+                _ => assert_eq!(
+                    at(UNCOVERED.0, UNCOVERED.1),
+                    clear_texel(n, bytes),
+                    "{path:?} slot {n}"
+                ),
+            }
+        }
+        let (_, tags) = guest_bytes(&d, path, cmask_va(0), 6 * CMASK_BYTES);
+        assert!(tags.iter().all(|&b| b == 0xff), "{path:?} CMASK expanded");
     }
 }

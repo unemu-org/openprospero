@@ -306,11 +306,26 @@ impl DrawEngine {
         })
     }
 
-    /// Before a CB_NORMAL draw: a target with CMASK fast clear gets every
-    /// cleared tile expanded, so the draw renders into, blends with and
+    /// Before a CB_NORMAL VS/PS draw: a target with CMASK fast clear gets
+    /// every cleared tile expanded, so the draw renders into, blends with and
     /// publishes an ordinary surface. Targets without FAST_CLEAR (Celeste)
     /// cost one flag test. An MRT draw expands every attached slot with
-    /// FAST_CLEAR (`expand_mrt_before_draw`).
+    /// FAST_CLEAR. GS draws call this from `run_staged` with their copy
+    /// draw's state, after their own refusals.
+    ///
+    /// Nothing is written unless every target-side rule passes for every
+    /// target first, so a draw refused by one of them leaves memory alone:
+    /// run()'s fixed-function gate (`fixed_function_admits`), the attached
+    /// targets' layout, extent and overlap rules (`colour_target_refusal`,
+    /// `mrt_targets`), every CMASK against every plane, Z/stencil/HTILE and
+    /// every other CMASK (`skipped_cmask_plane_alias`), every CMASK's tags
+    /// (`skipped_cmask_compressed`) and clear words
+    /// (`skipped_cmask_clear_word_missing`), write access to every plane and
+    /// CMASK, and the host capabilities of the attachments. A rule that
+    /// run() repeats is left to run() to name; the rest are named here.
+    /// Refusals that need the shader programs (run() reads them later) come
+    /// after the expansion, which keeps every logical pixel value.
+    /// Each target is expanded exactly as an elimination expands it.
     pub(super) fn expand_before_draw(
         &mut self,
         maps: &Mappings,
@@ -319,74 +334,122 @@ impl DrawEngine {
         regs: &opgpu_pm4::ShadowRegs,
         d: &DrawState,
     ) -> Result<(), DrawError> {
-        let Some(t) = d
+        if !d
             .targets
             .iter()
-            .find(|t| fields::cb_color0_info::FAST_CLEAR.is_set(t.info))
-        else {
+            .any(|t| fields::cb_color0_info::FAST_CLEAR.is_set(t.info))
+        {
             return Ok(());
-        };
+        }
         // run() refuses these before any target access; leave memory alone.
         if d.draw.count == 0 || d.draw.instances == 0 || d.draw.predicate {
             return Ok(());
         }
-        if colour::is_mrt(d) {
-            return self.expand_mrt_before_draw(maps, backing, ctx, regs, d);
-        }
-        if d.targets.len() != 1 {
+        let mrt = colour::is_mrt(d);
+        let attached: Vec<&ColorTarget> = if mrt {
+            colour::mrt_attachments(d).collect()
+        } else {
+            d.targets.iter().collect()
+        };
+        let plans: Result<Vec<_>, _> = attached
+            .iter()
+            .filter(|t| fields::cb_color0_info::FAST_CLEAR.is_set(t.info))
+            .map(|t| Plan::resolve(regs, t))
+            .collect();
+        // An MRT draw whose every CMASK already reads EXPANDED (most of LN's
+        // GBuffer draws) has nothing to write: skip the gates below. This
+        // path only reads; anything unusual takes the full path.
+        if mrt
+            && plans
+                .as_ref()
+                .is_ok_and(|plans| self.cmask_expanded(maps, backing, ctx, plans))
+        {
             return Ok(());
         }
-        let plan = Plan::resolve(regs, t)?;
-        self.expand_cmask(maps, backing, ctx, &plan, EXPAND_REASON)?;
+        if !fixed_function_admits(regs, d) {
+            return Ok(());
+        }
+        let plans = plans?;
+        // validate_state_route resolved both above.
+        let (Ok(depth), Ok(htile)) = (resolve_depth(d), htile::Layout::resolve(regs, d)) else {
+            return Ok(());
+        };
+        // run()'s rule for the first bound slot, attached or not; then, for
+        // an MRT draw, the attached slots. run() makes the same calls on the
+        // same inputs and refuses by the same names.
+        match first_target_surface(d, depth.as_ref()) {
+            Ok(_) => {}
+            Err(DrawError::Skip(_)) => return Ok(()),
+            Err(e) => return Err(e),
+        }
+        let targets = if mrt {
+            match self.mrt_targets(maps, ctx, d, depth.as_ref(), htile) {
+                Ok(targets) => targets,
+                Err(DrawError::Skip(_)) => return Ok(()),
+                Err(e) => return Err(e),
+            }
+        } else {
+            Vec::new()
+        };
+        let planes: Vec<_> = if mrt {
+            targets.iter().map(|t| t.surface()).collect()
+        } else {
+            plans.iter().map(|p| &p.surface).collect()
+        };
+        // A CMASK sharing bytes with a plane, Z, stencil, HTILE or another
+        // CMASK would change them under the expansion, an order GCN does not
+        // define.
+        let metadata: Vec<_> = plans
+            .iter()
+            .map(|p| (p.cmask_base, p.cmask.bytes()))
+            .collect();
+        if residency::metadata_overlaps(maps, ctx, &planes, depth.as_ref(), d, htile, &metadata)? {
+            return skip("skipped_cmask_plane_alias");
+        }
+        let mut expansions = Vec::with_capacity(plans.len());
+        for plan in &plans {
+            if let Some(e) = self.read_expansion(maps, backing, ctx, plan, EXPAND_REASON)? {
+                expansions.push(e);
+            }
+        }
+        if expansions.is_empty() {
+            return Ok(());
+        }
+        // Host capabilities need the device; run() creates it the same way.
+        if self.gpu.is_none() {
+            self.gpu = Some(self.create_gpu()?);
+        }
+        let gpu = self.gpu.as_ref().expect("created above");
+        match attachment_capabilities(gpu, d, mrt.then_some(&targets[..]), false) {
+            Ok(()) => {}
+            // run() repeats the same query and refuses by the same name.
+            Err(DrawError::Skip(_)) => return Ok(()),
+            Err(e) => return Err(e),
+        }
+        for e in expansions {
+            self.write_expansion(maps, backing, ctx, e, EXPAND_REASON)?;
+        }
         Ok(())
     }
 
-    /// The MRT form of `expand_before_draw`. Memory is touched only for a
-    /// draw whose static MRT gate passes (`colour::validate_mrt`, the same
-    /// call run() makes), so a refused MRT draw leaves CMASK and pixels
-    /// alone. Every FAST_CLEAR plan is resolved before the first write, so a
-    /// refused plan expands nothing. A CMASK that shares physical bytes with
-    /// any attached plane is refused: the other target's pixels would change
-    /// under the expansion, an order GCN does not define. Bound slots with an
-    /// empty write mask get no attachment and are not expanded. Each target is
-    /// expanded exactly as a single target is (`expand_cmask`).
-    fn expand_mrt_before_draw(
-        &mut self,
+    /// Whether every CMASK of `plans` reads fully EXPANDED, without a flush:
+    /// false when a queued producer of a CMASK is pending or a read fails.
+    fn cmask_expanded(
+        &self,
         maps: &Mappings,
-        backing: &mut impl Backing,
+        backing: &impl Backing,
         ctx: u32,
-        regs: &opgpu_pm4::ShadowRegs,
-        d: &DrawState,
-    ) -> Result<(), DrawError> {
-        if colour::validate_mrt(d, regs.get(0xa2dc), false).is_err() {
-            return Ok(());
-        }
-        let tables = Tables::liverpool(RowSize::Kib2);
-        let mut planes = Vec::new();
-        let mut plans = Vec::new();
-        for t in colour::mrt_attachments(d) {
-            // run() refuses an unresolvable target before any access.
-            let Ok(surface) = opgpu_surface::resolve::color_target(&tables, t) else {
-                return Ok(());
-            };
-            planes.extend(maps.read_aliases(ctx, surface.base, surface.bytes as usize)?);
-            if fields::cb_color0_info::FAST_CLEAR.is_set(t.info) {
-                plans.push(Plan::resolve(regs, t)?);
+        plans: &[Plan],
+    ) -> bool {
+        plans.iter().all(|plan| {
+            let bytes = plan.cmask.bytes();
+            if self.needs_memory_read(maps, ctx, plan.cmask_base, bytes as u64) {
+                return false;
             }
-        }
-        for plan in &plans {
-            let metadata = maps.read_aliases(ctx, plan.cmask_base, plan.cmask.bytes())?;
-            if metadata
-                .iter()
-                .any(|&(a, b)| planes.iter().any(|&(lo, hi)| a < hi && lo < b))
-            {
-                return skip("skipped_cmask_plane_alias");
-            }
-        }
-        for plan in &plans {
-            self.expand_cmask(maps, backing, ctx, plan, EXPAND_REASON)?;
-        }
-        Ok(())
+            let mut tags = vec![0; bytes];
+            maps.read(backing, ctx, plan.cmask_base, &mut tags).is_ok()
+                && tags.iter().all(|&b| b == CMASK_EXPANDED_BYTE)
+        })
     }
 
     /// Write the clear colour into every CLEARED tile of `plan`'s target and
@@ -400,9 +463,8 @@ impl DrawEngine {
         plan: &Plan,
         reason: &'static str,
     ) -> Result<bool, DrawError> {
-        let bytes = plan.cmask.bytes();
         // Metadata and pixels sharing physical bytes have no CB interpretation.
-        let metadata = maps.read_aliases(ctx, plan.cmask_base, bytes)?;
+        let metadata = maps.read_aliases(ctx, plan.cmask_base, plan.cmask.bytes())?;
         let plane = maps.read_aliases(ctx, plan.surface.base, plan.surface.bytes as usize)?;
         if metadata
             .iter()
@@ -410,6 +472,26 @@ impl DrawEngine {
         {
             return skip("skipped_cmask_plane_alias");
         }
+        let Some(e) = self.read_expansion(maps, backing, ctx, plan, reason)? else {
+            return Ok(false);
+        };
+        self.write_expansion(maps, backing, ctx, e, reason)?;
+        Ok(true)
+    }
+
+    /// Read `plan`'s CMASK and check everything its expansion needs, without
+    /// writing: `None` when no tile is cleared. Every refusal of an expansion
+    /// is here (`skipped_cmask_compressed`, `skipped_cmask_clear_word_missing`
+    /// and write access to the plane and the CMASK).
+    fn read_expansion<'p>(
+        &mut self,
+        maps: &Mappings,
+        backing: &mut impl Backing,
+        ctx: u32,
+        plan: &'p Plan,
+        reason: &'static str,
+    ) -> Result<Option<Expansion<'p>>, DrawError> {
+        let bytes = plan.cmask.bytes();
         // A queued producer of the metadata reaches RAM before the CB reads it.
         if self.needs_memory_read(maps, ctx, plan.cmask_base, bytes as u64) {
             self.flush_for(reason, maps, backing)?;
@@ -417,36 +499,57 @@ impl DrawEngine {
         let mut tags = vec![0; bytes];
         maps.read(backing, ctx, plan.cmask_base, &mut tags)?;
         if tags.iter().all(|&b| b == CMASK_EXPANDED_BYTE) {
-            return Ok(false);
+            return Ok(None);
         }
         // A driver fast clear writes the whole slice (radeonsi si_clear.c
         // clears cmask_size): then the target is uniform and tiling is
         // immaterial for the fill. Anything else goes through the per-tile
         // element addresses.
-        let uniform = tags.iter().all(|&b| b == 0);
-        let tiles = if uniform {
-            Vec::new()
+        let tiles = if tags.iter().all(|&b| b == 0) {
+            None
         } else {
             let tiles = plan.cleared_tiles(&tags)?;
             if tiles.is_empty() {
-                return Ok(false);
+                return Ok(None);
             }
-            tiles
+            Some(tiles)
         };
         let pixel = plan
             .pixel
-            .as_ref()
+            .as_deref()
             .map_err(|&reason| DrawError::Skip(reason))?;
         maps.check_write(backing, ctx, plan.surface.base, plan.surface.bytes as usize)?;
         maps.check_write(backing, ctx, plan.cmask_base, bytes)?;
+        Ok(Some(Expansion {
+            plan,
+            tags,
+            tiles,
+            pixel,
+        }))
+    }
+
+    /// The writes of a checked expansion (`read_expansion`).
+    fn write_expansion(
+        &mut self,
+        maps: &Mappings,
+        backing: &mut impl Backing,
+        ctx: u32,
+        e: Expansion<'_>,
+        reason: &'static str,
+    ) -> Result<(), DrawError> {
+        let Expansion {
+            plan,
+            mut tags,
+            tiles,
+            pixel,
+        } = e;
         // Earlier readers see the old pixels and earlier writers precede the
         // fill; the next draw reloads the target from RAM. Writes go through
         // Mappings::write, so host write tracking sees them as it sees DMA.
         self.flush_for(reason, maps, backing)?;
-        let runs = if uniform {
-            vec![(0, plan.surface.bytes)]
-        } else {
-            plan.tile_runs(&tiles)
+        let runs = match &tiles {
+            None => vec![(0, plan.surface.bytes)],
+            Some(tiles) => plan.tile_runs(tiles),
         };
         const CHUNK: u64 = 1 << 22;
         let longest = runs.iter().map(|&(lo, hi)| hi - lo).max().unwrap_or(0);
@@ -462,18 +565,29 @@ impl DrawEngine {
             written += hi - lo;
         }
         // Then the tags: the CB marks expanded tiles as no longer cleared.
-        if uniform {
-            tags.fill(CMASK_EXPANDED_BYTE);
-        } else {
-            for &(x, y) in &tiles {
-                let (at, shift) = plan.cmask.nibble(x, y);
-                tags[at] |= cmask::EXPANDED << shift;
+        match &tiles {
+            None => tags.fill(CMASK_EXPANDED_BYTE),
+            Some(tiles) => {
+                for &(x, y) in tiles {
+                    let (at, shift) = plan.cmask.nibble(x, y);
+                    tags[at] |= cmask::EXPANDED << shift;
+                }
             }
         }
         maps.write(backing, ctx, plan.cmask_base, &tags)?;
-        self.host.target_written_bytes += written + bytes as u64;
-        Ok(true)
+        self.host.target_written_bytes += written + tags.len() as u64;
+        Ok(())
     }
+}
+
+/// A checked expansion of one target, not yet written (`read_expansion`).
+struct Expansion<'p> {
+    plan: &'p Plan,
+    tags: Vec<u8>,
+    /// Origins of the cleared tiles; `None` when every tag is CLEARED (the
+    /// uniform driver fast clear fills the whole slice).
+    tiles: Option<Vec<(u32, u32)>>,
+    pixel: &'p [u8],
 }
 
 #[cfg(test)]

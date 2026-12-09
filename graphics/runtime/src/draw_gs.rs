@@ -121,6 +121,11 @@ impl DrawEngine {
                 return skip("skipped_host_colour_attachment_layers");
             }
         }
+        // Every static and CPU-side refusal of the GS draw is behind; expand the
+        // copy draws' fast-cleared targets under the copy draw's own rules before
+        // the first ring store. Layered draws never get here with FAST_CLEAR
+        // (layer_limit).
+        self.expand_before_draw(maps, backing, ctx, &copy_regs, &probe)?;
         let batching = self.batching;
         self.batching = false;
         let result = (|| {
@@ -172,6 +177,17 @@ pub(super) fn layer_limit(d: &DrawState) -> Result<u32, DrawError> {
     // on the vertex prepass; Layer is written by the direct VS only.
     if d.io.ps_inputs() > 4 {
         return skip("skipped_gs_layer_vertex_route");
+    }
+    // The CMASK expansion (colour_block::expand_before_draw) resolves one slice:
+    // `Cmask` models a single slice, and the CMASK slice stride of slices past the
+    // first is not settled (CMASK_SLICE.TILE_MAX admits the legacy Mesa, corrected
+    // Mesa and AddrLib paddings, which agree only for one slice). A fast-cleared
+    // target of a layered draw is refused here, before any memory access.
+    if d.targets
+        .iter()
+        .any(|t| fields::cb_color0_info::FAST_CLEAR.is_set(t.info))
+    {
+        return skip("skipped_gs_layer_fast_clear");
     }
     colour::mrt_attachments(d)
         .map(|t| t.slices().1)

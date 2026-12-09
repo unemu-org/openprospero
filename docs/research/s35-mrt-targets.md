@@ -296,3 +296,150 @@ Results:
   in [0,1] through FP16 exports into an sRGB target. If the measured table is a function of the
   binary16 input, encode in the recompiled shader and store through a UNORM view of the same
   bytes (k/255 converts to k exactly).
+
+## Review debt op-al4 / op-ko2
+
+Review 1 of this branch (P2-1 and P2-2) found that a refused fast-cleared MRT draw could still
+change guest memory. Two claims in point 2 above did not hold:
+
+- "All plans are resolved before the first write". The tag and clear-word refusals
+  (`skipped_cmask_compressed`, `skipped_cmask_clear_word_missing`) were raised inside the
+  per-slot expansion, after earlier slots had already been written.
+- "A refused MRT draw leaves pixels and CMASK alone". This held only for `validate_mrt`. The
+  per-target memory rules of run() came after the expansion. These are `MrtTarget::new`,
+  `skipped_mrt_target_extent`, `skipped_mrt_target_overlap` and the host capabilities.
+
+This section replaces those two statements. Branch `fix/s35-mrt-debt`, base main `fdc4f991`.
+
+**Rule.** A draw writes nothing for the CMASK expansion until every target-side refusal of the
+draw has passed for every target. The checks run in this order:
+
+1. run()'s fixed-function gate (`fixed_function_admits`). It covers draw class, instance step
+   rates, the vertex budget, `validate_state_route` (which includes `validate_mrt`) and null-PS
+   colour output.
+2. Each `FAST_CLEAR` slot's `Plan::resolve`.
+3. The attached targets under run()'s own memory rules. MRT draws use `mrt_targets`
+   (`MrtTarget::new`, extent, plane/plane and plane/Z/stencil/HTILE overlap). A single target
+   uses `colour_target_refusal`, which is now shared with run() and `MrtTarget::new`.
+4. Every CMASK against every attached plane, Z, stencil, HTILE, every other CMASK and its own
+   aliased mappings (`residency::metadata_overlaps`, `skipped_cmask_plane_alias`).
+5. Every CMASK's tags and clear words, and write access to every plane and CMASK
+   (`read_expansion`).
+6. The host capabilities of the attachments (`attachment_capabilities`, now shared with run()).
+   The device is created for this step only when some tile must be written.
+
+Only then does `write_expansion` write each target. Each target's write is the elimination's
+own write, so the expansion stays exact. Refusals of steps 1, 3 and 6 are left to run(), which
+repeats the same call on the same inputs and names it. The pre-pass then returns without
+writing. Steps 2, 4 and 5 are named in the pre-pass. A huge or unmapped plane is now a named
+refusal (`skipped_target_metadata_or_extent`, `skipped_mrt_target_overlap`), not a submit
+fault.
+
+**Not covered.** Refusals that need the shader programs come after the expansion, as before.
+These include the program and CFG gates, export sequences, translation and late runtime faults.
+run() reads the programs only after this point, and moving the expansion behind them would put
+memory writes inside run()'s preparation and retry loop. Because the expansion is exact, a draw
+refused at that stage keeps every logical pixel value. Only the ASSUMED stale bytes of untouched
+cleared tiles differ, as for an elimination.
+
+**GS draws.** The expansion moved from `execute_inner` into `run_staged`. It now runs after the
+GS draw's static refusals and its CPU waves, just before the first ring store, under the copy
+draw's own state. A non-layered GS draw that is refused (for example
+`skipped_gs_copy_output_prim`) therefore writes nothing. The ES and GS waves now read a
+fast-cleared target's memory as it is. The texture unit does the same on GCN, which has no CMASK
+step for reads (module docs of `draw_colour_block.rs`).
+
+**Layered GS copy draws (seam from `2b3a172f`).** The refusal `skipped_gs_layer_fast_clear` is
+kept. An exact multi-slice expansion is not available:
+- `opgpu_surface::cmask::Cmask` models one slice;
+- the CMASK slice stride past slice 0 is not settled. `CMASK_SLICE.TILE_MAX` admits the legacy
+  Mesa, corrected Mesa and AddrLib paddings, which agree only for one slice.
+
+The refusal now also comes from `draw_gs::layer_limit`, the static layered gate, before any CPU
+wave, ring store or CMASK access. run()'s check stays as a repeat. On main, a layered draw with
+a fast-cleared one-slice view was expanded first and refused afterwards.
+
+**Tests** (`graphics/runtime`):
+- `tests/mrt.rs`:
+  - `refused_fast_clear_mrt_draws_leave_every_byte_unchanged` (CPU only). It uses the LN
+    GBuffer with all six slots fast-cleared. Each case refuses after slots 0..3 pass, on all
+    four paths. Each case is refused by name, and the shader page, the target page (every slot
+    and CMASK) and the depth page keep every authored byte. The cases are:
+    - slot 4 CMASK `0x3c`: `_compressed`;
+    - slot 4 clear words never written: `_clear_word_missing`;
+    - slots 4 and 5 on one base with different clear words: `skipped_mrt_target_overlap`;
+    - a 1 GiB slot without `FAST_CLEAR`: `skipped_target_metadata_or_extent`;
+    - an unmapped slot without `FAST_CLEAR`: `skipped_mrt_target_overlap`;
+    - CMASK on CMASK, CMASK in a plane, and CMASK on the depth buffer: `skipped_cmask_plane_alias`.
+  - `single_target_cmask_on_depth_is_refused_without_writes` (CPU only).
+  - `mixed_cmask_states_expand_exactly_across_slots` (ignored, Vulkan). One draw has a mixed
+    CMASK, an all-expanded CMASK and uniform fast clears. Cleared tiles get the clear words,
+    expanded tiles keep their bytes, and every tag reads EXPANDED afterwards.
+- `tests/gs_draws.rs`:
+  - a non-layered GS draw with a fast-cleared target, whose CMASK is unmapped, is refused as
+    `skipped_gs_copy_output_prim`;
+  - layered draws with a fast-cleared target, on a four-slice and on a one-slice view, are
+    refused as `skipped_gs_layer_fast_clear`.
+
+  In both cases the target and ring bytes are unchanged.
+
+On main `fdc4f991`, the same tests show the following:
+- the compressed, missing-clear-word and shared-base cases are named but change guest memory;
+- the 1 GiB and unmapped planes end the submit with `BadAddress` faults;
+- CMASK on CMASK and CMASK on depth are not refused, and the draw executes;
+- the GS cases fault (unmapped CMASK) or give `skipped_cmask_slices`.
+
+**Celeste.** I used the capture harness from the section above on main `fdc4f991` and on this
+branch, extended per draw with the `FAST_CLEAR` target count, the staged flag and
+`CB_COLOR_CONTROL.MODE`. All 72 files are byte-identical: 26 SPIR-V modules, 26 keys and 20
+admission files. They cover 245 draws, all admitted, none with a `FAST_CLEAR` target, none
+staged, all `CB_NORMAL`. Celeste's path still stops at the first test of `expand_before_draw`.
+The run() changes moved code into functions with the same predicates in the same order
+(`draw_class`, `colour_target_refusal`, `attachment_capabilities`). There is no new per-draw
+work.
+
+**Cost on LN.** A fast-cleared MRT draw whose CMASKs still hold cleared tiles runs `mrt_targets`
+and the fixed-function gate twice (pre-pass and run()) and reads alias spans once more. A draw
+whose CMASKs all read EXPANDED takes the read-only early return (review 1 of the debt round) and
+pays only the tag reads.
+
+### Review 1 of the debt round
+
+**P2-1: the bound but unattached first slot.** run() resolves `d.targets.first()` and checks it
+with `colour_target_refusal` before `mrt_targets`, also on MRT draws. That slot is the first slot
+in `CB_TARGET_MASK`, whether or not its `CB_SHADER_MASK` nibble attaches it. The pre-pass checked
+only the attached slots. So a slot 0 with a `CB_SHADER_MASK` nibble of 0 and a surface that run()
+rejects still let slots 1..5 be expanded before run() refused the draw. Examples of such a surface:
+- MSAA, FMASK or HTILE;
+- more than 128 MiB;
+- a layout that does not resolve.
+
+The fix moves run()'s block into one function, `first_target_surface`, and both run() and the
+pre-pass call it (single target and MRT alike). In the pre-pass a refusal returns without writing,
+and run() names it. Admission is unchanged.
+
+**Early return for expanded CMASKs.** The MRT pre-pass now resolves the plans and reads every
+CMASK before the fixed-function gate, `mrt_targets` and the alias-span reads. If every tag already
+reads EXPANDED, it returns. Most of LN's GBuffer draws are in that state. This path only reads.
+It takes the full path instead when any of these hold:
+- a plan does not resolve;
+- a CMASK has a queued producer, since this path does not flush;
+- a read fails.
+
+The write path keeps the order above. One consequence: a CMASK that aliases a plane is no longer
+refused (`skipped_cmask_plane_alias`) when every one of its tags reads EXPANDED, because nothing is
+written for it. The single-target path keeps its order and still refuses that case.
+
+**Tests.** `refused_fast_clear_mrt_draws_leave_every_byte_unchanged` gains three cases:
+- slot 0 bound, unattached and 1 GiB: `skipped_target_metadata_or_extent`;
+- slot 0 bound, unattached and MSAA: `skipped_target_layout`;
+- every CMASK EXPANDED with a 1 GiB slot 5, which takes the early return: run() still refuses and
+  nothing is written.
+
+With the test file of this round, the slot-0 case changes guest memory on `ab538dd9`. On this
+branch the following pass:
+- mrt 19, gs_draws 13 and colour_formats 20 with `--include-ignored` on MoltenVK;
+- the runtime `--lib --tests`, except the known `vhost::tests::profile_sync_logs_rejections_once`.
+
+**Celeste.** The same harness, run on main `fdc4f991` and on this branch, gives 72 of 72 files
+byte-identical. Of its 245 draws, none has a `FAST_CLEAR` target.

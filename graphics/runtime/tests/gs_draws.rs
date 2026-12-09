@@ -751,6 +751,13 @@ fn copy_draw_refusals_are_named_and_leave_memory_untouched() {
             ],
             "skipped_gs_max_vert_out_exceeded",
         ),
+        // A fast-cleared target: the CMASK expansion comes after the GS draw's
+        // own refusals (its CMASK is unmapped, so an earlier expansion would
+        // fault instead of naming the refusal).
+        (
+            [vec![(reg::VGT_GS_OUT_PRIM_TYPE, 0)], fast_cleared_target()].concat(),
+            "skipped_gs_copy_output_prim",
+        ),
     ] {
         let dump = scene_with(Some(&quad), 1, &point, &[], &tweak, draw_ref_vs);
         for mode in [draw::GpuMode::Faithful, draw::GpuMode::Resident] {
@@ -861,6 +868,22 @@ fn consumed_or_invalid_pos1_is_refused_by_name() {
 
 /// RGBA8 target registers for a `pitch` x `height` surface on tile slot `tile`, viewing
 /// slices `first..=last` (`CB_COLOR0_VIEW`).
+/// CMASK fast clear on the RGBA8 target (tiled, tile slot 13), with its CMASK in
+/// unmapped memory: any CMASK access faults.
+fn fast_cleared_target() -> Vec<(u32, u32)> {
+    vec![
+        (reg::CB_COLOR0_INFO, 0x8828 | 1 << 13),
+        (reg::CB_COLOR0_ATTRIB, 13),
+        (reg::CB_COLOR0_CMASK, 0x0dea_d000),
+        (
+            opgpu_drawstate::catalog::index("CB_COLOR0_CMASK_SLICE").unwrap(),
+            7,
+        ),
+        (reg::CB_COLOR0_CLEAR_WORD0, 0x8040_2010),
+        (reg::CB_COLOR0_CLEAR_WORD1, 0),
+    ]
+}
+
 fn target_state(tile: u32, pitch: u32, height: u32, first: u32, last: u32) -> Vec<(u32, u32)> {
     vec![
         (reg::CB_COLOR0_PITCH, pitch / 8 - 1),
@@ -1091,6 +1114,28 @@ fn layered_copy_refusals_are_named_and_leave_memory_untouched() {
             in_range.clone(),
             layered_state(tile, pitch, height, 0, 3),
             "skipped_gs_layer_export",
+        ),
+        // A fast-cleared target, also on a one-slice view: refused before any
+        // CMASK access (`layer_limit`; the expansion resolves one slice only).
+        (
+            &LAYER_TRI,
+            in_range.clone(),
+            [
+                layered_state(tile, pitch, height, 0, 3),
+                fast_cleared_target(),
+            ]
+            .concat(),
+            "skipped_gs_layer_fast_clear",
+        ),
+        (
+            &LAYER_TRI,
+            layered(cell(0), [0; 3]),
+            [
+                layered_state(tile, pitch, height, 0, 0),
+                fast_cleared_target(),
+            ]
+            .concat(),
+            "skipped_gs_layer_fast_clear",
         ),
         // More than four parameters may take the stored-corner route.
         (
