@@ -13,6 +13,18 @@ macro_rules! reasons {
             pub const ALL: &'static [Self] = &[$(Self::$variant,)*];
             /// Stable label, also used by the runtime's existing fallback stats.
             pub fn label(self) -> &'static str { match self { $(Self::$variant => $label,)* } }
+            /// Compile refusal of a host-decoded (BCn/packed) image without a
+            /// native route, naming the planner's reason (S35 ln21: one
+            /// undifferentiated message hid which feature was missing).
+            pub fn host_refusal(self) -> &'static str {
+                match self {
+                    $(Self::$variant => concat!(
+                        "host-decoded image (BCn/packed) has no native host route (",
+                        $label,
+                        "); no software decode"
+                    ),)*
+                }
+            }
         }
     }
 }

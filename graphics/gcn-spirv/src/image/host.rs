@@ -175,10 +175,19 @@ pub(super) fn route_reason(
     if s.xy[0] != s.xy[1] {
         return Err(N::MixedMinMag);
     }
-    // GCN applies missing-component defaults before the border colour; a host
-    // view may substitute them afterwards. Do not guess which one a border tap
-    // returns for an R/RG/RGB block format.
-    if r.components < 4 && s.clamp[..dimensions].contains(&6) {
+    // A border tap of an R/RG/RGB format: GCN replaces all four components
+    // with the border colour, then applies DST_SEL (sampling.rs `texel`).
+    // Vulkan replaces exactly the format's components (spec "Border
+    // Replacement", table "Border Texel Components After Replacement"); the
+    // components the format lacks then take the format defaults, not the
+    // border colour. The two agree on every component the format stores, so
+    // the route is exact when DST_SEL reads only those (or constants) and the
+    // shader applies DST_SEL itself (`sample`). A selected missing component,
+    // and gathers/gradients, keep the refusal (S35 ln21, s35-bcn-route.md).
+    if r.components < 4
+        && s.clamp[..dimensions].contains(&6)
+        && (op.advanced() || !reads_only_stored(r))
+    {
         return Err(N::HostFormatFeature);
     }
     if aniso != 0 {
@@ -202,6 +211,16 @@ pub(super) fn route_reason(
         }
     }
     Ok(())
+}
+
+/// Whether every DST_SEL is a constant (SEL_0/SEL_1) or a component the
+/// format stores (SEL_X.. below the format's component count). Reserved
+/// selects 2/3 never reach here (resource.rs refuses them).
+fn reads_only_stored(r: &Resource) -> bool {
+    r.desc
+        .dst_sel()
+        .iter()
+        .all(|&sel| sel <= 1 || sel - 4 < r.components)
 }
 
 /// Vulkan sampler state the host route requires: the highest level the view

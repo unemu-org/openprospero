@@ -36,9 +36,6 @@ use opgpu_gcn::decode::{Body, Instruction};
 use rspirv::spirv::{Op, Word};
 
 type R<T> = Result<T, rspirv::dr::Error>;
-/// Host-decoded formats have no software decoder (S35 batches 4a-4c).
-const HOST_ONLY: &str =
-    "host-decoded image (BCn/2_10_10_10) has no native host route; no software decode";
 /// Arrays, cubes, volumes and BASE_LEVEL views have no software unit (S35 batch 5).
 const SHAPED_ONLY: &str =
     "array, cube, volume or BASE_LEVEL view has no native hardware route; no software sampling";
@@ -423,8 +420,9 @@ fn emit_site(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
                 if r.shaped() {
                     return Err(unsupported(o, i, SHAPED_ONLY));
                 }
+                // Host-decoded formats have no software decoder (S35 batches 4a-4c).
                 if r.host.is_some() {
-                    return Err(unsupported(o, i, HOST_ONLY));
+                    return Err(unsupported(o, i, reason.host_refusal()));
                 }
                 sampling::evaluate(c, o, op, r, None, addr, xy, quad, unorm, go)?
             };
@@ -482,7 +480,7 @@ fn emit_site(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
                     // texel encoding and host format support. Keep the existing
                     // query calculation, including bias, clamps and quad faults.
                     if r.host.is_some() && !op.query {
-                        return Err(unsupported(o, i, HOST_ONLY));
+                        return Err(unsupported(o, i, reason.host_refusal()));
                     }
                     if opgpu_gcn::interp::texture::Sampler::anisotropy(s.words())
                         .map_err(|why| unsupported(o, i, why))?

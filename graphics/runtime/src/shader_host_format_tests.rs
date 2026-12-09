@@ -1116,3 +1116,152 @@ fn native_dref_gather_and_gradients_match_exact_pixels() {
         assert_eq!(super::render_pixels(&gpu, &c, true), super::render_pixels(&gpu, &c, false), "{name}");
     }
 }
+
+// ---- S35 ln21: border taps of formats with fewer than four components ------
+
+/// The same T# with DST_SEL `sel` (word 3 bits 11:0; 0/1 constant, 4.. X..W).
+fn with_sel(mut t: [u32; 8], sel: [u32; 4]) -> [u32; 8] {
+    t[3] = t[3] & !0xfff | sel[0] | sel[1] << 3 | sel[2] << 6 | sel[3] << 9;
+    t
+}
+
+/// BC5: R block decodes 200/255 and G block 60/255 at every texel.
+fn bc5_solid(_: u32, _: u32, _: u32) -> Vec<u8> {
+    [alpha_block(200, 0, [0; 16]), alpha_block(60, 0, [0; 16])].concat()
+}
+/// BC4: 200/255 at every texel.
+fn bc4_solid(_: u32, _: u32, _: u32) -> Vec<u8> {
+    alpha_block(200, 0, [0; 16])
+}
+/// 10_11_11 FLOAT: R=1, G=2, B=0.5 at every texel (exact in all three fields).
+fn rgb11_solid(_: u32, _: u32, _: u32) -> Vec<u8> {
+    (15u32 << 6 | (16 << 6) << 11 | (14 << 5) << 22).to_le_bytes().to_vec()
+}
+
+/// LN21's host profiles with a CLAMP_BORDER sampler (S# [182, ..]): BC5
+/// DST_SEL [X,Y,0,1], 10_11_11 [X,Y,Z,1]; plus BC4 [X,X,X,1] and BC6H.
+#[allow(clippy::type_complexity)]
+fn border_formats() -> [(&'static str, u32, u32, [u32; 4], fn(u32, u32, u32) -> Vec<u8>); 4] {
+    [
+        ("bc5", 39, 0, [4, 5, 0, 1], bc5_solid),
+        ("bc4", 38, 0, [4, 4, 4, 1], bc4_solid),
+        ("10_11_11", 6, 7, [4, 5, 6, 1], rgb11_solid),
+        ("bc6h", 40, 0, [4, 5, 6, 1], bc5_solid_bc6),
+    ]
+}
+/// A BC6H mode-11 block (any valid bits; only routing is checked off-GPU).
+fn bc5_solid_bc6(_: u32, _: u32, _: u32) -> Vec<u8> {
+    bc6_mode11([[200, 495, 776], [600, 248, 0]], [0; 16])
+}
+
+#[test]
+fn host_border_taps_admit_fewer_components_when_dst_sel_reads_only_stored_ones() {
+    let at = [0.3f32.to_bits(), 0.6f32.to_bits()];
+    for (what, dfmt, nfmt, sel, block) in border_formats() {
+        for border in 0..3 {
+            for (name, linear, addr) in [
+                ("image_sample", true, vec![at[0], at[1]]),
+                ("image_sample_lz", true, vec![at[0], at[1]]),
+                ("image_sample_l", false, vec![at[0], at[1], 0]),
+                ("image_sample_b", true, vec![0, at[0], at[1]]),
+            ] {
+                let t = with_sel(tsharp(dfmt, nfmt, 64, 64, 3, THIN_1D), sel);
+                let s = sampler(linear, 1, 6, border);
+                let c = host_case(name, t, s, &addr, &block);
+                let (routes, _, reasons) = plan(&c, false);
+                assert!(reasons.is_empty(), "{what} {name} border={border}: {reasons:?}");
+                assert_eq!(routes.len(), 1, "{what} {name}");
+                let (compiled, _, textures) = compile_case(&c, true);
+                assert_eq!(compiled.shape.lowering.native_samples, 1, "{what} {name}");
+                assert_eq!(compiled.shape.lowering.software_samples, 0, "{what} {name}");
+                assert_eq!(textures[0].sampler.border, border, "{what} {name}");
+                assert_eq!(textures[0].sampler.address[..2], [6, 6], "{what} {name}");
+            }
+        }
+        // A DST_SEL that reads a component the format lacks keeps the refusal
+        // (GCN: border colour; Vulkan: the format default), named in the error.
+        let lacking = with_sel(tsharp(dfmt, nfmt, 64, 64, 1, THIN_1D), [4, 5, 6, 7]);
+        let c = host_case("image_sample_l", lacking, sampler(true, 0, 6, 0), &[at[0], at[1], 0], &block);
+        let (routes, _, reasons) = plan(&c, false);
+        assert!(routes.is_empty(), "{what}");
+        assert_eq!(reasons[&(c.sites[0], 0, 0)], NativeReason::HostFormatFeature, "{what}");
+        let p = Program::build(&c.code, Kind::Shader).unwrap();
+        let mut a = abi()
+            .with_images(BTreeMap::from([(c.sites[0], c.bindings.clone())]))
+            .with_native_reasons(reasons);
+        let error = opgpu_gcn_spirv::compile(&p, &mut a).unwrap_err().to_string();
+        assert!(error.contains("(native_host_format_feature)"), "{what}: {error}");
+        assert!(error.contains("no software decode"), "{what}: {error}");
+        // Without a border the same DST_SEL is admitted (missing components
+        // read the format defaults on both sides).
+        let c = host_case("image_sample_l", lacking, sampler(true, 0, 2, 0), &[at[0], at[1], 0], &block);
+        assert!(plan(&c, false).2.is_empty(), "{what}");
+    }
+    // Gathers keep the border refusal for formats with fewer components.
+    let t = with_sel(tsharp(39, 0, 64, 64, 1, THIN_1D), [4, 5, 0, 1]);
+    let c = host_case("image_gather4", t, sampler(true, 0, 6, 0), &at, &bc5_solid);
+    assert_eq!(plan(&c, false).2[&(c.sites[0], 0, 0)], NativeReason::HostFormatFeature);
+    // An anisotropic sampler with an explicit/zero LOD keeps its named refusal.
+    let t = tsharp(37, 0, 64, 64, 3, THIN_1D);
+    let c = host_case("image_sample_lz", t, aniso(2, 1), &at, &checker_bc3);
+    let (_, _, reasons) = plan(&c, false);
+    assert_eq!(reasons[&(c.sites[0], 0, 0)], NativeReason::Anisotropy);
+    let p = Program::build(&c.code, Kind::Shader).unwrap();
+    let mut a = abi()
+        .with_images(BTreeMap::from([(c.sites[0], c.bindings.clone())]))
+        .with_native_reasons(reasons);
+    let error = opgpu_gcn_spirv::compile(&p, &mut a).unwrap_err().to_string();
+    assert!(error.contains("(native_anisotropy_instruction_or_lod)"), "{error}");
+}
+
+#[test]
+#[ignore = "requires headless Vulkan with textureCompressionBC; authored blocks only"]
+fn host_border_taps_of_fewer_component_formats_match_the_gcn_border_model() {
+    let gpu = opgpu_vulkan::Vk::new().expect("headless Vulkan");
+    gpu.set_deferred(true);
+    let bc = opgpu_vulkan::host_texture_format(39, 0).unwrap();
+    assert!(gpu.supports_texture(bc, true, 16, 16), "device {} lacks BCn", gpu.name);
+    // GCN model (sampling.rs `texel`): the border replaces all four
+    // components, then DST_SEL. DST_SEL here reads stored components only.
+    let colour = |b: u32| match b {
+        0 => [0f32; 4],
+        1 => [0., 0., 0., 1.],
+        _ => [1.; 4],
+    };
+    let cases: [(&str, u32, u32, [u32; 4], fn(u32, u32, u32) -> Vec<u8>, [f32; 3], f32); 3] = [
+        ("bc5", 39, 0, [4, 5, 0, 1], bc5_solid, [200. / 255., 60. / 255., 0.], 2. / 255.),
+        ("bc4", 38, 0, [4, 4, 4, 1], bc4_solid, [200. / 255., 0., 0.], 2. / 255.),
+        ("10_11_11", 6, 7, [4, 5, 6, 1], rgb11_solid, [1., 2., 0.5], 1e-3),
+    ];
+    for (what, dfmt, nfmt, sel, block, texel, tol) in cases {
+        let components = HostFormat::classify(dfmt, nfmt).unwrap().unwrap().components();
+        for tile in [LINEAR, THIN_1D] {
+            let t = with_sel(tsharp(dfmt, nfmt, 16, 16, 1, tile), sel);
+            for border in 0..3 {
+                let b = colour(border);
+                // Point tap one texel left of the image: border only.
+                // Bilinear at u = 0 on a row centre: GCN weight 1/2 between
+                // the border column and column 0; no vertical blend.
+                let v = (0.5f32 / 16.).to_bits();
+                for (linear, u, mix) in [(false, (-0.5f32 / 16.).to_bits(), 0f32), (true, 0, 0.5)] {
+                    let c = host_case(
+                        "image_sample_l",
+                        t,
+                        sampler(linear, 0, 6, border),
+                        &[u, v, 0],
+                        &block,
+                    );
+                    for k in 0..components {
+                        let want = mix * texel[k as usize] + (1. - mix) * b[k as usize];
+                        let got = channel(&gpu, &c, k);
+                        assert!(
+                            (got - want).abs() <= tol,
+                            "{what} tile={tile} border={border} linear={linear} channel {k}: got {got} expected {want}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    eprintln!("synthetic_host_border device={} ok", gpu.name);
+}
