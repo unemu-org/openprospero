@@ -540,7 +540,7 @@ fn emit_site(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
         let val = if c.proven_active() && !c.vskip_possible {
             result[k]
         } else {
-            let old = c.get(r)?;
+            let old = c.kept(r)?;
             c.s.select(u32, live, result[k], old)?
         };
         c.set(r, val)?;

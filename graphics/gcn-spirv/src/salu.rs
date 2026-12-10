@@ -46,6 +46,9 @@ pub(crate) fn emit(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
     // (which keeps every set bit), is not 0 either (`Flow::wave_nonzero`). Only outside
     // per-lane control flow, where the copy is the wave's value.
     let mut nonzero_output = None;
+    // WQM of such a mask, and copies of that, leave out only lanes of quads where the mask
+    // is 0 in all four lanes (`Flow::live_quads`).
+    let mut quads_output = None;
     if let opgpu_gcn::decode::Body::Sop1 { sdst, ssrc0 } = i.body {
         if matches!(i.name(), "s_mov_b64" | "s_wqm_b64")
             && c.divergent() == 0
@@ -53,7 +56,44 @@ pub(crate) fn emit(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
         {
             nonzero_output = pair_of(sdst);
         }
+        if matches!(i.name(), "s_mov_b64" | "s_wqm_b64")
+            && c.divergent() == 0
+            && pair_of(ssrc0).is_some_and(|lo| {
+                c.flow.live_quads.contains(&lo)
+                    || (i.name() == "s_wqm_b64" && c.flow.wave_nonzero.contains(&lo))
+            })
+        {
+            quads_output = pair_of(sdst);
+        }
+        // A `*_saveexec_b64` destination is a copy of the old EXEC: the fact follows it
+        // as it follows `s_mov_b64 d, exec` (research note `s35-ps-ancillary.md`).
+        if i.name().ends_with("_saveexec_b64")
+            && c.divergent() == 0
+            && c.flow.wave_nonzero.contains(&StateReg::Exec(Half::Lo))
+        {
+            nonzero_output = pair_of(sdst).filter(|&d| d != StateReg::Exec(Half::Lo));
+            if c.flow.live_quads.contains(&StateReg::Exec(Half::Lo)) {
+                quads_output = nonzero_output;
+            }
+        }
     }
+    // The same copy keeps the old EXEC's spread. `salu_end` marks everything an
+    // instruction wrote per lane when it read a per-lane mask (the new EXEC of
+    // `s_and_saveexec_b64 vcc, vcc` does), but the saved word is EXEC before the
+    // instruction, a wave value when EXEC was one outside per-lane control flow
+    // (decision O-3: restoring it gives back that wave value).
+    let saved_wave = match i.body {
+        opgpu_gcn::decode::Body::Sop1 { sdst, .. }
+            if i.name().ends_with("_saveexec_b64") && c.divergent() == 0 =>
+        {
+            let (el, eh) = (StateReg::Exec(Half::Lo), StateReg::Exec(Half::Hi));
+            let wave = [el, eh]
+                .iter()
+                .all(|&r| c.spread(r) == Spread::Wave && !c.diverged(r));
+            pair_of(sdst).filter(|&d| wave && d != el)
+        }
+        _ => None,
+    };
     match i.body {
         opgpu_gcn::decode::Body::Sop1 { sdst, ssrc0 } => {
             if matches!(i.name(), "s_mov_b64" | "s_wqm_b64") && active(ssrc0) {
@@ -103,8 +143,17 @@ pub(crate) fn emit(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
         if let Some(lo) = nonzero_output {
             c.flow.wave_nonzero.insert(lo);
         }
+        if let Some(lo) = quads_output {
+            c.flow.live_quads.insert(lo);
+        }
     }
     mask::salu_end(c);
+    if let (true, Some(lo)) = (r.is_ok(), saved_wave) {
+        if let Some(hi) = crate::regs::pair_hi(lo) {
+            c.mark(lo, Spread::Wave);
+            c.mark(hi, Spread::Wave);
+        }
+    }
     r
 }
 

@@ -446,6 +446,102 @@ fn vcc_branch_is_translated_only_when_proven_uniform() {
     eprintln!("{n} uniform VCC branches agree (EXEC = 0 included); two per-lane ones refused");
 }
 
+/// Decision O-3 after an EXEC save and restore (the LN ln30 material VS shape, research
+/// note `s35-ps-ancillary.md`): `s_and_saveexec_b64 vcc, vcc` saves the wave-wide EXEC,
+/// a straight-line `if`/`else` runs under per-lane EXECs, and `s_mov_b64 exec, vcc`
+/// restores it. The restored EXEC is the wave value again, so a uniform compare after it
+/// (also through an SGPR pair and `s_and_b64 vcc, exec, s[4:5]`) branches exactly; also
+/// with the `if` arm behind `s_cbranch_execz`. A save or restore inside a per-lane arm,
+/// or a saved pair written before the restore, keeps the named error.
+#[test]
+fn vcc_branch_after_an_exec_save_and_restore_is_wave_wide() {
+    let vk = support::gpu();
+    let o3 = "s_cbranch_vcc* on a VCC not proven uniform (decision O-3)";
+    let cmp_lane = 0x7c08_0080; // v_cmp_gt_f32 vcc, 0, v0
+    let save_vcc = 0xbeea_246a; // s_and_saveexec_b64 vcc, vcc
+    let save_s6 = 0xbe86_246a; // s_and_saveexec_b64 s[6:7], vcc
+    let execz = 0xbf88_0001; // s_cbranch_execz +1
+    let then_ = 0x0802_04f2; // v_sub_f32 v1, 1.0, v2
+    let else_ = 0x8afe_7e6a; // s_andn2_b64 exec, vcc, exec
+    let other = 0x7e02_0302; // v_mov_b32 v1, v2
+    let restore_vcc = 0xbefe_046a; // s_mov_b64 exec, vcc
+    let restore_s6 = 0xbefe_0406; // s_mov_b64 exec, s[6:7]
+    let tail = [
+        0xd002_006a,
+        0x0001_e000, // v_cmp_lt_f32_e64 vcc, s0, 0.5
+        0x7e06_02ff,
+        0x3fc0_0000, // v_mov_b32 v3, 1.5
+        0xd002_0004,
+        0x0002_0600, // v_cmp_lt_f32_e64 s[4:5], s0, v3
+        0xbf86_0001, // s_cbranch_vccz +1
+        0x7e08_02f2, // v_mov_b32 v4, 1.0
+        0x87ea_047e, // s_and_b64 vcc, exec, s[4:5]
+        0xbf86_0001, // s_cbranch_vccz +1
+        0x7e0a_02f0, // v_mov_b32 v5, 0.5
+        0xbf81_0000, // s_endpgm
+    ];
+    let with = |head: &[u32]| [head, &tail[..]].concat();
+    let straight = with(&[cmp_lane, save_vcc, then_, else_, other, restore_vcc]);
+    let branched = with(&[cmp_lane, save_s6, execz, then_, restore_s6]);
+    let mut rng = Rng(0x0003_5a9c_2026_1209);
+    let mut n = 0;
+    for code in [&straight, &branched] {
+        let p = Program::build(code, Kind::Shader).unwrap();
+        for k in 0..12 {
+            let mut w = wave(&mut rng);
+            // s0 = 0.0, 1.0 and 0.25: each test either way.
+            w.sgpr[0] = [0.0f32, 1.0, 0.25][k % 3].to_bits();
+            w.exec = match k / 3 {
+                0 => u64::MAX,
+                1 => rng.next() | 1,
+                2 => 1 << (k % 64),
+                _ => 0,
+            };
+            let (wf, r) = support::run_interp(w.clone(), Regions::default(), &p);
+            let o = r.unwrap();
+            let mut abi = StateAbi::for_wave(&w);
+            let words = compile_with(&p, &mut abi, &support::options()).unwrap();
+            support::spirv_val("o3_saveexec", &words).unwrap();
+            let (inp, lds) = support::inputs(&w);
+            let out = vk
+                .run(&words, &[&inp, &lds], OUT_REC as usize * LANES)
+                .unwrap();
+            support::compare(&out, &abi.spread, &wf, &o, support::nan_mode()).unwrap();
+            n += 1;
+        }
+    }
+    assert_eq!(n, 24);
+    let refused = |code: &[u32]| {
+        let p = Program::build(code, Kind::Shader).unwrap();
+        match compile_with(&p, &mut StateAbi::default(), &support::options()) {
+            Err(opgpu_gcn_spirv::CompileError::Unsupported { why, .. }) => why,
+            r => panic!("{r:?}"),
+        }
+    };
+    // The saved pair written in between (`s_or_b64 s[6:7], s[6:7], vcc`): per lane.
+    assert_eq!(
+        refused(&with(&[cmp_lane, save_s6, 0x8886_6a06, restore_s6])),
+        o3
+    );
+    // Save and restore inside a per-lane arm: the compare is still under its EXEC.
+    let nested = [
+        cmp_lane,
+        save_s6,
+        0xbf88_0008, // s_cbranch_execz over the arm
+        cmp_lane,
+        save_vcc,
+        then_,
+        restore_vcc,
+        0xd002_006a,
+        0x0001_e000,
+        0xbf86_0001,
+        0x7e08_02f2,
+        restore_s6,
+        0xbf81_0000,
+    ];
+    assert_eq!(refused(&nested), o3);
+}
+
 /// The control-flow graph generator of `graphics/gcn/tests/cfg_props.rs` (random branch
 /// graphs of `s_nop`, `s_endpgm`, `s_branch`, the six `s_cbranch_*`, a literal move, a call
 /// and mask operations): every program the CFG structures is translated or refused with a
@@ -554,7 +650,9 @@ fn cfg_shapes_translate_or_name_the_reason() {
 }
 
 /// The counts of `random_structured_programs_agree` (MEASURED; the generator is
-/// deterministic).
+/// deterministic). The `*_saveexec_b64` saved word keeping a wave-wide EXEC's spread
+/// (`s35-ps-ancillary.md`) moved 8 programs from the O-3 refusal to agreement (58 to 50,
+/// 177 to 185; 9 more diverged registers skipped).
 #[allow(non_snake_case)]
 fn EXPECTED_COUNTS() -> (usize, usize, BTreeMap<&'static str, usize>, usize, usize) {
     let r: BTreeMap<&'static str, usize> = [
@@ -570,7 +668,7 @@ fn EXPECTED_COUNTS() -> (usize, usize, BTreeMap<&'static str, usize>, usize, usi
         ),
         (
             "s_cbranch_vcc* on a VCC not proven uniform (decision O-3)",
-            58,
+            50,
         ),
         (
             "the arm lanes in EXEC take leaves the selection other than at its merge (model \
@@ -584,7 +682,7 @@ fn EXPECTED_COUNTS() -> (usize, usize, BTreeMap<&'static str, usize>, usize, usi
     ]
     .into_iter()
     .collect();
-    (177, 0, r, 217, 10)
+    (185, 0, r, 226, 10)
 }
 
 /// Review T2: the EXEC-AND-0/-1 branch inside a per-lane region, with every kind of EXEC

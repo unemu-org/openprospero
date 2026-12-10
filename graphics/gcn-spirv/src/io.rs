@@ -106,8 +106,11 @@ pub(crate) fn vintrp(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
     // can preserve the destination.
     let d = if c.proven_active() && !c.vskip_possible && !matches!(op, InterpOp::P2) {
         c.s.u32c(0)
-    } else {
+    } else if matches!(op, InterpOp::P2) {
         c.get(StateReg::Vgpr(vdst))?
+    } else {
+        // P1 and MOV read D only as the value lanes outside EXEC keep.
+        c.kept(StateReg::Vgpr(vdst))?
     };
     let live = c.live(o)?;
     let req = Interp {

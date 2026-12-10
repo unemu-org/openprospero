@@ -287,8 +287,10 @@ fn llvm_programs_agree() {
     assert!(t.boundary.is_empty(), "{:?}", t.boundary);
     assert!(t.refused_later.is_empty(), "{:?}", t.refused_later);
     assert_eq!(t.programs, 159);
-    // 60 before op-3yj.3; the W3 kill rule admits 9 more (`tests/scc_mask.rs`).
-    assert_eq!(t.validated, 69);
+    // 60 before op-3yj.3; the W3 kill rule admits 9 more (`tests/scc_mask.rs`), and the
+    // kill fact through a `*_saveexec_b64` copy 1 more (`s35-ps-ancillary.md`; a second
+    // program it passes stops at a later W3 refusal).
+    assert_eq!(t.validated, 70);
     assert_eq!(t.validated, t.agree + t.not_run);
     // Reviews T5 and round 3: the runs not made at the step limit, by name (a loop bound
     // from random input; the waves of a program depend on its name only).

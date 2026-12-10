@@ -118,13 +118,37 @@ fn scene_sized(
     reference_vs: fn() -> Vec<u32>,
     target_bytes: usize,
 ) -> Dump {
+    scene_ps(
+        pipeline,
+        prim,
+        vertices,
+        reference,
+        tweak,
+        reference_vs,
+        target_bytes,
+        &PS_CODE,
+    )
+}
+
+/// [`scene_sized`] with the pixel shader `ps`.
+#[allow(clippy::too_many_arguments)]
+fn scene_ps(
+    pipeline: Option<&Pipeline>,
+    prim: u32,
+    vertices: &[[f32; 4]],
+    reference: &[[f32; 4]],
+    tweak: &[(u32, u32)],
+    reference_vs: fn() -> Vec<u32>,
+    target_bytes: usize,
+    ps: &[u32],
+) -> Dump {
     let mut code = vec![0; PAGE];
     let mut put = |va: u64, bytes: Vec<u8>| {
         let at = (va - CODE) as usize;
         code[at..at + bytes.len()].copy_from_slice(&bytes);
     };
     put(ES, words(draw_es));
-    put(PS, to_bytes(&PS_CODE));
+    put(PS, to_bytes(ps));
     let (vs, count) = match pipeline {
         Some(p) => {
             put(GS, words(p.gs));
@@ -1251,6 +1275,99 @@ fn layered_copy_shader_validates_and_keeps_other_modules() {
             text.contains("BuiltIn Layer"),
             shader.stage == state::Stage::Vs,
             "{text}"
+        );
+    }
+}
+
+/// A PS that reads the render-target index from ANCILLARY (v2 with SPI_PS_INPUT_ENA
+/// 0x2020, the LN ln30 extract, `docs/research/s35-ps-ancillary.md`) and exports
+/// (0.5, 1, 0.2 * layer, 1). Hand-encoded gfx701 words:
+/// `v_bfe_u32 v2, v2, 16, 11`; `v_cvt_f32_u32 v4, v2`; `v_mul_f32 v4, 0.2, v4`;
+/// `v_mov_b32 v5, 1.0`; `v_mov_b32 v6, 0.5`; `v_mov_b32 v7, 1.0`;
+/// `exp mrt0 v6, v5, v4, v7 done vm`; `s_endpgm`.
+const ANCILLARY_PS: [u32; 11] = [
+    0xd290_0002,
+    0x022d_2102,
+    0x7e08_0d02,
+    0x1008_08ff,
+    0x3e4c_cccd,
+    0x7e0a_02f2,
+    0x7e0c_02f0,
+    0x7e0e_02f2,
+    0xf800_180f,
+    0x0704_0506,
+    0xbf81_0000,
+];
+
+#[test]
+#[ignore = "requires host Vulkan; a layered draw's PS reads each triangle's layer from ANCILLARY"]
+fn layered_pixel_shader_reads_its_layer_from_ancillary() {
+    let layer_of = |i: usize| (i % 3) as u32;
+    let vertices: Vec<[f32; 4]> = (0..70)
+        .flat_map(|i| layered(cell_triangle(i), [layer_of(i); 3]))
+        .collect();
+    let (tile, pitch, height) = SLICED[1];
+    let l = parent_layout(tile, pitch, height);
+    let slice = l.slice_bytes() as usize;
+    let mut state = layered_state(tile, pitch, height, 0, 3);
+    state.extend([
+        (reg::SPI_PS_INPUT_ENA, 0x2020),
+        (reg::SPI_PS_INPUT_ADDR, 0x2020),
+        // Eight VGPRs (v0..v7).
+        (reg::SPI_SHADER_PGM_RSRC1_PS, 0x002c_0001),
+    ]);
+    for mode in [draw::GpuMode::Faithful, draw::GpuMode::Resident] {
+        let d = scene_ps(
+            Some(&LAYER_TRI),
+            4,
+            &vertices,
+            &[],
+            &state,
+            draw_ref_vs,
+            4 * slice,
+            &ANCILLARY_PS,
+        );
+        let (actual, sum) = render_sized(&d, mode, 4 * slice);
+        assert_eq!((sum.executed_draws, sum.skipped_draws), (1, 0), "{mode:?}");
+        for layer in 0..3u32 {
+            let reference: Vec<[f32; 4]> = (0..70)
+                .filter(|&i| layer_of(i) == layer)
+                .flat_map(cell_triangle)
+                .map(|v| [v[0], v[1], 0.0, 1.0])
+                .collect();
+            let one = scene_sized(
+                None,
+                4,
+                &[],
+                &reference,
+                &target_state(tile, pitch, height, 0, 0),
+                draw_ref_vs,
+                slice,
+            );
+            // The plain PS exports (0.5, 1, 0, 1): its one zero byte per covered
+            // texel is the third channel, 0.2 * layer in UNORM8 here.
+            let (mut expected, _) = render_sized(&one, mode, slice);
+            let value = (0.2f32 * layer as f32 * 255.0).round() as u8;
+            let mut covered = 0;
+            for texel in expected.chunks_exact_mut(4) {
+                if texel != [17; 4] {
+                    let zero = texel.iter().position(|&b| b == 0).unwrap();
+                    texel[zero] = value;
+                    covered += 1;
+                }
+            }
+            assert!(covered > 0);
+            assert_slice(
+                &l,
+                &actual,
+                layer,
+                &expected,
+                &format!("layer {layer} {mode:?}"),
+            );
+        }
+        assert!(
+            actual[3 * slice..].iter().all(|&b| b == 17),
+            "{mode:?}: slice 3 changed"
         );
     }
 }

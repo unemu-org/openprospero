@@ -269,7 +269,14 @@ fn attempt(
         let v = if r == StateReg::Mode {
             c.s.u32c(c.launch.mode)
         } else {
-            c.abi.initial(&mut c.s, r).map_err(abi(None))?
+            match c.abi.initial(&mut c.s, r) {
+                // Read only as the value predicated writes keep in dead lanes
+                // (`Ctx::kept`): never observed, any value is exact.
+                Err(crate::abi::AbiError::Undefined(_)) if !c.regs.observed_first.contains(&r) => {
+                    c.s.u32c(0)
+                }
+                v => v.map_err(abi(None))?,
+            }
         };
         c.init(r, v)?;
     }

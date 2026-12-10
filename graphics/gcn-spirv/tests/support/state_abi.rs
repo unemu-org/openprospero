@@ -127,6 +127,9 @@ pub struct StateAbi {
     pub spread: Vec<(StateReg, Spread)>,
     /// Limit dumps for CPU arithmetic matrices; None preserves the full ABI.
     pub output_regs: Option<Vec<StateReg>>,
+    /// VGPRs from this one up hold no defined value at wave start, as the pixel inputs a
+    /// launch leaves out ([`HostAbi::initial`] refuses them as undefined).
+    pub undefined_from: Option<u8>,
     input: Word,
     lds: Word,
     output: Word,
@@ -159,6 +162,7 @@ impl Default for StateAbi {
             mode: 0,
             spread: Vec::new(),
             output_regs: None,
+            undefined_from: None,
             input: 0,
             lds: 0,
             output: 0,
@@ -530,6 +534,11 @@ impl HostAbi for StateAbi {
     }
 
     fn initial(&mut self, spv: &mut Spv, r: StateReg) -> R<Word> {
+        if let (Some(k), StateReg::Vgpr(n)) = (self.undefined_from, r) {
+            if n >= k {
+                return Err(opgpu_gcn_spirv::AbiError::Undefined(r));
+            }
+        }
         self.get_in(spv, slot(r))
     }
 

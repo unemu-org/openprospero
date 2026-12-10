@@ -21,6 +21,9 @@ pub(crate) const RECT_CORNERS: [[i8; 3]; 6] = [
     [0, 0, 1],
     [0, 1, 0],
 ];
+#[path = "shader_ancillary.rs"]
+mod ancillary;
+use ancillary::ancillary_layer_only;
 #[path = "shader_exports.rs"]
 pub(crate) mod exports;
 #[path = "shader_fault.rs"]
@@ -251,10 +254,16 @@ pub struct GraphicsAbi {
     /// Corner parameters come from the vertex-prepass records, not from the
     /// varying interface (`with_stored_corners`).
     stored_corners: bool,
-    /// VS `exp pos1` Z is the render-target array index (`with_layer`).
+    /// Layered GS copy draw (`with_layer`): the VS `exp pos1` Z is the
+    /// render-target array index; a PS that reads ANCILLARY gets that index.
     layer: bool,
     /// The `BuiltIn Layer` output when `layer` is set.
     layer_output: Word,
+    /// The PS `BuiltIn Layer` input when `layer` is set and `ancillary_layer` holds.
+    layer_input: Word,
+    /// The PS reads only the render-target index bits of its ANCILLARY VGPR
+    /// (`ancillary_layer_only`, decided in `prepare_program`).
+    ancillary_layer: bool,
     /// Flat u32 varying of the stored-corner route: the record index of the
     /// host triangle's first corner.
     triangle: Word,
@@ -633,6 +642,8 @@ impl GraphicsAbi {
             stored_corners: false,
             layer: false,
             layer_output: 0,
+            layer_input: 0,
+            ancillary_layer: false,
             triangle: 0,
             instancing: None,
             instance: 0,
@@ -697,10 +708,25 @@ impl GraphicsAbi {
     /// Layered GS copy draw (S35, `draw_gs.rs`): the VS writes `exp pos1` Z, the
     /// render-target array index of GFX6-8 (Mesa `ac_nir_export_position`: the
     /// misc vector is point size, edge flag, layer, viewport index), as an integer
-    /// to `BuiltIn Layer` (`SPV_EXT_shader_viewport_index_layer`). Vertex shaders
-    /// only; the caller admits only the direct vertex route.
+    /// to `BuiltIn Layer` (`SPV_EXT_shader_viewport_index_layer`); the caller
+    /// admits only the direct vertex route. A PS that loads ANCILLARY reads the
+    /// same index as its `BuiltIn Layer` input (`docs/research/s35-ps-ancillary.md`);
+    /// every other PS ignores the flag.
     pub fn with_layer(mut self, enabled: bool) -> Self {
-        self.layer = enabled && self.shader.stage == Stage::Vs;
+        self.layer = enabled
+            && match self.shader.stage {
+                Stage::Vs => true,
+                Stage::Ps => self.launch.vgprs.iter().any(|(_, i)| {
+                    matches!(
+                        i,
+                        VgprInput::Ps {
+                            input: PsInput::Ancillary,
+                            ..
+                        }
+                    )
+                }),
+                _ => false,
+            };
         self
     }
     pub fn with_rectlist(mut self, enabled: bool, last: bool) -> Self {
@@ -842,6 +868,23 @@ fn difference(s: &mut Spv, a: Word, b: Word, env: opgpu_gcn_spirv::float::FloatE
     opgpu_gcn_spirv::float::mad(s, env, neg, one, a)
 }
 impl GraphicsAbi {
+    /// The ANCILLARY VGPR of a PS that reads only its render-target index
+    /// (`ancillary::ancillary_layer_only`): the layer in bits [26:16] of a layered
+    /// GS copy draw, the host `Layer` input. The other bits are never observed.
+    fn ancillary(&mut self, s: &mut Spv) -> R<Word> {
+        if !self.ancillary_layer {
+            return Err(AbiError::Unsupported("PS system input (ANCILLARY)"));
+        }
+        if !self.layer {
+            return Err(AbiError::Unsupported(
+                "PS system input (ANCILLARY) outside a layered draw",
+            ));
+        }
+        let layer = s.load(s.t.i32, self.layer_input)?;
+        let layer = s.op1(Op::Bitcast, s.t.u32, layer)?;
+        let k16 = s.u32c(16);
+        Ok(s.shl(s.t.u32, layer, k16)?)
+    }
     fn vertex_id(&self, s: &mut Spv, index: Word) -> R<Word> {
         let base = self.address(s, 40)?;
         let wide = {
@@ -1308,6 +1351,22 @@ impl HostAbi for GraphicsAbi {
                 [Operand::BuiltIn(BuiltIn::FrontFacing)],
             );
             self.interface.push(self.frontface);
+            self.layer_input = 0;
+            if self.layer && self.ancillary_layer {
+                // Fragment `Layer` input: the layer of the primitive, which the copy
+                // VS writes (`with_layer`). The capability of the VS output also
+                // enables the builtin here, without `Geometry`.
+                s.b.extension("SPV_EXT_shader_viewport_index_layer");
+                s.b.capability(Capability::ShaderViewportIndexLayerEXT);
+                self.layer_input = s.global(s.t.i32, StorageClass::Input);
+                s.b.decorate(
+                    self.layer_input,
+                    Decoration::BuiltIn,
+                    [Operand::BuiltIn(BuiltIn::Layer)],
+                );
+                s.b.decorate(self.layer_input, Decoration::Flat, []);
+                self.interface.push(self.layer_input);
+            }
             s.b.decorate(
                 self.output,
                 Decoration::Location,
@@ -1449,6 +1508,9 @@ impl HostAbi for GraphicsAbi {
                         let no = s.u32c(0);
                         return Ok(s.select(s.t.u32, front, yes, no)?);
                     }
+                    if *input == PsInput::Ancillary {
+                        return self.ancillary(s);
+                    }
                     if matches!(input, PsInput::PosXFloat | PsInput::PosYFloat) {
                         let v = s.load(self.v4, self.fragcoord)?;
                         let component = u32::from(*input == PsInput::PosYFloat);
@@ -1583,6 +1645,16 @@ impl HostAbi for GraphicsAbi {
         subs: &std::collections::BTreeMap<u64, opgpu_gcn::cfg::Program>,
     ) -> R<()> {
         self.prepare_export_checks(program, subs);
+        self.ancillary_layer = self.shader.stage == Stage::Ps
+            && self.launch.vgprs.iter().any(|(v, i)| {
+                matches!(
+                    i,
+                    VgprInput::Ps {
+                        input: PsInput::Ancillary,
+                        ..
+                    }
+                ) && ancillary_layer_only(program, *v)
+            });
         Ok(())
     }
     fn prepare_subroutines(&mut self, addresses: &[u64]) -> R<()> {

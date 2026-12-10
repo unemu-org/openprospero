@@ -660,7 +660,7 @@ fn write(
     let nv = if c.proven_active() && !c.vskip_possible {
         x
     } else {
-        let old = c.get(r)?;
+        let old = c.kept(r)?;
         let u32 = c.s.t.u32;
         c.s.select(u32, live, x, old)?
     };

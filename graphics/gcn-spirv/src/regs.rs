@@ -76,6 +76,9 @@ pub(crate) struct RegFile {
     pub definite: BTreeSet<StateReg>,
     /// Registers that may be read before they are written, in order of first read.
     pub read_first: Vec<StateReg>,
+    /// Of `read_first`, those read before written other than as the value a predicated
+    /// write keeps in dead lanes ([`Ctx::kept`]): their value at wave start is observed.
+    pub observed_first: BTreeSet<StateReg>,
 }
 
 impl RegFile {
@@ -92,8 +95,11 @@ impl RegFile {
 
     /// Load `r` (u32).
     pub fn get(&mut self, s: &mut Spv, r: StateReg) -> CResult<Word> {
-        if !self.definite.contains(&r) && !self.read_first.contains(&r) {
-            self.read_first.push(r);
+        if !self.definite.contains(&r) {
+            if !self.read_first.contains(&r) {
+                self.read_first.push(r);
+            }
+            self.observed_first.insert(r);
         }
         let (v, u32) = (self.var(s, r), s.t.u32);
         Ok(s.load(u32, v)?)
@@ -175,6 +181,13 @@ pub(crate) struct Flow {
     /// lane's read fails the draw by name. Unlike [`Ctx::exec_nonzero`], this
     /// says nothing about the invocation's own EXEC bit: lanes outside EXEC run here too.
     pub wave_nonzero: BTreeSet<StateReg>,
+    /// 64-bit registers (by their low half) that hold the WQM of a mask in
+    /// [`Flow::wave_nonzero`], or a copy of it (research note `s35-ps-ancillary.md`):
+    /// every lane outside them is in a quad where that mask `T` is 0 in all four lanes, a
+    /// dead lane in the sense of `scc_mask.rs`, which proves it has no effect on any path
+    /// from `T`'s branch. Without the WQM a lane outside `T` may be a helper of a live quad,
+    /// whose values reach derivatives once WQM is entered again.
+    pub live_quads: BTreeSet<StateReg>,
     /// Masks (by low half) that hold only lanes of the current visit of a per-lane
     /// instance (model v2, rules R-a and R-b): the instance's tag. An EXEC write in an
     /// instance that may add lanes is allowed only from such a mask of the innermost one
@@ -295,6 +308,11 @@ impl Flow {
                 .intersection(&o.wave_nonzero)
                 .copied()
                 .collect(),
+            live_quads: self
+                .live_quads
+                .intersection(&o.live_quads)
+                .copied()
+                .collect(),
             in_visit: self
                 .in_visit
                 .iter()
@@ -321,6 +339,7 @@ impl Flow {
             && j.consts == self.consts
             && j.exec_kept == self.exec_kept
             && j.wave_nonzero == self.wave_nonzero
+            && j.live_quads == self.live_quads
             && j.in_visit == self.in_visit
             && j.stored == self.stored
             && j.lane_fault == self.lane_fault
@@ -872,6 +891,30 @@ impl<'a> Ctx<'a> {
         self.regs.get(&mut self.s, r)
     }
 
+    /// The old value of VGPR `r` that a predicated write keeps in the invocations outside
+    /// EXEC (research note `s35-ps-ancillary.md`). Where EXEC is in [`Flow::live_quads`],
+    /// it is the WQM of the mask `T` a W3 branch tested: an invocation outside it is a
+    /// dead lane (its whole quad has `T` = 0), which `scc_mask.rs` proves has no effect on
+    /// any path from the branch. Its kept value is then never observed, so the read does
+    /// not count as a read of the value at wave start (`observed_first`): a VGPR the
+    /// launch leaves undefined may be kept there. Not under VSKIP, where a lane in EXEC
+    /// may keep it too.
+    pub fn kept(&mut self, r: StateReg) -> CResult<Word> {
+        let (el, eh) = (StateReg::Exec(Half::Lo), StateReg::Exec(Half::Hi));
+        let dead_outside = matches!(r, StateReg::Vgpr(_))
+            && !self.vskip_possible
+            && self.divergent() == 0
+            && !self.diverged(el)
+            && !self.diverged(eh)
+            && self.flow.live_quads.contains(&el);
+        let observed = self.regs.observed_first.contains(&r);
+        let v = self.get(r)?;
+        if dead_outside && !observed {
+            self.regs.observed_first.remove(&r);
+        }
+        Ok(v)
+    }
+
     /// Load `r` for its own lane's bit only (a mask consumer): no spread check.
     pub fn get_bits(&mut self, r: StateReg) -> CResult<Word> {
         self.check(r)?;
@@ -898,6 +941,7 @@ impl<'a> Ctx<'a> {
             self.flow.within.retain(|_, b| *b != lo);
             self.flow.in_visit.remove(&lo);
             self.flow.wave_nonzero.remove(&lo);
+            self.flow.live_quads.remove(&lo);
             if lo == StateReg::Exec(Half::Lo) {
                 self.flow.exec_kept = None;
             }

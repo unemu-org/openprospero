@@ -89,7 +89,7 @@ The design predicted 228 cases, LLVM 159/159 and unemups4 145/203. Differences:
 | `s_cbranch_execz/execnz` | EXEC shared by the wave, not divergent | `EXEC == 0` of the whole wave, exactly |
 | | EXEC per lane or divergent | **the EXEC bit of its own lane (H-lane)**; arms and loops with such an exit are a per-lane region |
 | `s_cbranch_vccz/vccnz` | VCC shared by the wave, not divergent | `VCC == 0` of the whole wave, exactly |
-| | VCC = EXEC ∧ U, U ∈ {0, −1} shared by the wave | "U = −1", only in an arm of an EXEC test that lanes in EXEC take, with EXEC unchanged since the entry (review C4): every invocation there is a lane in EXEC, so the answer is exact (with H-lane); also on the live side of a W3 kill with EXEC a copy or WQM of the tested mask (`Flow::wave_nonzero`, `s35-vcc-uniform.md`) |
+| | VCC = EXEC ∧ U, U ∈ {0, −1} shared by the wave | "U = −1", only in an arm of an EXEC test that lanes in EXEC take, with EXEC unchanged since the entry (review C4): every invocation there is a lane in EXEC, so the answer is exact (with H-lane); also on the live side of a W3 kill with EXEC a copy or WQM of the tested mask (`Flow::wave_nonzero`, `s35-vcc-uniform.md`), including a copy saved by `*_saveexec_b64` and restored (`s35-ps-ancillary.md`) |
 | | any other per-lane VCC | **named error O-3** |
 
 - **Uniformity analysis (O-3):**

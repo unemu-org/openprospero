@@ -2076,3 +2076,82 @@ fn unsupported_ps_system_inputs_are_refused_by_name() {
         .to_string();
     assert!(error.contains("PS system input (ANCILLARY)"), "{error}");
 }
+
+/// The render-target index extract of the LN ln30 layered passes
+/// (`docs/research/s35-ps-ancillary.md`): `v_bfe_u32 v2, v2, 16, 11` reads only bits
+/// [26:16] of ANCILLARY. A layered draw supplies them from the host `Layer` input;
+/// outside a layered draw the input is refused by name. The flag keys the module.
+#[test]
+fn ancillary_render_target_index_reads_the_host_layer() {
+    let pixel = |layered: bool| {
+        let mut a = abi();
+        a.launch = launch::pixel(a.shader.rsrc1, a.shader.rsrc2, 0x2020, 0x2020).unwrap();
+        a.with_io(opgpu_drawstate::state::ShaderIo {
+            vs_out_config: 0,
+            pos_format: 4,
+            ps_input_ena: 0x2020,
+            ps_input_addr: 0x2020,
+            ps_in_control: 1,
+            baryc_cntl: 0,
+            z_format: 0,
+            col_format: 9,
+            ps_input_cntl: [0; 32],
+            primitive_id_en: 0,
+        })
+        .with_layer(layered)
+    };
+    // v_bfe_u32 v2, v2, 16, 11; v_cvt_f32_u32 v4, v2; v5..v7 constants.
+    let mut code = vec![0xd290_0002, 0x022d_2102, 0x7e08_0d02];
+    for r in 5..8 {
+        code.extend(mov(r, 0));
+    }
+    let code = finish(code);
+    let p = Program::build(&code, Kind::Shader).unwrap();
+    let error = opgpu_gcn_spirv::compile(&p, &mut pixel(false))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("PS system input (ANCILLARY) outside a layered draw"),
+        "{error}"
+    );
+    assert_ne!(
+        pixel(false).compilation_key(),
+        pixel(true).compilation_key()
+    );
+    let words = opgpu_gcn_spirv::compile(&p, &mut pixel(true)).unwrap();
+    let path = std::env::temp_dir().join(format!(
+        "s35-ps-ancillary-{}-{:016x}.spv",
+        std::process::id(),
+        fingerprint(&words)
+    ));
+    let bytes: Vec<_> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    std::fs::write(&path, bytes).unwrap();
+    let val = std::process::Command::new("spirv-val")
+        .args(["--target-env", "vulkan1.1"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    let dis = std::process::Command::new("spirv-dis")
+        .arg(&path)
+        .output()
+        .unwrap();
+    std::fs::remove_file(&path).unwrap();
+    assert!(
+        val.status.success(),
+        "{}",
+        String::from_utf8_lossy(&val.stderr)
+    );
+    let text = String::from_utf8_lossy(&dis.stdout);
+    assert!(text.contains("BuiltIn Layer"), "{text}");
+    assert!(!text.contains("Capability Geometry"), "{text}");
+    // A program the proof does not cover (a plain read) keeps the refusal, layered too.
+    let mut plain = vec![0x7e08_0302]; // v_mov_b32 v4, v2
+    for r in 5..8 {
+        plain.extend(mov(r, 0));
+    }
+    let plain = Program::build(&finish(plain), Kind::Shader).unwrap();
+    let error = opgpu_gcn_spirv::compile(&plain, &mut pixel(true))
+        .unwrap_err()
+        .to_string();
+    assert!(error.ends_with("PS system input (ANCILLARY)"), "{error}");
+}
