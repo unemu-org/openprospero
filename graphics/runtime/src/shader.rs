@@ -119,6 +119,24 @@ impl std::hash::Hash for LayerOutput {
     }
 }
 
+/// Compilation-key field of a depth-export draw (`GraphicsAbi::with_depth_export`):
+/// whether the draw's pixel shader exports depth (every stage of the draw
+/// then masks `NONFINITE_DEPTH_EXPORT` as a refusal), and for the pixel
+/// shader the PA_SC_VPORT_ZMIN/ZMAX clamp bits. It hashes nothing when off,
+/// so every key without a depth export keeps its previous hash.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DepthExport {
+    pub(crate) draw: bool,
+    pub(crate) range: Option<[u32; 2]>,
+}
+impl std::hash::Hash for DepthExport {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        if self.draw || self.range.is_some() {
+            (self.draw, self.range).hash(state);
+        }
+    }
+}
+
 // Executor refusal bits, separate from the recompiler's program-fault bits.
 pub(crate) const LANE_DESCRIPTOR: u32 = 1 << 30;
 pub(crate) const NONFINITE_POSITION: u32 = 1 << 31;
@@ -126,10 +144,14 @@ pub(crate) const RESIDENT_FEEDBACK: u32 = 1 << 29;
 /// A fragment executed some but not all of its MRT exports (S35 MRT): the
 /// CB slots it skipped would receive undefined values.
 pub(crate) const PARTIAL_MRT_EXPORT: u32 = 1 << 27;
+/// A fragment exported a NaN or infinite depth (`exp mrtz`). The admitted
+/// depth-export gap (ADR-019 amendment 2026-12-09) covers finite depths only.
+pub(crate) const NONFINITE_DEPTH_EXPORT: u32 = 1 << 26;
 pub(crate) const REFUSALS: u32 = LANE_DESCRIPTOR
     | NONFINITE_POSITION
     | RESIDENT_FEEDBACK
-    | PARTIAL_MRT_EXPORT;
+    | PARTIAL_MRT_EXPORT
+    | NONFINITE_DEPTH_EXPORT;
 /// Non-fatal: an image coordinate was converted by the float-to-fixed rule
 /// (`Diagnostic::ImageCoordinate`). The draw completes; reported once per shader.
 pub(crate) const COORDINATE_CONVERTED: u32 = opgpu_vulkan::DIAGNOSTIC_STATUS;
@@ -212,6 +234,7 @@ pub(crate) fn mrt_slot(col_format: u32, k: usize) -> Option<(usize, u32)> {
 pub(crate) fn fault_names(flags: u32) -> Vec<String> {
     let refusals = [
         (PARTIAL_MRT_EXPORT, "PartialMrtExport"),
+        (NONFINITE_DEPTH_EXPORT, "NonfiniteDepthExport"),
         (COORDINATE_CONVERTED, "ImageCoordinateConverted"),
         (RESIDENT_FEEDBACK, "ResidentFeedback"),
         (LANE_DESCRIPTOR, "LaneDescriptor"),
@@ -283,6 +306,13 @@ pub struct GraphicsAbi {
     dx_clip: bool,
     depth_before_shader: bool,
     depth_clear: Option<u32>,
+    /// A pixel depth export (`exp mrtz`) and its PA_SC_VPORT_ZMIN/ZMAX clamp,
+    /// as f32 bits (`with_depth_export`). Pixel shader only.
+    depth_export: Option<[u32; 2]>,
+    /// The draw's pixel shader exports depth (`with_depth_export`), for every
+    /// stage: all stages of a draw share its fault word, so each one treats
+    /// `NONFINITE_DEPTH_EXPORT` as a refusal, not as a fatal fault.
+    depth_export_draw: bool,
     /// Per CB slot (one nibble each, like SPI_SHADER_COL_FORMAT): the GCN
     /// CB conversion the pixel export performs in the shader, so the host
     /// attachment stores the value exactly. See `EXPORT_ROUND_*`.
@@ -348,6 +378,7 @@ pub(crate) struct AbiKey {
     dx_clip: bool,
     depth_before_shader: bool,
     depth_clear: Option<u32>,
+    depth_export: DepthExport,
     export_rounding: u32,
     images: Vec<(usize, Vec<Vec<u32>>, Vec<Vec<u32>>)>,
     /// Admission of a per-lane SCC branch depends on these proofs.
@@ -407,6 +438,10 @@ impl GraphicsAbi {
             dx_clip: self.shader.stage == Stage::Vs && self.dx_clip,
             depth_before_shader: self.shader.stage == Stage::Ps && self.depth_before_shader,
             depth_clear: self.depth_clear,
+            depth_export: DepthExport {
+                draw: self.depth_export_draw,
+                range: self.depth_export,
+            },
             export_rounding: if self.shader.stage == Stage::Ps {
                 self.export_rounding
             } else {
@@ -550,6 +585,10 @@ impl GraphicsAbi {
             ),
         );
         fields.insert("user_sgprs", key_fingerprint(&self.shader.user_data));
+        if self.depth_export_draw {
+            // Only depth-export draws carry this field.
+            fields.insert("depth_export", key_fingerprint(&self.depth_export));
+        }
         if let Some(rates) = self.instancing {
             // Only instanced draws carry this field: single-instance maps are unchanged.
             fields.insert("instancing", key_fingerprint(&rates));
@@ -657,6 +696,8 @@ impl GraphicsAbi {
             dx_clip: false,
             depth_before_shader: false,
             depth_clear: None,
+            depth_export: None,
+            depth_export_draw: false,
             export_rounding: 0,
             params: vec![],
             corners: vec![],
@@ -754,6 +795,23 @@ impl GraphicsAbi {
             .map(f32::to_bits);
         self
     }
+    /// A pixel shader depth export (`exp mrtz`, ADR-019 amendment 2026-12-09
+    /// "pixel-shader depth export into 16-bit depth"): the export writes
+    /// `FragDepth` with the depth-replacing mode, clamped to
+    /// `[zmin, zmax]` (PA_SC_VPORT_ZMIN_0/ZMAX_0) as the DB does. Draw
+    /// admission (`draw.rs`, `validate_depth_export` and
+    /// `depth_export_proof`) decides the subset: 32_R, late Z, one export on
+    /// every path, no EXEC write, a clamp range inside the host viewport's.
+    /// Set it on every stage of such a draw: they share the draw's fault
+    /// word, and a stage without it would read the pixel shader's
+    /// `NONFINITE_DEPTH_EXPORT` refusal as a fatal fault (`wave_faulted`).
+    pub fn with_depth_export(mut self, range: Option<(f32, f32)>) -> Self {
+        self.depth_export_draw = range.is_some();
+        self.depth_export = range
+            .filter(|_| self.shader.stage == Stage::Ps)
+            .map(|(lo, hi)| [lo.to_bits(), hi.to_bits()]);
+        self
+    }
     /// GCN CB conversion of pixel exports per slot (`EXPORT_ROUND_*`
     /// nibbles); admission (draw_colour.rs) decides it. Zero for every
     /// target that stores the exported value unchanged (RGBA8 included).
@@ -825,6 +883,53 @@ impl GraphicsAbi {
         let addr = self.address(s, 8)?;
         let (p, _) = s.physical();
         Ok(s.op1(Op::ConvertUToPtr, p, addr)?)
+    }
+    /// `exp mrtz` under `with_depth_export` (32_R: X is the depth). Draw
+    /// admission proves one such export on every path of a program without
+    /// EXEC writes, so every fragment the guest keeps writes `FragDepth` here.
+    /// The DB clamps the exported depth to PA_SC_VPORT_ZMIN/ZMAX; the host
+    /// then converts it to the attachment format (Z_16: the accepted gap of
+    /// at most one UNORM16 code). A NaN or infinite depth refuses the draw.
+    fn export_depth(&mut self, s: &mut Spv, e: &ExportSite, x: Word, live: Word) -> R<()> {
+        let Some([zmin, zmax]) = self.depth_export else {
+            return Err(AbiError::Unsupported("export target"));
+        };
+        if e.compr || e.en & 1 == 0 || e.done {
+            return Err(AbiError::Unsupported("partial depth export"));
+        }
+        let z = s.op1(Op::Bitcast, s.t.f32, x)?;
+        let finite = self.finite(s, z)?;
+        let bad = s.op1(Op::LogicalNot, s.t.bool, finite)?;
+        let bad = s.op2(Op::LogicalAnd, s.t.bool, live, bad)?;
+        self.record(s, NONFINITE_DEPTH_EXPORT, bad)?;
+        let lo = s.b.constant_bit32(s.t.f32, zmin);
+        let hi = s.b.constant_bit32(s.t.f32, zmax);
+        // GLSL.std.450 FClamp (43) is min(max(z, lo), hi) for finite z.
+        let clamped = s.b.ext_inst(
+            s.t.f32,
+            None,
+            s.glsl,
+            43,
+            [Operand::IdRef(z), Operand::IdRef(lo), Operand::IdRef(hi)],
+        )?;
+        // A defined value for a refused invocation.
+        let depth = s.select(s.t.f32, finite, clamped, lo)?;
+        if e.vm {
+            // VM on the depth export: the valid mask is EXEC here, as for a
+            // completion export.
+            let exported = s.load(s.t.bool, self.exported)?;
+            let valid = s.op2(Op::LogicalAnd, s.t.bool, exported, live)?;
+            s.store(self.exported, valid)?;
+        }
+        let yes = s.b.id();
+        let merge = s.b.id();
+        s.b.selection_merge(merge, SelectionControl::NONE)?;
+        s.b.branch_conditional(live, yes, merge, [])?;
+        s.b.begin_block(Some(yes))?;
+        s.store(self.fragdepth, depth)?;
+        s.b.branch(merge)?;
+        s.b.begin_block(Some(merge))?;
+        Ok(())
     }
     fn record(&self, s: &mut Spv, bit: u32, when: Word) -> R<()> {
         let bit = s.u32c(bit);
@@ -1328,7 +1433,10 @@ impl HostAbi for GraphicsAbi {
                 self.interface.push(self.layer_output);
             }
         } else {
-            if self.depth_clear.is_some() {
+            if self.depth_clear.is_some() && self.depth_export.is_some() {
+                return Err(AbiError::Unsupported("depth export with a depth clear"));
+            }
+            if self.depth_clear.is_some() || self.depth_export.is_some() {
                 self.fragdepth = s.global(s.t.f32, StorageClass::Output);
                 s.b.decorate(
                     self.fragdepth,
@@ -1774,6 +1882,9 @@ impl HostAbi for GraphicsAbi {
             }
             return Ok(());
         }
+        if self.shader.stage == Stage::Ps && e.target == ExportTarget::MrtZ {
+            return self.export_depth(s, e, data[0], live);
+        }
         if let ExportTarget::Param(n) = e.target {
             if self.no_params {
                 return Ok(());
@@ -2110,7 +2221,15 @@ impl HostAbi for GraphicsAbi {
         // invocation epilogue. A previous local fatal fault must stop its loops.
         let pending = s.load(s.t.u32, self.pending_faults)?;
         let value = s.or(s.t.u32, value, pending)?;
-        let mask = s.u32c(!(REFUSALS | DIAGNOSTICS));
+        // Only a depth-export draw can raise NONFINITE_DEPTH_EXPORT, and every
+        // stage of it (they share the fault word) must not stop on it. Every
+        // other module keeps its previous constant (and bytes).
+        let refusals = if self.depth_export_draw {
+            REFUSALS
+        } else {
+            REFUSALS & !NONFINITE_DEPTH_EXPORT
+        };
+        let mask = s.u32c(!(refusals | DIAGNOSTICS));
         let value = s.and(s.t.u32, value, mask)?;
         let faulted = s.nz(value)?;
         if self.helper != 0 {
@@ -2228,10 +2347,11 @@ impl HostAbi for GraphicsAbi {
         }
         if model == ExecutionModel::Fragment {
             s.b.execution_mode(main, ExecutionMode::OriginUpperLeft, []);
-            if self.depth_clear.is_some() {
+            if self.depth_clear.is_some() || self.depth_export.is_some() {
                 s.b.execution_mode(main, ExecutionMode::DepthReplacing, []);
             }
-            if self.depth_before_shader && self.depth_clear.is_none() {
+            if self.depth_before_shader && self.depth_clear.is_none() && self.depth_export.is_none()
+            {
                 s.b.execution_mode(main, ExecutionMode::EarlyFragmentTests, []);
             }
         }
@@ -2645,6 +2765,23 @@ mod tests {
         )* }; }
         distinct! { col_format = 4, no_params = false, depth_before_shader = true, depth_clear = Some(0.75f32.to_bits()) }
         distinct! { scalar_loads = std::collections::BTreeSet::from([7]) }
+        // A depth export and its clamp range change the module; none is the
+        // historical key and fingerprint.
+        distinct! { depth_export = Some([0, 1f32.to_bits()]), depth_export_draw = true }
+        assert_ne!(
+            make().with_depth_export(Some((0.0, 1.0))).compilation_key(),
+            make().with_depth_export(Some((0.0, 0.5))).compilation_key()
+        );
+        assert_eq!(key, make().with_depth_export(None).compilation_key());
+        assert_eq!(
+            key_fingerprint(&DepthExport::default()),
+            key_fingerprint(&())
+        );
+        assert!(make()
+            .with_depth_export(Some((0.0, 1.0)))
+            .specialization_fields()
+            .contains_key("depth_export"));
+        assert!(!make().specialization_fields().contains_key("depth_export"));
         // No proofs: the key's fingerprint is the historical one.
         assert_eq!(
             key_fingerprint(&ScalarLoadProofs(vec![])),

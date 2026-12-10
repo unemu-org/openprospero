@@ -6070,6 +6070,159 @@ fn setup_d16_gpu_comparisons_and_depth_only_writeback() {
     }
 }
 
+/// Depth-export draws outside the amendment's subset refuse by name before any
+/// GPU work, with pixels and EOP preserved: two depth exports on a path, a
+/// Z_32_FLOAT target and a 16-bit Z export format. (A program that writes
+/// EXEC is refused by `depth_export_proof`, unit-tested in
+/// `draw_programs.rs`; this fixture's buffer-only PS refuses it earlier.)
+#[test]
+fn depth_export_outside_the_subset_is_refused_by_name() {
+    use opgpu_drawstate::regs::reg;
+    use opgpu_pm4::words::to_bytes;
+    let z_vm = [0xf8001081, 0]; // exp mrtz v0, off, off, off vm
+    let colour = [
+        0x7e0002f0, 0x7e0202f2, 0x7e040280, 0x7e0602f2, 0xf800180f, 0x03020100, 0xbf810000,
+    ];
+    let one = [&[0x7e0002f0][..], &z_vm, &colour].concat();
+    let cases: [(&[u32], u32, u32, &str); 3] = [
+        (
+            &[&[0x7e0002f0][..], &z_vm, &z_vm, &colour].concat(),
+            1,
+            1,
+            "skipped_depth_export_sequence",
+        ),
+        (&one, 1, 3, "skipped_depth_export_z32_float"),
+        (&one, 4, 1, "skipped_depth_export_format"),
+    ];
+    for (ps, z_format, z_info, reason) in cases {
+        let mut dump = setup_depth_fixture((7 << 4) | 6, false);
+        inject_setup_context(
+            &mut dump,
+            &[
+                (reg::SPI_SHADER_Z_FORMAT, z_format),
+                (reg::DB_SHADER_CONTROL, 0x11),
+                (reg::DB_Z_INFO, z_info | (5 << 20)),
+            ],
+        );
+        page_mut(&mut dump, 0)[256..256 + ps.len() * 4].copy_from_slice(&to_bytes(ps));
+        assert_refusal_preserves_pixels_and_eop(dump, reason);
+    }
+}
+
+/// ADR-019 amendment 2026-12-09 "pixel-shader depth export into 16-bit depth"
+/// (S35 ln30, `docs/research/s35-zexport.md`): a PS writes depth with
+/// `exp mrtz` (32_R, EARLY_Z_THEN_LATE_Z) into the D16 fixture (stored 0.25,
+/// interpolated depth 0.5). The test and the write use the exported depth,
+/// clamped to PA_SC_VPORT_ZMIN/ZMAX; the stored code may differ from the
+/// nearest code by one (the accepted gap), exact codes stay exact. A NaN
+/// depth refuses the draw and keeps the target. Authored words (LLVM
+/// `llvm-mc -mcpu=gfx701`).
+#[test]
+#[ignore = "requires headless Vulkan; pixel depth export into D16: clamp, late tests, nonfinite refusal"]
+fn depth_export_into_d16_writes_the_clamped_shader_depth() {
+    use opgpu_drawstate::regs::reg;
+    use opgpu_pm4::words::to_bytes;
+    let always = (7 << 4) | 6;
+    let less = (1 << 4) | 6;
+    // (DB_DEPTH_CONTROL, ZMIN, ZMAX, exported depth, covered pixel's
+    // expected code).
+    for (control, zmin, zmax, depth, expected) in [
+        (always, 0.0f32, 1.0f32, 0.3f32, Some(0.3 * 65535.0)),
+        // The interpolated 0.5 would fail LESS against 0.25; the export passes.
+        (less, 0.0, 1.0, 0.1, Some(0.1 * 65535.0)),
+        (less, 0.0, 1.0, 0.3, Some(f64::from(0x4000))),
+        (always, 0.0, 1.0, 1.5, Some(65535.0)),
+        (always, 0.0, 1.0, -0.5, Some(0.0)),
+        (always, 0.0, 1.0, f32::INFINITY, None),
+        (always, 0.0, 0.75, 0.9, Some(0.75 * 65535.0)),
+        // A nonzero ZMIN raises the export; under LESS the clamped 0.4
+        // fails against the stored 0.25, the unclamped 0.1 would pass.
+        (always, 0.4, 1.0, 0.1, Some(0.4 * 65535.0)),
+        (less, 0.4, 1.0, 0.1, Some(f64::from(0x4000))),
+        (always, 0.0, 1.0, f32::NAN, None),
+    ] {
+        let mut dump = setup_depth_fixture(control, false);
+        inject_setup_context(
+            &mut dump,
+            &[
+                (reg::SPI_SHADER_Z_FORMAT, 1),
+                (reg::DB_SHADER_CONTROL, 0x11),
+                (reg::PA_SC_VPORT_ZMIN_0, zmin.to_bits()),
+                (reg::PA_SC_VPORT_ZMAX_0, zmax.to_bits()),
+            ],
+        );
+        // v_mov_b32 v0, depth; exp mrtz v0, off, off, off vm; the fixture's
+        // colour moves; exp mrt0 v0, v1, v2, v3 done vm; s_endpgm.
+        let ps = [
+            0x7e0002ff,
+            depth.to_bits(),
+            0xf8001081,
+            0,
+            0x7e0002f0,
+            0x7e0202f2,
+            0x7e040280,
+            0x7e0602f2,
+            0xf800180f,
+            0x03020100,
+            0xbf810000,
+        ];
+        page_mut(&mut dump, 0)[256..256 + ps.len() * 4].copy_from_slice(&to_bytes(&ps));
+        let (_, _, states) = rectangle_capture_states(&dump);
+        let d = states.last().unwrap();
+        let surface = opgpu_surface::resolve::depth_plane(
+            &opgpu_tiling::Tables::liverpool(opgpu_tiling::RowSize::Kib2),
+            &d.depth.target.unwrap(),
+        )
+        .unwrap();
+        let mut runtime = Runtime::default();
+        runtime.lane.draws = Some(Default::default());
+        let mut pages = PageImages::default();
+        let mut out = Output::default();
+        let summaries = dump
+            .replay(&mut runtime, &mut pages, &mut Time, &mut out)
+            .unwrap();
+        let case = format!("control={control:#x} zmin={zmin} zmax={zmax} depth={depth}");
+        let engine = runtime.lane.draws.as_ref().unwrap();
+        if expected.is_some() {
+            assert_eq!(
+                (summaries[0].executed_draws, summaries[0].skipped_draws),
+                (1, 0),
+                "{case}: {:?}",
+                engine.refusals
+            );
+            assert_label_and_interrupt(&out);
+        } else {
+            assert_eq!(summaries[0].executed_draws, 0, "{case}");
+            assert_eq!(
+                engine.refusals.get("skipped_depth_export_nonfinite"),
+                Some(&1),
+                "{case}: {:?}",
+                engine.refusals
+            );
+        }
+        let mut bytes = vec![0; 8192];
+        runtime
+            .device
+            .mappings
+            .read(&pages, 2, surface.base, &mut bytes)
+            .unwrap();
+        for (x, y, covered) in [(8, 55, true), (55, 8, false)] {
+            let at = surface.levels[0].layout.offset(x, y, 0) as usize;
+            let got = f64::from(u16::from_le_bytes(bytes[at..at + 2].try_into().unwrap()));
+            let want = match expected {
+                Some(code) if covered => code,
+                _ => f64::from(0x4000),
+            };
+            // Exact codes convert exactly; others within one code.
+            let tolerance = if want.fract() == 0.0 { 0.0 } else { 1.0 };
+            assert!(
+                (got - want).abs() <= tolerance,
+                "{case} ({x},{y}) depth={got} expected={want}"
+            );
+        }
+    }
+}
+
 /// S35 ln19 depth-bounds cases on the D16 fixture: stored depth 0.25
 /// (0x4000), fragments at 0.5 (0x8000). Each is (DB_DEPTH_CONTROL, [MIN, MAX],
 /// pass). Inside/outside are chosen so that a test of the fragment's own depth

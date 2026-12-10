@@ -36,6 +36,9 @@ pub(super) struct Analyzed {
     /// Static `exp` instructions to `pos0` (index 0) and to `mrt0..7` (1..=8),
     /// Count only data-bearing exports; the decoder visits only reachable code.
     pub output_exports: [usize; 9],
+    /// The program side of a pixel depth export (`depth_export_proof`):
+    /// Ok, or the refusal a draw with Z export enabled gets.
+    pub depth_export: Result<(), &'static str>,
     pub validation: Result<(), &'static str>,
     /// Scalar loads without a static cover whose draw-time no-fault proof the
     /// per-lane SCC rule may consult
@@ -52,6 +55,65 @@ pub(super) struct Analyzed {
     /// `exec_mask_refusal`. Always None for a main program.
     pub callee_coverage_refusal: Option<(crate::textures::MaskRefusal, Vec<u32>)>,
 }
+/// ADR-019 amendment 2026-12-09 "pixel-shader depth export into 16-bit
+/// depth": a single depth export on every path. Exactly one `exp mrtz`
+/// (X enabled, not compressed, not DONE), in a block that runs once on every
+/// entry-to-`s_endpgm` path (`shader::exports::once_on_every_path`), and no
+/// EXEC write, so every lane the guest keeps exports its depth (no partial
+/// depth export). A program with calls refuses: a callee could export or
+/// write EXEC. Run once per analysed program; a program without `exp mrtz`
+/// costs one scan.
+pub(super) fn depth_export_proof(program: &Program) -> Result<(), &'static str> {
+    let mut sites = program
+        .insts
+        .iter()
+        .enumerate()
+        .filter_map(|(k, (_, i))| match i.body {
+            Body::Exp {
+                target: ExportTarget::MrtZ,
+                en,
+                compr,
+                done,
+                ..
+            } => Some((k, en, compr, done)),
+            _ => None,
+        });
+    let Some((at, en, compr, done)) = sites.next() else {
+        return Err("skipped_depth_export_sequence");
+    };
+    if sites.next().is_some() {
+        return Err("skipped_depth_export_sequence");
+    }
+    if en & 1 == 0 || compr || done {
+        return Err("skipped_depth_export_partial");
+    }
+    if program
+        .blocks
+        .iter()
+        .any(|b| matches!(b.term, Terminator::Call { .. }))
+    {
+        return Err("skipped_depth_export_call");
+    }
+    if program
+        .insts
+        .iter()
+        .any(|(_, i)| opgpu_gcn::cfg::exec::scalar_writes(i).regs & (3 << 126) != 0)
+    {
+        return Err("skipped_depth_export_exec");
+    }
+    let block = program
+        .blocks
+        .iter()
+        .position(|b| b.insts.contains(&at))
+        .ok_or("skipped_depth_export_sequence")?;
+    let graph = opgpu_gcn::cfg::Graph::of(program);
+    let exits = crate::shader::exports::exits(program);
+    if !crate::shader::exports::once_on_every_path(&graph, &exits, block) {
+        return Err("skipped_depth_export_sequence");
+    }
+    Ok(())
+}
+
 impl Analyzed {
     /// Use the cached classification before descriptor discovery, including on
     /// translation hits. `None` disables proof collection and its allocations.
@@ -99,6 +161,7 @@ impl Analyzed {
             conditional,
             parameter_exports,
             output_exports,
+            depth_export: depth_export_proof(&program),
             code: Arc::new(Code::new(&program)),
             calls: program
                 .blocks
@@ -810,6 +873,75 @@ mod tests {
     fn outputs(body: &[u32]) -> Analyzed {
         let code = [&MOVES[..], body].concat();
         Analyzed::new(Program::build(&code, Kind::Shader).unwrap())
+    }
+
+    /// ADR-019 amendment 2026-12-09: one 32_R depth export on every path of
+    /// a program without EXEC writes or calls. Encodings from LLVM
+    /// `llvm-mc -mcpu=gfx701`.
+    #[test]
+    fn depth_export_proof_admits_one_unconditional_export() {
+        const Z_VM: [u32; 2] = [0xf8001081, 4]; // exp mrtz v4, off, off, off vm
+        const Z: [u32; 2] = [0xf8000081, 4]; // exp mrtz v4, off, off, off
+        let proof = |body: &[u32]| {
+            let code = [&MOVES[..], &[0x7e0802ff, 0x3e99999a], body].concat();
+            let program = Program::build(&code, Kind::Shader).unwrap();
+            assert_eq!(
+                Analyzed::new(program.clone()).depth_export,
+                depth_export_proof(&program)
+            );
+            depth_export_proof(&program)
+        };
+        let tail = [EXP_MRT0_DONE[0], EXP_MRT0_DONE[1], END];
+        assert_eq!(proof(&[&Z_VM[..], &tail].concat()), Ok(()));
+        assert_eq!(proof(&[&Z[..], &tail].concat()), Ok(()));
+        // After a selection, in the common tail.
+        assert_eq!(
+            proof(&[&[S_CMP_EQ_0_0, 0xbf840000][..], &Z_VM, &tail].concat()),
+            Ok(())
+        );
+        let sequence = Err("skipped_depth_export_sequence");
+        assert_eq!(proof(&tail), sequence, "no depth export");
+        assert_eq!(proof(&[&Z_VM[..], &Z_VM, &tail].concat()), sequence);
+        // In one arm only: s_cbranch_scc0 over the export.
+        assert_eq!(
+            proof(&[&[S_CMP_EQ_0_0, 0xbf840002][..], &Z_VM, &tail].concat()),
+            sequence
+        );
+        // In both arms: two static exports.
+        assert_eq!(
+            proof(
+                &[
+                    &[S_CMP_EQ_0_0, 0xbf840003][..],
+                    &Z_VM,
+                    &[0xbf820002],
+                    &Z_VM,
+                    &tail
+                ]
+                .concat()
+            ),
+            sequence
+        );
+        let partial = Err("skipped_depth_export_partial");
+        for z in [
+            [0xf8001080, 0],      // exp mrtz off, off, off, off vm
+            [0xf800148f, 0x0404], // exp mrtz v4, v4, v4, v4 compr vm
+            [0xf8001881, 4],      // exp mrtz v4, off, off, off done vm
+        ] {
+            assert_eq!(proof(&[&z[..], &tail].concat()), partial, "{z:x?}");
+        }
+        // A call: the callee could export or write EXEC
+        // (s_swappc_b64 s[2:3], s[0:1]).
+        assert_eq!(
+            proof(&[&[0xbe822100][..], &Z_VM, &tail].concat()),
+            Err("skipped_depth_export_call")
+        );
+        // EXEC writes: s_mov_b64 exec, -1 and s_wqm_b64 exec, exec.
+        for write in [0xbefe04c1, 0xbefe0a7e] {
+            assert_eq!(
+                proof(&[&[write][..], &Z_VM, &tail].concat()),
+                Err("skipped_depth_export_exec")
+            );
+        }
     }
 
     #[test]

@@ -4960,3 +4960,208 @@ fn pos_z_and_pos_w_admit_only_the_exact_subset() {
     d.raster.su_sc_mode_cntl |= 0x800;
     assert!(check(&d).is_ok());
 }
+
+/// The fixture's draw with the ln30 depth-export state: Z_16 target, LEQUAL
+/// test and write, 32_R Z export, EARLY_Z_THEN_LATE_Z, clamp [0, 1].
+fn depth_export_snapshot() -> (opgpu_pm4::ShadowRegs, PacketState, DrawPacket) {
+    use opgpu_drawstate::regs::reg;
+    let (_, _, mut snapshots) =
+        crate::capture_states::rectangle_capture_snapshots(&fixture::fixture());
+    let (mut regs, packets, packet) = snapshots.remove(0);
+    for (r, v) in [
+        (reg::DB_DEPTH_CONTROL, (3 << 4) | 6), // LEQUAL, test and write
+        (reg::DB_Z_INFO, 1 | (5 << 20)),       // Z_16
+        (reg::DB_STENCIL_INFO, 0),
+        (reg::DB_DEPTH_INFO, 0xc20),
+        (reg::DB_Z_READ_BASE, 0x1_0004_0000u64 as u32 >> 8),
+        (reg::DB_Z_WRITE_BASE, 0x1_0004_0000u64 as u32 >> 8),
+        (reg::DB_DEPTH_SIZE, 7 | (7 << 11)),
+        (reg::DB_DEPTH_SLICE, 63),
+        (reg::DB_DEPTH_VIEW, 0),
+        (reg::SPI_SHADER_Z_FORMAT, 1),
+        (reg::DB_SHADER_CONTROL, 0x11), // Z_EXPORT_ENABLE, EARLY_Z_THEN_LATE_Z
+        (reg::PA_SC_VPORT_ZMIN_0, 0),
+        (reg::PA_SC_VPORT_ZMAX_0, 1f32.to_bits()),
+    ] {
+        regs.write(r, [v]).unwrap();
+    }
+    (regs, packets, packet)
+}
+
+/// ADR-019 amendment 2026-12-09 "pixel-shader depth export into 16-bit depth"
+/// (S35 ln30): the admitted state subset, and every refusal by name.
+#[test]
+fn depth_export_admits_only_the_amendment_subset() {
+    use opgpu_drawstate::regs::reg;
+    let (regs, packets, packet) = depth_export_snapshot();
+    let base = state::derive(&regs, &packets, packet);
+    assert!(depth_export(&base));
+    assert!(validate_depth_export(&base, &regs).is_ok());
+    let refused = |d: &DrawState, regs: &opgpu_pm4::ShadowRegs, name: &str| {
+        assert!(
+            matches!(validate_depth_export(d, regs), Err(DrawError::Skip(n)) if n == name),
+            "{name}: {:?}",
+            validate_depth_export(d, regs).err()
+        );
+    };
+    // LATE_Z is admitted too; a narrower clamp inside the viewport range.
+    let mut d = base.clone();
+    d.depth.shader_control = 0x01;
+    d.viewport.zmin = 0.25;
+    d.viewport.zmax = 0.75;
+    assert!(validate_depth_export(&d, &regs).is_ok());
+    let mut d = base.clone();
+    d.depth.shader_control = 0x10;
+    assert!(!depth_export(&d));
+    refused(&d, &regs, "skipped_depth_export_disabled");
+    for format in [2, 4, 9] {
+        let mut d = base.clone();
+        d.io.z_format = format;
+        refused(&d, &regs, "skipped_depth_export_format");
+    }
+    for bit in [1 << 1, 1 << 2, 1 << 8] {
+        let mut d = base.clone();
+        d.depth.shader_control |= bit;
+        refused(&d, &regs, "skipped_depth_export_stencil_or_mask");
+    }
+    // RE_Z, EARLY_Z_THEN_RE_Z, DEPTH_BEFORE_SHADER, conservative exports.
+    for control in [0x21, 0x31, 0x1011, 0x2011, 0x4011] {
+        let mut d = base.clone();
+        d.depth.shader_control = control;
+        refused(&d, &regs, "skipped_depth_export_order");
+    }
+    let mut d = base.clone();
+    d.depth.render_control = 1;
+    refused(&d, &regs, "skipped_depth_export_clear");
+    let mut z32 = regs.clone();
+    z32.write(reg::DB_Z_INFO, [3 | (5 << 20)]).unwrap();
+    refused(
+        &state::derive(&z32, &packets, packet),
+        &z32,
+        "skipped_depth_export_z32_float",
+    );
+    let mut none = regs.clone();
+    none.write(reg::DB_Z_INFO, [0]).unwrap();
+    refused(
+        &state::derive(&none, &packets, packet),
+        &none,
+        "skipped_depth_export_target",
+    );
+    // No depth or stencil test: nothing consumes the export.
+    let mut d = base.clone();
+    d.depth.depth_control = 0;
+    refused(&d, &regs, "skipped_depth_export_target");
+    for bit in [0x800, 0x1000, 0x2000] {
+        let mut d = base.clone();
+        d.raster.su_sc_mode_cntl |= bit;
+        refused(&d, &regs, "skipped_depth_export_polygon_offset");
+    }
+    // FORCE_SHADER_Z_ORDER, DISABLE_VIEWPORT_CLAMP and FORCE_HIZ_ENABLE =
+    // FORCE_ENABLE.
+    for over in [1 << 6, 1 << 16, 1] {
+        let mut r = regs.clone();
+        r.write(0xa003, [over]).unwrap();
+        refused(&base, &r, "skipped_depth_export_render_override");
+    }
+    // FORCE_HIZ_ENABLE = FORCE_DISABLE is admitted; FORCE_ENABLE stays inert
+    // for draws without a depth export.
+    let mut r = regs.clone();
+    r.write(0xa003, [2]).unwrap();
+    assert!(validate_depth_export(&base, &r).is_ok());
+    r.write(0xa003, [1]).unwrap();
+    assert!(db_render_override_inert(&r));
+    // The clamp range must be ordered, finite, in [0, 1] and inside the
+    // host viewport's depth range.
+    for (zmin, zmax, scale, offset) in [
+        (0.75, 0.25, 0.5, 0.5),
+        (f32::NAN, 1.0, 0.5, 0.5),
+        (0.0, 1.5, 0.5, 0.5),
+        (-0.5, 1.0, 0.5, 0.5),
+        (0.0, 1.0, 0.25, 0.5), // host range [0.25, 0.75]
+    ] {
+        let mut d = base.clone();
+        d.viewport.zmin = zmin;
+        d.viewport.zmax = zmax;
+        d.viewport.zscale = scale;
+        d.viewport.zoffset = offset;
+        refused(&d, &regs, "skipped_depth_export_viewport_clamp");
+    }
+}
+
+/// Review 1 P2 (s35-zexport): the VS and PS of a draw share one fault word,
+/// and every stage stops at its loop and subroutine checks (`wave_faulted`)
+/// when the word holds a fatal fault. The pixel shader's
+/// `NONFINITE_DEPTH_EXPORT` refusal must not be fatal in any stage of a
+/// depth-export draw: otherwise a VS wave that runs after a PS wave published
+/// it records `Fault::Wave` and the draw fails as a GPU fault instead of
+/// refusing as `skipped_depth_export_nonfinite`. Draws without a depth export
+/// keep the historical mask constant. Authored words (LLVM `llvm-mc
+/// -mcpu=gfx701`).
+#[test]
+fn every_stage_of_a_depth_export_draw_masks_the_nonfinite_depth_refusal() {
+    use crate::shader::{DIAGNOSTICS, NONFINITE_DEPTH_EXPORT, REFUSALS};
+    use opgpu_gcn_spirv::{
+        compile_full,
+        rspirv::{
+            dr::{load_words, Operand},
+            spirv::Op,
+        },
+    };
+    let (regs, packets, packet) = depth_export_snapshot();
+    let base = state::derive(&regs, &packets, packet);
+    assert!(depth_export(&base));
+    let mut plain = base.clone();
+    plain.depth.shader_control = 0;
+    plain.io.z_format = 0;
+    assert!(!depth_export(&plain));
+    // s_mov_b32 s4, 2; loop: s_sub_u32 s4, s4, 1; s_cmp_lg_u32 s4, 0;
+    // s_cbranch_scc1 loop. The loop check reads the shared fault word. The
+    // exported registers are written before the loop.
+    let counted = [0xbe840382, 0x80848104, 0xbf078004, 0xbf85fffd];
+    // VS: v_mov_b32 v4..v6, 0; v_mov_b32 v7, 1.0; the loop;
+    // exp pos0 v4, v5, v6, v7 done; s_endpgm.
+    let vs_moves = [0x7e080280, 0x7e0a0280, 0x7e0c0280, 0x7e0e02f2];
+    let vs_tail = [0xf80008cf, 0x07060504, 0xbf810000];
+    // PS: v_mov_b32 v0, 0.5; v1, 1.0; v2, 0; v3, 1.0; the loop;
+    // [exp mrtz v0, off, off, off vm]; exp mrt0 v0, v1, v2, v3 done vm;
+    // s_endpgm.
+    let ps_moves = [0x7e0002f0, 0x7e0202f2, 0x7e040280, 0x7e0602f2];
+    let z = [0xf8001081, 0];
+    let ps_tail = [0xf800180f, 0x03020100, 0xbf810000];
+    let vs = [&vs_moves[..], &counted, &vs_tail].concat();
+    let constants = |d: &DrawState, stage: Stage, code: &[u32]| {
+        let program = Program::build(code, Kind::Shader).unwrap();
+        let shader = d.shader(stage).unwrap().clone();
+        let mut abi = shader_abi(shader, d.launch(stage).unwrap(), d);
+        let words = compile_full(&program, &BTreeMap::new(), &mut abi, &Default::default())
+            .unwrap_or_else(|e| panic!("{stage:?}: {e:?}"));
+        load_words(&words)
+            .unwrap()
+            .types_global_values
+            .iter()
+            .filter(|i| i.class.opcode == Op::Constant)
+            .filter_map(|i| match i.operands.first() {
+                Some(Operand::LiteralBit32(v)) => Some(*v),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let refusing = !(REFUSALS | DIAGNOSTICS);
+    let historical = !((REFUSALS & !NONFINITE_DEPTH_EXPORT) | DIAGNOSTICS);
+    for (stage, code) in [
+        (Stage::Vs, vs.clone()),
+        (Stage::Ps, [&ps_moves[..], &counted, &z, &ps_tail].concat()),
+    ] {
+        let found = constants(&base, stage, &code);
+        assert!(found.contains(&refusing), "{stage:?}: depth-export mask");
+        assert!(!found.contains(&historical), "{stage:?}: fatal bit 26");
+    }
+    for (stage, code) in [
+        (Stage::Vs, vs.clone()),
+        (Stage::Ps, [&ps_moves[..], &counted, &ps_tail].concat()),
+    ] {
+        let found = constants(&plain, stage, &code);
+        assert!(found.contains(&historical), "{stage:?}: historical mask");
+        assert!(!found.contains(&refusing), "{stage:?}");
+    }
+}

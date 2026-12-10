@@ -3526,6 +3526,9 @@ impl DrawEngine {
                 );
                 return skip("skipped_graphics_export_sequence");
             }
+            if shader.stage == Stage::Ps && depth_export(d) {
+                p.depth_export.map_err(DrawError::Skip)?;
+            }
         }
         if d.targets.is_empty() && !db_output(d) {
             // Absence of attachments does not prove supported shaders or valid
@@ -5338,6 +5341,9 @@ impl DrawEngine {
         if flags & crate::shader::PARTIAL_MRT_EXPORT != 0 {
             return skip("skipped_mrt_partial_export");
         }
+        if flags & crate::shader::NONFINITE_DEPTH_EXPORT != 0 {
+            return skip("skipped_depth_export_nonfinite");
+        }
         self.prep_finish(draw_call, PrepPhase::DrawCall);
         self.finish_other(mark, 5);
         self.prep_finish(prep, PrepPhase::Draw);
@@ -6346,6 +6352,9 @@ pub(super) fn validate_state_route(
         }
         opgpu_vulkan::BlendState::decode(t.blend, !t.blend_enabled()).map_err(DrawError::Skip)?;
     }
+    if !d.null_ps && d.io.z_format != 0 {
+        validate_depth_export(d, regs)?;
+    }
     match (d.targets.first(), storage) {
         // No PS: no interpolated input and no export format (vertex_only).
         _ if d.null_ps => {
@@ -6355,7 +6364,7 @@ pub(super) fn validate_state_route(
         }
         // validate_mrt checked every attached slot's export format.
         _ if mrt => {
-            if d.io.ps_inputs() > 32 || !pos_format_admitted(d.io.pos_format) || d.io.z_format != 0 {
+            if d.io.ps_inputs() > 32 || !pos_format_admitted(d.io.pos_format) {
                 return skip("skipped_graphics_io");
             }
         }
@@ -6366,14 +6375,13 @@ pub(super) fn validate_state_route(
                 d.io.col_format,
                 colour::effective_alpha_to_mask(d, regs.get(0xa2dc)),
             )?;
-            if d.io.ps_inputs() > 32 || !pos_format_admitted(d.io.pos_format) || d.io.z_format != 0 {
+            if d.io.ps_inputs() > 32 || !pos_format_admitted(d.io.pos_format) {
                 return skip("skipped_graphics_io");
             }
         }
         _ => {
             if d.io.ps_inputs() > 32
                 || !pos_format_admitted(d.io.pos_format)
-                || d.io.z_format != 0
                 || !matches!(d.io.col_format, 4 | 9)
             {
                 return skip("skipped_graphics_io");
@@ -6722,6 +6730,88 @@ fn validate_db_render(d: &DrawState, regs: &opgpu_pm4::ShadowRegs) -> Result<(),
     }
     if !db_render_override_inert(regs) {
         return skip("skipped_depth_clear_render_override");
+    }
+    Ok(())
+}
+
+/// A pixel shader depth export the DB consumes: SPI_SHADER_Z_FORMAT and
+/// DB_SHADER_CONTROL.Z_EXPORT_ENABLE (`validate_depth_export` admits it).
+fn depth_export(d: &DrawState) -> bool {
+    !d.null_ps
+        && d.io.z_format != 0
+        && fields::db_shader_control::Z_EXPORT_ENABLE.is_set(d.depth.shader_control)
+}
+
+/// ADR-019 amendment 2026-12-09 "pixel-shader depth export into 16-bit
+/// depth" (S35 ln30, `docs/research/s35-zexport.md`): the admitted subset of
+/// a pixel shader depth export. Everything else refuses by name. The program
+/// side (one 32_R `exp mrtz` on every path, no EXEC write, no call) is
+/// `draw_programs::depth_export_proof`.
+fn validate_depth_export(d: &DrawState, regs: &opgpu_pm4::ShadowRegs) -> Result<(), DrawError> {
+    use fields::db_shader_control as c;
+    let control = d.depth.shader_control;
+    // SPI exports a depth the DB ignores: no contract for that pairing.
+    if !c::Z_EXPORT_ENABLE.is_set(control) {
+        return skip("skipped_depth_export_disabled");
+    }
+    // SPI_SHADER_Z_FORMAT 32_R: the depth is the X component.
+    if d.io.z_format != 1 {
+        return skip("skipped_depth_export_format");
+    }
+    if c::STENCIL_TEST_VAL_EXPORT_ENABLE.is_set(control)
+        || c::STENCIL_OP_VAL_EXPORT_ENABLE.is_set(control)
+        || c::MASK_EXPORT_ENABLE.is_set(control)
+    {
+        return skip("skipped_depth_export_stencil_or_mask");
+    }
+    // Late Z only. With a shader depth export the DB cannot test early, so
+    // EARLY_Z_THEN_LATE_Z tests late as well (Mesa radeonsi
+    // si_state_shaders.cpp programs it for depth-writing pixel shaders;
+    // only forced early tests override the order). Forced early Z
+    // (DEPTH_BEFORE_SHADER), re-Z and conservative depth exports refuse.
+    let order = c::Z_ORDER.get(control);
+    if c::DEPTH_BEFORE_SHADER.is_set(control)
+        || c::CONSERVATIVE_Z_EXPORT.get(control) != 0
+        || !matches!(order, 0 | 1)
+    {
+        return skip("skipped_depth_export_order");
+    }
+    if z_clear(d) || s_clear(d) {
+        return skip("skipped_depth_export_clear");
+    }
+    // The gap is for Z_16 targets. Z_32_FLOAT stores the clamped float as
+    // is; that exact route (denormals, host flushing) is not implemented.
+    match d.depth.target.map(|t| t.z_format()) {
+        Some(1) if db_active(d) => (),
+        Some(3) => return skip("skipped_depth_export_z32_float"),
+        _ => return skip("skipped_depth_export_target"),
+    }
+    // Whether the DB offsets an exported depth is not documented.
+    {
+        use fields::pa_su_sc_mode_cntl as su;
+        let offset = su::POLY_OFFSET_FRONT_ENABLE.mask()
+            | su::POLY_OFFSET_BACK_ENABLE.mask()
+            | su::POLY_OFFSET_PARA_ENABLE.mask();
+        if d.raster.su_sc_mode_cntl & offset != 0 {
+            return skip("skipped_depth_export_polygon_offset");
+        }
+    }
+    // FORCE_SHADER_Z_ORDER and DISABLE_VIEWPORT_CLAMP among others. Also
+    // FORCE_HIZ_ENABLE (bits 1:0) = FORCE_ENABLE, which the inert mask allows
+    // for other draws: whether forced HiZ culls on the rasterized Z range
+    // instead of the exported depth is not documented.
+    if !db_render_override_inert(regs) || regs.get(0xa003).unwrap_or(0) & 3 == 1 {
+        return skip("skipped_depth_export_render_override");
+    }
+    // The DB clamps the export to [ZMIN, ZMAX]; the clamped depth must lie in
+    // the host viewport's depth range, outside which Vulkan leaves a
+    // fragment depth undefined (no depth clamp is enabled on the host).
+    let (zmin, zmax) = (d.viewport.zmin, d.viewport.zmax);
+    let (near, far) = d.viewport.depth_range();
+    if !(0.0 <= zmin && zmin <= zmax && zmax <= 1.0)
+        || !(near.min(far) <= zmin && zmax <= near.max(far))
+    {
+        return skip("skipped_depth_export_viewport_clamp");
     }
     Ok(())
 }
@@ -8806,6 +8896,7 @@ pub(crate) fn shader_abi(
             fields::db_shader_control::DEPTH_BEFORE_SHADER.get(d.depth.shader_control) != 0,
         )
         .with_depth_clear(z_clear(d).then_some(d.depth.depth_clear))
+        .with_depth_export(depth_export(d).then_some((d.viewport.zmin, d.viewport.zmax)))
         .with_export_rounding(colour::export_rounding(d))
 }
 
