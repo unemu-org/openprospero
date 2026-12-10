@@ -1044,9 +1044,9 @@ impl DrawEngine {
                     })
                 })
                 .filter(|&(_, hi)| va < hi)
-                .map(|(lo, _)| (lo.saturating_sub(va) / 4).min(4096) as usize)
+                .map(|(lo, _)| (lo.saturating_sub(va) / 4).min(MAX_PROGRAM_WORDS as u64) as usize)
                 .min()
-                .unwrap_or(4096);
+                .unwrap_or(MAX_PROGRAM_WORDS);
         }
     }
     fn read_current_program(
@@ -7539,6 +7539,11 @@ pub fn read_program(
 ) -> Result<Program, Fault> {
     read_program_kind(maps, backing, ctx, va, Kind::Shader)
 }
+/// The longest shader or subroutine the backend decodes, in dwords (32 KiB).
+/// It bounds the decoding cost of an unterminated or hostile program. UE4's
+/// largest global pixel shaders on PS4 are about 4,900 dwords (S35 ln30,
+/// `docs/research/s35-io-loops.md`), past the earlier 16 KiB bound.
+pub(crate) const MAX_PROGRAM_WORDS: usize = 8192;
 /// Diagnostic census: the program with exactly the words it was built from,
 /// so a cached copy can be revalidated by comparing current bytes.
 pub(crate) fn read_program_words(
@@ -7554,7 +7559,7 @@ pub(crate) fn read_program_words(
         Kind::Shader
     };
     Ok(
-        read_program_prefix_words(maps, backing, ctx, va, kind, 4096)?
+        read_program_prefix_words(maps, backing, ctx, va, kind, MAX_PROGRAM_WORDS)?
             .expect("the full program budget returns a program or a fault"),
     )
 }
@@ -7574,8 +7579,10 @@ fn read_program_kind(
     va: u64,
     kind: Kind,
 ) -> Result<Program, Fault> {
-    Ok(read_program_prefix(maps, backing, ctx, va, kind, 4096)?
-        .expect("the full program budget returns a program or a fault"))
+    Ok(
+        read_program_prefix(maps, backing, ctx, va, kind, MAX_PROGRAM_WORDS)?
+            .expect("the full program budget returns a program or a fault"),
+    )
 }
 /// None means decoding needs bytes beyond the known-current prefix. Clamp
 /// speculative growth too: even unused bytes must not be read while pending.
@@ -7728,10 +7735,10 @@ fn read_program_prefix_words(
             }) => (),
             Err(e) => return Err(Fault::packet(va, format!("shader CFG: {e:?}")).into()),
         }
-        if words.len() == 4096 {
-            return Err(Fault::packet(va, "shader CFG exceeds 16 KiB").into());
+        if words.len() == MAX_PROGRAM_WORDS {
+            return Err(Fault::packet(va, "shader CFG exceeds 32 KiB").into());
         }
-        goal = (words.len() * 2).min(4096);
+        goal = (words.len() * 2).min(MAX_PROGRAM_WORDS);
     }
 }
 

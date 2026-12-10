@@ -688,18 +688,30 @@ struct CoverageFact {
     // comparison into WQM must not erase the difference from initial EXEC.
     predicate_coverage: CoverageValue,
     exec_derived: bool,
+    /// A complemented per-lane predicate `!P` (`s_not_b64`, `s_nor_b64`,
+    /// `s_nand_b64`, `s_xnor_b64`, research note `s35-io-loops.md`).
+    /// `predicate_coverage` keeps the bound S of `P`. `!P` has ones on every
+    /// lane whose `P` bit is 0, also lanes outside S and lanes the host has
+    /// no counterpart for, so its own coverage is all ones (`coverage`). Each
+    /// lane's own bit is exact on both sides (bitwise, per lane), but no
+    /// whole-wave test, EXEC write or per-lane read may see it. `binary`
+    /// rewrites every operation on it with De Morgan's laws, so `b & !P` is
+    /// `andn2(b, P)` and gets the bound rule of `andn2`.
+    outside: bool,
 }
 impl CoverageFact {
     const UNKNOWN: Self = Self {
         value: Some(CoverageValue::Unknown),
         predicate_coverage: CoverageValue::Unknown,
         exec_derived: false,
+        outside: false,
     };
     fn known(value: CoverageValue) -> Self {
         Self {
             value: Some(value),
             predicate_coverage: CoverageValue::Unknown,
             exec_derived: matches!(value, CoverageValue::Exec0 | CoverageValue::WqmExec0),
+            outside: false,
         }
     }
     fn unsupported(self) -> bool {
@@ -709,17 +721,33 @@ impl CoverageFact {
     /// predicate bounded by either.
     fn within_launch(self) -> bool {
         use CoverageValue::*;
-        matches!(
-            self.value.unwrap_or(self.predicate_coverage),
-            Exec0 | Const(0)
-        )
+        matches!(self.coverage(), Exec0 | Const(0))
     }
     fn coverage(self) -> CoverageValue {
+        if self.outside {
+            return CoverageValue::Const(u64::MAX);
+        }
         self.value.unwrap_or(self.predicate_coverage)
+    }
+    /// For a complement `!P`, the predicate `P` (`outside` documents the
+    /// representation); any other fact is returned unchanged.
+    fn uncomplemented(self) -> Self {
+        Self {
+            outside: false,
+            ..self
+        }
     }
     fn predicate(self) -> Self {
         if self.unsupported() {
             self
+        } else if self.outside {
+            // No compare runs under a complemented EXEC (EXEC writes of a
+            // complement refuse); keep the guard local anyway.
+            Self {
+                value: Some(CoverageValue::Unknown),
+                outside: false,
+                ..self
+            }
         } else {
             Self {
                 value: None,
@@ -730,15 +758,35 @@ impl CoverageFact {
     }
     fn not(self) -> Self {
         use CoverageValue::*;
-        let value = match self.value {
-            Some(Const(c)) => Some(Const(!c)),
-            None if self.predicate_coverage == Const(u64::MAX) => None,
-            _ => Some(Unknown),
-        };
-        Self { value, ..self }
+        match self.value {
+            Some(Const(c)) => Self {
+                value: Some(Const(!c)),
+                ..self
+            },
+            // The complement of a per-lane predicate is a complement that
+            // keeps the predicate's bound; the complement of a complement is
+            // the predicate again.
+            None if self.predicate_coverage != Unknown => Self {
+                outside: !self.outside,
+                ..self
+            },
+            _ => Self {
+                value: Some(Unknown),
+                ..self
+            },
+        }
     }
     fn wqm(self) -> Self {
         use CoverageValue::*;
+        // WQM of `!P` is not a complement of a predicate (s_wqm_b64 of a
+        // complement also refuses at the instruction).
+        if self.outside {
+            return Self {
+                value: Some(Unknown),
+                outside: false,
+                ..self
+            };
+        }
         let value = self.value.map(|v| match v {
             Exec0 | WqmExec0 => WqmExec0,
             Const(c) => Const((0..16).fold(0, |r, q| {
@@ -770,9 +818,49 @@ impl CoverageFact {
             "xnor" => return Self::binary("xor", a, b).not(),
             _ => (),
         }
+        // A complemented operand (`outside`): rewrite with De Morgan's laws so
+        // the algebra below only sees predicates. `b & !P` is `andn2(b, P)`,
+        // bounded only under the `andn2` rule; `!P & !Q` is `!(P | Q)`.
+        if a.outside || b.outside {
+            let (p, q) = (a.uncomplemented(), b.uncomplemented());
+            // Whether each operand of the AND/OR/XOR is negated.
+            let (na, nb) = match op {
+                "and" | "or" | "xor" => (a.outside, b.outside),
+                "andn2" | "orn2" => (a.outside, !b.outside),
+                _ => return Self::UNKNOWN,
+            };
+            let and = matches!(op, "and" | "andn2");
+            return match (op, na, nb) {
+                ("xor", true, true) => Self::binary("xor", p, q),
+                ("xor", _, _) => Self::binary("xor", p, q).not(),
+                // and: P & Q, !P & Q, P & !Q, !(P | Q).
+                (_, false, false) if and => Self::binary("and", p, q),
+                (_, true, false) if and => Self::binary("andn2", q, p),
+                (_, false, true) if and => Self::binary("andn2", p, q),
+                (_, true, true) if and => Self::binary("or", p, q).not(),
+                // or: P | Q, !(P & !Q), !(Q & !P), !(P & Q).
+                (_, false, false) => Self::binary("or", p, q),
+                (_, true, false) => Self::binary("andn2", p, q).not(),
+                (_, false, true) => Self::binary("andn2", q, p).not(),
+                (_, true, true) => Self::binary("and", p, q).not(),
+            };
+        }
         let (av, bv) = (a.value, b.value);
         let zero = Some(Const(0));
         let ones = Some(Const(u64::MAX));
+        // `-1 & !b`, `0 | !b` and `-1 ^ b` are complements of a non-constant
+        // operand (constant pairs fold below).
+        if !matches!(bv, Some(Const(_))) {
+            match op {
+                "andn2" if av == ones => return b.not(),
+                "orn2" if av == zero => return b.not(),
+                "xor" if av == ones => return b.not(),
+                _ => (),
+            }
+        }
+        if op == "xor" && bv == ones && !matches!(av, Some(Const(_))) {
+            return a.not();
+        }
         let value = if let (Some(Const(a)), Some(Const(b))) = (av, bv) {
             Some(Const(match op {
                 "and" => a & b,
@@ -791,12 +879,8 @@ impl CoverageFact {
                 "or" | "xor" if av == zero => bv,
                 "or" | "xor" | "andn2" if bv == zero => av,
                 "andn2" if av == zero || bv == ones => zero,
-                "andn2" if av == ones => b.not().value,
                 "orn2" if av == ones || bv == zero => ones,
                 "orn2" if bv == ones => av,
-                "orn2" if av == zero => b.not().value,
-                "xor" if av == ones => b.not().value,
-                "xor" if bv == ones => a.not().value,
                 // Equal *known* values are aliases. Two Unknowns need not agree.
                 "and" | "or" if av == bv && av.is_some() && av != Some(Unknown) => av,
                 "andn2" | "xor" if av == bv && av.is_some() && av != Some(Unknown) => zero,
@@ -828,6 +912,7 @@ impl CoverageFact {
             value,
             predicate_coverage: Unknown,
             exec_derived: !matches!(value, Some(Const(_))) && (a.exec_derived || b.exec_derived),
+            outside: false,
         };
         if value.is_none() {
             let (ac, bc) = (a.coverage(), b.coverage());
@@ -911,7 +996,11 @@ impl CoverageSet {
     fn unsupported_branch(self) -> bool {
         self.members()
             .iter()
-            .any(|v| v.exec_derived && v.unsupported())
+            .any(|v| (v.exec_derived && v.unsupported()) || v.outside)
+    }
+    /// A member is a complement (`CoverageFact::outside`).
+    fn outside(self) -> bool {
+        self.members().iter().any(|v| v.outside)
     }
     fn constant_mask(self) -> bool {
         self.members()
@@ -1070,16 +1159,18 @@ impl MaskPatterns {
         // launch EXEC are not written by the guest; on the host they behave as live
         // lanes, as for every other vector instruction. Under a WQM-widened EXEC a
         // helper lane would read 0 in the guest and 1 on the host: refused.
-        let exec_within_launch = self.read(Operand::ExecLo).members().iter().all(|f| {
-            matches!(
-                f.value.unwrap_or(f.predicate_coverage),
-                CoverageValue::Exec0 | CoverageValue::Const(0)
-            )
-        });
+        let exec_within_launch = self
+            .read(Operand::ExecLo)
+            .members()
+            .iter()
+            .all(|f| f.within_launch());
         let predicate = |o| {
             !self.depends(o, 2)
                 || self.read(o).members().iter().all(|f| match f.value {
-                    None => true,
+                    // A complement is 1 on lanes the guest left out of EXEC
+                    // when its sources ran; that a host helper invocation
+                    // reads the same bit there is not proven. Refused.
+                    None => !f.outside,
                     Some(CoverageValue::Const(0 | u64::MAX)) => true,
                     Some(CoverageValue::Exec0) => exec_within_launch,
                     Some(_) => false,
@@ -1257,7 +1348,8 @@ impl MaskPatterns {
                         let out = if name == "s_wqm_b64" { a.wqm() } else { a };
                         // Whole masks and constants can be copied; unknown
                         // independent data can only be copied as ordinary data.
-                        admitted = !out.unsupported();
+                        // WQM of a complement would widen its outside lanes.
+                        admitted = !out.unsupported() && !(name == "s_wqm_b64" && a.outside());
                         dest = Some((sdst, out));
                         if name == "s_wqm_b64" {
                             scc = Some(out);
@@ -1303,9 +1395,14 @@ impl MaskPatterns {
                     }
                     // Independent constants need no coverage contract. They
                     // are retained only to recognize later clear/identity masks.
-                    "s_not_b64" if !self.depends(ssrc0, 2) => {
-                        dest = Some((sdst, a.not()));
-                        scc = Some(a.not());
+                    // The complement of a per-lane predicate is a complement
+                    // (`CoverageFact::outside`); the SCC it writes refuses as
+                    // a branch condition. NOT of EXEC itself stays unknown.
+                    "s_not_b64" => {
+                        let out = a.not();
+                        admitted = self.depends(ssrc0, 2) && !out.unsupported();
+                        dest = Some((sdst, out));
+                        scc = Some(out);
                     }
                     _ => (),
                 }
@@ -1408,6 +1505,9 @@ impl MaskPatterns {
             && (writes.regs & exec_bits != exec_bits || exec.is_none_or(|f| f.unsupported()))
         {
             return Err("EXEC write has no admitted coverage pattern");
+        }
+        if writes.regs & exec_bits != 0 && exec.is_some_and(|f| f.outside()) {
+            return Err("EXEC write of a complemented predicate not bounded by an AND");
         }
         if self.live_lanes_only
             && writes.regs & exec_bits != 0
@@ -1597,6 +1697,9 @@ fn validate_masks_from(p: &Program, initial: MaskPatterns) -> Result<(), MaskRef
                                 | "s_or_b64"
                                 | "s_orn2_b64"
                                 | "s_xor_b64"
+                                | "s_nand_b64"
+                                | "s_nor_b64"
+                                | "s_xnor_b64"
                                 | "s_cselect_b64"
                         );
                     if [sdst, ssrc0, ssrc1]
@@ -2741,6 +2844,129 @@ mod tests {
                     at,
                     "instruction is not an admitted use of EXEC-derived state"
                 ),
+                "{words:x?}"
+            );
+        }
+    }
+
+    /// S35 ln30 (`docs/research/s35-io-loops.md`): the UE4 PS4 compiler's
+    /// else-arm and NOR/NAND predicates. A complement is admitted only into
+    /// an AND with a bounded mask; every other use refuses at that use.
+    #[test]
+    fn coverage_complemented_predicates_are_bounded_only_by_an_and() {
+        let decode = |w: &[u32]| opgpu_gcn::decode::decode(w).unwrap().name();
+        let cmp = 0x7d840080; // v_cmp_eq_u32 vcc, 0, v0
+        let cmp12 = [0xd184000c, 0x00020280]; // v_cmp_eq_u32_e64 s[12:13], 0, v1
+        let cmp34 = [0xd1840022, 0x00020080]; // v_cmp_eq_u32_e64 s[34:35], 0, v0
+        let nor = 0x8dea0c6a; // s_nor_b64 vcc, vcc, s[12:13]
+        let nand = 0x8cea0c6a; // s_nand_b64 vcc, vcc, s[12:13]
+        let xnor = 0x8eea0c6a; // s_xnor_b64 vcc, vcc, s[12:13]
+        let not = 0xbeea0822; // s_not_b64 vcc, s[34:35]
+        let saveexec = 0xbeb4246a; // s_and_saveexec_b64 s[52:53], vcc
+        let restore = 0xbefe0434; // s_mov_b64 exec, s[52:53]
+        let and_exec = 0x87ea6a7e; // s_and_b64 vcc, exec, vcc
+        let copy = 0xbe90046a; // s_mov_b64 s[16:17], vcc
+        let not_vcc = 0xbeea086a; // s_not_b64 vcc, vcc
+        let wqm_exec = 0xbefe0a7e; // s_wqm_b64 exec, exec
+        let and_vcc_exec = 0x87ea7e6a; // s_and_b64 vcc, vcc, exec
+        let skip = 0xbf880000; // s_cbranch_execz +0
+        for (w, name) in [
+            (nor, "s_nor_b64"),
+            (nand, "s_nand_b64"),
+            (xnor, "s_xnor_b64"),
+            (not, "s_not_b64"),
+            (saveexec, "s_and_saveexec_b64"),
+            (and_exec, "s_and_b64"),
+        ] {
+            assert_eq!(decode(&[w]), name);
+        }
+        assert_eq!(decode(&cmp12), "v_cmp_eq_u32");
+        let pair = [cmp, cmp12[0], cmp12[1]];
+        for words in [
+            [&pair[..], &[nor, saveexec, skip, restore]].concat(),
+            [&pair[..], &[nand, saveexec, skip, restore]].concat(),
+            [&pair[..], &[xnor, saveexec, skip, restore]].concat(),
+            vec![cmp34[0], cmp34[1], not, saveexec, skip, restore],
+            // A copy keeps the complement; the AND bounds it.
+            vec![cmp34[0], cmp34[1], not, copy, 0xbeb42410, skip, restore],
+            // `s_and_b64 vcc, exec, !P` is a bounded predicate again.
+            vec![cmp34[0], cmp34[1], not, and_exec, 0xbf860000],
+            // `exec & !!P` (s_andn2_b64 vcc, exec, vcc) is `exec & P`.
+            vec![cmp34[0], cmp34[1], not, 0x8aea6a7e, saveexec, skip, restore],
+            // P computed under the WQM EXEC, complemented and ANDed into the
+            // same WQM EXEC: the bound of the AND is the bound of P.
+            vec![wqm_exec, cmp, not_vcc, saveexec, skip, restore],
+        ] {
+            assert_eq!(validate_masks(&mask_program(&words)), Ok(()), "{words:x?}");
+        }
+        let not_p = [cmp34[0], cmp34[1], not];
+        let branch = "EXEC-derived branch has unrepresentable coverage";
+        let use_ = "instruction is not an admitted use of EXEC-derived state";
+        for (words, at, rule) in [
+            // The complement's own SCC and VCC see lanes outside EXEC.
+            ([&pair[..], &[nor, 0xbf840000]].concat(), 4, branch), // s_cbranch_scc0
+            ([&not_p[..], &[0xbf860000]].concat(), 3, branch),     // s_cbranch_vccz
+            ([&not_p[..], &[0xbf870000]].concat(), 3, branch),     // s_cbranch_vccnz
+            // EXEC itself must stay bounded.
+            (
+                [&not_p[..], &[0xbefe046a]].concat(), // s_mov_b64 exec, vcc
+                3,
+                "EXEC write of a complemented predicate not bounded by an AND",
+            ),
+            (
+                [&not_p[..], &[0xbeb4256a]].concat(), // s_or_saveexec_b64 s[52:53], vcc
+                3,
+                "EXEC write of a complemented predicate not bounded by an AND",
+            ),
+            (
+                // The all-ones constant does not bound an AND.
+                [&not_p[..], &[0x87eac16a, 0xbefe046a]].concat(), // s_and_b64 vcc, vcc, -1
+                4,
+                "EXEC write of a complemented predicate not bounded by an AND",
+            ),
+            // No per-lane read, WQM or numeric read of a complement.
+            ([&not_p[..], &[0x00020100]].concat(), 3, use_), // v_cndmask_b32 v1, v0, v0, vcc
+            ([&not_p[..], &[0xbeea0a6a]].concat(), 3, use_), // s_wqm_b64 vcc, vcc
+            ([&not_p[..], &[0xbe90036a]].concat(), 3, use_), // s_mov_b32 s16, vcc_lo
+            // A copy keeps the mark.
+            (
+                [&not_p[..], &[copy, 0xbefe0410]].concat(), // s_mov_b64 exec, s[16:17]
+                4,
+                "EXEC write of a complemented predicate not bounded by an AND",
+            ),
+            // `!P & !exec` (s_andn2_b64 vcc, vcc, exec) is `!(P | exec)`.
+            ([&not_p[..], &[0x8aea7e6a, 0xbf860000]].concat(), 4, branch),
+            (
+                [&not_p[..], &[0x8aea7e6a, 0xbefe046a]].concat(),
+                4,
+                "EXEC write of a complemented predicate not bounded by an AND",
+            ),
+            // Review 1 (A, C, D): P under the exact launch EXEC is 0 on the
+            // guest's helper lanes, so `!P & WQM(exec)` enables every guest
+            // helper, while a host helper computes the real `P`. It has the
+            // `andn2(wqm, P)` bound: none.
+            (
+                vec![cmp, not_vcc, wqm_exec, saveexec, skip, restore],
+                3,
+                "saveexec operands have no admitted coverage pattern",
+            ),
+            (
+                vec![cmp, not_vcc, wqm_exec, and_vcc_exec, 0x00020100],
+                3,
+                use_,
+            ),
+            (
+                vec![cmp, not_vcc, wqm_exec, and_vcc_exec, 0xbefe046a],
+                3,
+                use_,
+            ),
+            // NOT of EXEC is the dead-lane set, not a predicate.
+            (vec![0xbeea087e, 0xbeb4246a], 0, use_), // s_not_b64 vcc, exec
+        ] {
+            let why = validate_masks_detail(&mask_program(&words)).unwrap_err();
+            assert_eq!(
+                (why.reason, why.instruction, why.rule),
+                ("skipped_image_exec_coverage", at, rule),
                 "{words:x?}"
             );
         }

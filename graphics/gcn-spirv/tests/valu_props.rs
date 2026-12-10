@@ -482,6 +482,31 @@ const PROGRAMS: &[(&str, &[u32])] = &[
             0xd186000c, 0x00020080, 0xd200000c, 0x00320300, 0xbe8e080c, 0xbefe040c, 0x7e1a0301,
         ],
     ),
+    // S35 ln30 (research note s35-io-loops.md): a complemented predicate ANDed into EXEC.
+    // v_cmp_lt_f32 vcc, v0, v1; v_cmp_lt_f32_e64 s[12:13], v2, v3; s_nor_b64 vcc, vcc,
+    // s[12:13]; s_and_saveexec_b64 s[52:53], vcc; v_mov_b32 v10, v4; s_mov_b64 exec,
+    // s[52:53].
+    (
+        "nor_saveexec",
+        &[
+            0x7c020300, 0xd002000c, 0x00020702, 0x8dea0c6a, 0xbeb4246a, 0x7e140304, 0xbefe0434,
+        ],
+    ),
+    // The same with s_nand_b64 vcc, vcc, s[12:13].
+    (
+        "nand_saveexec",
+        &[
+            0x7c020300, 0xd002000c, 0x00020702, 0x8cea0c6a, 0xbeb4246a, 0x7e140304, 0xbefe0434,
+        ],
+    ),
+    // The else arm: v_cmp_lt_f32_e64 s[34:35], v0, v1; s_not_b64 vcc, s[34:35];
+    // s_and_saveexec_b64 vcc, vcc; v_mov_b32 v10, v4; s_mov_b64 exec, vcc.
+    (
+        "not_saveexec",
+        &[
+            0xd0020022, 0x00020300, 0xbeea0822, 0xbeea246a, 0x7e140304, 0xbefe046a,
+        ],
+    ),
     // s_and_b64 s[6:7], execz, vcc and s_mov_b64 s[0:1], vccz on wave-wide masks.
     ("execz_vccz_sources", &[0x87866afc, 0xbe8004fb]),
     (
