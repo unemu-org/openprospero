@@ -898,6 +898,11 @@ Strategy: S10 (`op-5ry.14`).
   Widened 2026-12-10 (owner decision): the loop needs one counted exit with that proof (a branch
   on the counter's compare, or an EXEC test the proof shows to be empty exactly when the compare
   fails); further exits are allowed, because they can only end the loop earlier.
+  Widened again 2026-12-10 (owner decision): a uniform loop whose bound is a scalar value read at
+  run time (for example from a constant buffer), with a constant initial value and step, is
+  admitted with a run-time check. The translated shader counts trips and leaves the loop at 4,096;
+  a draw where any invocation reached that cap is failed by name instead of producing a result.
+  The guest result of every draw that is not failed stays exact; no accepted gap is involved.
 
 ## Elements
 
