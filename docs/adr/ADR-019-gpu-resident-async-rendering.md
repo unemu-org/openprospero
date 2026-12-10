@@ -178,6 +178,19 @@ eager publication:
   sample the neighbouring level, so whole texels can differ in bands at level boundaries. Level
   selection under anisotropic samplers is part of this accepted gap; the texel values of every
   level stay exact.
+  Extended 2026-12-10 (owner decision, op-1y2.22): an anisotropic sampler used with an explicit
+  level (`image_sample_l`, `_lz` and their compare forms) and on shaped views (cube, array and
+  volume views, a nonzero `BASE_LEVEL`) is admitted on the host sampler with the same
+  `maxAnisotropy`. No public source defines what the GCN texture unit does with anisotropy when
+  the level is explicit; the host's filtering of the explicit level is part of this accepted gap.
+  The level itself and the texel values stay exact.
+
+- **Amendment 2026-12-10 (accepted sampling gap, owner decision, op-1y2.22): depth-compare samples
+  of 16-bit depth cubes.** A compare sample (`image_sample_c*`) of a `Z_16` cube clamps the
+  reference value to [0, 1] as GCN does for fixed-point depth (per Mesa radeonsi) and compares on
+  the host. Filtered compares (PCF) near cube face edges, where GCN's face selection and filter
+  footprint are undocumented, may differ from GCN. This is an accepted gap, not a faithful result;
+  point compares away from face edges and the depth texels stay exact.
 
 - **Amendment 2026-12-09 (accepted numeric gap, owner decision, op-1y2.22):** a GCN colour block
   encodes a linear export into an sRGB `COLOR_8_8_8_8` target (`CB_COLORn_INFO.NUMBER_TYPE` =

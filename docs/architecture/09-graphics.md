@@ -857,6 +857,12 @@ Strategy: S10 (`op-5ry.14`).
   The owner extended it the same day to mip level selection: anisotropic samples of BCn and plain
   mip chains run on the host sampler, which picks the level with its own LOD rounding, so bands at
   level boundaries may use the neighbouring level. Texel values of each level stay exact.
+  Extended 2026-12-10 (owner decision) to explicit-level samples and shaped (cube, array, volume,
+  `BASE_LEVEL`) views with an anisotropic sampler, as in UE4's reflection captures.
+- **Amendment 2026-12-10 (S35 Little Nightmares, op-1y2.22, owner decision): depth compares on
+  16-bit cubes.** UE4's point-light shadows take PCF compare samples of a `Z_16` cube. The
+  reference is clamped to [0, 1] as GCN does for fixed-point depth, the compare runs on the host,
+  and differences of filtered compares at cube face edges are an accepted gap recorded in ADR-019.
 - **Amendment 2026-12-09 (S35 Little Nightmares, op-1y2.22, owner decision): sRGB render
   targets.** Little Nightmares' UE4 GBuffer pass writes six targets at once; slot 3 is
   `COLOR_8_8_8_8` with `NUMBER_SRGB`, blending off and FP16 exports. The GCN sRGB encoder's rounding
