@@ -9737,6 +9737,90 @@ fn hybrid_native_formats_match_software_and_cpu_within_one_lsb() {
     }
 }
 
+/// S35 (chapter 09 amendments 2026-12-09 and 2026-12-10, `s35-loops.md`): the
+/// unfiltered textured fixture with its sample inside a counted loop, in the
+/// shapes of the ln30 targets. Both write the straight sample's texel, so the
+/// draw must match the unchanged fixture. The first nine words (WQM, M0, the
+/// sampler and T# loads into s[8:11] and s[0:7], the UV interpolation into
+/// v4/v5) are kept. Authored with LLVM `llvm-mc -mcpu=gfx701`.
+fn counted_loop_fixture(body: &[u32]) -> opgpu_runtime::dump::Dump {
+    use opgpu_pm4::words::to_bytes;
+    let mut dump = textured_fixture(false, 8);
+    let page = page_mut(&mut dump, 0);
+    let mut code: Vec<u32> = page[256..256 + 9 * 4]
+        .chunks_exact(4)
+        .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+        .collect();
+    assert_eq!(code[..4], [0xbefe0a7e, 0xbefc0302, 0xc0840108, 0xc0c00100]);
+    code.extend_from_slice(body);
+    page[256..256 + code.len() * 4].copy_from_slice(&to_bytes(&code));
+    dump
+}
+
+/// The GGX prefilter shape (0x8853dac00): top-tested `s14` from 0 to 4, a per-lane
+/// arm that skips to the latch, `image_sample_l` with LOD 0, the latch restores EXEC.
+/// `v_mov_b32 v0..v3, 0; v_mov_b32 v6, 0; s_mov_b32 s14, 0; H: s_cmp_lt_i32 s14, 4;
+/// s_cbranch_scc0 EXIT; v_cmp_le_f32 vcc, 0, v4; s_and_saveexec_b64 vcc, vcc;
+/// s_cbranch_execz LATCH; image_sample_l v[0:3], v[4:6], s[0:7], s[8:11] dmask:0xf;
+/// s_waitcnt vmcnt(0); LATCH: s_mov_b64 exec, vcc; s_add_i32 s14, s14, 1; s_branch H;
+/// EXIT: exp mrt0 v0, v1, v2, v3 done; s_endpgm`.
+const GGX_LOOP: &[u32] = &[
+    0x7e000280, 0x7e020280, 0x7e040280, 0x7e060280, 0x7e0c0280, 0xbe8e0380, 0xbf04840e, 0xbf840009,
+    0x7c060880, 0xbeea246a, 0xbf880003, 0xf0900f00, 0x00400004, 0xbf8c0f70, 0xbefe046a, 0x810e810e,
+    0xbf82fff5, 0xf800080f, 0x03020100, 0xbf810000,
+];
+/// The 0x88470e000 shape: bottom-tested `vcc_hi` from 0 to 4, a uniform SCC branch over
+/// `image_load_mip` of the texel the point sample reads. `v_mul_f32 v4, 64.0, v4;
+/// v_cvt_u32_f32 v4, v4; (v5 likewise); v_mov_b32 v6, 0; v_mov_b32 v0..v3, 0;
+/// s_mov_b32 vcc_hi, 0; L: s_cmp_eq_u32 vcc_hi, 2; s_cbranch_scc1 SKIP;
+/// image_load_mip v[0:3], v[4:6], s[0:7] dmask:0xf; s_waitcnt vmcnt(0);
+/// SKIP: s_add_i32 vcc_hi, vcc_hi, 1; s_cmp_lt_u32 vcc_hi, 4; s_cbranch_scc1 L;
+/// exp mrt0 v0, v1, v2, v3 done; s_endpgm`.
+const MIP_LOOP: &[u32] = &[
+    0x100808ff, 0x42800000, 0x7e080f04, 0x100a0aff, 0x42800000, 0x7e0a0f05, 0x7e0c0280, 0x7e000280,
+    0x7e020280, 0x7e040280, 0x7e060280, 0xbeeb0380, 0xbf06826b, 0xbf850003, 0xf0040f00, 0x00000004,
+    0xbf8c0f70, 0x816b816b, 0xbf0a846b, 0xbf85fff8, 0xf800080f, 0x03020100, 0xbf810000,
+];
+
+/// Review 1, N1: a counted loop passes the program gate, and descriptor
+/// discovery resolves the image inside it (before, `skipped_image_descriptor_loop`).
+#[test]
+fn counted_loop_image_programs_pass_the_program_gate_and_discovery() {
+    use opgpu_drawstate::state::Stage;
+    for (name, body, image_at) in [("ggx", GGX_LOOP, 9 + 11), ("mip", MIP_LOOP, 9 + 14)] {
+        let dump = counted_loop_fixture(body);
+        let (runtime, pages, states) = rectangle_capture_states(&dump);
+        let shader = states.last().unwrap().shader(Stage::Ps).unwrap();
+        let p = opgpu_runtime::draw::read_program(&runtime.device.mappings, &pages, 2, shader.addr)
+            .unwrap();
+        assert_eq!(
+            opgpu_runtime::draw::DrawEngine::program_refusal(&p),
+            None,
+            "{name}"
+        );
+        let images =
+            opgpu_runtime::textures::discover(&runtime.device.mappings, &pages, 2, shader, &p, &[])
+                .unwrap();
+        assert_eq!(
+            images.keys().copied().collect::<Vec<_>>(),
+            [image_at],
+            "{name}"
+        );
+    }
+}
+
+/// Review 1, N1: the whole draw path (no skipped draw, `hybrid_run_pixels`) gives
+/// the straight sample's pixels.
+#[test]
+#[ignore = "requires Vulkan; counted-loop image programs (GGX image_sample_l, image_load_mip) draw like the straight sample"]
+fn counted_loop_image_programs_draw_like_the_straight_sample() {
+    let (expected, _) = hybrid_run_pixels(textured_fixture(false, 8), Default::default());
+    for (name, body) in [("ggx", GGX_LOOP), ("mip", MIP_LOOP)] {
+        let (pixels, _) = hybrid_run_pixels(counted_loop_fixture(body), Default::default());
+        assert!(pixels == expected, "{name}: pixels differ");
+    }
+}
+
 fn hybrid_address_fixture(filtered: bool, address: u32, border: u32) -> opgpu_runtime::dump::Dump {
     use opgpu_drawstate::regs::reg;
     use opgpu_pm4::words::to_bytes;

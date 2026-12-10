@@ -711,3 +711,37 @@ fn setup_nested_exec_complement_matches_interpreter_on_gpu() {
     .unwrap()
     .unwrap();
 }
+
+/// S35 (`docs/research/s35-loops.md`): a counted loop whose per-lane selection skips to
+/// the latch. The latch is the selection's merge (`gcn::cfg::structure`), so the lanes
+/// outside EXEC wait there (rule R-c) instead of the arm ending in `continue`, which was
+/// refused by name. Bottom-tested: `s_mov_b32 s14, 0; L: v_cmp_lt_f32 vcc, v0, v1;
+/// s_and_saveexec_b64 s[16:17], vcc; s_cbranch_execz LATCH; v_add_f32 v3, 1.0, v3;
+/// LATCH: s_mov_b64 exec, s[16:17]; s_add_i32 s14, s14, 1; s_cmp_lt_u32 s14, 4;
+/// s_cbranch_scc1 L; v_add_f32 v5, 2.0, v3; s_endpgm`.
+pub const S35_BOTTOM: &[u32] = &[
+    0xbe8e0380, 0x7c020300, 0xbe90246a, 0xbf880001, 0x060606f2, 0xbefe0410, 0x810e810e, 0xbf0a840e,
+    0xbf85fff8, 0x060a06f4, 0xbf810000,
+];
+/// Top-tested, the GGX prefilter shape: `s_mov_b32 s14, 0; H: s_cmp_lt_i32 s14, 3;
+/// s_cbranch_scc0 EXIT; v_cmp_lt_f32 vcc, v0, v1; s_and_saveexec_b64 vcc, vcc;
+/// s_cbranch_execz LATCH; v_add_f32 v3, 1.0, v3; LATCH: s_mov_b64 exec, vcc;
+/// s_add_i32 s14, s14, 1; s_branch H; EXIT: v_add_f32 v5, 2.0, v3; s_endpgm`.
+pub const S35_TOP: &[u32] = &[
+    0xbe8e0380, 0xbf04830e, 0xbf840007, 0x7c020300, 0xbeea246a, 0xbf880001, 0x060606f2, 0xbefe046a,
+    0x810e810e, 0xbf82fff7, 0x060a06f4, 0xbf810000,
+];
+
+/// Both shapes run and agree with the interpreter, with every lane in EXEC, a partial
+/// EXEC, and the arm's lanes all outside EXEC.
+#[test]
+fn counted_loops_with_a_per_lane_skip_to_the_latch_agree() {
+    let none = BTreeMap::new();
+    for code in [S35_BOTTOM, S35_TOP] {
+        for exec in [u64::MAX, 0x00ff_00ff_00ff_00ff, 0x0000_00ff_ffff_ffff] {
+            outcome_with(code, &none, |w| w.exec = exec, true)
+                .unwrap()
+                .unwrap();
+        }
+    }
+}

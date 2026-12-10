@@ -271,7 +271,9 @@ impl Builder<'_> {
                     cur = t;
                 }
                 Terminator::Branch { cond, taken, fall } => {
-                    let merge = self.merge_of(cur, stop, ctx);
+                    let merge = self
+                        .merge_of(cur, stop, ctx)
+                        .or_else(|| self.continue_merge(cur, stop, ctx));
                     let arm_stop = merge.or(stop);
                     let t = self.arm(taken, arm_stop, ctx)?;
                     let f = self.arm(fall, arm_stop, ctx)?;
@@ -350,6 +352,40 @@ impl Builder<'_> {
         self.post_dominator(h, stop, ctx, Pass::SkipExits)
             .or_else(|| self.post_dominator(h, stop, ctx, Pass::Exits))
             .or_else(|| self.post_dominator(h, stop, ctx, Pass::FirstCommon))
+    }
+
+    /// The innermost loop's continue block, when every path from the selection headed by
+    /// `h` goes on to it inside the loop body (no `break`, no inner loop, not past `stop`):
+    /// the arms meet there, where the iteration ends. Without it such a selection has no
+    /// merge and both arms end in `continue`, which leaves the lanes a selection on EXEC
+    /// skips without a place to wait (S35, `loop_inner_if.s`).
+    fn continue_merge(
+        &self,
+        h: BlockId,
+        stop: Option<BlockId>,
+        ctx: Option<&NaturalLoop>,
+    ) -> Option<BlockId> {
+        let c = ctx?;
+        let cb = c.continue_block?;
+        if h == cb {
+            return None;
+        }
+        let mut seen = vec![false; self.p.blocks.len()];
+        let mut pending = self.g.succs[h].clone();
+        while let Some(x) = pending.pop() {
+            if x == cb || std::mem::replace(&mut seen[x], true) {
+                continue;
+            }
+            if Some(x) == stop
+                || x == c.header
+                || !c.body[x]
+                || self.loops.iter().any(|l| l.header == x)
+            {
+                return None;
+            }
+            pending.extend(self.g.succs[x].iter().copied());
+        }
+        Some(cb)
     }
 
     /// A merge candidate for `h` in the cut graph (see [`Pass`]).

@@ -22,6 +22,8 @@ mod draw_backing;
 mod draw_clock;
 #[path = "draw_colour.rs"]
 pub(crate) mod colour;
+#[path = "draw_loops.rs"]
+pub(crate) mod loops;
 #[path = "draw_depth_block.rs"]
 mod depth_block;
 #[path = "draw_geometry.rs"]
@@ -5895,16 +5897,18 @@ fn validate_program(p: &Program) -> Result<(), DrawError> {
     if images {
         crate::textures::validate_masks(p).map_err(DrawError::Skip)?;
     }
-    // Back edges require the separately owned dispatch timeout work. Forward,
+    // Back edges require the dispatch watchdog (op-3yj.4); until then only a
+    // counted uniform loop with a static termination proof is admitted
+    // (chapter 09 amendment 2026-12-09, `loops::counted_loops`). Forward,
     // whole-wave SCC/VCC branches retain the recompiler's uniformity proof.
-    for b in &p.blocks {
-        if b.term
+    if p.blocks.iter().any(|b| {
+        b.term
             .successors()
             .iter()
             .any(|&to| p.blocks[to].start <= b.start)
-        {
-            return skip("skipped_graphics_loop");
-        }
+    }) && loops::counted_loops(p).is_err()
+    {
+        return skip("skipped_graphics_loop");
     }
     let mut proved = None;
     for (_, i) in &p.insts {

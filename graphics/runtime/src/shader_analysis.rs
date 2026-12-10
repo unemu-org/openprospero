@@ -27,6 +27,10 @@ pub(crate) struct Plan {
     pub relative: bool,
     pub loops: bool,
     pub calls: bool,
+    /// The loops `draw::loops::counted_loops` proves, with the scalar
+    /// registers each body writes; empty when any loop lacks the proof (the
+    /// program gate then refuses it, and discovery keeps its loop refusal).
+    pub counted_loops: Vec<crate::draw::loops::CountedLoop>,
     resources: Mutex<HashMap<Vec<u32>, Result<Resource, AdmissionError>>>,
 }
 impl Plan {
@@ -95,6 +99,7 @@ impl Plan {
                 .blocks
                 .iter()
                 .any(|b| matches!(b.term, Terminator::Call { .. })),
+            counted_loops: crate::draw::loops::counted_loop_set(p).unwrap_or_default(),
             resources: Mutex::new(HashMap::new()),
         }
     }

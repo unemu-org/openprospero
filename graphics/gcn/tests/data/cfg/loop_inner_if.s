@@ -2,8 +2,9 @@
 ; SPDX-License-Identifier: BSD-2-Clause
 ;
 ; A selection inside a loop; the latch is the continue block (unemups4
-; nested_cond_in_loop_body_structurizes).
-; expect: [@0 loop@2(if@2.vccz(continue | [@3 continue])->end; cont @4)->@5 @5]
+; nested_cond_in_loop_body_structurizes). Both arms go on to the latch, so it is
+; the selection's merge (S35).
+; expect: [@0 loop@2([if@2.vccz([] | @3)->@4 continue]; cont @4)->@5 @5]
 	s_nop 0
 	s_nop 0
 header:

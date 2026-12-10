@@ -386,6 +386,19 @@ fn discover_with_calls<const AUDIT: bool>(
         let Some(mut r) = incoming[block_index] else {
             continue;
         };
+        // A counted loop's header (chapter 09 amendment 2026-12-09): every
+        // forward edge into it is already joined (blocks are in offset order),
+        // and the back edge is not. An SGPR the loop never writes has the same
+        // value on the back edge; one it writes is unknown on every iteration.
+        // Facts derived inside the body from this state hold on every
+        // iteration, so one walk is exact and the back edge adds nothing.
+        if let Some(l) = p.counted_loops.iter().find(|l| l.header == block_index) {
+            for (n, value) in r.iter_mut().enumerate() {
+                if l.writes & (1u128 << n) != 0 {
+                    *value = None;
+                }
+            }
+        }
         for step in &block.steps {
             let offset = step.offset;
             let i = &step.instruction;
@@ -626,6 +639,13 @@ fn discover_with_calls<const AUDIT: bool>(
             }
             unconditional[next] |= unconditional[block_index] && block.term.successors().len() == 1;
             if p.blocks[next].start <= block.start {
+                if p.counted_loops
+                    .iter()
+                    .any(|l| l.latch == block_index && l.header == next)
+                {
+                    // Already covered by the header's state (above).
+                    continue;
+                }
                 return Err(Error::Unresolved("skipped_image_descriptor_loop"));
             }
             match &mut incoming[next] {
@@ -983,6 +1003,10 @@ impl CoverageSet {
             self.insert(value);
         }
     }
+    /// The same set of alternatives (members are distinct).
+    fn same(&self, other: &Self) -> bool {
+        self.len == other.len && other.members().iter().all(|v| self.members().contains(v))
+    }
     fn map(self, f: impl Fn(CoverageFact) -> CoverageFact) -> Self {
         let mut result = Self::one(f(self.values[0]));
         for &value in &self.members()[1..] {
@@ -1038,6 +1062,11 @@ struct MaskPatterns {
     /// stay within the launch EXEC. Their host invocations are exactly the
     /// live guest lanes, so lanes outside it have no host counterpart.
     live_lanes_only: bool,
+    /// The pair (index into `pairs`) that holds `s_cselect_b64 d, exec|-1, 0`
+    /// of the current EXEC on an EXEC-independent SCC, while neither it nor
+    /// EXEC has been written since: the first step of the counted EXEC exit
+    /// (`draw::loops::exec_exit`, chapter 09 amendment 2026-12-10).
+    exec_select: Option<usize>,
 }
 impl MaskPatterns {
     fn initial() -> Self {
@@ -1046,6 +1075,7 @@ impl MaskPatterns {
             derived_halves: 3 << 126,
             scc: CoverageSet::UNKNOWN,
             live_lanes_only: false,
+            exec_select: None,
         };
         state.pairs[125] = CoverageSet::unknown(true);
         state.pairs[126] = CoverageSet::known(CoverageValue::Exec0);
@@ -1133,6 +1163,17 @@ impl MaskPatterns {
             a.join(b);
         }
         self.scc.join(other.scc);
+        if self.exec_select != other.exec_select {
+            self.exec_select = None;
+        }
+    }
+    /// The same facts: a loop header's state has reached its fixpoint.
+    fn same(&self, other: &Self) -> bool {
+        self.derived_halves == other.derived_halves
+            && self.live_lanes_only == other.live_lanes_only
+            && self.exec_select == other.exec_select
+            && self.scc.same(&other.scc)
+            && self.pairs.iter().zip(&other.pairs).all(|(a, b)| a.same(b))
     }
     /// All numeric scalar reads must be independent of EXEC. Whole predicate
     /// operands have a separate, deliberately narrow contract below. This match
@@ -1340,6 +1381,7 @@ impl MaskPatterns {
         let mut scc = None;
         let mut admitted = false;
         let mut call = false;
+        let mut select = None;
         match i.body {
             Body::Sop1 { sdst, ssrc0 } => {
                 let a = self.read_width(ssrc0, widths[1]);
@@ -1431,9 +1473,24 @@ impl MaskPatterns {
                 {
                     // Equal operand *identity* is a proof even for an unknown
                     // numeric half. Equal abstract Unknowns are never aliases.
-                    let mut out = if ssrc0 == ssrc1
-                        && matches!(op, "xor" | "andn2" | "xnor" | "orn2")
+                    let mut out = if name == "s_orn2_b64"
+                        && ssrc1 == Operand::ExecLo
+                        && Self::pair(ssrc0).is_some()
+                        && Self::pair(ssrc0) == self.exec_select
                     {
+                        // `Y | ~E` with Y = SCC ? E (or ~0) : 0 and E this
+                        // EXEC: all ones, or the complement of E. A known
+                        // EXEC value is taken as the predicate it bounds
+                        // (exact per lane), so `~E` is a bounded complement.
+                        let mut out = CoverageSet::known(CoverageValue::Const(u64::MAX));
+                        out.join(b.map(|e| match e.value {
+                            Some(CoverageValue::Const(c)) => {
+                                CoverageFact::known(CoverageValue::Const(!c))
+                            }
+                            _ => e.predicate().not(),
+                        }));
+                        out
+                    } else if ssrc0 == ssrc1 && matches!(op, "xor" | "andn2" | "xnor" | "orn2") {
                         CoverageSet::known(CoverageValue::Const(if matches!(op, "xor" | "andn2") {
                             0
                         } else {
@@ -1469,6 +1526,11 @@ impl MaskPatterns {
                     out.join(b);
                     admitted = !out.unsupported();
                     dest = Some((sdst, out));
+                    if matches!(ssrc0, Operand::ExecLo | Operand::Int(-1))
+                        && ssrc1 == Operand::Int(0)
+                    {
+                        select = Self::pair(sdst);
+                    }
                 }
             }
             Body::Vopc { .. } => {
@@ -1586,6 +1648,15 @@ impl MaskPatterns {
                 self.pairs[n] = out;
             }
         }
+        if self
+            .exec_select
+            .is_some_and(|n| call || writes.regs & (Self::pair_bits(n) | Self::pair_bits(126)) != 0)
+        {
+            self.exec_select = None;
+        }
+        if select.is_some() {
+            self.exec_select = select;
+        }
         if call {
             // The callee may write any scalar register except EXEC with
             // EXEC-independent data (its contract), so every exact value is
@@ -1633,9 +1704,54 @@ pub(crate) fn validate_live_lane_masks(p: &Program) -> Result<(), MaskRefusal> {
     )
 }
 
+/// Passes over a program with counted loops before its loop headers' EXEC
+/// facts must have reached their fixpoint (each pass joins every back edge).
+const MASK_FIXPOINT_PASSES: usize = 16;
+
 fn validate_masks_from(p: &Program, initial: MaskPatterns) -> Result<(), MaskRefusal> {
-    let mut incoming = vec![None; p.blocks.len()];
-    incoming[0] = Some(([false; 108], initial));
+    validate_masks_within(p, initial, MASK_FIXPOINT_PASSES)
+}
+
+/// [`validate_masks_from`] with a pass bound (tests use a small one).
+fn validate_masks_within(
+    p: &Program,
+    initial: MaskPatterns,
+    passes: usize,
+) -> Result<(), MaskRefusal> {
+    // A back edge is admitted only in a counted uniform loop (chapter 09
+    // amendment 2026-12-09, `draw::loops::counted_loops`). Its facts join the
+    // header's, and the program is walked again until no header changes.
+    let mut counted = None;
+    let mut back: Vec<Option<([bool; 108], MaskPatterns)>> = vec![None; p.blocks.len()];
+    for _ in 0..passes {
+        if !validate_masks_pass(p, initial, &mut back, &mut counted)? {
+            return Ok(());
+        }
+    }
+    Err(MaskRefusal {
+        reason: "skipped_graphics_loop",
+        instruction: p.insts.first().map_or(0, |(o, _)| *o),
+        rule: "EXEC mask facts of a loop do not converge",
+    })
+}
+
+/// One walk in block order. Back-edge states join `back`; returns whether any
+/// of them changed (another pass is needed).
+fn validate_masks_pass(
+    p: &Program,
+    initial: MaskPatterns,
+    back: &mut [Option<([bool; 108], MaskPatterns)>],
+    counted: &mut Option<bool>,
+) -> Result<bool, MaskRefusal> {
+    let mut changed = false;
+    let mut incoming = back.to_vec();
+    match &mut incoming[0] {
+        Some((masks, coverage)) => {
+            *masks = [false; 108];
+            coverage.join(initial);
+        }
+        none => *none = Some(([false; 108], initial)),
+    }
     for (index, block) in p.blocks.iter().enumerate() {
         let Some((mut masks, mut coverage)) = incoming[index] else {
             continue;
@@ -1781,11 +1897,30 @@ fn validate_masks_from(p: &Program, initial: MaskPatterns) -> Result<(), MaskRef
         }
         for next in block.term.successors() {
             if next <= index {
-                return Err(MaskRefusal {
-                    reason: "skipped_graphics_loop",
-                    instruction: p.insts[block.insts.end - 1].0,
-                    rule: "back edge",
-                });
+                if !*counted.get_or_insert_with(|| crate::draw::loops::counted_loops(p).is_ok()) {
+                    return Err(MaskRefusal {
+                        reason: "skipped_graphics_loop",
+                        instruction: p.insts[block.insts.end - 1].0,
+                        rule: "back edge",
+                    });
+                }
+                let joined = match back[next] {
+                    Some((old_masks, old_coverage)) => {
+                        let mut joined = (old_masks, old_coverage);
+                        for (a, b) in joined.0.iter_mut().zip(masks) {
+                            *a &= b;
+                        }
+                        joined.1.join(coverage);
+                        changed |= joined.0 != old_masks || !joined.1.same(&old_coverage);
+                        joined
+                    }
+                    None => {
+                        changed = true;
+                        (masks, coverage)
+                    }
+                };
+                back[next] = Some(joined);
+                continue;
             }
             if let Some((old_masks, old_coverage)) = &mut incoming[next] {
                 for (a, b) in old_masks.iter_mut().zip(masks) {
@@ -1797,7 +1932,7 @@ fn validate_masks_from(p: &Program, initial: MaskPatterns) -> Result<(), MaskRef
             }
         }
     }
-    Ok(())
+    Ok(changed)
 }
 
 /// The callee side of the call contract in `MaskPatterns::admit`, for every
@@ -1878,6 +2013,7 @@ pub(crate) fn coverage_callee_refusal(p: &Program) -> Option<MaskRefusal> {
                     derived_halves: carry,
                     scc: CoverageSet::UNKNOWN,
                     live_lanes_only: false,
+                    exec_select: None,
                 };
                 if !state.independent_reads(i) {
                     return refusal(offset, "subroutine of an image program reads its VCC carry");
@@ -2475,6 +2611,98 @@ mod tests {
         Program::build(&words, Kind::Shader).unwrap()
     }
 
+    /// Chapter 09 amendment 2026-12-09 (S35 ln30, `s35-loops.md`): a counted
+    /// uniform loop with a saveexec arm and an image sample (the GGX prefilter
+    /// shape) is walked to a fixpoint; any other back edge keeps the refusal.
+    /// Authored with LLVM `llvm-mc -mcpu=gfx701`.
+    #[test]
+    fn counted_loops_reach_a_mask_fixpoint_and_other_loops_refuse() {
+        let looped = |cmp: u32| {
+            mask_program(&[
+                0xbe8e0380, // s_mov_b32 s14, 0
+                cmp,        // HEAD: s_cmp_lt_i32 s14, 4 (or s15)
+                0xbf840008, // s_cbranch_scc0 EXIT
+                0x7d840080, // v_cmp_eq_u32 vcc, 0, v0
+                0xbeb4246a, // s_and_saveexec_b64 s[52:53], vcc
+                0xbf880002, // s_cbranch_execz SKIP
+                0xf0800f00, 0x00400400, // image_sample v[4:7], v[0:1], s[0:7], s[8:11]
+                0xbefe0434, // SKIP: s_mov_b64 exec, s[52:53]
+                0x810e810e, // s_add_i32 s14, s14, 1
+                0xbf82fff6, // s_branch HEAD
+            ])
+        };
+        assert_eq!(validate_masks(&looped(0xbf04840e)), Ok(()));
+        let why = validate_masks_detail(&looped(0xbf040f0e)).unwrap_err();
+        assert_eq!(
+            (why.reason, why.instruction, why.rule),
+            ("skipped_graphics_loop", 10, "back edge")
+        );
+        // Without the restore, EXEC narrows on every iteration: the header
+        // joins the launch EXEC with the narrowed one, and the arm's saveexec
+        // still sees a bounded predicate.
+        let narrowing = mask_program(&[
+            0xbe8e0380, 0xbf04840e, 0xbf840006, 0x7d840080, 0xbeb4246a, 0xf0800f00, 0x00400400,
+            0x810e810e, 0xbf82fff8,
+        ]);
+        assert_eq!(validate_masks(&narrowing), Ok(()));
+        // The pass bound: every loop needs a second pass to see its header
+        // unchanged, so one pass is the named non-convergence refusal.
+        let one_pass = validate_masks_within(&looped(0xbf04840e), MaskPatterns::initial(), 1);
+        assert_eq!(
+            one_pass.map_err(|why| (why.reason, why.rule)),
+            Err((
+                "skipped_graphics_loop",
+                "EXEC mask facts of a loop do not converge"
+            ))
+        );
+        assert_eq!(
+            validate_masks_within(&looped(0xbf04840e), MaskPatterns::initial(), 2),
+            Ok(())
+        );
+    }
+
+    /// The counted EXEC exit of the ln30 NOR loop tails (chapter 09 amendment
+    /// 2026-12-10): `s_cselect_b64 vcc, exec, 0; s_orn2_b64 vcc, vcc, exec`
+    /// is all ones or the complement of EXEC, so `s_and_b64 exec, exec, vcc`
+    /// keeps EXEC or empties it. With EXEC written between the select and
+    /// the `s_orn2_b64`, the complement is of another EXEC and refuses.
+    /// Authored with LLVM `llvm-mc -mcpu=gfx701`.
+    #[test]
+    fn counted_exec_exit_chain_is_an_admitted_mask_pattern() {
+        let nor = [
+            0xbeb60380, // s_mov_b32 s54, 0
+            0xbeba047e, // s_mov_b64 s[58:59], exec
+            0xbf049036, // H: s_cmp_lt_i32 s54, 16
+            0x85ea807e, // s_cselect_b64 vcc, exec, 0
+            0x8bea7e6a, // s_orn2_b64 vcc, vcc, exec
+            0x7e020280, // v_mov_b32 v1, 0
+            0x87ba6a3a, // s_and_b64 s[58:59], s[58:59], vcc
+            0x87fe6a7e, // s_and_b64 exec, exec, vcc
+            0xbf880007, // s_cbranch_execz EXIT
+            0x06000300, // v_add_f32 v0, v0, v1
+            0x81368436, // s_add_i32 s54, s54, 4
+            0xbefe043a, // s_mov_b64 exec, s[58:59]
+            0x7dac0682, // v_cmpx_ge_u32 vcc, 2, v3
+            0xbf860002, // s_cbranch_vccz EXIT
+            0x7e060280, // v_mov_b32 v3, 0
+            0xbf82fff2, // s_branch H
+        ];
+        assert_eq!(validate_masks(&mask_program(&nor)), Ok(()));
+        let exec_between = [
+            0xbeb60380, 0xbeba047e, 0xbf049036, 0x85ea807e, 0xbefe043a, 0x8bea7e6a, 0x87fe6a7e,
+            0xbf880007, 0x06000300, 0x81368436, 0xbefe043a, 0x7dac0682, 0xbf860002, 0x7e060280,
+            0xbf82fff3,
+        ];
+        let why = validate_masks_detail(&mask_program(&exec_between)).unwrap_err();
+        assert_eq!(
+            (why.instruction, why.rule),
+            (
+                5,
+                "instruction is not an admitted use of EXEC-derived state"
+            )
+        );
+    }
+
     #[test]
     fn coverage_review4_wide_vector_reads_refuse_at_the_first_unlisted_use() {
         let shift = [0xd2c40004, 16 | (191 << 9)]; // v_lshr_b64 v[4:5],s[16:17],63
@@ -3064,6 +3292,7 @@ mod tests {
                             derived_halves: 0,
                             scc: CoverageSet::UNKNOWN,
                             live_lanes_only: false,
+                            exec_select: None,
                         };
                         match alias {
                             Operand::Scc => state.scc = CoverageSet::unknown(true),

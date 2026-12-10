@@ -653,13 +653,17 @@ fn cfg_shapes_translate_or_name_the_reason() {
 /// deterministic). The `*_saveexec_b64` saved word keeping a wave-wide EXEC's spread
 /// (`s35-ps-ancillary.md`) moved 8 programs from the O-3 refusal to agreement (58 to 50,
 /// 177 to 185; 9 more diverged registers skipped).
+/// S35 loops: a per-lane selection whose arms all go on to a loop's continue
+/// block merges there (`gcn::cfg::structure`); 11 programs refused by rule R-c before are
+/// now translated (4 agree, 5 refused later by H-pas, 2 by O-3; 14 more diverged
+/// registers skipped).
 #[allow(non_snake_case)]
 fn EXPECTED_COUNTS() -> (usize, usize, BTreeMap<&'static str, usize>, usize, usize) {
     let r: BTreeMap<&'static str, usize> = [
         (
             "a scalar value written under per-lane control flow is read by a vector \
              instruction outside that region (H-pas, not proven)",
-            43,
+            48,
         ),
         (
             "a vector instruction under an EXEC written under per-lane control flow, outside \
@@ -668,7 +672,7 @@ fn EXPECTED_COUNTS() -> (usize, usize, BTreeMap<&'static str, usize>, usize, usi
         ),
         (
             "s_cbranch_vcc* on a VCC not proven uniform (decision O-3)",
-            50,
+            52,
         ),
         (
             "the arm lanes in EXEC take leaves the selection other than at its merge (model \
@@ -677,12 +681,12 @@ fn EXPECTED_COUNTS() -> (usize, usize, BTreeMap<&'static str, usize>, usize, usi
         ),
         (
             "the arm lanes outside EXEC take is not empty (model v2, rule R-c)",
-            14,
+            3,
         ),
     ]
     .into_iter()
     .collect();
-    (185, 0, r, 226, 10)
+    (189, 0, r, 240, 10)
 }
 
 /// Review T2: the EXEC-AND-0/-1 branch inside a per-lane region, with every kind of EXEC
