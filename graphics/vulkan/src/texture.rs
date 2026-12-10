@@ -92,7 +92,8 @@ pub struct TextureSampler {
     pub max_anisotropy: u32,
     /// Minification filter; false selects nearest.
     pub linear: bool,
-    /// GCN comparison function (0..7), only with D32_SFLOAT storage.
+    /// GCN comparison function (0..7), only with depth storage (D32_SFLOAT, or
+    /// D16_UNORM for 16-bit depth cubes, ADR-019 amendment 2026-12-10).
     pub compare: Option<u32>,
     /// Magnification filter, independent of minification.
     pub mag_linear: bool,
@@ -116,8 +117,8 @@ impl TextureBinding {
         if self
             .sampler
             .compare
-            .is_some_and(|f| f > 7 || d.format != vk::Format::D32_SFLOAT.as_raw())
-            || (d.format == vk::Format::D32_SFLOAT.as_raw() && self.sampler.compare.is_none())
+            .is_some_and(|f| f > 7 || !depth_format(d.format))
+            || (depth_format(d.format) && self.sampler.compare.is_none())
         {
             return Err("native depth comparison sampler/format mismatch".into());
         }
@@ -357,6 +358,9 @@ fn native_layout(format: i32) -> Option<(u32, bool)> {
     if format == vk::Format::D32_SFLOAT.as_raw() {
         return Some((4, false));
     }
+    if format == vk::Format::D16_UNORM.as_raw() {
+        return Some((2, false));
+    }
     let mut layout = None;
     for bits in [8, 16, 32] {
         for components in [1, 2, 4] {
@@ -380,6 +384,9 @@ pub fn texture_layout(format: i32) -> Option<(u32, u32)> {
 pub fn packed_layout(format: i32, shape: TextureShape, levels: u32) -> Option<(u32, u32)> {
     if format == vk::Format::D32_SFLOAT.as_raw() {
         return Some((1, 4));
+    }
+    if format == vk::Format::D16_UNORM.as_raw() {
+        return Some((1, 2));
     }
     host_layout(format).or_else(|| {
         (shape != TextureShape::PLAIN || levels > 1)
@@ -448,7 +455,13 @@ pub(super) fn formats() -> Vec<i32> {
     }
     v.extend(host_formats());
     v.push(vk::Format::D32_SFLOAT.as_raw());
+    v.push(vk::Format::D16_UNORM.as_raw());
     v
+}
+
+/// Depth storage sampled with a comparison sampler (`TextureSampler::compare`).
+fn depth_format(format: i32) -> bool {
+    format == vk::Format::D32_SFLOAT.as_raw() || format == vk::Format::D16_UNORM.as_raw()
 }
 /// Idle texture ceiling for the creation-time device budget: the same
 /// budget as recording admission, without its portable floor overriding a
@@ -753,7 +766,7 @@ impl Image {
     }
 }
 fn texture_aspect(format: i32) -> vk::ImageAspectFlags {
-    if format == vk::Format::D32_SFLOAT.as_raw() {
+    if depth_format(format) {
         vk::ImageAspectFlags::DEPTH
     } else {
         vk::ImageAspectFlags::COLOR
@@ -1022,7 +1035,7 @@ impl Descriptors {
                 );
                 if image.levels > 1
                     || image.shape != TextureShape::PLAIN
-                    || image.format == vk::Format::D32_SFLOAT.as_raw()
+                    || depth_format(image.format)
                 {
                     levels_barrier(
                         d,

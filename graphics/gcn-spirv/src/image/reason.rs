@@ -25,6 +25,19 @@ macro_rules! reasons {
                     ),)*
                 }
             }
+            /// Compile refusal of an array, cube, volume or BASE_LEVEL view
+            /// without a hardware route, naming the planner's reason (S35 ln31:
+            /// 546 refusals under one message hid that all were anisotropy or
+            /// comparison).
+            pub fn shaped_refusal(self) -> &'static str {
+                match self {
+                    $(Self::$variant => concat!(
+                        "array, cube, volume or BASE_LEVEL view has no native hardware route (",
+                        $label,
+                        "); no software sampling"
+                    ),)*
+                }
+            }
             /// Compile refusal of an anisotropic sample without a native
             /// route, naming the planner's reason (S35 ln25: the bare message
             /// did not say why the native route was missing).

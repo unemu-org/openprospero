@@ -163,6 +163,35 @@ fn sampler_extra(w: [u32; 4]) -> (u32, u32, bool) {
     (w[0] >> 6 & 7, w[2] >> 24 & 3, w[0] >> 28 & 1 != 0)
 }
 
+/// A depth-compare sample of a 16-bit UNORM cube (`Z_16` depth cube; ADR-019 amendment
+/// 2026-12-10): the runtime binds a D16 host view with a comparison sampler, and
+/// [`sample`] clamps the reference to [0, 1] as GCN does for fixed-point depth (per
+/// Mesa radeonsi `si_nir_clamp_shadow_comparison_value.c`) before the host compares.
+/// One cube (no cube array), one result channel read through DST_SEL X, normalized
+/// coordinates, no offset, bias, gradient or gather. Planning and translation share it.
+pub fn depth16_cube_compare(i: &Instruction, r: &Resource) -> bool {
+    let Some(op) = Operation::parse(i.name()) else {
+        return false;
+    };
+    let Body::Mimg { dmask, unorm, .. } = i.body else {
+        return false;
+    };
+    op.compare
+        && !op.offset
+        && !op.bias
+        && !op.advanced()
+        && !op.query
+        && !op.load
+        && dmask == 1
+        && !unorm
+        && r.host.is_none()
+        && view_shape(r).dim == ViewDim::Cube
+        && r.bits == 16
+        && r.components == 1
+        && r.desc.num_format() == 0
+        && r.desc.dst_sel()[0] == 4
+}
+
 /// Whether the shaped route can execute this instruction and sampler. Runtime
 /// planning and translation share this decision.
 pub(super) fn route_reason(
@@ -193,13 +222,30 @@ pub(super) fn route_reason(
         }
         return Ok(());
     }
-    if op.compare {
+    if op.compare && !depth16_cube_compare(i, r) {
         return Err(N::Comparison);
     }
     let sampler = sampler.ok_or(N::SamplerFeature)?;
     let w = sampler.words();
     let s = opgpu_gcn::interp::texture::Sampler::decode_native(w).map_err(|_| N::SamplerFeature)?;
-    if opgpu_gcn::interp::texture::Sampler::anisotropy(w).map_err(|_| N::SamplerFeature)? != 0 {
+    // A compare result is not blended between two levels here (the shader's mip
+    // lerp is for colour views): one level per sample.
+    if op.compare
+        && s.mip == 2
+        && !(op.zero || r.desc.last_level() == r.desc.base_level())
+    {
+        return Err(N::Comparison);
+    }
+    // An anisotropic sampler with an explicit level (ADR-019 amendment 2026-12-10):
+    // the host sampler keeps the guest's maxAnisotropy and filters the level the
+    // shader selects exactly, which is the accepted gap. With an implicit level the
+    // shaped route computes the isotropic GCN LOD itself, not the anisotropic level
+    // selection the gap admits, so that form keeps the refusal. Integer views have no
+    // anisotropic host sampler (Vulkan filters only float views; the plain route in
+    // native.rs refuses formats 4 and 5 the same way), even with ANISO_POINT.
+    if opgpu_gcn::interp::texture::Sampler::anisotropy(w).map_err(|_| N::SamplerFeature)? != 0
+        && (!(op.lod || op.zero) || matches!(r.desc.num_format(), 4 | 5))
+    {
         return Err(N::Anisotropy);
     }
     let (clamp_z, z_filter, no_cube_wrap) = sampler_extra(w);
@@ -569,8 +615,18 @@ pub(super) fn sample(
     };
     let scalar = image_scalar(c, r);
     let integer = scalar != f32t;
+    // The comparison reference (`depth16_cube_compare`), clamped to [0, 1] as GCN
+    // does for fixed-point depth.
+    let reference = if op.compare {
+        let d = finite(c, o, addr[op.prefix() - 1], go)?;
+        let (lo, hi) = (fc(&mut c.s, 0.0), fc(&mut c.s, 1.0));
+        Some(c.s.ext(f32t, crate::spv::glsl::FCLAMP, &[d, lo, hi])?)
+    } else {
+        None
+    };
     let v4 = c.s.b.type_vector(scalar, 4);
-    let empty = c.s.b.constant_null(v4);
+    let result_type = if reference.is_some() { f32t } else { v4 };
+    let empty = c.s.b.constant_null(result_type);
     let head = c.s.label();
     let (then, merge) = (c.s.b.id(), c.s.b.id());
     c.s.b
@@ -639,14 +695,26 @@ pub(super) fn sample(
         let vty = c.s.b.type_vector(f32t, components.len() as u32);
         let coord = c.s.b.composite_construct(vty, None, components)?;
         let lod = c.s.op1(Op::ConvertUToF, f32t, level)?;
-        values.push(c.s.b.image_sample_explicit_lod(
-            v4,
-            None,
-            image,
-            coord,
-            rspirv::spirv::ImageOperands::LOD,
-            [rspirv::dr::Operand::IdRef(lod)],
-        )?);
+        values.push(if let Some(reference) = reference {
+            c.s.b.image_sample_dref_explicit_lod(
+                f32t,
+                None,
+                image,
+                coord,
+                reference,
+                rspirv::spirv::ImageOperands::LOD,
+                [rspirv::dr::Operand::IdRef(lod)],
+            )?
+        } else {
+            c.s.b.image_sample_explicit_lod(
+                v4,
+                None,
+                image,
+                coord,
+                rspirv::spirv::ImageOperands::LOD,
+                [rspirv::dr::Operand::IdRef(lod)],
+            )?
+        });
     }
     let value = if let Some(w) = weight {
         // GCN's exact mip lerp on the two host-filtered levels (float views only).
@@ -666,7 +734,13 @@ pub(super) fn sample(
     let tail = c.s.label();
     c.s.b.branch(merge)?;
     c.s.b.begin_block(Some(merge))?;
-    let value = c.s.b.phi(v4, None, [(value, tail), (empty, head)])?;
+    let value = c.s.b.phi(result_type, None, [(value, tail), (empty, head)])?;
+    if reference.is_some() {
+        // DMASK 1 through DST_SEL X (`depth16_cube_compare`): the compare result.
+        let mut out = [zero; 4];
+        out[0] = c.s.op1(Op::Bitcast, t, value)?;
+        return Ok(out);
+    }
     let one = c.s.u32c(if integer { 1 } else { 1f32.to_bits() });
     let mut out = [zero; 4];
     for (k, sel) in r.desc.dst_sel().into_iter().enumerate() {

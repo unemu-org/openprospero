@@ -724,6 +724,10 @@ fn shaped_routes_refuse_unadmitted_features_and_never_fall_back_to_software() {
             .unwrap_err()
             .to_string();
         assert!(error.contains("no software sampling"), "{name}: {error}");
+        assert!(
+            error.contains(&format!("({})", expected.label())),
+            "{name}: {error}"
+        );
     }
     // A cube with DA clear is admitted only where the public evidence holds
     // (gcn-spirv image/mod.rs cube_without_da, docs/research/s35-cube-no-da.md):
@@ -1423,6 +1427,396 @@ fn shaped_gpu_loads_are_exact_and_zero_outside_the_view() {
             unorm(expected[0].into()),
             0.,
             &format!("volume {addr:?}"),
+        );
+    }
+}
+
+// ---- ADR-019 amendments 2026-12-10: explicit-level anisotropy, D16 cube compares ----
+
+/// S#: anisotropic linear XY (8x ratio, PERF_MIP 0), MIP_FILTER `mip`, CLAMP_LAST_TEXEL.
+fn aniso_sampler(mip: u32) -> [u32; 4] {
+    let mut s = sampler(true, mip, 2, 2);
+    s[0] |= 3 << 9;
+    s[2] |= 2 << 20 | 2 << 22;
+    s
+}
+
+/// A 16-bit UNORM single-cube T# (IMG_DATA_FORMAT_16) with `t`'s shape.
+fn d16_cube(t: T) -> [u32; 8] {
+    let mut pitch = t.w;
+    loop {
+        let mut w = words(t, pitch);
+        w[1] = 2 << 20;
+        match Resource::new(&w) {
+            Ok(_) => return w,
+            Err(AdmissionError::Surface(Refusal::Pitch { layout, .. })) if layout != pitch => {
+                pitch = layout;
+            }
+            Err(e) => panic!("authored D16 cube: {e}"),
+        }
+    }
+}
+
+/// Depth texel of face `slice`: +X 0, -X 0xffff, +Y 0x8000, the rest 0x4000.
+fn depth16(slice: u32) -> u16 {
+    match slice {
+        0 => 0,
+        1 => 0xffff,
+        2 => 0x8000,
+        _ => 0x4000,
+    }
+}
+
+fn author16(r: &Resource) -> Vec<u8> {
+    let d = r.descriptor();
+    let mut raw = vec![0u8; (r.surface().bytes as usize).next_multiple_of(4096)];
+    for l in &r.surface().levels {
+        let (w, h) = (
+            (d.width() >> l.level).max(1),
+            (d.height() >> l.level).max(1),
+        );
+        for slice in 0..level_slices(&d, l.level).min(l.slices) {
+            for y in 0..h {
+                for x in 0..w {
+                    let at = (l.offset + l.layout.offset(x, y, slice)) as usize;
+                    raw[at..at + 2].copy_from_slice(&depth16(slice).to_le_bytes());
+                }
+            }
+        }
+    }
+    raw
+}
+
+/// A one-site `image_sample_c_lz` of a D16 cube with compare `func` (S# DEPTH_COMPARE).
+fn d16_case(tile: u32, func: u32, dref: f32, dir: [f32; 3], da: bool) -> Case {
+    let t = T {
+        ty: 11,
+        w: 16,
+        h: 16,
+        d: 1,
+        base: 0,
+        last: 5,
+        last_level: 0,
+        tile,
+        ..ARRAY
+    };
+    let mut s = sampler(false, 0, 2, 2);
+    s[0] |= func << 12;
+    let (x, y, face) = cube_coords(dir);
+    let mut c = shaped_case(
+        "image_sample_c_lz",
+        d16_cube(t),
+        s,
+        &[f(dref), f(x), f(y), f(face as f32)],
+        da,
+    );
+    c.raw = author16(&c.bindings.resources[0]);
+    c
+}
+
+/// Explicit-level anisotropic samples of shaped views and 16-bit depth cube compares
+/// plan a host binding with the guest's ratio cap or a D16 comparison view and
+/// translate; the implicit-level anisotropic form and compares outside the D16 cube
+/// profile keep their named refusals (ADR-019 amendments 2026-12-10).
+#[test]
+fn explicit_level_anisotropy_and_d16_cube_compares_plan_and_refuse_by_name() {
+    let cube = tsharp(T {
+        ty: 11,
+        w: 16,
+        h: 16,
+        d: 1,
+        base: 0,
+        last: 5,
+        last_level: 2,
+        tile: LINEAR,
+        ..ARRAY
+    });
+    let compile_ok = |c: &Case, routes, reasons| {
+        let p = Program::build(&c.code, Kind::Shader).unwrap();
+        let mut abi = abi()
+            .with_images(BTreeMap::from([(c.sites[0], c.bindings.clone())]))
+            .with_native_images(routes)
+            .with_native_reasons(reasons);
+        opgpu_gcn_spirv::compile(&p, &mut abi).unwrap_or_else(|e| panic!("{}: {e}", c.name))
+    };
+    for (name, addr) in [
+        ("image_sample_l", vec![f(1.5), f(1.5), f(0.0), f(1.0)]),
+        ("image_sample_lz", vec![f(1.5), f(1.5), f(0.0)]),
+    ] {
+        let c = shaped_case(name, cube, aniso_sampler(1), &addr, true);
+        let (routes, textures, reasons) = plan(&c, false);
+        assert_eq!(routes.len(), 1, "{name}: {reasons:?}");
+        assert_eq!(textures[0].sampler.max_anisotropy, 8, "{name}");
+        assert_eq!(textures[0].sampler.compare, None, "{name}");
+        let _ = compile_ok(&c, routes, reasons);
+    }
+    let c = shaped_case(
+        "image_sample",
+        cube,
+        aniso_sampler(1),
+        &[f(1.5), f(1.5), f(0.0)],
+        true,
+    );
+    let (routes, _, reasons) = plan(&c, false);
+    assert!(routes.is_empty());
+    assert_eq!(reasons[&(c.sites[0], 0, 0)], NativeReason::Anisotropy);
+
+    // Tile index 0 is the depth micro order the title's shadow cubes use.
+    for tile in [LINEAR, thin_2d(), 0] {
+        let c = d16_case(tile, 1, 0.25, [0.3, 1., 0.45], false);
+        let (routes, textures, reasons) = plan(&c, false);
+        assert_eq!(routes.len(), 1, "tile {tile}: {reasons:?}");
+        assert_eq!(routes.values().next().unwrap().1, SampleType::NativeDepth);
+        assert_eq!(textures[0].sampler.compare, Some(1));
+        assert_eq!(textures[0].data.format, 124);
+        // The host view holds the guest's 16-bit texels unchanged, face by face.
+        let expected: Vec<u8> = (0..6u32)
+            .flat_map(|s| (0..256).flat_map(move |_| depth16(s).to_le_bytes()))
+            .collect();
+        assert_eq!(&textures[0].data.pixels[..], &expected[..], "tile {tile}");
+        // The module clamps the reference itself (FClamp to the constants 0 and 1):
+        // a host that does not clamp for UNORM depth still gets GCN's result. MoltenVK
+        // clamps as well, so the GPU test cannot tell the two apart.
+        let words = compile_ok(&c, routes, reasons);
+        let m = opgpu_gcn_spirv::rspirv::dr::load_words(&words).unwrap();
+        let constant = |id: u32| {
+            m.types_global_values.iter().find_map(|i| {
+                (i.result_id == Some(id)
+                    && i.class.opcode == opgpu_gcn_spirv::rspirv::spirv::Op::Constant)
+                    .then(|| i.operands[0].unwrap_literal_bit32())
+            })
+        };
+        let clamps = m
+            .functions
+            .iter()
+            .flat_map(|f| f.blocks.iter())
+            .flat_map(|b| b.instructions.iter())
+            .filter(|i| {
+                i.class.opcode == opgpu_gcn_spirv::rspirv::spirv::Op::ExtInst
+                    && i.operands[1].unwrap_literal_ext_inst_integer() == 43
+                    && constant(i.operands[3].unwrap_id_ref()) == Some(0)
+                    && constant(i.operands[4].unwrap_id_ref()) == Some(1f32.to_bits())
+            })
+            .count();
+        assert_eq!(clamps, 1, "tile {tile}");
+    }
+    // Outside the profile: an RGBA8 cube, a linear mip blend of two levels, an array.
+    let mut s = sampler(false, 2, 2, 2);
+    s[0] |= 1 << 12;
+    let refused = [
+        shaped_case(
+            "image_sample_c_l",
+            cube,
+            s,
+            &[f(0.5), f(1.5), f(1.5), f(0.0), f(0.5)],
+            true,
+        ),
+        {
+            let mut c = d16_case(LINEAR, 1, 0.5, [1., 0., 0.], true);
+            let w = d16_cube(T {
+                ty: 11,
+                w: 16,
+                h: 16,
+                d: 1,
+                base: 0,
+                last: 5,
+                last_level: 2,
+                tile: LINEAR,
+                ..ARRAY
+            });
+            c.bindings.resources[0] = Resource::new(&w).unwrap();
+            c.bindings.samplers[0] = Sampler::new(s).unwrap();
+            c.code[c.sites[0]] = (c.code[c.sites[0]] & !(0x7f << 18))
+                | (opcodes::MIMG
+                    .iter()
+                    .find(|(_, n)| *n == "image_sample_c")
+                    .unwrap()
+                    .0 as u32)
+                    << 18;
+            c
+        },
+    ];
+    for c in &refused {
+        let (routes, _, reasons) = plan(c, false);
+        assert!(routes.is_empty(), "{}", c.name);
+        assert_eq!(
+            reasons[&(c.sites[0], 0, 0)],
+            NativeReason::Comparison,
+            "{}",
+            c.name
+        );
+    }
+    // The D16 cube profile's other limits (shaped.rs depth16_cube_compare), each
+    // refused by name: DMASK other than 1, DST_SEL X not reading the depth, a cube
+    // array, an offset and a bias.
+    let d16 = |name: &'static str, words: [u32; 8], addr: &[u32], da: bool| {
+        let mut s = sampler(false, 0, 2, 2);
+        s[0] |= 1 << 12;
+        let mut c = shaped_case(name, words, s, addr, da);
+        c.raw = author16(&c.bindings.resources[0]);
+        c
+    };
+    let one = d16_cube(T {
+        ty: 11,
+        w: 16,
+        h: 16,
+        d: 1,
+        base: 0,
+        last: 5,
+        last_level: 0,
+        tile: LINEAR,
+        ..ARRAY
+    });
+    let at = [f(0.5), f(1.5), f(1.5), f(2.0)];
+    let mut dmask = d16("image_sample_c_lz", one, &at, true);
+    dmask.code[dmask.sites[0]] = (dmask.code[dmask.sites[0]] & !(0xf << 8)) | 2 << 8;
+    let mut sel_y = one;
+    sel_y[3] = (sel_y[3] & !7) | 5;
+    let cubes = d16_cube(T {
+        ty: 11,
+        w: 16,
+        h: 16,
+        d: 2,
+        base: 0,
+        last: 11,
+        last_level: 0,
+        tile: LINEAR,
+        ..ARRAY
+    });
+    let cases = [
+        ("dmask 2", dmask),
+        ("dst_sel Y", d16("image_sample_c_lz", sel_y, &at, true)),
+        ("cube array", d16("image_sample_c_lz", cubes, &at, true)),
+        (
+            "offset",
+            d16("image_sample_c_lz_o", one, &[0, f(0.5), f(1.5), f(1.5), f(2.0)], true),
+        ),
+        (
+            "bias",
+            d16("image_sample_c_b", one, &[f(0.0), f(0.5), f(1.5), f(1.5), f(2.0)], true),
+        ),
+    ];
+    for (what, c) in &cases {
+        let (routes, _, reasons) = plan(c, false);
+        assert!(routes.is_empty(), "{what}");
+        assert_eq!(reasons[&(c.sites[0], 0, 0)], NativeReason::Comparison, "{what}");
+    }
+}
+
+/// Review 2 P2 of port/s35-views-undef: an integer (UINT, SINT) shaped view with an
+/// anisotropic point sampler and an explicit level keeps the anisotropy refusal, as on
+/// the plain route; a Vulkan integer view has no anisotropic sampler, so admitting it
+/// would fail the draw at binding validation instead of by name.
+#[test]
+fn integer_shaped_views_with_an_anisotropic_sampler_refuse_by_name() {
+    let mut point = sampler(false, 1, 2, 2);
+    point[0] |= 3 << 9;
+    point[2] |= 2 << 20 | 2 << 22;
+    for number in [4u32, 5] {
+        let mut cube = tsharp(T {
+            ty: 11,
+            w: 16,
+            h: 16,
+            d: 1,
+            base: 0,
+            last: 5,
+            last_level: 0,
+            tile: LINEAR,
+            ..ARRAY
+        });
+        cube[1] = 10 << 20 | number << 26;
+        for (name, addr) in [
+            ("image_sample_l", vec![f(1.5), f(1.5), f(0.0), f(0.0)]),
+            ("image_sample_lz", vec![f(1.5), f(1.5), f(0.0)]),
+        ] {
+            let c = shaped_case(name, cube, point, &addr, true);
+            let (routes, _, reasons) = plan(&c, false);
+            assert!(routes.is_empty(), "{name} number {number}");
+            assert_eq!(
+                reasons[&(c.sites[0], 0, 0)],
+                NativeReason::Anisotropy,
+                "{name} number {number}"
+            );
+            // Control: the same sampler without the ratio cap plans.
+            let mut iso = point;
+            iso[0] &= !(7 << 9);
+            let c = shaped_case(name, cube, iso, &addr, true);
+            let (routes, textures, reasons) = plan(&c, false);
+            assert_eq!(routes.len(), 1, "{name} number {number}: {reasons:?}");
+            assert_eq!(textures[0].sampler.max_anisotropy, 0);
+        }
+    }
+}
+
+/// D16 cube compares on the host GPU: the reference is clamped to [0, 1] before the
+/// comparison. A reference below 0 against a 0 texel fails LESS (an unclamped -0.5
+/// would pass), a reference above 1 against a 0xffff texel passes LEQUAL (an
+/// unclamped 1.5 would fail); interior references compare exactly.
+#[test]
+#[ignore = "requires headless Vulkan; authored D16 cube texels only"]
+fn shaped_gpu_d16_cube_compare_clamps_the_reference() {
+    let gpu = gpu();
+    for tile in [LINEAR, thin_2d(), 0] {
+        for (func, dref, dir, expected) in [
+            (1, -0.5f32, [1., 0.2, -0.3], 0.0f32),
+            (1, 0.0, [1., 0.2, -0.3], 0.0),
+            (3, 1.5, [-1., -0.4, 0.1], 1.0),
+            (3, 1.0, [-1., -0.4, 0.1], 1.0),
+            (1, 0.25, [0.3, 1., 0.45], 1.0),
+            (1, 0.75, [0.3, 1., 0.45], 0.0),
+            (4, 0.75, [0.3, 1., 0.45], 1.0),
+            (1, 0.2, [0.7, -0.1, 1.], 1.0),
+            (1, 0.3, [0.7, -0.1, 1.], 0.0),
+        ] {
+            for da in [true, false] {
+                let c = d16_case(tile, func, dref, dir, da);
+                let what = format!("tile={tile} func={func} dref={dref} dir={dir:?} da={da}");
+                near(channel(&gpu, &c, 0), expected, 0.0, &what);
+            }
+        }
+    }
+}
+
+/// An explicit-level sample of a mip-mapped cube with an 8x anisotropic sampler matches
+/// the isotropic sampler at that level on interior texels, within the accepted gap
+/// (ADR-019 amendment 2026-12-10: the level and the texels are exact; the host's
+/// filtering of that level is the gap).
+#[test]
+#[ignore = "requires headless Vulkan; authored cube texels only"]
+fn shaped_gpu_explicit_level_anisotropy_matches_isotropic_at_the_level() {
+    let gpu = gpu();
+    let cube = tsharp(T {
+        ty: 11,
+        w: 16,
+        h: 16,
+        d: 1,
+        base: 0,
+        last: 5,
+        last_level: 2,
+        tile: LINEAR,
+        ..ARRAY
+    });
+    for (dir, lod) in [
+        ([1., 0.2, -0.3], 1.0f32),
+        ([0.3, 1., 0.45], 0.0),
+        ([0.7, -0.1, 1.], 2.0),
+    ] {
+        let (x, y, face) = cube_coords(dir);
+        let addr = [f(x), f(y), f(face as f32), f(lod)];
+        let iso = shaped_case("image_sample_l", cube, sampler(true, 1, 2, 2), &addr, true);
+        let aniso = shaped_case("image_sample_l", cube, aniso_sampler(1), &addr, true);
+        for k in [0, 1, 2, 3] {
+            let what = format!("dir={dir:?} lod={lod} channel {k}");
+            let reference = channel(&gpu, &iso, k);
+            near(channel(&gpu, &aniso, k), reference, 2. / 255., &what);
+        }
+        // The level is exact: the level sentinel (channel 1) is the level's.
+        let level = texel(lod as u32, face, 0, 0)[1];
+        near(
+            channel(&gpu, &aniso, 1),
+            unorm(level.into()),
+            1e-6,
+            "level sentinel",
         );
     }
 }

@@ -837,10 +837,11 @@ fn full_entry_exec_never_supplies_undefined_sources_or_survives_narrowing() {
     let shader = d.shader(Stage::Vs).unwrap();
     // v_mov_b32 v0,v4 reads an undefined source, despite full EXEC.
     // s_mov_b64 exec,1 narrows EXEC before v_mov_b32 v4,1, whose inactive
-    // lanes would require an undefined old destination.
+    // lanes keep an undefined old destination; s_mov_b64 exec,-1 brings them
+    // back and v_mov_b32 v0,v4 reads it.
     for words in [
         &[0x7e000304, 0xbf810000][..],
-        &[0xbefe0481, 0x7e080281, 0xbf810000][..],
+        &[0xbefe0481, 0x7e080281, 0xbefe04c1, 0x7e000304, 0xbf810000][..],
     ] {
         let program = Program::build(words, Kind::Shader).unwrap();
         let mut abi = opgpu_runtime::shader::GraphicsAbi::new(
@@ -858,15 +859,23 @@ fn full_entry_exec_never_supplies_undefined_sources_or_survives_narrowing() {
         ));
     }
     // Restoring all-one EXEC keeps every emitted invocation active, so this
-    // unconditional first write has no old-destination dependency.
-    let program = Program::build(&[0xbefe04c1, 0x7e080281, 0xbf810000], Kind::Shader).unwrap();
-    let mut abi = opgpu_runtime::shader::GraphicsAbi::new(
-        shader.clone(),
-        d.launch(Stage::Vs).unwrap(),
-        d.io.col_format,
-        true,
-    );
-    assert!(compile(&program, &mut abi).is_ok());
+    // unconditional first write has no old-destination dependency. Without the
+    // restore, the lanes outside s_mov_b64 exec,1 never return to EXEC, so what
+    // v_mov_b32 v4,1 keeps there is never observed (gcn-spirv
+    // scc_mask::outside_exec_stays_out, docs/research/s35-views-undef.md).
+    for words in [
+        &[0xbefe04c1, 0x7e080281, 0xbf810000][..],
+        &[0xbefe0481, 0x7e080281, 0xbf810000][..],
+    ] {
+        let program = Program::build(words, Kind::Shader).unwrap();
+        let mut abi = opgpu_runtime::shader::GraphicsAbi::new(
+            shader.clone(),
+            d.launch(Stage::Vs).unwrap(),
+            d.io.col_format,
+            true,
+        );
+        assert!(compile(&program, &mut abi).is_ok());
+    }
 }
 
 fn private_dump() -> Option<opgpu_runtime::dump::Dump> {

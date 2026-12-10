@@ -427,6 +427,12 @@ pub(crate) struct Ctx<'a> {
     /// The MIMG instruction being translated: parameter words it loaded, in its first
     /// block ([`Ctx::image_parameter`]).
     image_site: Option<ImageSite>,
+    /// The main program, for the whole-program proof of [`Ctx::kept`].
+    pub main: Option<&'a opgpu_gcn::cfg::Program>,
+    /// [`crate::scc_mask::outside_exec_stays_out`] by main-program dword offset.
+    stays_out: HashMap<usize, bool>,
+    /// Its program-wide facts, computed at the first use.
+    whole: Option<crate::scc_mask::Whole>,
 }
 
 /// Image parameter words of one MIMG instruction. They are loaded in the block where
@@ -473,6 +479,9 @@ impl<'a> Ctx<'a> {
             prog_fn: None,
             image_root: None,
             image_site: None,
+            main: None,
+            stays_out: HashMap::new(),
+            whole: None,
         }
     }
 
@@ -895,24 +904,56 @@ impl<'a> Ctx<'a> {
     /// EXEC (research note `s35-ps-ancillary.md`). Where EXEC is in [`Flow::live_quads`],
     /// it is the WQM of the mask `T` a W3 branch tested: an invocation outside it is a
     /// dead lane (its whole quad has `T` = 0), which `scc_mask.rs` proves has no effect on
-    /// any path from the branch. Its kept value is then never observed, so the read does
-    /// not count as a read of the value at wave start (`observed_first`): a VGPR the
-    /// launch leaves undefined may be kept there. Not under VSKIP, where a lane in EXEC
-    /// may keep it too.
+    /// any path from the branch. The same holds where the lanes outside EXEC stay outside
+    /// it up to the end of the main program on every path
+    /// ([`crate::scc_mask::outside_exec_stays_out`], research note `s35-views-undef.md`).
+    /// Its kept value is then never observed, so the read does not count as a read of
+    /// the value at wave start (`observed_first`): a VGPR the launch leaves undefined may
+    /// be kept there. Not under VSKIP, where a lane in EXEC may keep it too.
     pub fn kept(&mut self, r: StateReg) -> CResult<Word> {
         let (el, eh) = (StateReg::Exec(Half::Lo), StateReg::Exec(Half::Hi));
+        let observed = self.regs.observed_first.contains(&r);
+        // The second proof is about the hardware's lanes, not about facts of this
+        // translation, so per-lane control flow does not matter: the predicated write
+        // selects by the invocation's own EXEC bit (`Ctx::live`) there too.
         let dead_outside = matches!(r, StateReg::Vgpr(_))
             && !self.vskip_possible
-            && self.divergent() == 0
-            && !self.diverged(el)
-            && !self.diverged(eh)
-            && self.flow.live_quads.contains(&el);
-        let observed = self.regs.observed_first.contains(&r);
+            && ((self.divergent() == 0
+                && !self.diverged(el)
+                && !self.diverged(eh)
+                && self.flow.live_quads.contains(&el))
+                || !observed && !self.regs.definite.contains(&r) && self.stays_out());
         let v = self.get(r)?;
         if dead_outside && !observed {
             self.regs.observed_first.remove(&r);
         }
         Ok(v)
+    }
+
+    /// Whether the lanes outside EXEC at the instruction being translated stay outside
+    /// EXEC to the end of the main program (cached by offset; false in a subroutine).
+    fn stays_out(&mut self) -> bool {
+        let (Some(p), None) = (self.main, self.prog_va) else {
+            return false;
+        };
+        let o = self.cur.0;
+        if let Some(&v) = self.stays_out.get(&o) {
+            return v;
+        }
+        let v = p
+            .blocks
+            .iter()
+            .position(|b| (b.start..b.end).contains(&o))
+            .and_then(|b| {
+                let at = p.instructions(b).iter().position(|(x, _)| *x == o)?;
+                let w = self
+                    .whole
+                    .get_or_insert_with(|| crate::scc_mask::Whole::of(p));
+                Some(crate::scc_mask::outside_exec_stays_out(p, w, b, at))
+            })
+            .unwrap_or(false);
+        self.stays_out.insert(o, v);
+        v
     }
 
     /// Load `r` for its own lane's bit only (a mask consumer): no spread check.

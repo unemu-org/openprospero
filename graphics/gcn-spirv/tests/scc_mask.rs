@@ -1546,17 +1546,21 @@ fn undefined_refusal(code: &[u32], from: u8) -> CompileError {
     compile_with(&p, &mut abi, &support::options()).expect_err("an undefined register is read")
 }
 
-/// The LN ln30 pattern (research note `s35-ps-ancillary.md`): on the live side of a
-/// kill, under `s_wqm_b64 exec, live`, the first writes of VGPRs the launch leaves
-/// undefined keep the old value in the lanes outside EXEC. Those lanes are dead (their
-/// whole quad has the live mask 0), which `scc_mask` proves have no effect, so the
-/// value is never observed and the program translates. The module starts such a VGPR at
-/// 0: it agrees with an interpreter run from 0, and the interpreter's exports do not
-/// change when the hardware's garbage is there instead.
-#[test]
-fn an_undefined_vgpr_kept_only_in_dead_quads_is_not_observed() {
-    let code = kept_after_kill(WQM_LIVE);
-    let p = Program::build(&code, Kind::Shader).unwrap();
+/// `kill`, then `live` on the live side (which ends with its own `s_endpgm`), then the
+/// exit block.
+fn after_kill(live: &[u32]) -> Vec<u32> {
+    let mut c = top_kill()[..5].to_vec();
+    c.push(0xbf84_0000 | live.len() as u32);
+    c.extend(live);
+    c.extend(EXIT);
+    c
+}
+
+/// Translate `code` with `v2` and `v9` undefined at launch for waves with dead lanes;
+/// compare with the interpreter run from 0 in those registers, and check that the
+/// interpreter's exports do not change when they hold garbage instead.
+fn kept_unobserved(what: &str, code: &[u32]) {
+    let p = Program::build(code, Kind::Shader).unwrap();
     let cases: [(&str, u64, Box<dyn Fn(usize) -> bool>); 3] = [
         ("quad 0 dead, quad 1 half", u64::MAX, Box::new(|l| l < 6)),
         ("one live lane", u64::MAX, Box::new(|l| l != 37)),
@@ -1566,7 +1570,8 @@ fn an_undefined_vgpr_kept_only_in_dead_quads_is_not_observed() {
             Box::new(|l| l % 3 == 0),
         ),
     ];
-    for (name, exec, dead) in &cases {
+    for (case, exec, dead) in &cases {
+        let name = format!("{what}, {case}");
         let w = wave(*exec, 1.5f32.to_bits(), dead);
         let mut abi = StateAbi::for_wave(&w);
         abi.image_quads = true;
@@ -1579,13 +1584,7 @@ fn an_undefined_vgpr_kept_only_in_dead_quads_is_not_observed() {
         let o = r.unwrap();
         wf.vgpr[2] = [0; LANES];
         wf.vgpr[9] = [0; LANES];
-        let mut garbage = w.clone();
-        for l in 0..LANES {
-            garbage.vgpr[2][l] = 0xdead_0000 | l as u32;
-            garbage.vgpr[9][l] = 0x7fc0_0000 | l as u32;
-        }
-        let (_, rg) = support::run_interp(garbage, Regions::default(), &p);
-        let og = rg.unwrap();
+        let og = run_with_garbage(&w, &p);
         assert_eq!(o.exports.len(), og.exports.len(), "{name}");
         for (a, b) in o.exports.iter().zip(&og.exports) {
             assert_eq!(a.exec, b.exec, "{name}");
@@ -1603,9 +1602,68 @@ fn an_undefined_vgpr_kept_only_in_dead_quads_is_not_observed() {
     }
 }
 
-/// Where a lane outside EXEC may still matter, the same read is the value at wave start
-/// and stays refused: under the exact live mask (`s_mov_b64 exec, live`) a lane outside
-/// EXEC may be a helper of a live quad, and before any kill nothing is known of EXEC.
+/// The interpreter's run of `p` on `w` with garbage in `v2` and `v9`.
+fn run_with_garbage(w: &Wave, p: &Program) -> opgpu_gcn::interp::Outcome {
+    let mut garbage = w.clone();
+    for l in 0..LANES {
+        garbage.vgpr[2][l] = 0xdead_0000 | l as u32;
+        garbage.vgpr[9][l] = 0x7fc0_0000 | l as u32;
+    }
+    let (_, rg) = support::run_interp(garbage, Regions::default(), p);
+    rg.unwrap()
+}
+
+/// The LN ln30 pattern (research note `s35-ps-ancillary.md`): on the live side of a
+/// kill, under `s_wqm_b64 exec, live`, the first writes of VGPRs the launch leaves
+/// undefined keep the old value in the lanes outside EXEC. Those lanes are dead (their
+/// whole quad has the live mask 0), which `scc_mask` proves have no effect, so the
+/// value is never observed and the program translates. The module starts such a VGPR at
+/// 0: it agrees with an interpreter run from 0, and the interpreter's exports do not
+/// change when the hardware's garbage is there instead.
+#[test]
+fn an_undefined_vgpr_kept_only_in_dead_quads_is_not_observed() {
+    kept_unobserved("dead quads", &kept_after_kill(WQM_LIVE));
+}
+
+/// `s_mov_b64 exec, -1`.
+const EXEC_ALL: u32 = 0xbefe_04c1;
+
+/// The LN ln31 pattern (research note `s35-views-undef.md`): lanes outside EXEC that
+/// stay outside it to the end of the program, on every path, never observe what they
+/// keep (`scc_mask::outside_exec_stays_out`). Under the exact live mask after a kill
+/// (no WQM afterwards); after a per-lane `if` whose join restores EXEC from the
+/// `s_and_saveexec_b64` copy, with the live mask restored once more before the export
+/// (both copies of EXEC, across blocks); and with no EXEC write at all, where the lanes
+/// outside the launch EXEC keep it.
+#[test]
+fn an_undefined_vgpr_kept_in_lanes_that_never_return_to_exec_is_not_observed() {
+    kept_unobserved("exact live mask", &kept_after_kill(EXEC_LIVE));
+    let mut joined = vec![
+        EXEC_LIVE,
+        CMP_DEAD,
+        SAVE_VCC,
+        EXECZ_OVER_ONE,
+        MOV_V1_2,
+        EXEC_VCC,
+        MOV_V9_S0,
+        ADD_V2_V9_V1,
+        CMP_DEAD,
+        EXEC_LIVE,
+    ];
+    joined.extend(EXP_V2);
+    joined.push(END);
+    kept_unobserved("after a saveexec join", &after_kill(&joined));
+    let mut launch = vec![MOV_V9_S0, ADD_V2_V9_V1];
+    launch.extend(EXP_V2);
+    launch.push(END);
+    kept_unobserved("launch EXEC", &launch);
+}
+
+/// Where a lane outside EXEC may return to it, the same read is the value at wave start
+/// and stays refused: WQM entered again after the writes under the exact live mask (a
+/// helper lane of a live quad returns), an `else` arm after writes in the `if` arm (the
+/// `else` lanes return and read the kept `v9`: the interpreter's exports change with
+/// garbage there), and EXEC set to all lanes after writes under the launch EXEC.
 #[test]
 fn an_undefined_vgpr_kept_where_lanes_outside_exec_may_matter_is_refused() {
     let undefined = |e: CompileError| {
@@ -1617,16 +1675,41 @@ fn an_undefined_vgpr_kept_where_lanes_outside_exec_may_matter_is_refused() {
             }
         )
     };
-    let exact = undefined_refusal(&kept_after_kill(EXEC_LIVE), 2);
-    assert!(undefined(exact.clone()), "{exact:?}");
-    let mut launch = vec![MOV_V9_S0, ADD_V2_V9_V1];
+    let mut wqm = vec![EXEC_LIVE, MOV_V9_S0, ADD_V2_V9_V1, WQM_LIVE, EXEC_LIVE];
+    wqm.extend(EXP_V2);
+    wqm.push(END);
+    let mut else_reads = vec![
+        EXEC_LIVE,
+        CMP_DEAD,
+        SAVE_VCC,
+        MOV_V9_S0,
+        ELSE_VCC,
+        ADD_V2_V9_V1,
+        EXEC_VCC,
+    ];
+    else_reads.extend(EXP_V2);
+    else_reads.push(END);
+    let mut launch = vec![MOV_V9_S0, ADD_V2_V9_V1, EXEC_ALL];
     launch.extend(EXP_V2);
     launch.push(END);
-    let at_launch = undefined_refusal(&launch, 2);
-    assert!(undefined(at_launch.clone()), "{at_launch:?}");
-    // Control: with the registers defined both translate.
-    for code in [kept_after_kill(EXEC_LIVE), launch] {
-        let p = Program::build(&code, Kind::Shader).unwrap();
+    let cases = [after_kill(&wqm), after_kill(&else_reads), launch];
+    for code in &cases {
+        let e = undefined_refusal(code, 2);
+        assert!(undefined(e.clone()), "{code:x?}: {e:?}");
+    }
+    // The else arm's lanes do observe the kept value.
+    let p = Program::build(&cases[1], Kind::Shader).unwrap();
+    let w = wave(u64::MAX, 1.5f32.to_bits(), |l| l < 6);
+    let (_, r) = support::run_interp(w.clone(), Regions::default(), &p);
+    let (o, og) = (r.unwrap(), run_with_garbage(&w, &p));
+    assert!(o
+        .exports
+        .iter()
+        .zip(&og.exports)
+        .any(|(a, b)| (0..LANES).any(|l| a.exec >> l & 1 == 1 && a.data[l] != b.data[l])));
+    // Control: with the registers defined all translate.
+    for code in &cases {
+        let p = Program::build(code, Kind::Shader).unwrap();
         let mut abi = StateAbi::default();
         abi.image_quads = true;
         compile_with(&p, &mut abi, &support::options()).unwrap();

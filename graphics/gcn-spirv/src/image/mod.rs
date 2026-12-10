@@ -24,7 +24,7 @@ pub use native::{
 };
 pub use reason::{NativeReason, ReasonCounts};
 pub use resource::{AdmissionError, Bindings, Resource, Sampler};
-pub use shaped::{view_image_type, view_shape, ViewDim, ViewShape};
+pub use shaped::{depth16_cube_compare, view_image_type, view_shape, ViewDim, ViewShape};
 
 use crate::{
     abi::{Diagnostic, Fault, StateReg},
@@ -37,6 +37,8 @@ use rspirv::spirv::{Op, Word};
 
 type R<T> = Result<T, rspirv::dr::Error>;
 /// Arrays, cubes, volumes and BASE_LEVEL views have no software unit (S35 batch 5).
+/// Where the planner gave a reason the refusal names it
+/// ([`NativeReason::shaped_refusal`]).
 const SHAPED_ONLY: &str =
     "array, cube, volume or BASE_LEVEL view has no native hardware route; no software sampling";
 pub(super) fn format(d: u32) -> Option<(u32, u32)> {
@@ -451,7 +453,7 @@ fn emit_site(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
                 let reason = c.abi.native_image_reason(o, ri, 0);
                 c.s.shape.software_reasons.record(reason);
                 if r.shaped() {
-                    return Err(unsupported(o, i, SHAPED_ONLY));
+                    return Err(unsupported(o, i, reason.shaped_refusal()));
                 }
                 // Host-decoded formats have no software decoder (S35 batches 4a-4c).
                 if r.host.is_some() {
@@ -494,7 +496,11 @@ fn emit_site(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
                     let reason = (reason != NativeReason::HostUnavailable).then_some(reason);
                     if r.shaped() {
                         if !hardware {
-                            return Err(unsupported(o, i, SHAPED_ONLY));
+                            return Err(unsupported(
+                                o,
+                                i,
+                                reason.map_or(SHAPED_ONLY, NativeReason::shaped_refusal),
+                            ));
                         }
                         shaped::sample(c, o, op, r, s, image, addr, xy, third, da, q, unorm, go)?
                     } else {
@@ -507,7 +513,7 @@ fn emit_site(c: &mut Ctx, o: usize, i: &Instruction) -> CResult<()> {
                     let reason = c.abi.native_image_reason(o, ri, si);
                     c.s.shape.software_reasons.record(reason);
                     if r.shaped() {
-                        return Err(unsupported(o, i, SHAPED_ONLY));
+                        return Err(unsupported(o, i, reason.shaped_refusal()));
                     }
                     // LOD is descriptor/sampler arithmetic, independent of
                     // texel encoding and host format support. Keep the existing

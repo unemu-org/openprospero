@@ -595,6 +595,9 @@ struct Dead {
     killed: u128,
     /// The kill mask `B` of `T = A & ~B`, while it is unchanged.
     kill: Option<u32>,
+    /// The dead lanes are single lanes ([`outside_exec_stays_out`]), not whole quads: the
+    /// WQM of a mask that is 0 in them need not be.
+    lanes: bool,
 }
 
 impl Dead {
@@ -624,6 +627,7 @@ impl Dead {
                 0
             },
             kill: if self.kill == o.kill { self.kill } else { None },
+            lanes: self.lanes || o.lanes,
         }
     }
 
@@ -655,7 +659,7 @@ impl Dead {
             Body::Sop1 { sdst, ssrc0 } => match name {
                 "s_mov_b64" => defs[0] = (pair(sdst), self.has(ssrc0), self.sub(ssrc0)),
                 // WQM of a dead quad is 0; the kill mask is per lane, so `killed` ends.
-                "s_wqm_b64" => defs[0] = (pair(sdst), self.has(ssrc0), false),
+                "s_wqm_b64" => defs[0] = (pair(sdst), self.has(ssrc0) && !self.lanes, false),
                 "s_cmov_b64" => {
                     defs[0] = (
                         pair(sdst),
@@ -729,6 +733,179 @@ pub(crate) fn admit(
     mapped: &dyn Fn(usize) -> bool,
 ) -> Result<(), &'static str> {
     check(p, b, mapped, None, None)
+}
+
+/// Whether the lanes outside EXEC just before instruction `at` of block `b` (an index
+/// into [`Program::instructions`]) stay outside EXEC up to the end of the program on
+/// every path (research note `s35-views-undef.md`). Then nothing a lane among them holds
+/// at that point is observed: a vector instruction writes and exports only lanes in
+/// EXEC, and a lane outside EXEC contributes no VGPR value to any scalar mask (a compare
+/// writes 0 there; a VOP3b carry-out bit, whatever the hardware writes for it, is not
+/// computed from that lane's VGPRs), so no scalar value, branch, export or memory
+/// access depends on such a lane's VGPRs, and the module has no other cross-lane
+/// read of a VGPR (`v_readlane_b32` and the like are refused; a derivative over a quad
+/// with a member outside EXEC fails the draw by name, `Fault::ImageQuad`).
+///
+/// The same forward dataflow as [`admit`], with the dead lanes being those outside
+/// EXEC at `at` (single lanes, so `s_wqm_b64` ends the fact), but stricter: EXEC must
+/// be 0 in them before every instruction reachable from `at`, not only at accesses, so
+/// that no dead lane ever runs again. It starts with EXEC and the registers that hold a
+/// copy of it on every path from the program's entry ([`copies`]). A call, return, message or
+/// cross-lane operation on the way gives false. Loops need no special case: the facts
+/// only shrink until they are stable, and each visit of `at` starts the proof again.
+pub(crate) fn outside_exec_stays_out(p: &Program, w: &Whole, b: BlockId, at: usize) -> bool {
+    let insts = p.instructions(b);
+    if at >= insts.len() {
+        return false;
+    }
+    let g = &w.graph;
+    let Some(mut same) = w.copies.get(b).cloned().flatten() else {
+        return false;
+    };
+    for (_, i) in &insts[..at] {
+        same = copy_step(&same, i);
+    }
+    let exec = same.iter().copied().find(|c| c >> EXEC & 1 == 1);
+    let z = Dead {
+        zero: exec.unwrap_or(0) | 1 << EXEC,
+        killed: 0,
+        kill: None,
+        lanes: true,
+    };
+    let run = |f: &mut Dead, code: &[(usize, Instruction)]| {
+        code.iter().all(|(_, i)| {
+            f.exec()
+                && !matches!(
+                    i.name(),
+                    "v_readlane_b32" | "v_readfirstlane_b32" | "v_writelane_b32"
+                )
+                && !(i.format == Format::Ds
+                    && (i.name().contains("swizzle") || i.name().contains("permute")))
+                && f.step(i).is_ok()
+        })
+    };
+    let ends = |x: BlockId| {
+        matches!(
+            p.blocks[x].term,
+            Terminator::Call { .. } | Terminator::Return { .. }
+        )
+    };
+    let mut f = z;
+    if ends(b) || !run(&mut f, &insts[at..]) {
+        return false;
+    }
+    let mut entry: Vec<Option<Dead>> = vec![None; p.blocks.len()];
+    let mut work = Vec::new();
+    let reach = |entry: &mut Vec<Option<Dead>>, work: &mut Vec<BlockId>, s: BlockId, f: Dead| {
+        let n = match entry[s] {
+            None => f,
+            Some(e) => e.meet(f),
+        };
+        if entry[s] != Some(n) {
+            entry[s] = Some(n);
+            work.push(s);
+        }
+    };
+    for &s in &g.succs[b] {
+        reach(&mut entry, &mut work, s, f);
+    }
+    while let Some(x) = work.pop() {
+        let Some(mut f) = entry[x] else {
+            continue;
+        };
+        if ends(x) || !run(&mut f, p.instructions(x)) {
+            return false;
+        }
+        for &s in &g.succs[x] {
+            reach(&mut entry, &mut work, s, f);
+        }
+    }
+    true
+}
+
+/// The program-wide facts [`outside_exec_stays_out`] starts from, computed once per
+/// translation: the CFG and the EXEC copies at each block's start ([`copies`]).
+pub(crate) struct Whole {
+    graph: Graph,
+    copies: Vec<Option<Vec<u128>>>,
+}
+
+impl Whole {
+    pub(crate) fn of(p: &Program) -> Self {
+        let graph = Graph::of(p);
+        let copies = copies(p, &graph);
+        Whole { graph, copies }
+    }
+}
+
+/// Classes of 64-bit registers (bit: low-half operand code) known to hold the same
+/// value, after `i`, given those before it. `s_mov_b64 d, s` puts `d` in the class of `s`;
+/// a `*_saveexec_b64` puts its destination in the class of the old EXEC; any other write
+/// takes a register out of its class. Sorted, disjoint, each with two members or more.
+fn copy_step(same: &[u128], i: &Instruction) -> Vec<u128> {
+    let class = |r: u32| {
+        same.iter()
+            .copied()
+            .find(|c| c >> r & 1 == 1)
+            .unwrap_or(1 << r)
+    };
+    let joined = match i.body {
+        Body::Sop1 { sdst, ssrc0 } if i.name() == "s_mov_b64" => {
+            pair(sdst).zip(pair(ssrc0)).map(|(d, s)| (d, class(s)))
+        }
+        Body::Sop1 { sdst, .. } if saveexec(i.name()) => pair(sdst).map(|d| (d, class(EXEC))),
+        _ => None,
+    };
+    let gone = clobbers(i);
+    let mut out: Vec<u128> = same.iter().map(|c| c & !gone).collect();
+    if let Some((d, c)) = joined {
+        let c = c & !gone | 1 << d;
+        for o in &mut out {
+            *o &= !c;
+        }
+        out.push(c);
+    }
+    out.retain(|c| c.count_ones() >= 2);
+    out.sort_unstable();
+    out
+}
+
+/// [`copy_step`] at the start of each block on every path from the program's entry
+/// (`None`: unreachable).
+fn copies(p: &Program, g: &Graph) -> Vec<Option<Vec<u128>>> {
+    let mut entry: Vec<Option<Vec<u128>>> = vec![None; p.blocks.len()];
+    if p.blocks.is_empty() {
+        return entry;
+    }
+    entry[0] = Some(Vec::new());
+    let mut work = vec![0];
+    while let Some(x) = work.pop() {
+        let Some(mut f) = entry[x].clone() else {
+            continue;
+        };
+        for (_, i) in p.instructions(x) {
+            f = copy_step(&f, i);
+        }
+        for &s in &g.succs[x] {
+            let n = match &entry[s] {
+                None => f.clone(),
+                Some(e) => {
+                    let mut m: Vec<u128> = e
+                        .iter()
+                        .flat_map(|a| f.iter().map(move |b| a & b))
+                        .filter(|c| c.count_ones() >= 2)
+                        .collect();
+                    m.sort_unstable();
+                    m
+                }
+            };
+            if entry[s].as_ref() != Some(&n) {
+                entry[s] = Some(n);
+                work.push(s);
+            }
+        }
+    }
+    entry
 }
 
 /// The 64-bit register `T` (its low half) whose `T != 0` the per-lane SCC at the end of
@@ -809,6 +986,7 @@ fn check(
         zero: 1 << t,
         killed: 0,
         kill: None,
+        lanes: false,
     };
     if let (
         "s_andn2_b64",
@@ -1517,6 +1695,7 @@ mod tests {
                 zero: EVEN,
                 killed: EVEN,
                 kill: Some(VCC),
+                lanes: false,
             };
             d.step(&i).unwrap();
             assert_eq!(
@@ -1524,10 +1703,138 @@ mod tests {
                 Dead {
                     zero: 0,
                     killed: 0,
-                    kill: None
+                    kill: None,
+                    lanes: false,
                 },
                 "{i:?}"
             );
         }
+    }
+
+    /// [`outside_exec_stays_out`] at the instruction at dword `at` of `words`, with the
+    /// names of the instructions checked against the authored encodings.
+    fn stays(words: &[u32], names: &[&str], at: usize) -> bool {
+        let p = Program::build(words, opgpu_gcn::cfg::Kind::Shader).unwrap();
+        let got: Vec<&str> = p.insts.iter().map(|(_, i)| i.name()).collect();
+        assert_eq!(got, names, "{words:x?}");
+        let w = Whole::of(&p);
+        let b = p
+            .blocks
+            .iter()
+            .position(|b| (b.start..b.end).contains(&at))
+            .unwrap();
+        let i = p
+            .instructions(b)
+            .iter()
+            .position(|(o, _)| *o == at)
+            .unwrap();
+        outside_exec_stays_out(&p, &w, b, i)
+    }
+
+    const COPY: u32 = 0xbe82_047e; // s_mov_b64 s[2:3], exec
+    const WRITE: u32 = 0x7e12_0200; // v_mov_b32 v9, s0
+    const END: u32 = 0xbf81_0000; // s_endpgm
+    const RESTORE: u32 = 0xbefe_0402; // s_mov_b64 exec, s[2:3]
+    const ALL: u32 = 0xbefe_04c1; // s_mov_b64 exec, -1
+
+    /// Review nit 2 of port/s35-views-undef: the write in a loop (admitted while EXEC
+    /// never widens, refused when the loop body sets all lanes), a cross-lane read or a
+    /// call after the write, a join where only one path keeps the copy of EXEC that is
+    /// restored later, and `v_cmpx` narrowing before and after the write.
+    #[test]
+    fn lanes_outside_exec_stay_out_only_without_widening_cross_lane_reads_or_calls() {
+        // s_mov_b32 s8, 3; loop: write; s_sub_u32 s8, s8, 1; s_cmp_lg_u32 s8, 0;
+        // s_cbranch_scc1 loop; [s_mov_b64 exec, -1 in the body]; s_endpgm.
+        let lp = [
+            "s_mov_b32",
+            "v_mov_b32",
+            "s_sub_u32",
+            "s_cmp_lg_u32",
+            "s_cbranch_scc1",
+        ];
+        let mut names = lp.to_vec();
+        names.push("s_endpgm");
+        assert!(stays(
+            &[
+                0xbe88_0383,
+                WRITE,
+                0x8088_8108,
+                0xbf07_8008,
+                0xbf85_fffc,
+                END
+            ],
+            &names,
+            1
+        ));
+        let mut names = lp[..4].to_vec();
+        names.extend(["s_mov_b64", "s_cbranch_scc1", "s_endpgm"]);
+        assert!(!stays(
+            &[
+                0xbe88_0383,
+                WRITE,
+                0x8088_8108,
+                0xbf07_8008,
+                ALL,
+                0xbf85_fffb,
+                END
+            ],
+            &names,
+            1
+        ));
+        // v_readlane_b32 s4, v1, 0 and ds_swizzle_b32 v5, v1 read other lanes' VGPRs.
+        assert!(!stays(
+            &[WRITE, 0xd202_0004, 0x0001_0101, END],
+            &["v_mov_b32", "v_readlane_b32", "s_endpgm"],
+            0
+        ));
+        assert!(!stays(
+            &[WRITE, 0xd8d4_0000, 0x0500_0001, END],
+            &["v_mov_b32", "ds_swizzle_b32", "s_endpgm"],
+            0
+        ));
+        // Control: the same programs with the cross-lane operation left out.
+        assert!(stays(&[WRITE, END], &["v_mov_b32", "s_endpgm"], 0));
+        // s_swappc_b64 s[4:5], s[6:7] after the write: a call.
+        let p = Program::build(&[WRITE, 0xbe84_2106, END], opgpu_gcn::cfg::Kind::Shader).unwrap();
+        assert!(matches!(p.blocks[0].term, Terminator::Call { .. }), "{:?}", p.blocks[0].term);
+        assert!(!outside_exec_stays_out(&p, &Whole::of(&p), 0, 0));
+        // Copy of EXEC, s_cmp_eq_u32 s0, 0; s_cbranch_scc1 +1; [s_mov_b64 s[2:3], -1 |
+        // s_nop]; join: write; s_mov_b64 exec, s[2:3]; s_endpgm. The restore keeps the
+        // lanes out only when the copy holds on both paths to the join.
+        let join = |middle: u32, name: &'static str| {
+            stays(
+                &[COPY, 0xbf06_8000, 0xbf85_0001, middle, WRITE, RESTORE, END],
+                &[
+                    "s_mov_b64",
+                    "s_cmp_eq_u32",
+                    "s_cbranch_scc1",
+                    name,
+                    "v_mov_b32",
+                    "s_mov_b64",
+                    "s_endpgm",
+                ],
+                4,
+            )
+        };
+        assert!(join(0xbf80_0000, "s_nop"));
+        assert!(!join(0xbe82_04c1, "s_mov_b64"));
+        // v_cmpx_gt_f32 vcc, 0, v0 narrows EXEC (and writes 0 in lanes outside it),
+        // before and after the write; s_mov_b64 exec, -1 after it is refused.
+        let cmpx = 0x7c28_0080;
+        assert!(stays(
+            &[cmpx, WRITE, END],
+            &["v_cmpx_gt_f32", "v_mov_b32", "s_endpgm"],
+            1
+        ));
+        assert!(stays(
+            &[WRITE, cmpx, END],
+            &["v_mov_b32", "v_cmpx_gt_f32", "s_endpgm"],
+            0
+        ));
+        assert!(!stays(
+            &[WRITE, cmpx, ALL, END],
+            &["v_mov_b32", "v_cmpx_gt_f32", "s_mov_b64", "s_endpgm"],
+            0
+        ));
     }
 }

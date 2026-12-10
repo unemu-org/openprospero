@@ -260,7 +260,14 @@ impl Cache {
         let load = s.is_none();
         let view = view_shape(r);
         let number = t.num_format();
-        let vk_format = if r.host_format().is_some() {
+        // A 16-bit depth cube compare binds a D16 view with a comparison sampler
+        // (gcn-spirv shaped.rs `depth16_cube_compare`, ADR-019 amendment 2026-12-10).
+        let depth = !load && opgpu_gcn_spirv::image::depth16_cube_compare(i, r);
+        // Vulkan's public format number, D16_UNORM (vk.xml).
+        const D16: i32 = 124;
+        let vk_format = if depth {
+            Some(D16)
+        } else if r.host_format().is_some() {
             opgpu_vulkan::host_texture_format(t.data_format(), number)
         } else if load {
             // Loads read the raw element bits (shaped.rs converts them exactly).
@@ -312,8 +319,17 @@ impl Cache {
             });
         }
         let sampler = TextureSampler {
-            compare: None,
-            max_anisotropy: 0,
+            compare: s.filter(|_| depth).map(|s| {
+                opgpu_gcn::interp::texture::Sampler::decode_native(s.words())
+                    .expect("admitted sampler")
+                    .compare
+            }),
+            // The guest ratio cap with an explicit level (ADR-019 amendment
+            // 2026-12-10; shaped.rs route_reason admits no other anisotropic form).
+            max_anisotropy: s.map_or(0, |s| {
+                opgpu_gcn::interp::texture::Sampler::anisotropy(s.words())
+                    .expect("admitted sampler")
+            }),
             linear,
             mag_linear: linear,
             address,
@@ -355,6 +371,8 @@ impl Cache {
             slot as u32,
             if load {
                 SampleType::Raw
+            } else if depth {
+                SampleType::NativeDepth
             } else if r.host_format().is_some() {
                 SampleType::NativeFloat
             } else {

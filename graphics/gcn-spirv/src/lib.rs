@@ -217,6 +217,7 @@ fn attempt(
     s.b.select_block(None)?;
     let body = s.b.begin_block(None)?;
     let mut c = Ctx::new(s, host, launch);
+    c.main = Some(p);
     c.set_program_function();
     c.vskip_possible = vskip;
     c.stores_possible = stores;

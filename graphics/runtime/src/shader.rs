@@ -1302,7 +1302,12 @@ impl HostAbi for GraphicsAbi {
             let image = if kind == SampleType::NativeDepth {
                 s.b.type_image(
                     s.t.f32,
-                    opgpu_gcn_spirv::rspirv::spirv::Dim::Dim2D,
+                    // A 16-bit depth cube compare (shaped.rs depth16_cube_compare).
+                    if dim == opgpu_gcn_spirv::image::ViewDim::Cube {
+                        opgpu_gcn_spirv::rspirv::spirv::Dim::DimCube
+                    } else {
+                        opgpu_gcn_spirv::rspirv::spirv::Dim::Dim2D
+                    },
                     1,
                     0,
                     0,
