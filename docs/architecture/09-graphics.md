@@ -889,6 +889,9 @@ Strategy: S10 (`op-5ry.14`).
   with a static termination proof: a uniform counter with a constant initial value, a constant
   step and a constant bound, and a single exit. Every other loop keeps its named refusal
   (`skipped_graphics_loop`). This keeps the rule that a guest shader cannot hang the host GPU.
+  Widened 2026-12-10 (owner decision): the loop needs one counted exit with that proof (a branch
+  on the counter's compare, or an EXEC test the proof shows to be empty exactly when the compare
+  fails); further exits are allowed, because they can only end the loop earlier.
 
 ## Elements
 
